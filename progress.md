@@ -140,3 +140,55 @@ open — no separate bug-ledger file exists in the repo; M0 defects found en rou
 were fixed in-task (T5 exec-bit/`GLIBCXX_3.4.32`, T6 env-enablement) and none are
 carried open. No silent carry-over: if the owner does not sign the waiver, M0
 remains open per Codex/pm-framing.
+
+### 2026-12-12 — Final-review fix wave (addendum to M0 exit record)
+
+Whole-branch final review (base `3906b03`) raised two Important findings;
+both fixed in this wave (commit `fix: consume libass/avformat in link +
+vendoring manifest/README (final review)`):
+
+- **Important-1 — libass/avformat now consumed in the final link.**
+  `src/main.cpp` calls `avformat_version()` (libavformat) alongside
+  `av_version_info()` and `ass_library_version()` (libass) — on the host
+  demo path and in the webOS hello-frame text — guarded by
+  `SILO_HAVE_FFMPEG` / new `SILO_HAVE_LIBASS` (set by CMake when the
+  Find modules locate the static archives). Note on naming: the brief
+  said `ass_version()`; libass 0.17.3's actual API symbol is
+  `ass_library_version()` (`third_party/libass/include/ass/ass.h:205`,
+  `T ass_library_version` in `libass.a`) — there is no `ass_version`
+  symbol, so the real API is called. Cross builds now **FATAL_ERROR**
+  when FFmpeg or libass is not found (`CMakeLists.txt`, cross =
+  `CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT`); host builds stay
+  warning-only (Task 3/4 behavior). Evidence (fresh cross rebuild,
+  SDK CMake/Ninja, Release, exit 0 — FATAL path not triggered):
+  `arm-webos-linux-gnueabi-nm build/silo` →
+  `00058ad8 T ass_library_version`, `00057a28 T avformat_version`
+  (plus `av_version_info`); `readelf -W -s` .symtab shows both as
+  `FUNC GLOBAL DEFAULT` (static archives, so absent from .dynsym as
+  expected); `readelf -r` on `main.cpp.o` shows `R_ARM_CALL`
+  relocations to both symbols from both call sites. FATAL path proven
+  in a scratch copy without `third_party/{ffmpeg,libass}`: cross
+  configure exits 1 with `CMake Error at CMakeLists.txt:68 (message):
+  FFmpeg not found for cross build — run tools/build-ffmpeg.sh`.
+  Host demo path proven by running `build-host/silo`:
+  `silo 3906b03-dirty` / `8.1.2-silo-m0` / `avformat 4066406` /
+  `libass 24129536`.
+- **Important-2 — pins + clean-checkout recipe committed.**
+  New `README.md` (repo root): SDK install (openlgtv/buildroot-nc4
+  `2026.11-webos` asset + SHA-256, `relocate-sdk.sh`) → `tools/probe-sysroot.sh`
+  → `tools/build-ffmpeg.sh` (cross) → cross CMake configure/build →
+  `/tmp/silo-pkg` staging (per `tools/package-ipk.sh` header:
+  `silo`+x, `appinfo.json`, `package.json`, icons, `lib/libatomic.so.1`
+  from the SDK) → `tools/package-ipk.sh`; host path:
+  `tools/host-build.sh` + `tools/run-leak-gate.sh` (+ optional
+  `build-ffmpeg.sh --host`). Recipe executed end-to-end this wave:
+  staging + `package-ipk.sh` wrote a valid IPK (id
+  `dev.ether.silowebos.native`, version `0.1.0`, `silo` mode 0755 in
+  data.tar). New `third_party/MANIFEST.md`: doctest 2.4.11, cpp-httplib
+  0.14.3, nlohmann/json 3.11.3 — source URL, version macro, license,
+  and SHA-256 computed this wave over the vendored files
+  (`44faa038…fb`, `2b857880…9a`, `9bea4c80…ea`); FFmpeg/libass noted
+  as not vendored, pointing at the pinned SHA-512s in
+  `tools/build-ffmpeg.sh`'s header.
+- **Host tests** — fresh `tools/host-build.sh` exit 0: build green,
+  ctest 1/1 PASS (`unit`, 2.53 s).

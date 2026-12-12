@@ -7,6 +7,13 @@
 #define __STDC_CONSTANT_MACROS // FFmpeg headers require this in C++ (Kodi patch 002)
 extern "C" { // FFmpeg 8 headers carry no extern "C" guards (Kodi wraps likewise)
 #include <libavutil/avutil.h>
+#include <libavformat/avformat.h>
+}
+#endif
+
+#ifdef SILO_HAVE_LIBASS
+extern "C" {
+#include <ass/ass.h>
 }
 #endif
 
@@ -21,6 +28,10 @@ int main() {
     std::cout << "silo " << silo::version() << std::endl;
 #ifdef SILO_HAVE_FFMPEG
     std::cout << av_version_info() << std::endl;
+    std::cout << "avformat " << avformat_version() << std::endl;
+#endif
+#ifdef SILO_HAVE_LIBASS
+    std::cout << "libass " << ass_library_version() << std::endl;
 #endif
 
 #ifdef TARGET_WEBOS
@@ -32,7 +43,13 @@ int main() {
         std::string token = info.substr(0, info.find_first_of(" \n"));
         text += " ffmpeg ";
         text += token;
+        text += " avformat ";
+        text += std::to_string(avformat_version());
     }
+#endif
+#ifdef SILO_HAVE_LIBASS
+    text += " libass ";
+    text += std::to_string(ass_library_version());
 #endif
     platform::Surface surface;
     if (!surface.init(text)) {

@@ -54,17 +54,24 @@ if(CMAKE_SYSROOT)
 endif()
 
 # FFmpeg/libass static libs from tools/build-ffmpeg.sh (third_party/, not
-# committed). Optional: absent libs warn (Find modules) and the demo just
-# prints the version line, so plain host unit-test builds still work.
+# committed). Cross builds require both (FATAL_ERROR when missing, so the
+# final link provably consumes them — main.cpp calls avformat_version() /
+# ass_library_version()); host builds stay optional (warning only, demo
+# just prints what is available) so plain host unit-test builds still work.
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 find_package(FFmpeg)
 find_package(Libass)
 if(FFmpeg_FOUND)
   target_link_libraries(silo PRIVATE FFmpeg::avformat)
   target_compile_definitions(silo PRIVATE SILO_HAVE_FFMPEG=1)
+elseif(CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT)
+  message(FATAL_ERROR "FFmpeg not found for cross build — run tools/build-ffmpeg.sh")
 endif()
 if(Libass_FOUND)
   target_link_libraries(silo PRIVATE Libass::libass)
+  target_compile_definitions(silo PRIVATE SILO_HAVE_LIBASS=1)
+elseif(CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT)
+  message(FATAL_ERROR "libass not found for cross build — run tools/build-ffmpeg.sh")
 endif()
 
 # Host-only unit tests (doctest, vendored single header). Skipped when
