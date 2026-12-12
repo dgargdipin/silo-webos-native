@@ -1,82 +1,247 @@
 #include "debug_server.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <string>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <unistd.h>
-#include <fcntl.h>
+#include <fstream>
+#include <httplib/httplib.h>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <utility>
 
-namespace platform {
+namespace debugapi {
+
+struct Server::Impl {
+    httplib::Server svr; // cpp-httplib 0.14.3 (vendored, third_party/httplib)
+};
+
 namespace {
 
-bool sendAll(int fd, const std::string& data) {
-    size_t off = 0;
-    while (off < data.size()) {
-        ssize_t n = send(fd, data.data() + off, data.size() - off, 0);
-        if (n <= 0) return false;
-        off += (size_t)n;
-    }
-    return true;
+using namespace std::chrono_literals;
+constexpr auto kShotDeadline = 2000ms; // frame thread must service a capture
+
+std::string trim(const std::string& s) {
+    size_t b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return "";
+    return s.substr(b, s.find_last_not_of(" \t\r\n") - b + 1);
 }
 
-void respond(int fd, int code, const char* ctype, const std::string& body) {
-    char head[256];
-    int n = std::snprintf(head, sizeof(head),
-                          "HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                          code, ctype, body.size());
-    sendAll(fd, std::string(head, (size_t)n));
-    sendAll(fd, body);
+bool fileExists(const std::string& path) {
+    std::ifstream f(path);
+    return f.good();
+}
+
+std::string readFileTrimmed(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) return "";
+    std::string all((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    return trim(all);
+}
+
+bool envIs(const char* name, const char* value) {
+    const char* v = std::getenv(name);
+    return v && std::strcmp(v, value) == 0;
+}
+
+// Length check + XOR-accumulate compare: no early exit on the first
+// mismatching byte, so a LAN peer cannot byte-by-byte timing-oracle the
+// token. Not a cryptographic MAC — adequate for a debug gate whose token
+// is also length-checked and never echoed.
+bool tokenEq(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) return false;
+    unsigned diff = 0;
+    for (size_t i = 0; i < a.size(); ++i) diff |= (unsigned char)a[i] ^ (unsigned char)b[i];
+    return diff == 0;
+}
+
+std::string requestToken(const httplib::Request& req) {
+    std::string auth = req.get_header_value("Authorization");
+    std::string scheme = auth.substr(0, 6);
+    for (char& c : scheme) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    if (auth.size() > 7 && scheme == "bearer" && (auth[6] == ' ' || auth[6] == '\t'))
+        return trim(auth.substr(7));
+    return trim(req.get_header_value("X-Debug-Token"));
 }
 
 } // namespace
 
-bool DebugServer::init() {
-    const char* p = std::getenv("SILO_DEBUG_PORT");
-    if (p && *p) port_ = std::atoi(p);
-    listenFd_ = socket(AF_INET, SOCK_STREAM, 0);
-    if (listenFd_ < 0) return false;
-    int one = 1;
-    setsockopt(listenFd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port_);
-    if (bind(listenFd_, (sockaddr*)&addr, sizeof(addr)) != 0 || listen(listenFd_, 4) != 0) {
-        std::fprintf(stderr, "silo-debug: cannot bind port %d\n", port_);
-        close(listenFd_); listenFd_ = -1;
+Config loadConfig(const std::string& flagPath, const std::string& tokenPath,
+                  const std::string& lanFlagPath, uint16_t port) {
+    Config cfg;
+    cfg.port = port;
+    cfg.token = readFileTrimmed(tokenPath);
+    if (cfg.token.empty()) {
+        const char* e = std::getenv("SILO_DEBUG_TOKEN"); // device-test fallback
+        if (e) cfg.token = e;
+    }
+    cfg.lan = fileExists(lanFlagPath) || envIs("SILO_DEBUG_LAN", "1");
+    bool flag = fileExists(flagPath) || envIs("SILO_DEBUG", "1");
+    cfg.enabled = flag && !cfg.token.empty(); // fail closed without a token
+    return cfg;
+}
+
+Server::Server() = default;
+Server::~Server() { stop(); }
+
+void Server::logLine(std::string line) {
+    std::lock_guard<std::mutex> lk(logMutex_);
+    log_.push_back(std::move(line));
+    while (log_.size() > 50) log_.pop_front();
+}
+
+bool Server::start(const Config& cfg) {
+    if (running_.load()) return false;
+    if (!cfg.enabled || cfg.token.empty()) {
+        std::fprintf(stderr, "silo-debug: not started (enabled=%d tokenSet=%d)\n",
+                     (int)cfg.enabled, (int)!cfg.token.empty());
         return false;
     }
-    int flags = fcntl(listenFd_, F_GETFL, 0);
-    fcntl(listenFd_, F_SETFL, flags | O_NONBLOCK);
-    std::fprintf(stderr, "silo-debug: listening on port %d\n", port_);
+    cfg_ = cfg;
+    impl_ = std::make_unique<Impl>();
+    httplib::Server& svr = impl_->svr;
+
+    // Bounded socket timeouts on httplib's worker threads: no connection
+    // can stall a handler forever (the Task 5 poll() blocking deferred
+    // minor is closed by this transport, not by hand-rolled polling).
+    svr.set_read_timeout(3);
+    svr.set_write_timeout(3);
+
+    svr.set_pre_routing_handler(
+        [this](const httplib::Request& req, httplib::Response& res) -> httplib::Server::HandlerResponse {
+            if (tokenEq(requestToken(req), cfg_.token)) return httplib::Server::HandlerResponse::Unhandled;
+            res.status = 401;
+            res.set_content("{\"error\":\"bad token\"}", "application/json");
+            return httplib::Server::HandlerResponse::Handled;
+        });
+
+    svr.Get("/state", [this](const httplib::Request&, httplib::Response& res) {
+        res.set_content(stateJson(), "application/json");
+    });
+
+    svr.Get("/screenshot", [this](const httplib::Request&, httplib::Response& res) {
+        std::string png;
+        if (!captureViaFrameThread(png)) {
+            res.status = 503;
+            res.set_content("{\"error\":\"screenshot not serviced\"}", "application/json");
+            return;
+        }
+        res.set_content(png, "image/png");
+    });
+
+    svr.Post("/input", [this](const httplib::Request& req, httplib::Response& res) {
+        std::string key;
+        try {
+            key = nlohmann::json::parse(req.body).value("key", "");
+        } catch (const std::exception&) {
+            key.clear();
+        }
+        static const char* kKeys[] = {"up", "down", "left", "right", "enter", "back", "longpress"};
+        bool valid = false;
+        for (const char* cand : kKeys) valid = valid || key == cand;
+        if (!valid) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad key\"}", "application/json");
+            return;
+        }
+        if (keyHandler_) keyHandler_(key);
+        logLine("input: " + key); // M0 hello handler: log + echo
+        res.set_content(nlohmann::json{{"ok", true}, {"key", key}}.dump(), "application/json");
+    });
+
+    // 127.0.0.1 unless lan && tokenSet (bindAny).
+    const char* host = cfg.bindAny() ? "0.0.0.0" : "127.0.0.1";
+    int port = cfg.port == 0 ? svr.bind_to_any_port(host) : (svr.bind_to_port(host, cfg.port) ? cfg.port : -1);
+    if (port < 0) {
+        std::fprintf(stderr, "silo-debug: cannot bind %s:%u\n", host, cfg.port);
+        impl_.reset();
+        return false;
+    }
+    boundPort_ = (uint16_t)port;
+    running_ = true;
+    thread_ = std::thread([this] { impl_->svr.listen_after_bind(); });
+    logLine("debugapi listening port " + std::to_string(boundPort_) + (cfg.bindAny() ? " (LAN)" : " (loopback)"));
+    std::fprintf(stderr, "silo-debug: listening on port %u (%s)\n", boundPort_, cfg.bindAny() ? "LAN" : "loopback");
     return true;
 }
 
-void DebugServer::poll(Surface& surface) {
-    if (listenFd_ < 0) return;
-    int fd = accept(listenFd_, nullptr, nullptr);
-    if (fd < 0) return; // nothing pending (nonblocking)
-    char buf[2048];
-    ssize_t n = recv(fd, buf, sizeof(buf) - 1, 0);
-    std::string req(n > 0 ? buf : "", n > 0 ? (size_t)n : 0);
-    if (req.rfind("GET /screenshot", 0) == 0) {
-        std::string png;
-        if (surface.captureFramePNG(png)) respond(fd, 200, "image/png", png);
-        else respond(fd, 500, "text/plain", "capture failed");
-    } else if (req.rfind("GET /state", 0) == 0) {
-        char body[512];
-        int m = std::snprintf(body, sizeof(body),
-            "{\"state\":\"hello\",\"width\":%d,\"height\":%d,\"frames\":%llu,\"presentErrors\":%llu}",
-            surface.width(), surface.height(), (unsigned long long)surface.frames(),
-            (unsigned long long)surface.presentErrors());
-        respond(fd, 200, "application/json", std::string(body, (size_t)m));
-    } else {
-        respond(fd, 404, "text/plain", "not found: try /screenshot or /state\n");
-    }
-    close(fd);
+void Server::stop() {
+    if (!running_.exchange(false)) return;
+    if (impl_) impl_->svr.stop();
+    if (thread_.joinable()) thread_.join();
+    impl_.reset();
+    logLine("debugapi stopped");
 }
 
-} // namespace platform
+void Server::serviceScreenshot() {
+    {
+        std::lock_guard<std::mutex> lk(shotMutex_);
+        if (!shotPending_ || shotReady_) return;
+    }
+    if (!screenshotProvider_) return;
+    std::string png;
+    bool ok = screenshotProvider_(png); // frame thread: EGL-affine capture
+    {
+        std::lock_guard<std::mutex> lk(shotMutex_);
+        shotPng_ = std::move(png);
+        shotOk_ = ok;
+        shotReady_ = true;
+    }
+    shotCv_.notify_all();
+}
+
+bool Server::captureViaFrameThread(std::string& pngOut) {
+    if (!screenshotProvider_) return false;
+    {
+        std::lock_guard<std::mutex> lk(shotMutex_);
+        shotPending_ = true;
+        shotReady_ = false;
+        shotOk_ = false;
+        shotPng_.clear();
+    }
+    std::unique_lock<std::mutex> lk(shotMutex_);
+    bool ready = shotCv_.wait_for(lk, kShotDeadline, [&] { return shotReady_; });
+    bool ok = ready && shotOk_;
+    if (ok) pngOut = shotPng_;
+    shotPending_ = false;
+    shotReady_ = false;
+    return ok;
+}
+
+std::string Server::stateJson() {
+    State s = stateProvider_ ? stateProvider_() : State{};
+    using nlohmann::json;
+    json elements = json::array();
+    for (const Element& e : s.elements) {
+        elements.push_back({{"type", e.type},
+                            {"id", e.id},
+                            {"text", e.text},
+                            {"rect", {{"x", e.x}, {"y", e.y}, {"w", e.w}, {"h", e.h}}},
+                            {"visible", e.visible}});
+    }
+    json player = json::object();
+    if (!s.player.empty()) {
+        try { player = json::parse(s.player); } catch (const std::exception&) {}
+    }
+    json lines = json::array();
+    for (const std::string& l : s.log) lines.push_back(l);
+    {
+        std::lock_guard<std::mutex> lk(logMutex_);
+        for (const std::string& l : log_) lines.push_back(l);
+    }
+    while (lines.size() > 50) lines.erase(lines.begin());
+    json out = {{"route", s.route},
+                {"focusedElement", s.focusedElement},
+                {"elements", elements},
+                {"player", player},
+                {"log", lines},
+                // Backward-compatible Task 5 fields.
+                {"state", s.state},
+                {"width", s.width},
+                {"height", s.height},
+                {"frames", s.frames},
+                {"presentErrors", s.presentErrors}};
+    return out.dump();
+}
+
+} // namespace debugapi

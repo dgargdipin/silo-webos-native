@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -28,16 +29,17 @@ public:
 
     int width() const { return width_; }
     int height() const { return height_; }
-    uint64_t frames() const { return frames_; }
-    uint64_t presentErrors() const { return presentErrors_; }
+    // Atomic: read from the debug-server thread (Task 6 state provider).
+    uint64_t frames() const { return frames_.load(); }
+    uint64_t presentErrors() const { return presentErrors_.load(); }
 
 private:
     bool render(); // clear + text quad, no swap
 
     int width_ = 1920;
     int height_ = 1080;
-    uint64_t frames_ = 0;
-    uint64_t presentErrors_ = 0;
+    std::atomic<uint64_t> frames_{0};
+    std::atomic<uint64_t> presentErrors_{0};
 
     // Opaque impl handles (wl_display* etc.) kept as void* so the
     // header needs no Wayland/EGL headers.

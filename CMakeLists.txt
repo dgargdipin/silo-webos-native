@@ -35,7 +35,7 @@ if(SILO_GIT_STAMPED)
 endif()
 
 add_executable(silo src/main.cpp)
-target_include_directories(silo PRIVATE src)
+target_include_directories(silo PRIVATE src third_party)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
 # Cross-only: sysroot EGL/GLES are link-only stubs (device provides
@@ -46,6 +46,8 @@ if(CMAKE_SYSROOT)
   # TV firmware libstdc++ is older than the SDK's (GLIBCXX_3.4.32 missing
   # on device, measured Task 5); Kodi likewise ships no libstdc++ NEEDED.
   target_link_options(silo PRIVATE -static-libstdc++)
+  find_package(Threads REQUIRED)
+  target_link_libraries(silo PRIVATE Threads::Threads)
 endif()
 
 # FFmpeg/libass static libs from tools/build-ffmpeg.sh (third_party/, not
@@ -66,8 +68,11 @@ endif()
 # cross-compiling for webOS; run via tools/host-build.sh (Docker).
 if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
-  add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp)
-  target_include_directories(unit PRIVATE src third_party/doctest)
+  find_package(Threads REQUIRED)
+  add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
+    tests/unit/test_debugapi_gating.cpp src/platform/debug_server.cpp)
+  target_link_libraries(unit PRIVATE Threads::Threads)
+  target_include_directories(unit PRIVATE src third_party third_party/doctest)
   add_test(NAME unit COMMAND unit)
 endif()
 

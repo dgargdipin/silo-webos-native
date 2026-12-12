@@ -1,24 +1,123 @@
 #pragma once
 
-#include "surface.hpp"
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
 
-namespace platform {
+// Minimal debug API server (M0 Task 6; reworks the Task 5 skeleton that
+// lived here — kept in src/platform/ rather than the brief's src/debugapi/
+// so there is exactly one server, on the device port 9999).
+//
+//   GET  /state       -> JSON {route, focusedElement, elements[], player,
+//                              log[] (last 50), state, width, height,
+//                              frames, presentErrors}
+//   GET  /screenshot  -> PNG via the screenshot provider
+//   POST /input       -> {"key":"up|down|left|right|enter|back|longpress"}
+//                        routes to the app key handler (M0: log + echo)
+//
+// Gating: the server starts only when enabled AND a token is set
+// (configFromFiles: flag file + token file; LAN bind additionally needs
+// the second flag file). Every request needs the token
+// (Authorization: Bearer <t> or X-Debug-Token: <t>) or it gets 401.
+// Device testing fallback (documented deviation): env SILO_DEBUG=1 /
+// SILO_DEBUG_TOKEN / SILO_DEBUG_LAN=1 substitute for the flag/token/lan
+// files when the app-private dir is not writable from the dev shell;
+// file-based logic is what the host tests prove.
 
-// Minimal HTTP debug server (Task 5 skeleton; full gating in Task 6).
-//   GET /screenshot -> PNG of the current frame (captureFramePNG)
-//   GET /state      -> JSON {state, width, height, frames, presentErrors}
-// Single-threaded: poll() accepts/handles one request per frame-loop
-// iteration. Default port 9999 (9998 is taken on the TV by a Cast
-// shell service); override with SILO_DEBUG_PORT.
-class DebugServer {
-public:
-    bool init();
-    void poll(Surface& surface);
-    int port() const { return port_; }
+namespace debugapi {
 
-private:
-    int listenFd_ = -1;
-    int port_ = 9999;
+struct Config {
+    bool enabled = false;
+    std::string token;
+    bool lan = false;
+    uint16_t port = 1997; // host tunnel port; device main() overrides to 9999
+    // LAN bind only with the second flag (lan) AND a token set.
+    bool bindAny() const { return lan && !token.empty(); }
 };
 
-} // namespace platform
+// Read flag/token/lan files (missing file = absent; token file trimmed).
+// enabled = (flag present || SILO_DEBUG=1) && token non-empty (fail closed).
+Config loadConfig(const std::string& flagPath, const std::string& tokenPath,
+                  const std::string& lanFlagPath, uint16_t port);
+
+struct Element {
+    std::string type, id, text;
+    int x = 0, y = 0, w = 0, h = 0;
+    bool visible = true;
+};
+
+// Snapshot the (future) UI fills; M0 fills the hello state. `player` is a
+// raw JSON object string ({} in M0). Backward-compatible Task 5 fields
+// (state/width/height/frames/presentErrors) ride along.
+struct State {
+    std::string route = "hello";
+    std::string focusedElement;
+    std::vector<Element> elements;
+    std::string player = "{}";
+    std::vector<std::string> log;
+    std::string state = "hello";
+    int width = 1920;
+    int height = 1080;
+    uint64_t frames = 0;
+    uint64_t presentErrors = 0;
+};
+
+class Server {
+public:
+    ~Server();
+    Server(const Server&) = delete;
+    Server& operator=(const Server&) = delete;
+    Server(); // out-of-line: Impl is complete only in the .cpp
+
+    // Providers must be set before start(). The screenshot provider is
+    // invoked on whichever thread calls serviceScreenshot() (the frame
+    // thread on device, so EGL stays affine); the state/key providers are
+    // invoked on the server thread.
+    void setStateProvider(std::function<State()> fn) { stateProvider_ = std::move(fn); }
+    void setScreenshotProvider(std::function<bool(std::string&)> fn) { screenshotProvider_ = std::move(fn); }
+    void setKeyHandler(std::function<void(const std::string&)> fn) { keyHandler_ = std::move(fn); }
+
+    bool start(const Config& cfg);
+    void stop();
+    bool running() const { return running_.load(); }
+    uint16_t port() const { return boundPort_; } // actual bound port (cfg.port==0 -> ephemeral)
+
+    // Frame-loop hook: if a /screenshot request is pending, capture now
+    // (calling thread) and hand the PNG to the HTTP worker thread. No-op else.
+    void serviceScreenshot();
+    void logLine(std::string line);
+
+private:
+    bool captureViaFrameThread(std::string& pngOut);
+    std::string stateJson();
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_; // httplib::Server (transport in .cpp only)
+    Config cfg_;
+    uint16_t boundPort_ = 0;
+    std::atomic<bool> running_{false};
+    std::thread thread_;
+
+    std::function<State()> stateProvider_;
+    std::function<bool(std::string&)> screenshotProvider_;
+    std::function<void(const std::string&)> keyHandler_;
+
+    std::mutex logMutex_;
+    std::deque<std::string> log_; // last 50 lines, server-side
+
+    std::mutex shotMutex_;
+    std::condition_variable shotCv_;
+    bool shotPending_ = false;
+    bool shotReady_ = false;
+    bool shotOk_ = false;
+    std::string shotPng_;
+};
+
+} // namespace debugapi

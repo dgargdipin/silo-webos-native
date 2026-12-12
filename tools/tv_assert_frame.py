@@ -6,10 +6,13 @@ Fetches PNG from the app's debug server via the laptop tunnel
 asserts PNG dims == (1920, 1080) and pixel (960, 540). Clear color duplicated from
 src/platform/surface.hpp (kClearR/G/B) — keep in sync.
 Also prints GET /state JSON when available.
+Task 6: the debug API is token-gated — pass --token (or env
+SILO_DEBUG_TOKEN) to send `Authorization: Bearer <token>`.
 Exit 0 = PASS, 1 = FAIL.
 """
 import argparse
 import json
+import os
 import struct
 import sys
 import urllib.request
@@ -63,23 +66,27 @@ def decode_png_rgba(data: bytes):
     return w, h, out
 
 
-def get(url, timeout=10):
-    with urllib.request.urlopen(url, timeout=timeout) as r:
+def get(url, timeout=10, token=""):
+    req = urllib.request.Request(url)
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read()
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default="http://127.0.0.1:1997")
+    ap.add_argument("--token", default=os.environ.get("SILO_DEBUG_TOKEN", ""))
     args = ap.parse_args()
     try:
-        state = get(args.base + "/state").decode(errors="replace")
+        state = get(args.base + "/state", token=args.token).decode(errors="replace")
         print(f"state: {state.strip()}")
         json.loads(state)
     except Exception as e:
         print(f"state: unavailable ({e})")
     try:
-        png = get(args.base + "/screenshot", timeout=30)
+        png = get(args.base + "/screenshot", timeout=30, token=args.token)
     except Exception as e:
         print(f"FAIL: cannot fetch /screenshot from {args.base}: {e}")
         return 1
