@@ -257,3 +257,10 @@ vendoring manifest/README (final review)`):
   video->dvdsub authoring (drawtext frames, -c:s and -c:1 dvdsub,
   filter_complex pal8) — ffmpeg refuses non-subtitle input for the dvdsub
   encoder; bitmap rect->RGBA stays unit-test-gated on a future fixture.
+- Waiver (ii) disposition (2026-12-12, resume session): TV model captured
+  via `ares-device -d tv -i` on the desktop jump host: modelName
+  OLED48C46LA.DTRQLJL, boardType O22N2_DVB_AJ, firmwareVersion 33.31.68,
+  sdkVersion/webOS 10.3.1, otaId HE_DTV_W24G_AFABATAA. platformCode=10
+  already captured in-app via async LSCall (/state, spike 4 fix round).
+  Waiver (ii) CLOSED. Waivers (i) owner panel eyeball and (iii) lifecycle
+  inventory remain owner/carry items.
