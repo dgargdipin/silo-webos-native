@@ -7,8 +7,17 @@ as a command; this file contains no credentials, host names or tokens, and the
 debug token is never written to the artifacts.
 
   SILO_DEBUG_TOKEN=... tools/tv_run.py --fixture a.mkv --binary silo.ipk \
+      --binary-elf /tmp/silo-pkg/silo --staged-fixture /tmp/silo-pkg/fixture.mkv \
       --stage-cmd './tools/stage-tv.sh' --launch-cmd './tools/launch-tv.sh' \
       --cleanup-cmd './tools/close-tv.sh'
+
+Artifact identity is the executable the TV runs, not the container it came in:
+an IPK is hashed through its packaged ELF (or --binary-elf names the staged
+ELF), and the fixture hash is of the artifact actually staged
+(--staged-fixture, or a hash the stage command declares in
+SILO_STAGE_MANIFEST). The run identity goes to staging and launch in the
+environment and to launch-env.sh (SILO_LAUNCH_ENV_FILE), which a launch
+wrapper can source on the TV so it reaches the app process; /state must echo it.
 
 Token: SILO_DEBUG_TOKEN or --token-file (never logged).
 Exit: 0 only for outcome "ok"; every other outcome is nonzero and named in
@@ -21,14 +30,20 @@ particular audio.presentedPtsNs is never filled from the video clock.
 import argparse
 import fcntl
 import hashlib
+import io
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
 import urllib.request
 
 TERMINAL_LOG_MARKERS = ("spike: done", "spike-failed")
+AR_MAGIC = b"!<arch>\n"
+ELF_MAGIC = b"\x7fELF"
 
 # Player windows a zero-frame run must outlast before the runner rejects it:
 # the 5s first-frame deadline, the 5s bounded preroll escape and the 10s EOS
@@ -53,6 +68,119 @@ def sha256_file(path):
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def is_sha256(value):
+    """A published or declared hash is 64 hex digits, nothing else."""
+    return (isinstance(value, str) and len(value) == 64
+            and all(ch in "0123456789abcdef" for ch in value.lower()))
+
+
+def _ar_members(path):
+    """(name, bytes) for each member of a System V/GNU ar archive (an IPK)."""
+    with open(path, "rb") as f:
+        if f.read(len(AR_MAGIC)) != AR_MAGIC:
+            raise ValueError("%s: not an ar archive" % path)
+        while True:
+            header = f.read(60)
+            if not header:
+                return
+            if len(header) != 60 or header[58:60] != b"`\n":
+                raise ValueError("%s: malformed ar header" % path)
+            name = header[:16].decode("utf-8", "replace").strip().rstrip("/")
+            size = int(header[48:58].decode("ascii").strip())
+            data = f.read(size)
+            if len(data) != size:
+                raise ValueError("%s: truncated ar member %s" % (path, name))
+            if size % 2:
+                f.read(1)  # members are two-byte aligned
+            yield name, data
+
+
+def ipk_payload_elf(path):
+    """The app executable packaged in an IPK, as bytes.
+
+    An IPK is an ar archive of debian-binary, control.tar.* and data.tar.*;
+    the installed app is usr/palm/applications/<id>/<appinfo main> inside
+    data.tar. Those are the bytes /proc/self/exe holds at run time.
+    """
+    payload = next((data for name, data in _ar_members(path)
+                    if name.startswith("data.tar")), None)
+    if payload is None:
+        raise ValueError("%s: no data.tar payload" % path)
+    with tarfile.open(fileobj=io.BytesIO(payload), mode="r:*") as tar:
+        appinfo = next((m for m in tar.getmembers()
+                        if m.isfile()
+                        and m.name.startswith("usr/palm/applications/")
+                        and m.name.endswith("/appinfo.json")), None)
+        if appinfo is None:
+            raise ValueError("%s: no usr/palm/applications/*/appinfo.json" % path)
+        main = json.load(tar.extractfile(appinfo)).get("main") or "silo"
+        member = appinfo.name[:-len("appinfo.json")] + main
+        try:
+            executable = tar.extractfile(member)
+        except KeyError:
+            executable = None
+        if executable is None:
+            raise ValueError("%s: no %s in the payload" % (path, member))
+        return executable.read()
+
+
+def binary_artifact_sha256(path, binary_elf=None):
+    """SHA-256 of the executable the TV runs, never of its container.
+
+    The app hashes /proc/self/exe (the installed ELF), so hashing the IPK
+    itself can never match. ``binary_elf`` names the staged ELF explicitly
+    (e.g. $STAGING/silo); otherwise an IPK is read through to its payload ELF
+    and a bare ELF is hashed as-is.
+    """
+    source = binary_elf or path
+    with open(source, "rb") as f:
+        magic = f.read(len(AR_MAGIC))
+    if magic.startswith(ELF_MAGIC):
+        return sha256_file(source)
+    if magic == AR_MAGIC and not binary_elf:
+        return hashlib.sha256(ipk_payload_elf(source)).hexdigest()
+    raise ValueError("%s: not an ELF%s; pass --binary-elf" %
+                     (source, " or an IPK" if not binary_elf else ""))
+
+
+def read_staged_identity(path):
+    """Hashes the stage command declares for the artifacts it actually staged.
+
+    The stage command writes SILO_STAGE_MANIFEST as a JSON object with
+    optional binarySha256/fixtureSha256. A declared value that is not a
+    sha256 is an input failure: untrusted identity is worse than none.
+    """
+    if not os.path.exists(path):
+        return {}
+    with open(path) as f:
+        raw = json.load(f)
+    if not isinstance(raw, dict):
+        raise ValueError("%s: expected a JSON object" % path)
+    identity = {}
+    for key in ("binarySha256", "fixtureSha256"):
+        value = raw.get(key)
+        if value is None:
+            continue
+        if not is_sha256(value):
+            raise ValueError("%s: %s is not a sha256: %r" % (path, key, value))
+        identity[key] = value.lower()
+    return identity
+
+
+def write_launch_env(path, identity):
+    """Shell snippet exporting the run identity for the TV-side launcher.
+
+    ares-launch starts the app from Luna, so the launching shell's
+    environment does not cross into the app process. The launch command gets
+    this file's path (SILO_LAUNCH_ENV_FILE) in addition to the variables
+    themselves: a wrapper with a TV shell can source it in the app's
+    environment, and the file is evidence of exactly what was transported.
+    """
+    with open(path, "w") as f:
+        for key in sorted(identity):
+            f.write("export %s=%s\n" % (key, shlex.quote(identity[key])))
 
 
 def mono_ms():
@@ -414,8 +542,7 @@ def artifact_identity(snap, run_meta, require_all=False):
     for key, pub in published:
         want = run_meta.get(key)
         if pub is not None:
-            if not (isinstance(pub, str) and len(pub) == 64
-                    and all(ch in "0123456789abcdef" for ch in pub.lower())):
+            if not is_sha256(pub):
                 return "%s: device hash is not a sha256: %r" % (key, pub)
             if want is None:
                 return "%s: device published %s but no host artifact was staged" % (key, pub)
@@ -929,6 +1056,73 @@ def self_test():
     if artifact_identity(bad_hash, meta) is None:
         failures.append("a non-sha256 device identity must fail")
 
+    # #8: binary identity is the ELF the TV runs, never the IPK container, and
+    # the staged fixture hash is what the stage command declares it staged.
+    def ar_bytes(members):
+        out = [AR_MAGIC]
+        for name, blob in members:
+            out.append(("%-16s%-12s%-6s%-6s%-8s%-10s`\n" %
+                        (name, 0, 0, 0, "100644", len(blob))).encode("ascii"))
+            out.append(blob)
+            if len(blob) % 2:
+                out.append(b"\n")
+        return b"".join(out)
+
+    elf = ELF_MAGIC + b"silo-payload" * 8
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as tar:
+        for name, blob in (("usr/palm/applications/dev.test/appinfo.json",
+                            json.dumps({"id": "dev.test", "main": "silo"}).encode()),
+                           ("usr/palm/applications/dev.test/silo", elf)):
+            info = tarfile.TarInfo(name)
+            info.size = len(blob)
+            tar.addfile(info, io.BytesIO(blob))
+    ipk = ar_bytes((("debian-binary", b"2.0\n"), ("data.tar.gz", payload.getvalue())))
+    want_elf = hashlib.sha256(elf).hexdigest()
+    with tempfile.TemporaryDirectory() as tmp:
+        ipk_path = os.path.join(tmp, "app.ipk")
+        elf_path = os.path.join(tmp, "silo")
+        with open(ipk_path, "wb") as f:
+            f.write(ipk)
+        with open(elf_path, "wb") as f:
+            f.write(elf)
+        if binary_artifact_sha256(ipk_path) != want_elf:
+            failures.append("an IPK must hash to its packaged ELF")
+        if binary_artifact_sha256(ipk_path, elf_path) != want_elf:
+            failures.append("--binary-elf must hash the staged ELF")
+        if binary_artifact_sha256(elf_path) != want_elf:
+            failures.append("a bare ELF must hash as-is")
+        if binary_artifact_sha256(ipk_path) == sha256_file(ipk_path):
+            failures.append("the IPK container hash must never be used")
+        not_elf = os.path.join(tmp, "text")
+        with open(not_elf, "w") as f:
+            f.write("not an artifact")
+        try:
+            binary_artifact_sha256(not_elf)
+            failures.append("a non-ELF, non-IPK binary must be rejected")
+        except ValueError:
+            pass
+        staged_path = os.path.join(tmp, "staged.json")
+        if read_staged_identity(staged_path) != {}:
+            failures.append("an absent stage manifest is no declaration")
+        write_json(staged_path, {"fixtureSha256": "F" * 64, "binarySha256": None})
+        if read_staged_identity(staged_path) != {"fixtureSha256": "f" * 64}:
+            failures.append("a declared staged hash must normalize to lowercase")
+        write_json(staged_path, {"fixtureSha256": "nope"})
+        try:
+            read_staged_identity(staged_path)
+            failures.append("a malformed staged hash must be rejected")
+        except ValueError:
+            pass
+        # The launch env file is the transportable form of the run identity.
+        env_path = os.path.join(tmp, "launch-env.sh")
+        write_launch_env(env_path, {"SILO_RUN_ID": "run-1", "SILO_FIXTURE_SHA256": "a b"})
+        with open(env_path) as f:
+            content = f.read()
+        if ("export SILO_RUN_ID=run-1\n" not in content
+                or "export SILO_FIXTURE_SHA256='a b'\n" not in content):
+            failures.append("launch env must export a quoted identity: %r" % content)
+
     # NEW-BLOCKER: --expect-eos requires a completion matching the current
     # generation; completed=1/requested=2 across generations must fail.
     eos_args = _selftest_args(expect_eos=True)
@@ -1051,10 +1245,16 @@ def main():
     ap.add_argument("--lease", default=os.path.join(os.environ.get("TMPDIR", "/tmp"),
                                                     "silo-tv-run.lease"))
     ap.add_argument("--fixture", default="")
-    ap.add_argument("--binary", default="")
+    ap.add_argument("--binary", default="",
+                    help="IPK (or bare ELF) whose packaged ELF the TV runs")
+    ap.add_argument("--binary-elf", default="",
+                    help="the staged ELF to hash instead of reading it from --binary")
+    ap.add_argument("--staged-fixture", default="",
+                    help="the fixture artifact actually staged (default: --fixture)")
     ap.add_argument("--stage-cmd", default="",
-                    help="staging command; gets SILO_BINARY/SILO_FIXTURE/SILO_RUN_ID "
-                         "and the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256")
+                    help="staging command; gets SILO_BINARY/SILO_FIXTURE/SILO_RUN_ID, "
+                         "the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256 and "
+                         "SILO_STAGE_MANIFEST (declare what it staged there)")
     ap.add_argument("--launch-cmd", default="")
     ap.add_argument("--pre-cmd", default="", help="close/cleanup the previous app instance")
     ap.add_argument("--cleanup-cmd", default="")
@@ -1095,20 +1295,22 @@ def main():
         return 2
 
     # Only an explicitly supplied artifact is required to exist.
-    fixture_present = not args.fixture or os.path.isfile(args.fixture)
-    binary_present = not args.binary or os.path.isfile(args.binary)
+    artifacts = {"fixture": args.fixture, "binary": args.binary,
+                 "binaryElf": args.binary_elf, "stagedFixture": args.staged_fixture}
+    missing_paths = {name: path for name, path in artifacts.items()
+                     if path and not os.path.isfile(path)}
 
     lease = Lease(args.lease)
     if not lease.acquire():
         print("tv_run: lease held: " + args.lease, file=sys.stderr)
         return 3
     try:
-        return run_locked(args, token, fixture_present, binary_present)
+        return run_locked(args, token, missing_paths)
     finally:
         lease.release()
 
 
-def run_locked(args, token, fixture_present, binary_present):
+def run_locked(args, token, missing_paths):
     stamp = time.strftime("%Y%m%d-%H%M%S")
     run_id = args.run_id or generate_run_id(stamp)
     if os.path.isdir(args.out) and os.listdir(args.out):
@@ -1118,6 +1320,9 @@ def run_locked(args, token, fixture_present, binary_present):
     os.makedirs(args.out, exist_ok=True)
     snaps_path = os.path.join(args.out, "snapshots.jsonl")
     final_path = os.path.join(args.out, "final.json")
+    stage_manifest = os.path.join(args.out, "staged.json")
+    launch_env_file = os.path.join(args.out, "launch-env.sh")
+    host_start = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
     run_meta = {
         # Always generated: an existing process can only pass by echoing this
@@ -1126,58 +1331,91 @@ def run_locked(args, token, fixture_present, binary_present):
         # Only an app-published run.id can verify identity. --allow-host-run-id
         # just labels the artifact source; classify() never accepts it for ok.
         "idSource": "host" if args.allow_host_run_id else "unavailable",
-        "binarySha256": sha256_file(args.binary) if args.binary and binary_present else None,
-        "fixtureSha256": sha256_file(args.fixture) if args.fixture and fixture_present else None,
+        "binarySha256": None,
+        "fixtureSha256": None,
     }
-    write_json(os.path.join(args.out, "manifest.json"), {
-        "argv": sys.argv,
-        "stateUrl": args.state_url,
-        "flags": args.flag,
-        "runId": run_meta["id"],
-        "binary": args.binary or None,
-        "fixture": args.fixture or None,
-        "binarySha256": run_meta["binarySha256"],
-        "fixtureSha256": run_meta["fixtureSha256"],
-        "hostStart": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "tokenPresent": bool(token),  # never the token itself
-    })
+
+    def write_manifest():
+        write_json(os.path.join(args.out, "manifest.json"), {
+            "argv": sys.argv,
+            "stateUrl": args.state_url,
+            "flags": args.flag,
+            "runId": run_meta["id"],
+            "binary": args.binary or None,
+            "binaryElf": args.binary_elf or None,
+            "fixture": args.fixture or None,
+            "stagedFixture": args.staged_fixture or None,
+            "stageManifest": stage_manifest,
+            "launchEnvFile": launch_env_file,
+            "binarySha256": run_meta["binarySha256"],
+            "fixtureSha256": run_meta["fixtureSha256"],
+            "hostStart": host_start,
+            "tokenPresent": bool(token),  # never the token itself
+        })
+
+    def identity_env():
+        env = {"SILO_RUN_ID": run_meta["id"]}
+        if run_meta["binarySha256"]:
+            env["SILO_BINARY_SHA256"] = run_meta["binarySha256"]
+        if run_meta["fixtureSha256"]:
+            env["SILO_FIXTURE_SHA256"] = run_meta["fixtureSha256"]
+        return env
 
     # A supplied artifact that does not exist is an input failure: do not
     # launch, and record it as its own machine-readable outcome.
-    if not fixture_present or not binary_present:
-        missing = args.fixture if not fixture_present else args.binary
-        final = {"outcome": "missing-file", "detail": "not found: " + missing,
-                 "firstFailure": None, "runId": run_meta["id"],
-                 "runIdSource": run_meta["idSource"], "runIdChanged": None,
-                 "terminalSnapshotSeq": 0, "elapsedMs": 0.0,
-                 "finalSnapshot": None, "events": {"lines": [], "discontinuities": 0}}
-        write_json(final_path, final)
-        print("OUTCOME missing-file: " + missing, flush=True)
-        return 1
+    if missing_paths:
+        _, path = next(iter(missing_paths.items()))
+        write_manifest()
+        return early_failure(final_path, "missing-file", "not found: " + path, run_meta)
+
+    # Identity is of what the TV runs/opens, not of the host inputs: the IPK's
+    # packaged ELF, and the fixture artifact as staged.
+    try:
+        if args.binary or args.binary_elf:
+            run_meta["binarySha256"] = binary_artifact_sha256(args.binary, args.binary_elf)
+        fixture_path = args.staged_fixture or args.fixture
+        if fixture_path:
+            run_meta["fixtureSha256"] = sha256_file(fixture_path)
+    except (ValueError, OSError, tarfile.TarError) as e:
+        write_manifest()
+        return early_failure(final_path, "artifact-error", str(e), run_meta)
+    write_manifest()
+    fixture_present = "fixture" not in missing_paths
+    binary_present = "binary" not in missing_paths
 
     # Previous instance closed, then stage exact artifacts + flags, then launch.
     # A nonzero exit is a named failure: staging or launch errors must never be
     # papered over by a still-running (or just-running) app's /state.
     # The app publishes this staged identity back in /state.run, so both the
     # staging and launch commands receive it; hashes let it echo the artifacts
-    # instead of hardcoding null.
-    identity_env = {"SILO_RUN_ID": run_meta["id"]}
-    if run_meta["binarySha256"]:
-        identity_env["SILO_BINARY_SHA256"] = run_meta["binarySha256"]
-    if run_meta["fixtureSha256"]:
-        identity_env["SILO_FIXTURE_SHA256"] = run_meta["fixtureSha256"]
-    stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture, **identity_env}
+    # instead of hardcoding null. The stage command declares the artifacts it
+    # actually staged in SILO_STAGE_MANIFEST, which outranks the pre-staging
+    # inputs, and the launch command also gets SILO_LAUNCH_ENV_FILE so a
+    # TV-side wrapper can carry the same identity into the app process.
+    stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture,
+                 "SILO_STAGE_MANIFEST": stage_manifest, **identity_env()}
     for flag in args.flag:
         k, _, v = flag.partition("=")
         stage_env["SILO_FLAG_" + k.replace("-", "_").upper()] = v
-    commands = (("pre", args.pre_cmd, None, "preflight-failed"),
-                ("stage", args.stage_cmd, stage_env, "stage-failed"),
-                ("launch", args.launch_cmd, identity_env, "launch-failed"))
-    for label, cmd, env, outcome in commands:
+    for label, cmd, env, outcome in (("pre", args.pre_cmd, None, "preflight-failed"),
+                                    ("stage", args.stage_cmd, stage_env, "stage-failed")):
         code = run_cmd(cmd, env=env, label=label)
         if code != 0:
             return early_failure(final_path, outcome, "%s command exited %d" % (label, code),
                                  run_meta)
+
+    try:
+        run_meta.update(read_staged_identity(stage_manifest))
+    except (ValueError, OSError) as e:
+        return early_failure(final_path, "artifact-error", str(e), run_meta)
+    launch_env = identity_env()
+    write_launch_env(launch_env_file, launch_env)
+    write_manifest()
+    code = run_cmd(args.launch_cmd, label="launch",
+                   env={**launch_env, "SILO_LAUNCH_ENV_FILE": launch_env_file})
+    if code != 0:
+        return early_failure(final_path, "launch-failed", "launch command exited %d" % code,
+                             run_meta)
 
     history = EventHistory()
     start = mono_ms()
