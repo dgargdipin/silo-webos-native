@@ -38,7 +38,7 @@ if(SILO_GIT_STAMPED)
 endif()
 
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp
-  src/player/pipeline_adapter.cpp src/ui/element.cpp)
+  src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp)
 target_include_directories(silo PRIVATE src third_party)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
@@ -102,8 +102,8 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Threads REQUIRED)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
-    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp
-    src/ui/element.cpp src/platform/debug_server.cpp
+    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp
+    src/ui/element.cpp src/ui/layout.cpp src/platform/debug_server.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
     src/player/pipeline_adapter.cpp)
   if(FFmpeg_FOUND)
