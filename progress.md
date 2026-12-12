@@ -506,3 +506,12 @@ vendoring manifest/README (final review)`):
   clock/video/audio/pipeline/timing groups; do not promote host simulations
   to TV passes; stop only at an irreversible fidelity/product/acceptance
   decision for the owner.
+- Phase 23 (integration wave 1): three lane commits integrated in Astra's
+  order on integration/recovery-wave1 (gates a726951 -> audio 34a414b ->
+  scheduler 89ad2b4; branch 5d7d7fe). Gates on the integrated tree: host
+  PASS, ASan+UBSan+LSan PASS, Valgrind 0 errors/0 leaks, ARM links.
+  Astra's re-review says MERGE: no - 6 blockers + 11 importants
+  (docs/superpowers/audits/2026-12-12-integration-review-wave1.md),
+  incl. audio-route invariant bypass in the scheduler pump, unknown
+  packets entering audioQ, zero-frame stream hang, tv_run.py lead-sign
+  inversion and false-ok cases. Wave 2 fixes those.
