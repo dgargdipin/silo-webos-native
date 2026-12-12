@@ -38,6 +38,7 @@ struct PipelineStats {
     std::string lastError;
     bool loaded = false;
     bool startupFailed = false; // Play() was rejected for this Load
+    bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
     bool playing = false;
 };
 

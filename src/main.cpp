@@ -4,6 +4,7 @@
 #include <fstream>
 #include <algorithm>
 #include <memory>
+#include <deque>
 #include <mutex>
 #include <iostream>
 #include <string>
@@ -170,7 +171,7 @@ int main() {
         player::Packet pendingPkt;   // queue-rejected packet, retried next loop
         bool hasPendingPkt = false;
         int videoIndex = -1;         // only this video track is fed
-        uint64_t eosAtSend = 0;      // ENDOFSTREAM count when EOS was pushed
+        std::deque<player::Packet> pendingTranscoded; // rejected transcode suffix
         int eosAttempts = 0;
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
@@ -643,6 +644,9 @@ int main() {
                             // single track we feed (separate EL track is not).
                             spec.dolbyDualTrack = dv.elPresent;
                         } else {
+                            fail("Dolby Vision metadata not usable (codec=" + v->codecName +
+                                 " profile=" + std::to_string(dv.profile) +
+                                 " ccid=" + std::to_string(dv.blSignalCompatibilityId) + ")");
                             server.logLine("spike: DV record not signalled (codec=" + v->codecName +
                                            " profile=" + std::to_string(dv.profile) +
                                            " rpu=" + (dv.rpuPresent ? "1" : "0") +
@@ -651,7 +655,7 @@ int main() {
                                            " videoTracks=" + std::to_string(videoTracks) + ")");
                         }
                     } else if (v && player::hasDolbyVisionTag(v->codecTag)) {
-                        server.logLine("spike: DV tag " + v->codecTag + " without a DOVI record - native DV unverified");
+                        fail("Dolby Vision tag " + v->codecTag + " without DOVI metadata");
                     }
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
@@ -743,7 +747,8 @@ int main() {
                     const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
                     if (ok) {
                         spike.audioQ.clear();
-                        spike.hasPendingPkt = false;
+                        if (spike.hasPendingPkt && spike.pendingPkt.kind == player::StreamKind::Audio)
+                            spike.hasPendingPkt = false;
                         spike.demux.selectAudioStream(spike.secondAudioIndex);
                         spike.activeAudio.store(spike.secondAudioIndex);
                         spike.switched.store(true);
@@ -767,6 +772,14 @@ int main() {
                 // rejected by the queue is retained and retried (never
                 // dropped - TooFarAhead is transient as presentation moves).
                 while (!spike.demux.eof()) {
+                    if (!spike.pendingTranscoded.empty()) {
+                        if (spike.audioQ.push(std::move(spike.pendingTranscoded.front())) ==
+                            player::PushResult::Ok)
+                            spike.pendingTranscoded.pop_front();
+                        else
+                            break;
+                        continue;
+                    }
                     if (spike.hasPendingPkt) {
                         player::PacketQueue& pq =
                             spike.pendingPkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
@@ -829,11 +842,12 @@ int main() {
                         std::vector<player::Packet> outs;
                         if (!spike.transcoder.transcode(pkt, outs)) { fail("audio transcode failed"); break; }
                         bool full = false;
-                        for (auto& o : outs) {
+                        for (size_t oi = 0; oi < outs.size(); ++oi) {
+                            auto& o = outs[oi];
                             if (o.size() > spike.audioQ.limits().maxBytes) { fail("transcoded packet larger than queue byte cap"); break; }
                             if (spike.audioQ.push(std::move(o)) != player::PushResult::Ok) {
-                                spike.pendingPkt = std::move(o);
-                                spike.hasPendingPkt = true;
+                                for (size_t k = oi; k < outs.size(); ++k)
+                                    spike.pendingTranscoded.push_back(std::move(outs[k]));
                                 full = true;
                                 break;
                             }
@@ -966,11 +980,11 @@ int main() {
                     doSeek(300000000LL);
                     spike.stage = 1;
                     spike.eosSent = false;
+                    spike.eosAttempts = 0;
                     spike.drainMs = 0;
                 } else if (!spike.eosSent && st.frameReady > 0 &&
                            spike.videoQ.empty() && spike.audioQ.empty() &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
-                    spike.eosAtSend = st.endOfStream;
                     const bool eosOk = spike.pipe->pushEos();
                     if (eosOk) {
                         spike.eosSent = true;
@@ -979,7 +993,7 @@ int main() {
                     }
                     server.logLine(std::string("spike: eos sent ok=") + (eosOk ? "1" : "0"));
                 }
-                if (spike.stage == 2 && spike.eosSent && st.endOfStream > spike.eosAtSend &&
+                if (spike.stage == 2 && spike.eosSent && st.eosSettled &&
                     spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
                     std::string err;
                     const bool unloaded = spike.pipe->unload(1500, err);
@@ -990,8 +1004,8 @@ int main() {
                         server.logLine(std::string("spike: done frameReady=") +
                                        std::to_string(spike.pipe->stats().frameReady) +
                                        " unloadOk=1");
+                        std::cout << "silo-spike: done" << std::endl;
                     }
-                    std::cout << "silo-spike: done" << std::endl;
                 } else if (spike.drainMs > 8000) {
                     fail("drain timeout");
                 }

@@ -405,3 +405,16 @@ vendoring manifest/README (final review)`):
   P10 ccid 0 = DV-only else 1/4, P5 requires ccid 0. On-TV P7 awaken-girl
   after the change: dvOnly=0, el=1, 63 frames, 1033 audio packets, 0
   errors, unloadOk=1.
+- Phase 16 (Codex review batch 5): EOS completion is tied to the accepted
+  request (adapter counts eosRequested on a successful pushEos and settles
+  it only on a later ENDOFSTREAM; /state eosSettled), so a callback racing
+  between snapshot and push no longer counts; "done" is printed only after
+  a successful unload. SEI trailing bits are recognized only at a message
+  boundary (payload overrun can no longer leave the cursor on a final 0x80
+  and trigger a rewrite). P7 classification requires EL and ccid 6;
+  ambiguous/rejected DV records now fail before Load instead of playing
+  unverified RPU (P5/tag-only included). Audio switch only clears a pending
+  AUDIO packet; a rejected transcode batch retains its whole suffix in
+  order. Host green, cross green, on-TV control H264+AAC 11 frames
+  unloadOk=1. Large downloaded samples are no longer tracked in git
+  (gitignored; local copies remain).

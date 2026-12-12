@@ -250,6 +250,10 @@ public:
         if (!api) return false;
         bool ok = false;
         guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
+        if (ok) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            eosRequested_++; // a completion is only fresh if it settles this id
+        }
         return ok;
     }
 
@@ -509,6 +513,8 @@ private:
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
                     stats_.endOfStream++;
+                    eosCompleted_ = eosRequested_;
+                    stats_.eosSettled = eosRequested_ > 0 && eosCompleted_ >= eosRequested_;
                     stats_.lastEvent = "endOfStream";
                     notify = true;
                     break;
@@ -572,6 +578,8 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
+    uint64_t eosRequested_ = 0;  // guarded by mutex_
+    uint64_t eosCompleted_ = 0;  // guarded by mutex_
     bool playOk_ = false;     // guarded by mutex_
     bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;
