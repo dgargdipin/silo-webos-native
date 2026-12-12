@@ -1,8 +1,28 @@
 #include <doctest.h>
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
+#include "player/artifact_hash.hpp"
 #include "player/load_payload.hpp"
+
+TEST_CASE("artifact hash: SHA-256 known vectors") {
+    // FIPS 180-4 / NIST examples: empty, "abc", the two-block message and a
+    // streamed million-byte input that crosses many block boundaries.
+    CHECK(player::sha256Hex("", 0) ==
+          "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    CHECK(player::sha256Hex("abc", 3) ==
+          "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    const std::string twoBlocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    CHECK(player::sha256Hex(twoBlocks.data(), twoBlocks.size()) ==
+          "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+    const std::string million(1000000, 'a');
+    player::Sha256 streamed;
+    for (size_t off = 0; off < million.size(); off += 7777)
+        streamed.update(million.data() + off, std::min<size_t>(7777, million.size() - off));
+    CHECK(player::Sha256::hex(streamed.finish()) ==
+          "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+}
 
 TEST_CASE("load payload: Kodi BUFFERSTREAM shape") {
     player::LoadSpec spec;

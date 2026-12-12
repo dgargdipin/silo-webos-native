@@ -99,8 +99,16 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["playingObserved"] = s.playingObserved;
     j["eosSettled"] = s.eosSettled;
     j["eosRearmBlocked"] = s.eosRearmBlocked;
+    j["eosHardFenced"] = s.eosHardFenced;
     j["eosRequested"] = s.eosRequested;
     j["eosCompleted"] = s.eosCompleted;
+    j["eosPending"] = s.eosPending;
+    j["eosPendingGeneration"] = s.eosPendingGeneration;
+    j["eosSettledRequest"] = s.eosSettledRequest;
+    j["eosSettledGeneration"] = s.eosSettledGeneration;
+    j["eosCallbacks"] = s.eosCallbacks;
+    j["eosStaleRejected"] = s.eosStaleRejected;
+    j["fencedFrames"] = s.fencedFrames;
     json events = json::array();
     for (const std::string& e : s.recentEvents) events.push_back(e);
     j["recentEvents"] = std::move(events);

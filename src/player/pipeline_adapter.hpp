@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <deque>
@@ -30,6 +31,7 @@ struct PipelineStats {
     uint64_t unloadCompleted = 0;
     uint64_t endOfStream = 0;
     uint64_t frameReady = 0;
+    uint64_t fencedFrames = 0; // FRAMEREADY rejected by the seek fence (not progress)
     uint64_t bufferFullEvents = 0;
     uint64_t droppedFrames = 0;
     uint64_t errors = 0;
@@ -66,8 +68,17 @@ struct PipelineStats {
     bool playingObserved = false; // a PLAYING callback was seen (independent of Play())
     bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
     bool eosRearmBlocked = false; // prior-generation callback not quiesced yet
+    bool eosHardFenced = false;   // a settled callback may still duplicate: teardown only
     uint64_t eosRequested = 0;
     uint64_t eosCompleted = 0;
+    // Evidence is keyed by generation AND request id: a completion belongs to
+    // the request that was reserved for it, in the generation that reserved it.
+    uint64_t eosPending = 0;
+    uint64_t eosPendingGeneration = 0;
+    uint64_t eosSettledRequest = 0;
+    uint64_t eosSettledGeneration = 0;
+    uint64_t eosCallbacks = 0;
+    uint64_t eosStaleRejected = 0;
     // Last raw Starfish callbacks (bounded), for on-TV debugging.
     std::deque<std::string> recentEvents;
     std::deque<PipelineEvent> recentEventRecords;
@@ -109,33 +120,51 @@ inline std::string sanitizeUtf8(const std::string& text, size_t maxBytes) {
 
 // EOS request/callback bookkeeping. The firmware ENDOFSTREAM callback
 // carries no request id, so an adapter can only attribute it to the request
-// that was already reserved before the ABI call. Generation fencing rejects
-// callbacks with no pending request: a late prior-segment EOS or a duplicate
-// cannot settle a request made after a load/flush reset. (A callback racing
-// between reservation and ABI return remains indistinguishable -- no id.)
+// that was already reserved before the ABI call, in the generation that
+// reserved it. Every callback is therefore accounted as (generation, request):
+//
+//  - a callback with no reserved request is a stale prior-segment event or a
+//    duplicate, and is rejected (never re-settles);
+//  - reset() fences the next callback when the old generation had any EOS
+//    activity. An unsettled in-flight request is consumed by that fence;
+//  - a SETTLED callback can duplicate after the fact, and no callback can
+//    prove it will not, so a post-settlement reset is hard-fenced: only
+//    pipeline teardown (unload) proves quiescence.
+//
+// Residual limit, no request id in the event: a duplicate that arrives after
+// quiescence was proven is indistinguishable from the genuine callback.
 class EosTracker {
 public:
-    // Reserve a request before the ABI call; returns its id. Returns 0 while
-    // a callback from a prior generation has not quiesced: arming would let
-    // it settle this request (the firmware event carries no request id).
+    // Reserve a request before the ABI call; returns its id. Returns 0 while a
+    // prior-generation callback has not quiesced, or when this generation
+    // already settled one: a settled callback can duplicate and arming would
+    // let the duplicate settle this request.
     uint64_t request() {
-        if (fenced_) return 0;
+        if (!quiescent() || settled_) return 0;
         settled_ = false;
         pending_ = ++requested_;
+        pendingGeneration_ = generation_;
+        ++generationRequests_;
         return pending_;
     }
     // A callback settles only the reserved request, exactly once. The first
-    // callback after a fence is attributed to the prior generation and
+    // callback after a soft fence is attributed to the prior generation and
     // discarded (the firmware delivers ENDOFSTREAM in order and the event
     // carries no request id, so this is the only attribution available).
     bool onCallback() {
+        ++callbacks_;
         if (fenced_) {
             fenced_ = false;
             ++staleRejected_;
             return false;
         }
-        if (pending_ == 0) return false; // stale prior-segment or duplicate
+        ++generationCallbacks_;
+        if (pending_ == 0) { // duplicate of an already settled request
+            ++staleRejected_;
+            return false;
+        }
         completed_ = pending_;
+        completedGeneration_ = generation_;
         pending_ = 0;
         settled_ = true;
         return true;
@@ -144,34 +173,106 @@ public:
     void cancel(uint64_t id) {
         if (pending_ == id) pending_ = 0;
     }
-    // Load/flush: fence every older generation. Settled evidence is NOT
-    // cleared here on unload -- the caller decides (see unload path).
-    void reset() {
-        // Quiescence before rearming: a request still in flight at the fence
-        // may still produce one callback, and it belongs to the old
-        // generation. It must be consumed before a new request can settle.
-        if (pending_ != 0) fenced_ = true;
+    // Load/flush: enter the caller's new generation (the same number the
+    // session snapshot publishes) and fence every older callback. Settled
+    // evidence is NOT cleared here on unload -- the caller decides.
+    void reset(uint64_t generation) {
+        if (settled_) {
+            // The settled callback may still duplicate and nothing but
+            // teardown can prove otherwise.
+            hardFenced_ = true;
+        } else if (pending_ != 0 || generationCallbacks_ > 0) {
+            // Quiescence before rearming: one in-flight or duplicated
+            // callback belongs to the old generation and must be consumed.
+            fenced_ = true;
+        }
         pending_ = 0;
         settled_ = false;
-        ++generation_;
+        generationRequests_ = 0;
+        generationCallbacks_ = 0;
+        generation_ = generation;
     }
+    // Positive ordering evidence from the new segment (its first accepted
+    // FRAMEREADY): no callback from the fenced generation is expected after
+    // it. Never clears a post-settlement fence -- a duplicate of a settled
+    // callback has no ordering guarantee.
+    void quiesceSegment() { fenced_ = false; }
+    // Pipeline teardown (UNLOADCOMPLETED): no callback can remain.
+    void quiesceTeardown() { fenced_ = false; hardFenced_ = false; }
 
     uint64_t requested() const { return requested_; }
     uint64_t completed() const { return completed_; }
+    uint64_t completedGeneration() const { return completedGeneration_; }
     uint64_t pending() const { return pending_; }
+    uint64_t pendingGeneration() const { return pendingGeneration_; }
     uint64_t generation() const { return generation_; }
-    bool settled() const { return settled_; }
-    bool quiescent() const { return !fenced_; }
+    uint64_t callbacks() const { return callbacks_; }
     uint64_t staleRejected() const { return staleRejected_; }
+    bool settled() const { return settled_; }
+    bool quiescent() const { return !fenced_ && !hardFenced_; }
+    bool hardFenced() const { return hardFenced_; }
 
 private:
-    uint64_t generation_ = 0;
+    uint64_t generation_ = 0; // mirrors the session generation (set by reset)
     uint64_t requested_ = 0;
     uint64_t completed_ = 0;
+    uint64_t completedGeneration_ = 0;
     uint64_t pending_ = 0;
+    uint64_t pendingGeneration_ = 0;
+    uint64_t callbacks_ = 0;
     uint64_t staleRejected_ = 0;
+    // Per-generation callback/request balance, cleared by reset().
+    uint64_t generationRequests_ = 0;
+    uint64_t generationCallbacks_ = 0;
     bool settled_ = false;
-    bool fenced_ = false; // a callback from before the last reset may still arrive
+    bool fenced_ = false;     // a callback from before the last reset may still arrive
+    bool hardFenced_ = false; // a settled callback may duplicate: teardown only
+};
+
+// Post-flush seek setup fence. flush() closes it and it opens only once the
+// seek sequence (setTimeToDecode + sendSegmentEvent) has actually been
+// applied. A deferred or failed segment event keeps it closed, so a late
+// pre-seek callback can never republish presentation or count as progress.
+class SeekSetup {
+public:
+    enum class Action { None, ApplySequence, RetrySegment };
+
+    void onLoad() { state_.store(State::Idle); }
+    void onFlush() { state_.store(State::Waiting); }
+    // armSeek(): the demuxer was repositioned, the sequence runs on the next
+    // video feed. The fence stays closed through the demux seek itself.
+    void arm() {
+        State expected = State::Waiting;
+        state_.compare_exchange_strong(expected, State::Armed);
+    }
+    Action onVideoFeed() {
+        State expected = State::Armed;
+        if (state_.compare_exchange_strong(expected, State::Applying))
+            return Action::ApplySequence;
+        if (state_.load() == State::Deferred) return Action::RetrySegment;
+        return Action::None;
+    }
+    void onSequenceResult(bool applied, bool deferred) {
+        State expected = State::Applying;
+        state_.compare_exchange_strong(expected,
+                                       applied ? State::Confirmed
+                                               : (deferred ? State::Deferred : State::Failed));
+    }
+    void onRetryResult(bool applied) {
+        State expected = State::Deferred;
+        state_.compare_exchange_strong(expected, applied ? State::Confirmed : State::Failed);
+    }
+    bool fenced() const {
+        const State s = state_.load();
+        return s != State::Idle && s != State::Confirmed;
+    }
+    bool deferred() const { return state_.load() == State::Deferred; }
+    bool failed() const { return state_.load() == State::Failed; }
+    bool confirmed() const { return state_.load() == State::Confirmed; }
+
+private:
+    enum class State { Idle, Waiting, Armed, Applying, Deferred, Confirmed, Failed };
+    std::atomic<State> state_{State::Idle};
 };
 
 enum class FeedResult { Ok, BufferFull, Error };

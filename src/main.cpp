@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <cstring>
 #include <fstream>
+#include <array>
 #include <algorithm>
 #include <memory>
 #include <deque>
@@ -38,6 +39,7 @@ extern "C" {
 #include "platform/debug_server.hpp"
 #include "platform/surface.hpp"
 #ifdef SILO_HAVE_FFMPEG
+#include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/load_payload.hpp"
@@ -104,6 +106,27 @@ const player::StreamInfo* audioStreamAt(const player::Demuxer& demux, int index)
 // Route for a stream that is (re)attached to a running pipeline.
 player::AudioRoute attachAudioRoute(const player::StreamInfo& a) {
     return effectiveAudioRoute(a);
+}
+
+// SHA-256 of a file in bounded blocks; empty when it cannot be read.
+std::string hashFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    player::Sha256 hash;
+    std::array<char, 1 << 20> block;
+    while (in) {
+        in.read(block.data(), static_cast<std::streamsize>(block.size()));
+        const std::streamsize n = in.gcount();
+        if (n > 0) hash.update(block.data(), static_cast<size_t>(n));
+    }
+    return player::Sha256::hex(hash.finish());
+}
+
+// The RUNNING executable, not whatever the runner believes it staged.
+std::string hashRunningExecutable() {
+    std::error_code ec;
+    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
+    return ec ? std::string() : hashFile(exe.string());
 }
 } // namespace
 #endif
@@ -181,10 +204,13 @@ int main() {
         std::vector<BitmapCue> bitmapCues;
         std::string mode = "retain"; // spike.mode file: retain|overwrite|pressure
         // Staged/launch identity (SILO_RUN_ID and the artifact hashes the
-        // runner computed for what it staged). Empty means unavailable.
+        // runner computed for what it staged) plus the independently hashed
+        // device artifacts. Empty means unavailable.
         std::string runId;
-        std::string binarySha256;
-        std::string fixtureSha256;
+        std::string stagedBinarySha256;
+        std::string stagedFixtureSha256;
+        std::string observedBinarySha256;
+        std::string observedFixtureSha256;
         uint64_t bufferFullRetries = 0;
         uint64_t overwritten = 0;
         bool eosSent = false;
@@ -272,8 +298,8 @@ int main() {
             return value && *value ? std::string(value) : std::string();
         };
         spike.runId = launchIdentity("SILO_RUN_ID");
-        spike.binarySha256 = launchIdentity("SILO_BINARY_SHA256");
-        spike.fixtureSha256 = launchIdentity("SILO_FIXTURE_SHA256");
+        spike.stagedBinarySha256 = launchIdentity("SILO_BINARY_SHA256");
+        spike.stagedFixtureSha256 = launchIdentity("SILO_FIXTURE_SHA256");
     }
 #ifdef SILO_HAVE_FFMPEG
     {
@@ -305,6 +331,13 @@ int main() {
                                     ? spike.demux.openUrl(rangeUrl, err)
                                     : spike.demux.open(appDir + "/fixture.mkv", err);
             if (opened) {
+                // Independent identity: hash what actually runs and what was
+                // actually opened on the device, then compare with the staged
+                // expectations. Range mode opens a URL, so its fixture bytes
+                // are not observable here and stay null.
+                spike.observedBinarySha256 = hashRunningExecutable();
+                if (spike.mode != "range")
+                    spike.observedFixtureSha256 = hashFile(appDir + "/fixture.mkv");
                 // One initial audio track: filter every other audio stream
                 // at the demuxer so a mixed-track file cannot contaminate
                 // the single audio queue (an explicit switch flips it).
@@ -610,13 +643,32 @@ int main() {
                         return (spike.sched.acceptedEndNs(kind) - st.presentationPtsNs) / 1e6;
                     };
                     const json presentation = st.hasPresentationPts ? json(st.presentationPtsNs) : json(nullptr);
+                    // Equivalent-artifact comparison: observed is hashed on the
+                    // device, staged came from the runner. null when either side
+                    // is unavailable (never a guessed match).
+                    const auto artifactMatch = [](const std::string& observed,
+                                                  const std::string& staged) -> json {
+                        return (!observed.empty() && !staged.empty()) ? json(observed == staged)
+                                                                      : json(nullptr);
+                    };
 
                     pj["schemaVersion"] = 1;
                     pj["run"] = {
                         {"id", spike.runId.empty() ? json(nullptr) : json(spike.runId)},
                         {"gitSha", SILO_VERSION},
-                        {"binarySha256", spike.binarySha256.empty() ? json(nullptr) : json(spike.binarySha256)},
-                        {"fixtureSha256", spike.fixtureSha256.empty() ? json(nullptr) : json(spike.fixtureSha256)},
+                        // Independently hashed on device: the running
+                        // executable and the opened fixture, not an echo of
+                        // the runner's expectations.
+                        {"binarySha256", spike.observedBinarySha256.empty() ? json(nullptr)
+                                                                            : json(spike.observedBinarySha256)},
+                        {"binarySha256Staged", spike.stagedBinarySha256.empty() ? json(nullptr)
+                                                                                 : json(spike.stagedBinarySha256)},
+                        {"binarySha256Match", artifactMatch(spike.observedBinarySha256, spike.stagedBinarySha256)},
+                        {"fixtureSha256", spike.observedFixtureSha256.empty() ? json(nullptr)
+                                                                             : json(spike.observedFixtureSha256)},
+                        {"fixtureSha256Staged", spike.stagedFixtureSha256.empty() ? json(nullptr)
+                                                                                  : json(spike.stagedFixtureSha256)},
+                        {"fixtureSha256Match", artifactMatch(spike.observedFixtureSha256, spike.stagedFixtureSha256)},
                         {"mode", spike.mode},
                         {"firmware", nullptr},
                         {"elapsedMs", msSince(spike.startedAt)},
@@ -638,12 +690,22 @@ int main() {
                         {"demuxEof", spike.demux.eof()},
                         {"eosRequested", st.eosRequested},
                         {"eosCompleted", st.eosCompleted},
+                        // Evidence keyed by generation AND request id: a
+                        // completion is only meaningful for the request that
+                        // reserved it in that generation.
+                        {"eosPending", st.eosPending},
+                        {"eosPendingGeneration", st.eosPendingGeneration},
+                        {"eosSettledRequest", st.eosSettledRequest},
+                        {"eosSettledGeneration", st.eosSettledGeneration},
+                        {"eosStaleRejected", st.eosStaleRejected},
+                        {"eosHardFenced", st.eosHardFenced},
                         {"unloadCompleted", st.unloadCompleted},
                     };
                     pj["clock"] = {
                         {"presentationPtsNs", presentation},
                         {"presentationAgeMs", st.frameReady > 0 ? json(msSince(spike.lastFrameAt)) : json(nullptr)},
                         {"frameReadyCount", st.frameReady},
+                        {"fencedFrames", st.fencedFrames},
                         {"playbackRate", nullptr}, // not measured
                         {"maxCallbackGapMs", st.frameReady > 1 ? json(st.maxCallbackGapMs) : json(nullptr)},
                         {"droppedFrames", st.droppedFrames},
@@ -1521,7 +1583,7 @@ int main() {
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
                 // PTS is observed, fire seek 2 from here and re-enter feed.
                 if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
-                    st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
+                    !spike.eosSent && st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
                     st.presentationPtsNs >= 1000000000LL) {
                     // Fresh presentation only: the pipeline keeps the pre-seek
                     // PTS until the next FRAMEREADY, and that stale sample is
@@ -1541,14 +1603,27 @@ int main() {
                     if (spike.mode == "switch" && !spike.switchOk.load()) {
                         fail("audio switch: no target packet accepted");
                     } else if (spike.videoQ.empty() && spike.audioQ.empty()) {
-                        const bool eosOk = spike.pipe->pushEos();
-                        if (eosOk) {
-                            spike.eosSent = true;
-                            spike.eosRequestedAt = std::chrono::steady_clock::now();
-                        } else if (++spike.eosAttempts >= 3) {
-                            fail("pushEos failed");
+                        const player::PipelineStats fresh = spike.pipe->stats();
+                        if (fresh.eosRearmBlocked) {
+                            // A callback from the prior generation may still
+                            // arrive; arming now would let it settle this
+                            // request. Wait for proven quiescence instead of
+                            // burning the ABI retries.
+                            if (msSince(spike.stageAt) > 15000)
+                                fail(std::string("EOS rearm blocked (") +
+                                     (fresh.eosHardFenced
+                                          ? "settled callback may duplicate; only unload proves quiescence"
+                                          : "prior callback not quiesced") + ")");
+                        } else {
+                            const bool eosOk = spike.pipe->pushEos();
+                            if (eosOk) {
+                                spike.eosSent = true;
+                                spike.eosRequestedAt = std::chrono::steady_clock::now();
+                            } else if (++spike.eosAttempts >= 3) {
+                                fail("pushEos failed");
+                            }
+                            server.logLine(std::string("spike: eos requested ok=") + (eosOk ? "1" : "0"));
                         }
-                        server.logLine(std::string("spike: eos requested ok=") + (eosOk ? "1" : "0"));
                     } else if (msSince(spike.stageAt) > 15000) {
                         fail("media drain timeout");
                     }

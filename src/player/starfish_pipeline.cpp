@@ -67,9 +67,16 @@ public:
     // mutex_ held: publish the EOS bookkeeping counters.
     void syncEosStats() {
         stats_.eosSettled = eos_.settled();
-        stats_.eosRearmBlocked = !eos_.quiescent();
+        stats_.eosRearmBlocked = !eos_.quiescent() || eos_.settled();
+        stats_.eosHardFenced = eos_.hardFenced();
         stats_.eosRequested = eos_.requested();
         stats_.eosCompleted = eos_.completed();
+        stats_.eosPending = eos_.pending();
+        stats_.eosPendingGeneration = eos_.pendingGeneration();
+        stats_.eosSettledRequest = eos_.completed();
+        stats_.eosSettledGeneration = eos_.completedGeneration();
+        stats_.eosCallbacks = eos_.callbacks();
+        stats_.eosStaleRejected = eos_.staleRejected();
     }
 
     bool load(const LoadSpec& spec, std::string& error) override {
@@ -95,7 +102,7 @@ public:
             // reset() keeps cumulative evidence and fences a callback still in
             // flight from the prior generation. (Unload, unlike load, keeps
             // the settled evidence.)
-            eos_.reset();
+            eos_.reset(stats_.generation);
             syncEosStats();
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
@@ -144,7 +151,7 @@ public:
         // segmentEvent before the packet. H264/HEVC tolerate its absence;
         // VP9/AV1 produced zero frames without it.
         pendingStart_ = true;
-        pendingSeek_.store(false); // stale work from a previous Load generation
+        seek_.onLoad(); // a new Load has no pending seek fence
         pendingSeg_ = false;
         return true;
     }
@@ -165,20 +172,24 @@ public:
             if (playFailed_) return FeedResult::Error;
             if (!(playOk_ && stats_.playing)) return FeedResult::BufferFull;
         }
-        if (packet.kind == StreamKind::Video && pendingSeek_.load()) {
-            pendingSeek_.store(false);
-            applySeekSequence(api, packet.feedPtsNs());
-        } else if (packet.kind == StreamKind::Video && pendingSeg_) {
-            retryPendingSegmentEvent(api);
-        } else if (packet.kind == StreamKind::Video && pendingStart_) {
-            bool loaded = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                loaded = stats_.loaded;
-            }
-            if (loaded) { // Kodi runs this from the LOADCOMPLETED state
-                pendingStart_ = false;
-                applyStartSequence(api, packet.feedPtsNs());
+        if (packet.kind == StreamKind::Video) {
+            const SeekSetup::Action action = seek_.onVideoFeed();
+            if (action == SeekSetup::Action::ApplySequence) {
+                applySeekSequence(api, packet.feedPtsNs());
+            } else if (action == SeekSetup::Action::RetrySegment) {
+                retryPendingSegmentEvent(api);
+            } else if (pendingSeg_) {
+                retryPendingSegmentEvent(api);
+            } else if (pendingStart_) {
+                bool loaded = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    loaded = stats_.loaded;
+                }
+                if (loaded) { // Kodi runs this from the LOADCOMPLETED state
+                    pendingStart_ = false;
+                    applyStartSequence(api, packet.feedPtsNs());
+                }
             }
         }
         const std::string payload = buildFeedPayload(packet);
@@ -250,13 +261,16 @@ public:
     bool flush() override {
         StarfishMediaAPIs* api = api_.get();
         if (!api) return false;
+        // Close the presentation fence BEFORE the ABI call: a callback racing
+        // the flush must not republish the old segment. It stays closed
+        // through the demux seek and until the seek sequence is confirmed.
+        seek_.onFlush();
         bool ok = false;
         guarded([&] { ok = api->flush(); return ok; }, "flush");
         if (!ok) recordError("flush failed");
         // A flush invalidates any deferred startup/seek dispatch and any
         // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
-        pendingSeek_.store(false);
         pendingSeg_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -268,7 +282,7 @@ public:
             // would otherwise look fresh after the seek.
             stats_.hasPresentationPts = false;
             stats_.presentationPtsNs = -1;
-            eos_.reset();
+            eos_.reset(stats_.generation);
             syncEosStats();
         }
         return ok;
@@ -385,7 +399,7 @@ public:
         return fireHdrPayload(api_.get(), payloadJson);
     }
 
-    void armSeek() override { pendingSeek_.store(true); }
+    void armSeek() override { seek_.arm(); }
 
     PipelineStats stats() const override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -437,6 +451,7 @@ private:
         const SegResult r = trySendSegmentEvent(api);
         if (r == SegResult::NullPipeline) return; // stay deferred, retry next video feed
         pendingSeg_ = false;
+        if (!pendingSegIsStart_) seek_.onRetryResult(r == SegResult::Ok);
         std::lock_guard<std::mutex> lock(mutex_);
         if (r == SegResult::Ok) {
             // A deferred STARTUP segment is not a seek: keep the counters
@@ -450,6 +465,11 @@ private:
             }
             std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld start=%d\n",
                          (long long)pendingSegPts_, (int)pendingSegIsStart_);
+        } else if (!pendingSegIsStart_) {
+            // Final failure: the fence stays closed, the seek is not applied.
+            stats_.lastError = "sendSegmentEvent failed on seek retry";
+            if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+            stats_.lastEvent = "seek-segment-failed";
         }
     }
 
@@ -527,6 +547,7 @@ private:
     void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
         const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
+        seek_.onSequenceResult(seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
         if (seg == SegResult::Ok) {
@@ -539,7 +560,10 @@ private:
             pendingSegIsStart_ = false;
             stats_.lastEvent = "seek-deferred";
         } else {
-            stats_.lastEvent = "seek-applied";
+            // The fence stays closed: a failed segment event is not a landing.
+            stats_.lastError = "sendSegmentEvent failed during seek";
+            if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+            stats_.lastEvent = "seek-segment-failed";
         }
     }
 
@@ -592,17 +616,23 @@ private:
                                           .count());
                     stats_.maxCallbackGapMs = frameGap_.maxGapMs();
                     // A late FRAMEREADY from the old segment must not republish
-                    // a presentation while the seek sequence is still armed:
-                    // flush() invalidated it, and the first post-seek video
-                    // feed applies the sequence and clears the fence.
-                    if (pendingSeek_.load()) {
+                    // a presentation while the seek setup is unconfirmed:
+                    // flush() invalidated it and only a confirmed seek sequence
+                    // opens the fence. A rejected callback is not progress
+                    // either (it is counted separately).
+                    if (seek_.fenced()) {
                         stats_.lastEvent = "frameReady-fenced";
+                        stats_.fencedFrames++;
                     } else {
                         stats_.presentationPtsNs = numValue;
                         stats_.hasPresentationPts = true;
                         stats_.lastEvent = "frameReady";
+                        stats_.frameReady++;
+                        // A new-segment frame is positive ordering evidence
+                        // that a fenced EOS callback cannot still arrive.
+                        eos_.quiesceSegment();
+                        syncEosStats();
                     }
-                    stats_.frameReady++;
                     notify = true;
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED:
@@ -626,8 +656,10 @@ private:
                     // Deliberately keep settled EOS evidence: unload is the
                     // normal end of a run and the runner asserts on it. An
                     // unsettled request is fenced (not settled) so its late
-                    // callback cannot settle the next run's request.
-                    if (eos_.pending() != 0) eos_.reset();
+                    // callback cannot settle the next run's request; unload is
+                    // also the one proof that no callback can remain.
+                    if (eos_.pending() != 0) eos_.reset(stats_.generation);
+                    eos_.quiesceTeardown();
                     syncEosStats();
                     stats_.lastEvent = "unloadCompleted";
                     notify = true;
@@ -708,7 +740,7 @@ private:
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
     bool pendingStart_ = false; // main-thread only (feed path)
-    std::atomic<bool> pendingSeek_{false}; // read by the callback thread
+    SeekSetup seek_;        // post-flush fence, shared with the callback thread
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;

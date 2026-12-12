@@ -540,52 +540,102 @@ TEST_CASE("progress watchdog: pre-seek cumulative frames do not cancel the escap
     CHECK_FALSE(wd.prerollEscape());
 }
 
-TEST_CASE("progress watchdog -> drain -> EOS: fake-clock handoff and stale callback after rearming") {
-    // Drives the loop's actual handoff (feed -> escape -> drain -> EOS
-    // request) on a fake clock instead of disarming and exercising EOS
-    // independently, then fences a request still in flight: a late
-    // prior-segment ENDOFSTREAM must neither arm nor settle the next one.
+TEST_CASE("progress watchdog -> drain -> EOS: production handoff, evidence keyed by generation and request") {
+    // Drives the production handoff on a fake clock: the watchdog is ticked
+    // until its bounded preroll escape fires, then disarmed for the drain
+    // stage (main.cpp's stage 1 -> 2 transition). No local stage machine.
     const int64_t ms = 1000000;
     player::ProgressWatchdog wd;
     player::EosTracker eos;
-    enum class Stage { Feed, Drain } stage = Stage::Feed;
-    bool escaped = false;
-    bool eosSent = false;
-    uint64_t frames = 0;
-    uint64_t accepted = 0;
     wd.reset(0, 0, 0);
-    for (int64_t t = 0; t <= 5200; t += 100) {
-        if (stage == Stage::Feed) {
-            const player::WatchdogAction action = wd.tick(t * ms, true, frames, ++accepted);
-            REQUIRE(action != player::WatchdogAction::Fail);
-            if (action == player::WatchdogAction::PrerollEscape) escaped = true;
-            if (t >= 5000) { // demux EOF and queues empty -> drain
-                stage = Stage::Drain;
-                wd.disarm();
-            }
-        }
-        if (stage == Stage::Drain && !eosSent) {
-            REQUIRE(eos.request() == 1);
-            eosSent = true;
-        }
+    uint64_t accepted = 0;
+    int64_t t = 0;
+    while (!wd.prerollEscape()) {
+        REQUIRE(wd.tick(t * ms, true, 0, ++accepted) != player::WatchdogAction::Fail);
+        t += 100;
+        REQUIRE(t <= 20000);
     }
-    CHECK(escaped);
-    CHECK(stage == Stage::Drain);
-    CHECK(eos.pending() == 1);
-    // A generation change (seek/load) happens while request 1 is in flight.
-    eos.reset();
+    wd.disarm(); // stage 1 -> drain: the EOS timeout owns the run now
+    CHECK(wd.tick(60000 * ms, true, 0, accepted) == player::WatchdogAction::None);
+
+    eos.reset(1); // first segment generation (the session publishes the same number)
+    REQUIRE(eos.request() == 1);
+    CHECK(eos.pendingGeneration() == 1);
+    REQUIRE(eos.onCallback());
+    CHECK(eos.completed() == 1);
+    CHECK(eos.completedGeneration() == 1);
+    CHECK(eos.settled());
+
+    // Generation change (seek/load) after a SETTLED request: the callback can
+    // duplicate and no callback can prove it will not, so rearming stays
+    // hard-fenced until teardown.
+    eos.reset(2);
+    CHECK(eos.generation() == 2);
+    CHECK(eos.hardFenced());
     CHECK_FALSE(eos.quiescent());
-    CHECK(eos.request() == 0); // no rearm before quiescence
-    CHECK_FALSE(eos.onCallback()); // stale prior-segment callback
-    CHECK_FALSE(eos.settled());
+    CHECK(eos.request() == 0);
+    // The old duplicate arrives: rejected, and it cannot clear the fence.
+    CHECK_FALSE(eos.onCallback());
     CHECK(eos.staleRejected() == 1);
+    CHECK_FALSE(eos.quiescent());
+    CHECK(eos.request() == 0);
+    // Pipeline teardown (UNLOADCOMPLETED) is the only proof of quiescence.
+    eos.quiesceTeardown();
     CHECK(eos.quiescent());
     REQUIRE(eos.request() == 2);
-    CHECK(eos.onCallback()); // fresh completion settles request 2
-    CHECK(eos.settled());
+    CHECK(eos.pendingGeneration() == 2);
+    CHECK(eos.onCallback());
     CHECK(eos.completed() == 2);
-    // The drained watchdog never fails after the handoff, even much later.
-    CHECK(wd.tick(60000 * ms, true, frames, accepted) == player::WatchdogAction::None);
+    CHECK(eos.completedGeneration() == 2);
+    CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle request 2
+    CHECK(eos.completed() == 2);
+}
+
+TEST_CASE("seek setup fence: closed through the demux seek, open only on confirmed setup") {
+    player::SeekSetup seek;
+    CHECK_FALSE(seek.fenced()); // idle: no seek in progress
+    seek.onFlush();             // flush invalidates the old segment
+    CHECK(seek.fenced());
+    // Demux seek window: the fence is closed even before the sequence is armed.
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
+    seek.arm(); // demux repositioned
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
+    seek.onSequenceResult(false, true); // segment event deferred: still fenced
+    CHECK(seek.fenced());
+    CHECK(seek.deferred());
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::RetrySegment);
+    seek.onRetryResult(true); // confirmed
+    CHECK_FALSE(seek.fenced());
+    CHECK(seek.confirmed());
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
+}
+
+TEST_CASE("seek setup fence: a failed segment event never opens the fence") {
+    player::SeekSetup seek;
+    seek.onFlush();
+    seek.arm();
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
+    seek.onSequenceResult(false, false);
+    CHECK(seek.fenced());
+    CHECK(seek.failed());
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
+    // A later flush starts a new seek; the old failure does not leak into it.
+    seek.onFlush();
+    seek.arm();
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
+    seek.onSequenceResult(true, false);
+    CHECK_FALSE(seek.fenced());
+}
+
+TEST_CASE("seek setup fence: a Load clears a stale seek state") {
+    player::SeekSetup seek;
+    seek.onFlush();
+    seek.arm();
+    seek.onVideoFeed();
+    seek.onSequenceResult(false, false);
+    CHECK(seek.fenced());
+    seek.onLoad(); // new pipeline instance: no seek is in progress
+    CHECK_FALSE(seek.fenced());
 }
 
 TEST_CASE("progress watchdog: seek baseline is not mistaken for a fresh frame") {
@@ -611,22 +661,30 @@ TEST_CASE("progress watchdog: seek reset restarts the absolute deadline") {
 
 TEST_CASE("eos tracker: settles one request, rejects duplicates and stale callbacks") {
     player::EosTracker eos;
+    eos.reset(1);
     CHECK_FALSE(eos.onCallback()); // nothing requested: stale prior-segment EOS
     const uint64_t first = eos.request();
     CHECK(first == 1);
     CHECK(eos.pending() == first);
+    CHECK(eos.pendingGeneration() == 1);
     CHECK(eos.onCallback());
     CHECK(eos.settled());
     CHECK(eos.completed() == first);
+    CHECK(eos.completedGeneration() == 1);
     CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
     CHECK(eos.completed() == first);
 
-    // Flush/load fences the generation: a late callback is rejected instead
-    // of settling the next request.
+    // Flush/load fences the generation. A SETTLED callback may duplicate, and
+    // only teardown proves it will not, so the rearm stays blocked.
     const uint64_t genBefore = eos.generation();
-    eos.reset();
+    eos.reset(genBefore + 1);
     CHECK(eos.generation() == genBefore + 1);
-    CHECK_FALSE(eos.onCallback());
+    CHECK(eos.hardFenced());
+    CHECK(eos.request() == 0);
+    CHECK_FALSE(eos.onCallback()); // late duplicate stays rejected
+    CHECK_FALSE(eos.onCallback()); // consuming one proves nothing about the next
+    CHECK(eos.request() == 0);
+    eos.quiesceTeardown();
     const uint64_t second = eos.request();
     CHECK(second == first + 1);
     eos.cancel(second); // pushEOS reported failure
@@ -638,8 +696,10 @@ TEST_CASE("eos tracker: settles one request, rejects duplicates and stale callba
 
 TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed request") {
     player::EosTracker eos;
+    eos.reset(1);
     CHECK(eos.request() == 1);
-    eos.reset(); // flush/load while request 1 was still in flight
+    CHECK(eos.pendingGeneration() == 1);
+    eos.reset(2); // flush/load while request 1 was still in flight
     CHECK_FALSE(eos.quiescent());
     // No rearm before quiescence: the firmware event carries no request id.
     CHECK(eos.request() == 0);
@@ -650,23 +710,27 @@ TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed requ
     CHECK(eos.staleRejected() == 1);
     CHECK(eos.quiescent());
     CHECK(eos.request() == 2);
+    CHECK(eos.pendingGeneration() == 2);
     CHECK(eos.onCallback());
     CHECK(eos.settled());
     CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
     CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
 }
 
-TEST_CASE("eos tracker: reset without an in-flight request does not fence") {
+TEST_CASE("eos tracker: reset without EOS activity in the generation does not fence") {
     player::EosTracker eos;
-    eos.reset();
+    eos.reset(1);
     CHECK(eos.quiescent());
     CHECK(eos.request() == 1);
     eos.cancel(1); // pushEOS reported failure: nothing is in flight
-    eos.reset();
+    eos.reset(2);
     CHECK(eos.quiescent());
     CHECK(eos.request() == 2);
+    CHECK(eos.pendingGeneration() == 2);
     CHECK(eos.onCallback());
     CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
 }
 
 TEST_CASE("callback text: sanitizeUtf8 truncates on a boundary and replaces invalid bytes") {
@@ -760,6 +824,37 @@ TEST_CASE("pipeline stats json: playingObserved is independent of Play acceptanc
     j = nlohmann::json::parse(player::pipelineStatsJson(st));
     CHECK(j["playingObserved"] == false);
     CHECK(j["playAccepted"] == true);
+}
+
+TEST_CASE("pipeline stats json: EOS evidence is keyed by generation and request") {
+    player::PipelineStats st;
+    st.eosRequested = 2;
+    st.eosCompleted = 1;
+    st.eosPending = 2;
+    st.eosPendingGeneration = 3;
+    st.eosSettledRequest = 1;
+    st.eosSettledGeneration = 2;
+    st.eosCallbacks = 2;
+    st.eosStaleRejected = 1;
+    st.eosHardFenced = true;
+    st.eosSettled = false;
+    st.eosRearmBlocked = true;
+    st.fencedFrames = 4;
+    const auto j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    // A pending request 2 in generation 3 is never settled by the completion
+    // of request 1 in generation 2.
+    CHECK(j["eosRequested"] == 2);
+    CHECK(j["eosCompleted"] == 1);
+    CHECK(j["eosPending"] == 2);
+    CHECK(j["eosPendingGeneration"] == 3);
+    CHECK(j["eosSettledRequest"] == 1);
+    CHECK(j["eosSettledGeneration"] == 2);
+    CHECK(j["eosCallbacks"] == 2);
+    CHECK(j["eosStaleRejected"] == 1);
+    CHECK(j["eosHardFenced"] == true);
+    CHECK(j["eosSettled"] == false);
+    CHECK(j["eosRearmBlocked"] == true);
+    CHECK(j["fencedFrames"] == 4);
 }
 
 TEST_CASE("pipeline stats json: presentation validity is explicit") {
