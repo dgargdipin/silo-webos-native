@@ -49,6 +49,46 @@ int audioCodecPriority(const std::string& ffmpegCodecName) {
     return 0;
 }
 
+AudioRoute makeAudioRoute(int streamIndex, const std::string& ffmpegCodecName,
+                          const std::string& optInfoJson, const std::string& softwareWireCodec) {
+    AudioRoute route;
+    route.streamIndex = streamIndex;
+    route.sourceCodec = ffmpegCodecName;
+    route.wireCodec = softwareWireCodec.empty() ? pipelineCodecName(ffmpegCodecName) : softwareWireCodec;
+    route.optInfoJson = optInfoJson;
+    route.softwareOutput = !softwareWireCodec.empty();
+    return route;
+}
+
+std::string audioRouteError(const AudioRoute& route) {
+    if (route.streamIndex < 0) {
+        if (!route.wireCodec.empty() || route.softwareOutput)
+            return "output declared without a source stream";
+        return {}; // no audio at all is a valid route
+    }
+    if (route.sourceCodec.empty()) return "stream has no source codec";
+    if (route.softwareOutput) {
+        // AudioTranscoder encodes AC3 only (audio_transcode.hpp).
+        if (route.wireCodec != "AC3") return "software output must be AC3";
+        return {};
+    }
+    const std::string native = pipelineCodecName(route.sourceCodec);
+    if (native.empty()) return "unsupported audio codec: " + route.sourceCodec;
+    if (!route.wireCodec.empty()) {
+        // DTSX/DTSE are Kodi's profile-driven DTS wire names.
+        const bool dtsVariant = route.sourceCodec == "dts" &&
+                                (route.wireCodec == "DTSX" || route.wireCodec == "DTSE");
+        if (route.wireCodec != native && !dtsVariant)
+            return "wire codec " + route.wireCodec + " does not match source " + route.sourceCodec;
+    }
+    return {};
+}
+
+bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet) {
+    if (packet.kind != StreamKind::Audio) return false;
+    return route.attached() && packet.streamIndex == route.streamIndex;
+}
+
 std::string buildLoadPayload(const LoadSpec& spec) {
     using nlohmann::json;
     json contents;

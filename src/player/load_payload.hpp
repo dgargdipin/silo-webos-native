@@ -44,4 +44,27 @@ std::string pipelineCodecName(const std::string& ffmpegCodecName);
 // xbmc/utils/StreamUtils.cpp @ eb23114; see docs/kodi-reference.md).
 int audioCodecPriority(const std::string& ffmpegCodecName);
 
+// One audio route: the single demuxed audio stream that is active, the
+// codec the file carries, and the codec the pipeline is told to decode.
+// Load, late attach, switching and software output all consume this.
+struct AudioRoute {
+    int streamIndex = -1;        // demuxer stream index (-1 = no audio)
+    std::string sourceCodec;     // FFmpeg codec name ("aac", "dts", ...)
+    std::string wireCodec;       // pipeline codec name; "" = not attached yet
+    std::string optInfoJson;     // Kodi codec-specific options
+    bool softwareOutput = false; // true when Silo transcodes before feeding
+    bool attached() const { return streamIndex >= 0 && !wireCodec.empty(); }
+};
+
+// Build the route for one demuxed stream. softwareWireCodec is the codec the
+// software transcoder emits ("" = passthrough of the source codec).
+AudioRoute makeAudioRoute(int streamIndex, const std::string& ffmpegCodecName,
+                          const std::string& optInfoJson = {},
+                          const std::string& softwareWireCodec = {});
+// "" when the route is playable; otherwise why it is rejected.
+std::string audioRouteError(const AudioRoute& route);
+// Feed invariant: true only for an audio packet from the route's stream
+// while the route is attached.
+bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet);
+
 } // namespace player

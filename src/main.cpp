@@ -50,13 +50,8 @@ extern "C" {
 
 #ifdef TARGET_WEBOS
 namespace {
-// Audio codec name + Kodi-shape option payload for a late attach
-// (changeAudioCodec) on an already-running pipeline.
-std::string audioAttachCodec(const player::StreamInfo& a) {
-    std::string n = player::pipelineCodecName(a.codecName);
-    return n.empty() ? "AAC" : n;
-}
-std::string audioAttachOpt(const player::StreamInfo& a) {
+// Kodi SetupAudio (:850-947) codec-specific options for one stream.
+std::string audioOptInfo(const player::StreamInfo& a) {
     using nlohmann::json;
     json opt;
     if (a.codecName == "aac") {
@@ -66,8 +61,37 @@ std::string audioAttachOpt(const player::StreamInfo& a) {
                           {"frequency", a.sampleRate / 1000.0}};
     } else if (a.codecName == "eac3" || a.codecName == "ac3") {
         opt["ac3PlusInfo"] = {{"channels", a.channels}, {"frequency", a.sampleRate / 1000.0}};
+    } else if (a.codecName == "dts") {
+        opt["dtsInfo"] = {{"channels", a.channels}, {"frequency", a.sampleRate / 1000.0}};
     }
-    return opt.dump();
+    return opt.empty() ? std::string() : opt.dump();
+}
+
+// The single active audio track: codecs we can name first, then Kodi's
+// priority; demux order breaks ties. A file whose only audio is unnameable
+// still selects it so the route check rejects it explicitly.
+int selectInitialAudioStream(const player::Demuxer& demux) {
+    int best = -1;
+    int bestRank = -1;
+    for (const auto& st : demux.streams()) {
+        if (st.kind != player::StreamKind::Audio) continue;
+        const bool named = !player::pipelineCodecName(st.codecName).empty();
+        const int rank = (named ? 100 : 0) + player::audioCodecPriority(st.codecName);
+        if (rank > bestRank) { best = st.index; bestRank = rank; }
+    }
+    return best;
+}
+
+const player::StreamInfo* audioStreamAt(const player::Demuxer& demux, int index) {
+    if (index < 0) return nullptr;
+    for (const auto& st : demux.streams())
+        if (st.kind == player::StreamKind::Audio && st.index == index) return &st;
+    return nullptr;
+}
+
+// Route for a stream that is (re)attached to a running pipeline.
+player::AudioRoute attachAudioRoute(const player::StreamInfo& a) {
+    return player::makeAudioRoute(a.index, a.codecName, audioOptInfo(a));
 }
 } // namespace
 #endif
@@ -175,9 +199,9 @@ int main() {
         bool dvOff = false;          // spike.dvoff: explicit base-layer route
         std::deque<player::Packet> pendingTranscoded; // rejected transcode suffix
         int eosAttempts = 0;
-        int secondAudioIndex = -1;
-        int secondProfile = 0, secondChannels = 0, secondRate = 0;
-        bool secondRaw = true;
+        int audioIndex = -1;        // only this audio track is read/fed
+        player::AudioRoute audioRoute;
+        int secondAudioIndex = -1;  // switch-mode target
         std::atomic<bool> hdrApplied{false};
         int64_t seekLogTargetNs = -1; // main-thread: log first post-seek video pkt
         int videoTransfer = -1;
@@ -212,6 +236,11 @@ int main() {
                                     ? spike.demux.openUrl(rangeUrl, err)
                                     : spike.demux.open(appDir + "/fixture.mkv", err);
             if (opened) {
+                // One initial audio track: filter every other audio stream
+                // at the demuxer so a mixed-track file cannot contaminate
+                // the single audio queue (an explicit switch flips it).
+                spike.audioIndex = selectInitialAudioStream(spike.demux);
+                if (spike.audioIndex >= 0) spike.demux.selectAudioStream(spike.audioIndex);
                 if (const auto* v = spike.demux.findStream(player::StreamKind::Video)) {
                     spike.videoTransfer = v->colorTransfer;
                     if (v->width > 0) spike.videoW = v->width;
@@ -299,24 +328,17 @@ int main() {
                 }
 #endif
                 if (spike.mode == "switch") {
-                    // Record the second audio stream; selection stays
-                    // "all" until the mid-playback switch (Kodi usage:
-                    // switch happens on a running pipeline).
-                    bool first = true;
+                    // The selected track plays first; the switch target is
+                    // the first other audio stream (the demuxer now filters
+                    // to one track, so the target is flipped explicitly).
+                    spike.activeAudio.store(spike.audioIndex);
                     for (const auto& st : spike.demux.streams()) {
-                        if (st.kind != player::StreamKind::Audio) continue;
-                        if (first) {
-                            spike.activeAudio.store(st.index);
-                            first = false;
-                        } else {
-                            spike.secondAudioIndex = st.index;
-                            spike.secondProfile = st.profile;
-                            spike.secondChannels = st.channels;
-                            spike.secondRate = st.sampleRate;
-                            spike.secondRaw = !st.extradata.empty();
-                        }
+                        if (st.kind != player::StreamKind::Audio || st.index == spike.audioIndex) continue;
+                        spike.secondAudioIndex = st.index;
+                        break;
                     }
-                    std::cout << "silo: switch mode, target audio stream=" << spike.secondAudioIndex << std::endl;
+                    std::cout << "silo: switch mode, active audio stream=" << spike.audioIndex
+                              << " target=" << spike.secondAudioIndex << std::endl;
                 }
                 // Luna config capture (detached thread; shared state outlives Spike).
                 // Async pattern (LSCallOneReply blocked >8s on-TV with no log):
@@ -623,7 +645,7 @@ int main() {
                 spike.waitMs += 16;
                 if (surface.exportedReady()) {
                     const auto* v = spike.demux.findStream(player::StreamKind::Video);
-                    const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    const auto* a = audioStreamAt(spike.demux, spike.audioIndex);
                     if (v) spike.videoIndex = v->index;
                     player::LoadSpec spec;
                     spec.windowId = surface.exportedWindowId();
@@ -632,43 +654,38 @@ int main() {
                     spec.height = v ? v->height : 0;
                     spec.fpsRate = v ? v->fpsRate : 0;
                     spec.fpsScale = v ? v->fpsScale : 0;
-                    spec.audioCodec = a ? player::pipelineCodecName(a->codecName) : "";
+                    std::string softwareWire;
                     if (spike.mode == "transcode" && a) { // Kodi parity: declare AC3, feed transcoded
                         const bool tc = spike.transcoder.open(a->codecName, a->sampleRate, a->channels);
-                        spec.audioCodec = tc ? "AC3" : "";
+                        if (tc) softwareWire = "AC3";
                         server.logLine(std::string("spike: transcode open=") + (tc ? "ok" : "FAILED") + " src=" + a->codecName);
                     }
+                    spike.audioRoute = player::makeAudioRoute(
+                        a ? a->index : -1, a ? a->codecName : "", a ? audioOptInfo(*a) : "", softwareWire);
                     if ((spike.mode == "noaudio" || spike.mode == "lateaudio") && a) {
                         // experiment: audio present in file, undeclared at Load
-                        spec.audioCodec.clear();
+                        spike.audioRoute.wireCodec.clear();
                     }
-                    spec.needAudio = a != nullptr && !spec.audioCodec.empty();
-                    if (a && spec.audioCodec == "DTS") { // Kodi :900-916 variants
+                    if (a && spike.audioRoute.wireCodec == "DTS") { // Kodi :900-916 variants
 #ifdef AV_PROFILE_DTS_HD_MA_X
                         if (a->profile == AV_PROFILE_DTS_HD_MA_X ||
                             a->profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
-                            spec.audioCodec = "DTSX";
+                            spike.audioRoute.wireCodec = "DTSX";
 #endif
 #ifdef AV_PROFILE_DTS_ES
-                        if (a->profile == AV_PROFILE_DTS_ES) spec.audioCodec = "DTSE";
+                        if (a->profile == AV_PROFILE_DTS_ES) spike.audioRoute.wireCodec = "DTSE";
 #endif
                     }
-                    if (a && spec.needAudio) {
-                        // Kodi SetupAudio (:850-947): codec-specific options.
-                        nlohmann::json aopt;
-                        if (a->codecName == "aac") {
-                            aopt["aacInfo"] = {{"channels", a->channels},
-                                               {"profile", a->profile + 1},
-                                               {"format", a->extradata.empty() ? "adts" : "raw"},
-                                               {"frequency", a->sampleRate / 1000.0}};
-                        } else if (a->codecName == "eac3" || a->codecName == "ac3") {
-                            aopt["ac3PlusInfo"] = {{"channels", a->channels},
-                                                   {"frequency", a->sampleRate / 1000.0}};
-                        } else if (a->codecName == "dts") {
-                            aopt["dtsInfo"] = {{"channels", a->channels},
-                                               {"frequency", a->sampleRate / 1000.0}};
-                        }
-                        if (!aopt.empty()) spec.audioOptJson = aopt.dump();
+                    spec.audioCodec = spike.audioRoute.wireCodec;
+                    spec.needAudio = !spec.audioCodec.empty();
+                    spec.audioOptJson = spike.audioRoute.optInfoJson;
+                    const std::string routeError = player::audioRouteError(spike.audioRoute);
+                    if (a) {
+                        // Source and wire codec are recorded independently.
+                        server.logLine("spike: audio route stream=" + std::to_string(spike.audioRoute.streamIndex) +
+                                       " source=" + spike.audioRoute.sourceCodec +
+                                       " wire=" + (spike.audioRoute.wireCodec.empty() ? "(none)" : spike.audioRoute.wireCodec) +
+                                       " software=" + (spike.audioRoute.softwareOutput ? "1" : "0"));
                     }
                     bool dvBlocked = false;
                     if (v && v->hasDovi) {
@@ -730,6 +747,8 @@ int main() {
                     if (dvBlocked) {
                         // fail() already recorded the reason; never Load an
                         // unverified DV/base route.
+                    } else if (!routeError.empty()) {
+                        fail("audio route: " + routeError);
                     } else if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
                     } else {
@@ -801,14 +820,20 @@ int main() {
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
                     spike.lateAudioAttempts < 3) {
                     spike.lateAudioAttempts++;
-                    const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    const auto* a = audioStreamAt(spike.demux, spike.audioIndex);
                     if (a) {
-                        const bool ok = spike.pipe->changeAudioCodec(audioAttachCodec(*a), audioAttachOpt(*a));
+                        const player::AudioRoute route = attachAudioRoute(*a);
+                        const std::string routeError = player::audioRouteError(route);
+                        const bool ok = routeError.empty() &&
+                                        spike.pipe->changeAudioCodec(route.wireCodec, route.optInfoJson);
                         if (ok) {
+                            spike.audioRoute = route;
                             spike.lateAudioOk.store(true);
-                            server.logLine("spike: lateAudio attach ok (video-only Load then AAC)");
+                            server.logLine("spike: lateAudio attach ok source=" + route.sourceCodec +
+                                           " wire=" + route.wireCodec);
                         } else {
-                            server.logLine("spike: lateAudio attach FAILED");
+                            server.logLine("spike: lateAudio attach FAILED" +
+                                           (routeError.empty() ? std::string() : " route: " + routeError));
                         }
                         std::cout << "silo-spike: lateAudio attach -> " << ok << std::endl;
                     }
@@ -816,23 +841,29 @@ int main() {
                 if (spike.mode == "switch" && !spike.switched.load() &&
                     spike.secondAudioIndex >= 0 && st.frameReady >= 3 && spike.switchAttempts < 3) {
                     spike.switchAttempts++;
-                    nlohmann::json opt;
-                    opt["aacInfo"] = {{"channels", spike.secondChannels},
-                                      {"profile", spike.secondProfile + 1},
-                                      {"format", spike.secondRaw ? "raw" : "adts"},
-                                      {"frequency", spike.secondRate / 1000.0}};
+                    const player::StreamInfo* second = audioStreamAt(spike.demux, spike.secondAudioIndex);
+                    const player::AudioRoute route = second ? attachAudioRoute(*second) : player::AudioRoute{};
+                    const std::string routeError = player::audioRouteError(route);
                     // Call FIRST; only on success flush queued old-track
                     // audio and flip demuxer selection (no false switch).
-                    const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                    bool ok = false;
+                    if (!routeError.empty()) {
+                        server.logLine("spike: audio switch route rejected: " + routeError);
+                    } else {
+                        ok = spike.pipe->changeAudioCodec(route.wireCodec, route.optInfoJson);
+                    }
                     if (ok) {
                         spike.audioQ.clear();
                         if (spike.hasPendingPkt && spike.pendingPkt.kind == player::StreamKind::Audio)
                             spike.hasPendingPkt = false;
                         spike.demux.selectAudioStream(spike.secondAudioIndex);
+                        spike.audioIndex = spike.secondAudioIndex;
+                        spike.audioRoute = route;
                         spike.activeAudio.store(spike.secondAudioIndex);
                         spike.switched.store(true);
                         spike.switchOk.store(true);
-                        server.logLine("spike: audio switch ok (queue flushed, selection flipped)");
+                        server.logLine("spike: audio switch ok source=" + route.sourceCodec +
+                                       " wire=" + route.wireCodec + " (queue flushed, selection flipped)");
                     } else {
                         server.logLine("spike: audio switch FAILED (selection unchanged, retrying)");
                     }
@@ -969,6 +1000,14 @@ int main() {
                 auto tryFeed = [&](player::PacketQueue& q) {
                     const player::Packet* head = q.head();
                     if (!head) return;
+                    // Host-testable route invariant: never hand the pipeline an
+                    // audio packet from a stream other than the active route.
+                    if (head->kind == player::StreamKind::Audio &&
+                        !player::packetBelongsToAudioRoute(spike.audioRoute, *head)) {
+                        fail("audio route invariant: fed stream " + std::to_string(head->streamIndex) +
+                             " != active " + std::to_string(spike.audioRoute.streamIndex));
+                        return;
+                    }
                     const auto r = spike.pipe->feed(*head);
                     if (r == player::FeedResult::Ok) {
                         if (spike.mode == "overwrite" && head->data) {
@@ -1047,13 +1086,18 @@ int main() {
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 1 &&
                     spike.lateAudioAttempts < 3) {
                     spike.lateAudioAttempts++;
-                    const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    const auto* a = audioStreamAt(spike.demux, spike.audioIndex);
                     if (a) {
-                        const bool ok = spike.pipe->changeAudioCodec(audioAttachCodec(*a), audioAttachOpt(*a));
+                        const player::AudioRoute route = attachAudioRoute(*a);
+                        const std::string routeError = player::audioRouteError(route);
+                        const bool ok = routeError.empty() &&
+                                        spike.pipe->changeAudioCodec(route.wireCodec, route.optInfoJson);
                         std::cout << "silo-spike: lateAudio attach (drain) -> " << ok << std::endl;
                         if (ok) {
+                            spike.audioRoute = route;
                             spike.lateAudioOk.store(true);
-                            server.logLine("spike: lateAudio attach ok in drain codec=" + audioAttachCodec(*a));
+                            server.logLine("spike: lateAudio attach ok in drain source=" + route.sourceCodec +
+                                           " wire=" + route.wireCodec);
                         }
                     }
                 }

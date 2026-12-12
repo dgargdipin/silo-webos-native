@@ -171,3 +171,68 @@ TEST_CASE("load payload: codec-specific audio options merge into contents") {
     const auto j2 = nlohmann::json::parse(player::buildLoadPayload(bad));
     CHECK(!j2["args"][0]["option"]["externalStreamingInfo"]["contents"].contains("dtsInfo"));
 }
+
+TEST_CASE("audio route: one descriptor for load, attach, switch, software output") {
+    const player::AudioRoute passthrough =
+        player::makeAudioRoute(3, "aac", R"({"aacInfo":{"channels":2}})");
+    CHECK(passthrough.streamIndex == 3);
+    CHECK(passthrough.sourceCodec == "aac");
+    CHECK(passthrough.wireCodec == "AAC");
+    CHECK_FALSE(passthrough.softwareOutput);
+    CHECK(passthrough.attached());
+    CHECK(passthrough.optInfoJson == R"({"aacInfo":{"channels":2}})");
+    CHECK(player::audioRouteError(passthrough).empty());
+
+    // Software output records the source and the wire codec separately.
+    const player::AudioRoute software = player::makeAudioRoute(1, "dts", "", "AC3");
+    CHECK(software.sourceCodec == "dts");
+    CHECK(software.wireCodec == "AC3");
+    CHECK(software.softwareOutput);
+
+    // No audio at all is a valid (unattached) route.
+    const player::AudioRoute none;
+    CHECK(player::audioRouteError(none).empty());
+    CHECK_FALSE(none.attached());
+}
+
+TEST_CASE("audio route: unsupported combinations are rejected") {
+    // Output declared without a source stream.
+    CHECK_FALSE(player::audioRouteError(player::makeAudioRoute(-1, "", "", "AC3")).empty());
+    // Codec the pipeline has no name for.
+    CHECK_FALSE(player::audioRouteError(player::makeAudioRoute(1, "wmv3")).empty());
+    // Software output is AC3-only (AudioTranscoder target).
+    CHECK_FALSE(player::audioRouteError(player::makeAudioRoute(1, "dts", "", "AAC")).empty());
+    // Passthrough wire codec must match the source codec.
+    player::AudioRoute mismatch = player::makeAudioRoute(1, "aac");
+    mismatch.wireCodec = "AC3";
+    CHECK_FALSE(player::audioRouteError(mismatch).empty());
+    // Kodi DTS profile variants are valid only for a DTS source.
+    player::AudioRoute dtsx = player::makeAudioRoute(1, "dts");
+    dtsx.wireCodec = "DTSX";
+    CHECK(player::audioRouteError(dtsx).empty());
+    dtsx.sourceCodec = "aac";
+    CHECK_FALSE(player::audioRouteError(dtsx).empty());
+    // A pending (not yet attached) route is allowed for a known codec.
+    player::AudioRoute pending = player::makeAudioRoute(1, "aac");
+    pending.wireCodec.clear();
+    CHECK(player::audioRouteError(pending).empty());
+}
+
+TEST_CASE("audio route: every fed packet must belong to the active route") {
+    using player::StreamKind;
+    const player::AudioRoute route = player::makeAudioRoute(7, "aac");
+    player::Packet p;
+    p.kind = StreamKind::Audio;
+    p.streamIndex = 7;
+    CHECK(player::packetBelongsToAudioRoute(route, p));
+    p.streamIndex = 8; // the other audio track of a mixed file
+    CHECK_FALSE(player::packetBelongsToAudioRoute(route, p));
+    p.streamIndex = 7;
+    p.kind = StreamKind::Video;
+    CHECK_FALSE(player::packetBelongsToAudioRoute(route, p));
+    // No attached route => no audio packet is feedable.
+    player::AudioRoute pending = route;
+    pending.wireCodec.clear();
+    p.kind = StreamKind::Audio;
+    CHECK_FALSE(player::packetBelongsToAudioRoute(pending, p));
+}
