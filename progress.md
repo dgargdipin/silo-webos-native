@@ -273,3 +273,13 @@ vendoring manifest/README (final review)`):
   every spike run this milestone. Suspend/resume NOT exercised: no
   devmode CLI path (luna-send from novacom is permission-denied, as
   recorded at M0); remains carried. Waiver (iii) PARTIAL.
+- HDR10+ on-TV (2026-12-12, resume): fixture blocker lifted by SEI
+  injection — synthetic HDR10+ SEI NAL (type 39, payloadType 4,
+  B5 00 3C 00 01...) injected before the first slice of spike-hdr10
+  (tools/make-hdr10plus-fixture.sh; MP4 mux preserves it, Matroska mux
+  rejects the packet). On-TV retain run (/tmp/hdr10plus.log):
+  frameReady=16, errors=0, clean EOS/done, hdrType=HDR10 detected.
+  stripHevcHdr10PlusSei in the device convert path is strip-safe in
+  situ. Panel HDR10+ rendering remains deliberately unsent (Kodi
+  parity: SetRemoveHdr10Plus). Dolby Vision on-TV still HELD (no RPU
+  tooling in-box).
