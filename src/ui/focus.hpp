@@ -1,0 +1,63 @@
+#pragma once
+
+#include <chrono>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "ui/element.hpp"
+#include "ui/input.hpp"
+
+namespace ui {
+
+using FrameTime = std::chrono::steady_clock::time_point;
+
+struct Neighbors {
+    std::string up, down, left, right;
+};
+
+// Explicit per-screen neighbor graph plus the order used to land/fall back.
+struct FocusGraph {
+    std::vector<std::string> landingOrder;
+    std::unordered_map<std::string, Neighbors> neighbors;
+};
+
+// Usable = resolvable in the tree, effectively visible, focusable, enabled.
+class FocusController {
+public:
+    void reconcile(const Element& root, const FocusGraph& graph);
+    bool move(const Element& root, const FocusGraph& graph, Direction direction);
+    void restore(const Element& root, const FocusGraph& graph, std::string_view invokerId);
+    const std::string& focusedId() const { return focused_; }
+
+private:
+    std::string focused_;
+    bool moved_ = false; // a directional input has happened
+};
+
+struct FocusPose {
+    float scale = 1.0f;
+    float liftPx = 0.0f;
+    float shadowOffsetPx = 0.0f;
+};
+
+// Eased focus transform, 120 ms cubic-out. Poses are sampled per frame;
+// layout rects are never modified.
+class FocusAnimator {
+public:
+    static constexpr std::chrono::milliseconds kDuration{120};
+    void reset(std::string_view id);
+    void retarget(std::string_view id, FrameTime now);
+    FocusPose pose(std::string_view id, FrameTime now) const;
+
+private:
+    struct Transition {
+        FocusPose from, to;
+        FrameTime start;
+    };
+    std::string targetId_;
+    std::unordered_map<std::string, Transition> transitions_;
+};
+
+} // namespace ui
