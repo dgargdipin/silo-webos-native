@@ -197,7 +197,6 @@ int main() {
         // time-bounded preroll escape and a no-progress failure, so a
         // zero-frame stream cannot hang and accepted packets cannot defer it.
         player::ProgressWatchdog watchdog;
-        bool prerollEscape = false;
         // Schema support: run/clock/timing facts sampled on the frame thread.
         std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point loopStartedAt = std::chrono::steady_clock::now();
@@ -233,6 +232,7 @@ int main() {
         std::atomic<int> activeAudio{-1};
         int switchAttempts = 0;
         uint64_t switchAcceptedBase = 0; // audioQ accepted count at the switch
+        int64_t switchSkipVideoUntilNs = -1; // post-reprime demux re-reads fed video
         bool switchNoTargetLogged = false;
         std::atomic<bool> seek2Done{false};
         std::atomic<bool> seekDone{false};
@@ -627,7 +627,7 @@ int main() {
                                    : spike.stage == 4 ? json("failed") : json(nullptr)},
                         {"loaded", st.loaded},
                         {"playAccepted", st.playAccepted},
-                        {"playingObserved", st.playing},
+                        {"playingObserved", st.playingObserved},
                         {"demuxEof", spike.demux.eof()},
                         {"eosRequested", st.eosRequested},
                         {"eosCompleted", st.eosCompleted},
@@ -792,8 +792,8 @@ int main() {
                 spike.sched.onSeek();
                 spike.eosSent = false;
                 spike.eosAttempts = 0;
-                spike.prerollEscape = false;
-                spike.sched.setPrerollEscape(false);
+                spike.switchSkipVideoUntilNs = -1; // old-position dedupe no longer applies
+                spike.sched.setPrerollEscape(false); // watchdog.reset() below clears its escape too
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -1164,24 +1164,48 @@ int main() {
                     }
                     if (ok) {
                         spike.audioQ.clear();
-                        if (spike.hasPendingPkt && spike.pendingPkt.kind == player::StreamKind::Audio)
-                            spike.hasPendingPkt = false;
+                        spike.pendingTranscoded.clear();
+                        // Retained packets belong to the old read position:
+                        // the demux is repositioned below and re-reads them.
+                        spike.hasPendingPkt = false;
                         spike.demux.selectAudioStream(spike.secondAudioIndex);
                         spike.audioIndex = spike.secondAudioIndex;
                         spike.audioRoute = route;
                         spike.activeAudio.store(spike.secondAudioIndex);
-                        // Success is only proven once a TARGET packet is
-                        // accepted; the old track's accepted-media state is
-                        // invalid and the new one reprimes from the current
-                        // presentation time (not the old track's base).
-                        spike.sched.onStreamReprime(
-                            player::StreamKind::Audio,
-                            freshPresentation ? st.presentationPtsNs : 0);
+                        // Reprime the DEMUX near presentation, not just the
+                        // scheduler clock: after read-ahead the target
+                        // track's packets around the current position were
+                        // already consumed or filtered out, so without a seek
+                        // the switch could only observe packets far ahead (or
+                        // none before EOF). Video re-read below the accepted
+                        // end is skipped as already fed.
+                        const int64_t reprimeNs =
+                            freshPresentation
+                                ? std::max<int64_t>(0, st.presentationPtsNs)
+                                : (spike.sched.hasAccepted(player::StreamKind::Video)
+                                       ? std::max<int64_t>(0, spike.sched.acceptedEndNs(player::StreamKind::Video))
+                                       : 0);
+                        spike.switchSkipVideoUntilNs =
+                            spike.sched.hasAccepted(player::StreamKind::Video)
+                                ? spike.sched.acceptedEndNs(player::StreamKind::Video)
+                                : -1;
+                        if (!spike.demux.seekToNs(reprimeNs)) {
+                            fail("audio switch: demux reprime failed at " + std::to_string(reprimeNs));
+                            ok = false;
+                        } else {
+                            // The old track's accepted-media state is invalid:
+                            // the new one reprimes from the presentation point.
+                            spike.sched.onStreamReprime(player::StreamKind::Audio, reprimeNs);
+                            server.logLine("spike: audio switch reprime demux at " +
+                                           std::to_string(reprimeNs));
+                        }
+                    }
+                    if (ok) {
                         spike.switchAcceptedBase = spike.audioQ.accepted();
                         spike.switched.store(true);
                         server.logLine("spike: audio switch dispatched source=" + route.sourceCodec +
                                        " wire=" + route.wireCodec + " (queue flushed, selection flipped; awaiting target packets)");
-                    } else {
+                    } else if (spike.stage != 4) {
                         server.logLine("spike: audio switch FAILED (selection unchanged, retrying)");
                     }
                     std::cout << "silo-spike: audio switch -> " << ok << std::endl;
@@ -1231,6 +1255,12 @@ int main() {
                     if (pkt.kind == player::StreamKind::Video && spike.videoIndex >= 0 &&
                         pkt.streamIndex != spike.videoIndex) {
                         continue; // other video track (e.g. separate DV EL): not fed
+                    }
+                    if (pkt.kind == player::StreamKind::Video && spike.switchSkipVideoUntilNs >= 0) {
+                        // The post-switch demux reprime re-reads video that was
+                        // already fed before the switch: skip it once.
+                        if (pkt.feedPtsNs() <= spike.switchSkipVideoUntilNs) continue;
+                        spike.switchSkipVideoUntilNs = -1;
                     }
                     if (pkt.kind == player::StreamKind::Video && spike.converter.active()) {
                         player::Packet converted;
@@ -1374,20 +1404,17 @@ int main() {
                 // accepted packets keep resetting the no-progress idle time,
                 // so they must not be able to defer the preroll decision.
                 if (spike.stage == 1) {
-                    if (st.frameReady > 0 && spike.prerollEscape) {
-                        spike.prerollEscape = false;
-                        spike.sched.setPrerollEscape(false);
-                    }
                     const uint64_t accepted = spike.videoQ.accepted() + spike.audioQ.accepted();
                     const player::WatchdogAction action =
                         spike.watchdog.tick(monoNs(), st.loaded, st.frameReady, accepted);
-                    if (action == player::WatchdogAction::PrerollEscape) {
-                        spike.prerollEscape = true;
-                        spike.sched.setPrerollEscape(true);
+                    if (action == player::WatchdogAction::PrerollEscape)
                         server.logLine("spike: no first frame by deadline; controlled preroll escape");
-                    } else if (action == player::WatchdogAction::Fail) {
+                    else if (action == player::WatchdogAction::Fail)
                         fail("no playback progress (no frame or accepted packet)");
-                    }
+                    // Mirror the watchdog's actual escape state instead of
+                    // clearing on a cumulative frame count: pre-seek frames
+                    // would otherwise cancel the escape after one pump.
+                    spike.sched.setPrerollEscape(spike.watchdog.prerollEscape());
                 }
                 // Switch success needs an accepted TARGET packet, not just a
                 // successful changeAudioCodec() dispatch.
@@ -1407,11 +1434,17 @@ int main() {
                     }
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
-                    (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {
+                    (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty()) &&
+                    (spike.mode != "switch" || spike.switchOk.load())) {
                     spike.stage = 2;
                     spike.stageAt = std::chrono::steady_clock::now();
                     spike.watchdog.disarm(); // drain/EOS timeout owns the run now
+                    spike.sched.setPrerollEscape(false); // the watchdog no longer owns it
                     server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
+                } else if (spike.stage == 1 && spike.mode == "switch" && !spike.switchOk.load() &&
+                           spike.demux.eof() && spike.videoQ.empty() && spike.audioQ.empty()) {
+                    // Every switch-mode exit needs an accepted TARGET packet.
+                    fail("audio switch: no target packet accepted");
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
                 const auto st = spike.pipe->stats();
@@ -1470,7 +1503,9 @@ int main() {
                     // Request-before-call bookkeeping lives in the adapter
                     // (pushEos reserves the request before the ABI call), so
                     // a stale ENDOFSTREAM can never satisfy this request.
-                    if (spike.videoQ.empty() && spike.audioQ.empty()) {
+                    if (spike.mode == "switch" && !spike.switchOk.load()) {
+                        fail("audio switch: no target packet accepted");
+                    } else if (spike.videoQ.empty() && spike.audioQ.empty()) {
                         const bool eosOk = spike.pipe->pushEos();
                         if (eosOk) {
                             spike.eosSent = true;

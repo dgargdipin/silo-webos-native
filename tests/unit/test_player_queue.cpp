@@ -426,6 +426,37 @@ TEST_CASE("feed scheduler: switch reprimes the new track near presentation, not 
     CHECK_FALSE(audioQ.empty());
 }
 
+TEST_CASE("feed scheduler: preroll escape stays until the watchdog clears it") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    for (uint64_t i = 0; i < 100; ++i)
+        REQUIRE(videoQ.push(timedPacket(player::StreamKind::Video, (int64_t)i * 40000000,
+                                       40000000, i + 1)) == player::PushResult::Ok);
+    FakePipe pipe;
+    size_t previous = 0;
+    while (true) { // feed to the horizon
+        sched.pump(0, videoQ, audioQ, pipe);
+        if (pipe.videoFed.size() == previous) break;
+        previous = pipe.videoFed.size();
+    }
+    CHECK(previous > 0);
+    CHECK_FALSE(videoQ.empty());
+    // The watchdog's escape is mirrored in: the horizon stops bounding feed.
+    sched.setPrerollEscape(true);
+    sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(pipe.videoFed.size() > previous);
+    previous = pipe.videoFed.size();
+    // It survives across pumps until the watchdog clears it (no frame-count
+    // shortcut here).
+    sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(pipe.videoFed.size() > previous);
+    sched.setPrerollEscape(false);
+    previous = pipe.videoFed.size();
+    sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(pipe.videoFed.size() == previous);
+}
+
 TEST_CASE("feed scheduler: min lead and refusals are reported per stream") {
     player::PacketQueue videoQ, audioQ;
     player::FeedScheduler sched;
@@ -488,6 +519,73 @@ TEST_CASE("progress watchdog: drain/EOS transition disarms it") {
     CHECK(wd.tick(5000 * ms, true, 0, 10) == player::WatchdogAction::PrerollEscape);
     wd.disarm(); // stage moved to drain; the EOS timeout owns the run
     CHECK(wd.tick(60000 * ms, true, 0, 10) == player::WatchdogAction::None);
+}
+
+TEST_CASE("progress watchdog: pre-seek cumulative frames do not cancel the escape") {
+    // The loop mirrors the watchdog's escape into the scheduler. Clearing it
+    // on `frameReady > 0` cancelled the escape after one pump even though no
+    // new frame arrived: the counter is cumulative across a seek.
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    uint64_t frames = 12; // frames from before the seek
+    uint64_t accepted = 0;
+    wd.reset(0, frames, accepted);
+    CHECK(wd.tick(5000 * ms, true, frames, ++accepted) == player::WatchdogAction::PrerollEscape);
+    CHECK(wd.prerollEscape());
+    // The next pump sees the same cumulative count: the escape survives.
+    CHECK(wd.tick(5100 * ms, true, frames, ++accepted) == player::WatchdogAction::None);
+    CHECK(wd.prerollEscape());
+    // Only a genuinely new frame ends the preroll phase.
+    CHECK(wd.tick(5200 * ms, true, frames + 1, ++accepted) == player::WatchdogAction::None);
+    CHECK_FALSE(wd.prerollEscape());
+}
+
+TEST_CASE("progress watchdog -> drain -> EOS: fake-clock handoff and stale callback after rearming") {
+    // Drives the loop's actual handoff (feed -> escape -> drain -> EOS
+    // request) on a fake clock instead of disarming and exercising EOS
+    // independently, then fences a request still in flight: a late
+    // prior-segment ENDOFSTREAM must neither arm nor settle the next one.
+    const int64_t ms = 1000000;
+    player::ProgressWatchdog wd;
+    player::EosTracker eos;
+    enum class Stage { Feed, Drain } stage = Stage::Feed;
+    bool escaped = false;
+    bool eosSent = false;
+    uint64_t frames = 0;
+    uint64_t accepted = 0;
+    wd.reset(0, 0, 0);
+    for (int64_t t = 0; t <= 5200; t += 100) {
+        if (stage == Stage::Feed) {
+            const player::WatchdogAction action = wd.tick(t * ms, true, frames, ++accepted);
+            REQUIRE(action != player::WatchdogAction::Fail);
+            if (action == player::WatchdogAction::PrerollEscape) escaped = true;
+            if (t >= 5000) { // demux EOF and queues empty -> drain
+                stage = Stage::Drain;
+                wd.disarm();
+            }
+        }
+        if (stage == Stage::Drain && !eosSent) {
+            REQUIRE(eos.request() == 1);
+            eosSent = true;
+        }
+    }
+    CHECK(escaped);
+    CHECK(stage == Stage::Drain);
+    CHECK(eos.pending() == 1);
+    // A generation change (seek/load) happens while request 1 is in flight.
+    eos.reset();
+    CHECK_FALSE(eos.quiescent());
+    CHECK(eos.request() == 0); // no rearm before quiescence
+    CHECK_FALSE(eos.onCallback()); // stale prior-segment callback
+    CHECK_FALSE(eos.settled());
+    CHECK(eos.staleRejected() == 1);
+    CHECK(eos.quiescent());
+    REQUIRE(eos.request() == 2);
+    CHECK(eos.onCallback()); // fresh completion settles request 2
+    CHECK(eos.settled());
+    CHECK(eos.completed() == 2);
+    // The drained watchdog never fails after the handoff, even much later.
+    CHECK(wd.tick(60000 * ms, true, frames, accepted) == player::WatchdogAction::None);
 }
 
 TEST_CASE("progress watchdog: seek baseline is not mistaken for a fresh frame") {
@@ -609,6 +707,26 @@ TEST_CASE("pipeline stats json: invalid callback text cannot throw") {
     CHECK(j["recentEventRecords"][0]["generation"] == 2);
     CHECK(j["recentEventRecords"][0]["type"] == "FRAMEREADY");
     CHECK(j["recentEventRecords"][0]["numValue"] == 42);
+}
+
+TEST_CASE("pipeline stats json: playingObserved is independent of Play acceptance") {
+    player::PipelineStats st;
+    auto j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    CHECK(j["playAccepted"] == false);
+    CHECK(j["playingObserved"] == false);
+    // The TV reported PLAYING before Play() was accepted: the observation is
+    // still evidence, and it is not the same fact as acceptance.
+    st.playingObserved = true;
+    st.playAccepted = false;
+    j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    CHECK(j["playingObserved"] == true);
+    CHECK(j["playAccepted"] == false);
+    // Play() accepted but no PLAYING callback observed yet.
+    st.playingObserved = false;
+    st.playAccepted = true;
+    j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    CHECK(j["playingObserved"] == false);
+    CHECK(j["playAccepted"] == true);
 }
 
 TEST_CASE("pipeline stats json: presentation validity is explicit") {

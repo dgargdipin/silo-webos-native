@@ -83,6 +83,7 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["loaded"] = s.loaded;
     j["startupFailed"] = s.startupFailed;
     j["playAccepted"] = s.playAccepted;
+    j["playingObserved"] = s.playingObserved;
     j["eosSettled"] = s.eosSettled;
     j["eosRearmBlocked"] = s.eosRearmBlocked;
     j["eosRequested"] = s.eosRequested;

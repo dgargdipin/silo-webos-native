@@ -83,6 +83,7 @@ public:
             // set readiness during the call; resetting after would erase it.
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.playing = false;
+            stats_.playingObserved = false;
             stats_.hasPresentationPts = false;
             stats_.presentationPtsNs = -1;
             playOk_ = false;
@@ -638,6 +639,10 @@ private:
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING:
                     // The TV can report PLAYING before Play() returns; the
                     // Feed gate stays closed until the call itself succeeds.
+                    // The observation itself is latched independently: it is
+                    // evidence the pipeline reached PLAYING, not that Play()
+                    // was accepted.
+                    stats_.playingObserved = true;
                     if (playOk_) {
                         stats_.playing = true;
                         stats_.lastEvent = "playing";

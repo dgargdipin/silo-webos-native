@@ -59,6 +59,7 @@ struct PipelineStats {
     bool loaded = false;
     bool startupFailed = false; // Play() was rejected for this Load
     bool playAccepted = false;  // Play() itself succeeded for this Load
+    bool playingObserved = false; // a PLAYING callback was seen (independent of Play())
     bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
     bool eosRearmBlocked = false; // prior-generation callback not quiesced yet
     uint64_t eosRequested = 0;
