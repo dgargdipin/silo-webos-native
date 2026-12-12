@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -98,6 +99,18 @@ FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen);
 // FFmpeg 8.1.2 headers expose no Dolby RPU frame side-data enum).
 bool hasDolbyVisionTag(const std::string& codecTag);
 
+// Exact decode-order comparison for the video dedupe cursor. File position
+// is exact, dts is exact; pts is reordered by B-frames and is never compared.
+enum class DecodeOrder { Before, After, Unknown };
+inline DecodeOrder compareDecodeOrder(int64_t pktPos, bool pktHasDts, int64_t pktDtsNs,
+                                      int64_t cursorPos, bool cursorHasDts, int64_t cursorDtsNs) {
+    if (pktPos >= 0 && cursorPos >= 0)
+        return pktPos <= cursorPos ? DecodeOrder::Before : DecodeOrder::After;
+    if (pktHasDts && cursorHasDts)
+        return pktDtsNs <= cursorDtsNs ? DecodeOrder::Before : DecodeOrder::After;
+    return DecodeOrder::Unknown;
+}
+
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;
 // packets are copied into immutable Packet payloads. Compiled only
 // when FFmpeg is found (SILO_HAVE_FFMPEG); the Impl hides FFmpeg types.
@@ -132,11 +145,12 @@ public:
     bool seekToNs(int64_t targetNs);
 
     // A backward seek re-reads video from a keyframe, so packets at or before
-    // the last one returned were already handed out. Arming makes readNext
-    // drop those (exact decode order: file position, dts fallback) until the
-    // first new packet, then disarms itself. Used by the audio switch, which
-    // keeps the queued video instead of clearing it.
-    void armVideoDedupe();
+    // the last one returned were already handed out. Arming for one video
+    // track makes readNext drop that track's already-returned packets (exact
+    // decode order: file position, then dts) until the first new one, then
+    // disarms itself. Other tracks and streams are untouched. Used by the
+    // audio switch, which keeps the queued video instead of clearing it.
+    void armVideoDedupe(int videoStreamIndex);
 
 private:
     bool finishOpen(std::string& error);
@@ -148,11 +162,16 @@ private:
     int64_t durationNs_ = 0;
     bool eof_ = false;
     std::string error_;
-    // Decode-order read cursor of the last returned video packet.
-    int64_t lastVideoPos_ = -1;
-    int64_t lastVideoDtsNs_ = 0;
-    bool hasLastVideoDts_ = false;
-    // Baseline captured by armVideoDedupe().
+    // Decode-order read cursor of the last returned packet, per video track
+    // (a cursor from another track says nothing about the re-read one).
+    struct VideoCursor {
+        int64_t pos = -1;
+        int64_t dtsNs = 0;
+        bool hasDts = false;
+    };
+    std::map<int, VideoCursor> videoCursors_;
+    // Baseline captured by armVideoDedupe() for one selected track.
+    int dedupeStream_ = -1;
     bool dedupeVideo_ = false;
     int64_t dedupePos_ = -1;
     int64_t dedupeDtsNs_ = 0;

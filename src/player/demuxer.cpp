@@ -57,9 +57,9 @@ void Demuxer::close() {
     chapters_.clear();
     durationNs_ = 0;
     eof_ = false;
-    lastVideoPos_ = -1;
-    hasLastVideoDts_ = false;
+    videoCursors_.clear();
     dedupeVideo_ = false;
+    dedupeStream_ = -1;
 }
 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
@@ -412,25 +412,30 @@ bool Demuxer::readNext(Packet& out) {
     p.durationNs = pkt->duration > 0 ? rescaleToNs(pkt->duration, st->time_base) : 0;
     p.keyFrame = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
     if (p.kind == StreamKind::Video) {
-        if (dedupeVideo_) {
-            // Already returned before the seek? File position is exact decode
-            // order; dts is the fallback when a demuxer reports none.
-            bool before;
-            if (pktPos >= 0 && dedupePos_ >= 0)
-                before = pktPos <= dedupePos_;
-            else if (p.hasDts && dedupeHasDts_)
-                before = p.dtsNs <= dedupeDtsNs_;
-            else
-                before = p.feedPtsNs() <= dedupeDtsNs_;
-            if (before) {
-                av_packet_free(&pkt);
-                continue;
+        if (dedupeVideo_ && p.streamIndex == dedupeStream_) {
+            // Exact decode order only. PTS is reordered by B-frames, so it can
+            // neither prove a packet is old nor that it is new.
+            switch (compareDecodeOrder(pktPos, p.hasDts, p.dtsNs, dedupePos_, dedupeHasDts_,
+                                       dedupeDtsNs_)) {
+                case DecodeOrder::Before:
+                    av_packet_free(&pkt);
+                    continue;
+                case DecodeOrder::After:
+                    dedupeVideo_ = false; // first packet past the old read position
+                    break;
+                case DecodeOrder::Unknown:
+                    // No position and no dts on one side: return the packet
+                    // rather than guess from reordered PTS, and stay armed
+                    // until an exact comparison proves it past the baseline.
+                    // shortcut: such a stream may re-feed the queued prefix,
+                    // upgrade when FFmpeg exposes a decode-order index.
+                    break;
             }
-            dedupeVideo_ = false; // first packet past the old read position
         }
-        lastVideoPos_ = pktPos;
-        lastVideoDtsNs_ = p.hasDts ? p.dtsNs : p.feedPtsNs();
-        hasLastVideoDts_ = p.hasDts || p.hasPts;
+        VideoCursor& cur = videoCursors_[p.streamIndex];
+        cur.pos = pktPos;
+        cur.dtsNs = p.hasDts ? p.dtsNs : 0;
+        cur.hasDts = p.hasDts;
     }
     auto bytes = std::make_unique<std::string>();
     if (pkt->size > 0 && pkt->data) bytes->assign((const char*)pkt->data, (size_t)pkt->size);
@@ -441,11 +446,13 @@ bool Demuxer::readNext(Packet& out) {
     } // while(true): skip non-selected audio packets
 }
 
-void Demuxer::armVideoDedupe() {
-    dedupePos_ = lastVideoPos_;
-    dedupeDtsNs_ = lastVideoDtsNs_;
-    dedupeHasDts_ = hasLastVideoDts_;
-    // Nothing was returned yet: there is nothing to deduplicate.
+void Demuxer::armVideoDedupe(int videoStreamIndex) {
+    dedupeStream_ = videoStreamIndex;
+    const auto it = videoCursors_.find(videoStreamIndex);
+    dedupePos_ = it != videoCursors_.end() ? it->second.pos : -1;
+    dedupeDtsNs_ = it != videoCursors_.end() ? it->second.dtsNs : 0;
+    dedupeHasDts_ = it != videoCursors_.end() && it->second.hasDts;
+    // Nothing was returned on this track yet: there is nothing to deduplicate.
     dedupeVideo_ = dedupePos_ >= 0 || dedupeHasDts_;
 }
 

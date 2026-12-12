@@ -1024,6 +1024,11 @@ int main() {
                             spike.overwritten++;
                         }
                         out.attempt = player::FeedAttempt::Accepted;
+                        // Latch the qualifying acceptance at the packet, not
+                        // at the later check: a following accepted packet
+                        // outside the reprime window must not erase it.
+                        if (p.kind == player::StreamKind::Audio)
+                            spike.switchWindow.onAccepted(p.feedPtsNs());
                     } else if (r == player::FeedResult::BufferFull) {
                         spike.bufferFullRetries++;
                         out.attempt = player::FeedAttempt::Refused;
@@ -1294,8 +1299,8 @@ int main() {
                             ok = false;
                         } else {
                             // The re-read video is deduplicated in decode order
-                            // by the demuxer (queued packets stay queued once).
-                            spike.demux.armVideoDedupe();
+                            // for the fed track only (queued packets stay queued once).
+                            spike.demux.armVideoDedupe(spike.videoIndex);
                             spike.switchWindow.arm(reprimeNs);
                             // The old track's accepted-media state is invalid:
                             // the new one reprimes from the presentation point.
@@ -1526,8 +1531,7 @@ int main() {
                 // successful changeAudioCodec() dispatch.
                 if (spike.switched.load() && !spike.switchOk.load()) {
                     if (spike.audioQ.accepted() > spike.switchAcceptedBase &&
-                        spike.switchWindow.acceptedNear(
-                            spike.sched.lastAcceptedPtsNs(player::StreamKind::Audio))) {
+                        spike.switchWindow.qualifyingAccepted()) {
                         spike.switchOk.store(true);
                         spike.switchWindow.settle();
                         server.logLine("spike: audio switch target accepted packets=" +
@@ -1597,9 +1601,14 @@ int main() {
                 // during drain (all packets were feed-ahead accepted before
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
                 // PTS is observed, fire seek 2 from here and re-enter feed.
-                if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
-                    !spike.eosSent && st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
-                    st.presentationPtsNs >= 1000000000LL) {
+                // EOS is never dispatched while seek 2 is still required: an
+                // early EOS would suppress it permanently yet still permit
+                // `done`.
+                const player::SeekDrainAction seekAction = player::seekDrainAction(
+                    spike.mode == "seek", spike.seekDone.load(), spike.seek2Done.load(),
+                    st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
+                        st.presentationPtsNs >= 1000000000LL);
+                if (seekAction == player::SeekDrainAction::FireSeek2) {
                     // Fresh presentation only: the pipeline keeps the pre-seek
                     // PTS until the next FRAMEREADY, and that stale sample is
                     // already past the landing threshold.
@@ -1611,6 +1620,13 @@ int main() {
                     } else if (spike.stage == 2) {
                         fail("seek2 failed");
                     }
+                } else if (seekAction == player::SeekDrainAction::WaitSeek2) {
+                    // Bounded failure instead of an EOS that skips a required
+                    // seek. Seek 1 can only be dispatched from the feed stage.
+                    if (!spike.seekDone.load())
+                        fail("seek never dispatched");
+                    else if (msSince(spike.stageAt) > 10000)
+                        fail("seek2 landing timeout");
                 } else if (!spike.eosSent) {
                     // Request-before-call bookkeeping lives in the adapter
                     // (pushEos reserves the request before the ABI call), so

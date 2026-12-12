@@ -974,20 +974,51 @@ TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadloc
     CHECK(pipe.videoFed.size() == fed); // no progress, but no spin either
 }
 
-TEST_CASE("audio switch reprime window: stale target audio does not prove the switch") {
+TEST_CASE("seek drain sequencing: eos waits until both required seeks complete") {
+    using player::SeekDrainAction;
+    // Not seek mode: EOS is never gated.
+    CHECK(player::seekDrainAction(false, false, false, false) == SeekDrainAction::SendEos);
+    // Seek 2 required: EOS stays deferred even when a landing is observed
+    // before seek 2 was dispatched (the reproduced suppression).
+    CHECK(player::seekDrainAction(true, true, false, false) == SeekDrainAction::WaitSeek2);
+    CHECK(player::seekDrainAction(true, true, false, true) == SeekDrainAction::FireSeek2);
+    // Seek 1 not dispatched yet: never fire seek 2 from a stale landing.
+    CHECK(player::seekDrainAction(true, false, false, true) == SeekDrainAction::WaitSeek2);
+    // Both seeks complete: EOS may proceed.
+    CHECK(player::seekDrainAction(true, true, true, false) == SeekDrainAction::SendEos);
+    CHECK(player::seekDrainAction(true, true, true, true) == SeekDrainAction::SendEos);
+}
+
+TEST_CASE("audio switch reprime window: only a latched in-window acceptance proves the switch") {
     player::SwitchReprimeWindow w;
     CHECK_FALSE(w.armed());
     CHECK_FALSE(w.staleAudio(-1000000000LL)); // unarmed: nothing is stale
     const int64_t s = 1000LL * 1000 * 1000;
+    const int64_t near = player::SwitchReprimeWindow::kNearWindowNs;
     w.arm(10 * s);
     CHECK(w.armed());
+    CHECK_FALSE(w.qualifyingAccepted());
     CHECK(w.staleAudio(2 * s)); // re-read from an early keyframe
-    CHECK_FALSE(w.staleAudio(10 * s - player::SwitchReprimeWindow::kNearWindowNs));
+    CHECK_FALSE(w.staleAudio(10 * s - near));
+    // Both sides are bounded: 60s audio at a 10s switch is not evidence.
     CHECK_FALSE(w.acceptedNear(2 * s));
-    CHECK(w.acceptedNear(10 * s - player::SwitchReprimeWindow::kNearWindowNs));
+    CHECK(w.acceptedNear(10 * s - near));
+    CHECK(w.acceptedNear(10 * s + near));
+    CHECK_FALSE(w.acceptedNear(60 * s));
+    // The qualifying packet latches: a later out-of-window acceptance must
+    // not erase it.
+    w.onAccepted(60 * s);
+    CHECK_FALSE(w.qualifyingAccepted());
+    w.onAccepted(10 * s);
+    CHECK(w.qualifyingAccepted());
+    w.onAccepted(60 * s);
+    CHECK(w.qualifyingAccepted());
     w.settle();
     CHECK_FALSE(w.armed());
+    CHECK_FALSE(w.qualifyingAccepted());
     CHECK_FALSE(w.staleAudio(0));
+    w.arm(10 * s);
+    CHECK_FALSE(w.qualifyingAccepted()); // a re-arm starts unlatched
 }
 
 TEST_CASE("eos drain policy: fence-blocked rearm waits without consuming ABI retries") {

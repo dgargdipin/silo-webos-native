@@ -374,6 +374,20 @@ TEST_CASE("demuxer: classifyDovi accepts real tuples and rejects ambiguity") {
     CHECK(player::classifyDovi(rec(5, true, false, true, 1), "hevc", 1) == DoviRoute::None);
 }
 
+TEST_CASE("demuxer: video dedupe compares exact decode order, never reordered pts") {
+    using player::DecodeOrder;
+    // File position is exact and wins over dts.
+    CHECK(player::compareDecodeOrder(100, true, 500, 200, true, 900) == DecodeOrder::Before);
+    CHECK(player::compareDecodeOrder(300, true, 100, 200, true, 900) == DecodeOrder::After);
+    // No position: dts is the exact fallback.
+    CHECK(player::compareDecodeOrder(-1, true, 100, -1, true, 200) == DecodeOrder::Before);
+    CHECK(player::compareDecodeOrder(-1, true, 300, -1, true, 200) == DecodeOrder::After);
+    // Neither side exact: unknown, never a pts guess (B-frames reorder pts).
+    CHECK(player::compareDecodeOrder(-1, false, 0, -1, false, 0) == DecodeOrder::Unknown);
+    CHECK(player::compareDecodeOrder(-1, true, 100, -1, false, 0) == DecodeOrder::Unknown);
+    CHECK(player::compareDecodeOrder(-1, false, 0, 100, true, 200) == DecodeOrder::Unknown);
+}
+
 #ifdef SILO_HAVE_FFMPEG
 TEST_CASE("demuxer: video dedupe after a backward seek drops already-returned packets") {
     std::string fixturePath;
@@ -419,10 +433,30 @@ TEST_CASE("demuxer: video dedupe after a backward seek drops already-returned pa
         REQUIRE(d.open(fixturePath, err));
         readPrefix(d);
         REQUIRE(d.seekToNs(0));
-        d.armVideoDedupe();
+        const player::StreamInfo* video = d.findStream(player::StreamKind::Video);
+        REQUIRE(video);
+        d.armVideoDedupe(video->index);
         player::Packet p;
         REQUIRE(firstVideoAfterSeek(d, p));
         CHECK_FALSE(isSeen(p));
+    }
+    {
+        // The cursor belongs to the selected track: arming for a track that
+        // returned nothing must not dedupe the video stream from another
+        // track's cursor.
+        player::Demuxer d;
+        std::string err;
+        REQUIRE(d.open(fixturePath, err));
+        readPrefix(d);
+        int otherTrack = -1;
+        for (const auto& s : d.streams())
+            if (s.kind != player::StreamKind::Video) { otherTrack = s.index; break; }
+        REQUIRE(otherTrack >= 0);
+        REQUIRE(d.seekToNs(0));
+        d.armVideoDedupe(otherTrack);
+        player::Packet p;
+        REQUIRE(firstVideoAfterSeek(d, p));
+        CHECK(isSeen(p));
     }
 }
 #endif

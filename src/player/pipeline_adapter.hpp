@@ -377,11 +377,27 @@ private:
     bool draining_ = false;
 };
 
+// Seek-mode drain sequencing. EOS is never sent while a required seek is
+// still pending: an early EOS suppresses seek 2 permanently yet still lets
+// the run report done.
+enum class SeekDrainAction {
+    FireSeek2, // seek-1 landing observed: dispatch the second seek
+    WaitSeek2, // seek 2 still required but not due yet (caller bounds the wait)
+    SendEos,   // no required seek pending: the EOS path may run
+};
+inline SeekDrainAction seekDrainAction(bool seekMode, bool seek1Dispatched,
+                                       bool seek2Dispatched, bool landingObserved) {
+    if (!seekMode || seek2Dispatched) return SeekDrainAction::SendEos;
+    if (seek1Dispatched && landingObserved) return SeekDrainAction::FireSeek2;
+    return SeekDrainAction::WaitSeek2;
+}
+
 // Audio-switch reprime window. The switch repositions the demuxer near
 // presentation, but a backward keyframe seek re-reads target audio from well
 // before it. Packets ending outside the window are stale (they belong to the
 // old read position), and an accepted target packet only proves the switch
-// when it is near the reprime point.
+// when it is near the reprime point -- on both sides: audio far ahead of it
+// says nothing about the target track having data at the switch.
 class SwitchReprimeWindow {
 public:
     static constexpr int64_t kNearWindowNs = 500LL * 1000 * 1000;
@@ -389,14 +405,25 @@ public:
     void arm(int64_t reprimeNs) {
         reprimeNs_ = reprimeNs;
         armed_ = true;
+        latched_ = false;
     }
     void settle() { armed_ = false; }
     bool armed() const { return armed_; }
     bool staleAudio(int64_t endNs) const { return armed_ && endNs < reprimeNs_ - kNearWindowNs; }
-    bool acceptedNear(int64_t ptsNs) const { return armed_ && ptsNs >= reprimeNs_ - kNearWindowNs; }
+    bool acceptedNear(int64_t ptsNs) const {
+        return armed_ && ptsNs >= reprimeNs_ - kNearWindowNs &&
+               ptsNs <= reprimeNs_ + kNearWindowNs;
+    }
+    // Latch at the moment a target packet is accepted: a later accepted
+    // packet outside the window must not erase the qualifying one.
+    void onAccepted(int64_t ptsNs) {
+        if (acceptedNear(ptsNs)) latched_ = true;
+    }
+    bool qualifyingAccepted() const { return armed_ && latched_; }
 
 private:
     bool armed_ = false;
+    bool latched_ = false;
     int64_t reprimeNs_ = 0;
 };
 
