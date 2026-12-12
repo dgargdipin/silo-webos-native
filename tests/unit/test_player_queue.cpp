@@ -5,7 +5,10 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "player/packet_queue.hpp"
+#include "player/pipeline_adapter.hpp"
 
 namespace {
 
@@ -28,6 +31,19 @@ struct MediaStream {
     int64_t nextPtsNs = 0;
     uint64_t seq = 1;
 };
+
+player::FeedOutcome acceptFeed(player::FeedChoice, const player::Packet&) {
+    player::FeedOutcome out;
+    out.elapsedNs = 1000;
+    out.attempt = player::FeedAttempt::Accepted;
+    return out;
+}
+
+player::Packet timedPacket(player::StreamKind kind, int64_t ptsNs, int64_t durationNs, uint64_t seq) {
+    player::Packet p = makePacket(kind, ptsNs, "x", seq);
+    p.durationNs = durationNs;
+    return p;
+}
 
 player::Packet nextPacket(MediaStream& s) {
     player::Packet p;
@@ -383,6 +399,183 @@ TEST_CASE("feed scheduler: demux EOF drains the retained queue as presentation a
     CHECK(videoQ.empty());
     CHECK(audioQ.empty());
     CHECK(sched.acceptedEndNs(player::StreamKind::Video) > 0);
+}
+
+TEST_CASE("feed scheduler: switch reprimes the new track near presentation, not the old base") {
+    // A switched track restarts while the old track's base (20 s) is still the
+    // shared clock. Reprime must rebase on presentation, or the new track at
+    // 10 s looks infinitely behind and bursts to the queue caps.
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    const int64_t second = 1000LL * 1000 * 1000;
+    sched.onPresentation(5 * second);
+    REQUIRE(audioQ.push(timedPacket(player::StreamKind::Audio, 20 * second, 32000000, 1)) ==
+            player::PushResult::Ok);
+    sched.pump(5 * second, videoQ, audioQ, acceptFeed);
+    REQUIRE(sched.hasAccepted(player::StreamKind::Audio));
+    const uint64_t acceptedBase = audioQ.accepted();
+
+    sched.onStreamReprime(player::StreamKind::Audio, 5 * second);
+    for (uint64_t i = 0; i < 100; ++i)
+        REQUIRE(audioQ.push(timedPacket(player::StreamKind::Audio,
+                                        10 * second + (int64_t)i * 32000000, 32000000,
+                                        100 + i)) == player::PushResult::Ok);
+    for (int wake = 0; wake < 100; ++wake) sched.pump(5 * second, videoQ, audioQ, acceptFeed);
+    // Exactly the one allowed first packet: the horizon is measured from 5 s.
+    CHECK(audioQ.accepted() - acceptedBase == 1);
+    CHECK_FALSE(audioQ.empty());
+}
+
+TEST_CASE("feed scheduler: min lead and refusals are reported per stream") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    REQUIRE(videoQ.push(timedPacket(player::StreamKind::Video, 1000000000, 40000000, 1)) ==
+            player::PushResult::Ok);
+    FakePipe pipe;
+    sched.pump(0, videoQ, audioQ, pipe);
+    // The first accepted timestamp defines the clock, so the sampled lead is
+    // just the packet duration at that point.
+    CHECK(sched.minLeadNs(player::StreamKind::Video) == 40000000);
+    CHECK(sched.refusals(player::StreamKind::Video) == 0);
+
+    REQUIRE(videoQ.push(timedPacket(player::StreamKind::Video, 2000000000, 40000000, 2)) ==
+            player::PushResult::Ok);
+    pipe.videoRefusalsLeft = 1;
+    sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(sched.refusals(player::StreamKind::Video) == 1);
+    CHECK(sched.refusals(player::StreamKind::Audio) == 0);
+
+    // Presentation jumps past the accepted end: the sampled lead is negative.
+    sched.onPresentation(3000000000);
+    sched.pump(3000000000, videoQ, audioQ, pipe);
+    CHECK(sched.minLeadNs(player::StreamKind::Video) ==
+          (2000000000 + 40000000) - 3000000000);
+}
+
+TEST_CASE("progress watchdog: accepted packets cannot postpone the first-frame deadline") {
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    wd.reset(0);
+    uint64_t accepted = 0;
+    player::WatchdogAction action = player::WatchdogAction::None;
+    for (int64_t t = 0; t <= 5000 * ms; t += 500 * ms) {
+        action = wd.tick(t, true, 0, ++accepted); // packets keep being accepted
+        if (t < 5000 * ms) CHECK(action == player::WatchdogAction::None);
+    }
+    CHECK(action == player::WatchdogAction::PrerollEscape);
+    CHECK(wd.prerollEscape());
+    // The escape is bounded even while packets keep being accepted.
+    CHECK(wd.tick(5000 * ms + 4999 * ms, true, 0, ++accepted) == player::WatchdogAction::None);
+    CHECK(wd.tick(5000 * ms + 5000 * ms, true, 0, ++accepted) == player::WatchdogAction::Fail);
+}
+
+TEST_CASE("progress watchdog: frame callback clears the escape and arms the no-progress timeout") {
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    wd.reset(0);
+    CHECK(wd.tick(5000 * ms, true, 0, 10) == player::WatchdogAction::PrerollEscape);
+    CHECK(wd.tick(6000 * ms, true, 1, 10) == player::WatchdogAction::None); // FRAMEREADY callback
+    CHECK_FALSE(wd.prerollEscape());
+    CHECK(wd.tick(6000 * ms + 14999 * ms, true, 1, 10) == player::WatchdogAction::None);
+    CHECK(wd.tick(6000 * ms + 15000 * ms, true, 1, 10) == player::WatchdogAction::Fail);
+}
+
+TEST_CASE("progress watchdog: drain/EOS transition disarms it") {
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    wd.reset(0);
+    CHECK(wd.tick(5000 * ms, true, 0, 10) == player::WatchdogAction::PrerollEscape);
+    wd.disarm(); // stage moved to drain; the EOS timeout owns the run
+    CHECK(wd.tick(60000 * ms, true, 0, 10) == player::WatchdogAction::None);
+}
+
+TEST_CASE("progress watchdog: seek baseline is not mistaken for a fresh frame") {
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    wd.reset(0);
+    CHECK(wd.tick(1000 * ms, true, 5, 50) == player::WatchdogAction::None); // old segment counters
+    // Seek rebases on the cumulative counters (they never reset) and
+    // restarts the deadline; the old count must not count as a new frame.
+    wd.reset(1000 * ms, 5, 50);
+    CHECK(wd.tick(6000 * ms, true, 5, 50) == player::WatchdogAction::PrerollEscape);
+}
+
+TEST_CASE("progress watchdog: seek reset restarts the absolute deadline") {
+    player::ProgressWatchdog wd;
+    const int64_t ms = 1000000;
+    wd.reset(0);
+    CHECK(wd.tick(5000 * ms, true, 0, 10) == player::WatchdogAction::PrerollEscape);
+    wd.reset(5000 * ms); // seek
+    CHECK(wd.tick(9999 * ms, true, 0, 10) == player::WatchdogAction::None);
+    CHECK(wd.tick(10000 * ms, true, 0, 10) == player::WatchdogAction::PrerollEscape);
+}
+
+TEST_CASE("eos tracker: settles one request, rejects duplicates and stale callbacks") {
+    player::EosTracker eos;
+    CHECK_FALSE(eos.onCallback()); // nothing requested: stale prior-segment EOS
+    const uint64_t first = eos.request();
+    CHECK(first == 1);
+    CHECK(eos.pending() == first);
+    CHECK(eos.onCallback());
+    CHECK(eos.settled());
+    CHECK(eos.completed() == first);
+    CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
+    CHECK(eos.completed() == first);
+
+    // Flush/load fences the generation: a late callback is rejected instead
+    // of settling the next request.
+    const uint64_t genBefore = eos.generation();
+    eos.reset();
+    CHECK(eos.generation() == genBefore + 1);
+    CHECK_FALSE(eos.onCallback());
+    const uint64_t second = eos.request();
+    CHECK(second == first + 1);
+    eos.cancel(second); // pushEOS reported failure
+    CHECK_FALSE(eos.onCallback());
+    const uint64_t third = eos.request();
+    CHECK(eos.onCallback());
+    CHECK(eos.completed() == third);
+}
+
+TEST_CASE("callback text: sanitizeUtf8 truncates on a boundary and replaces invalid bytes") {
+    using player::sanitizeUtf8;
+    CHECK(sanitizeUtf8("hello", 10) == "hello");
+    CHECK(sanitizeUtf8("hello", 3) == "hel");
+    // Truncation never splits a 2-byte sequence.
+    CHECK(sanitizeUtf8("a\xC3\xA9z", 2) == "a");
+    // Invalid lead byte and truncated tail -> U+FFFD.
+    CHECK(sanitizeUtf8("a\xFFz", 16) == "a\xEF\xBF\xBDz");
+    CHECK(sanitizeUtf8("a\xE2\x82", 16) == "a\xEF\xBF\xBD");
+    // The replacement itself must fit the bound.
+    CHECK(sanitizeUtf8("\xFF", 2) == "");
+}
+
+TEST_CASE("pipeline stats json: invalid callback text cannot throw") {
+    player::PipelineStats st;
+    st.lastError = std::string("bad \xFF\xFE");
+    st.firstError = std::string("cut \xE2\x82");
+    st.lastEvent = std::string("ev \xF0\x28\x8C\x28");
+    st.recentEvents.push_back(std::string("trunc \xE2\x82"));
+    player::PipelineEvent rec;
+    rec.seq = 7;
+    rec.timestampMs = 1234;
+    rec.generation = 2;
+    rec.type = "FRAMEREADY";
+    rec.numValue = 42;
+    rec.text = std::string("bad \xFF");
+    st.recentEventRecords.push_back(rec);
+    std::string out;
+    CHECK_NOTHROW(out = player::pipelineStatsJson(st));
+    const auto j = nlohmann::json::parse(out);
+    CHECK(j["lastError"].is_string());
+    CHECK(j["firstError"].is_string());
+    CHECK(j["recentEvents"].is_array());
+    REQUIRE(j["recentEventRecords"].size() == 1);
+    CHECK(j["recentEventRecords"][0]["seq"] == 7);
+    CHECK(j["recentEventRecords"][0]["generation"] == 2);
+    CHECK(j["recentEventRecords"][0]["type"] == "FRAMEREADY");
+    CHECK(j["recentEventRecords"][0]["numValue"] == 42);
 }
 
 TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadlocks") {

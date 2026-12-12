@@ -56,6 +56,19 @@ void FeedScheduler::onSeek() {
 
 void FeedScheduler::onStreamReset(StreamKind kind) { streamFor(kind) = Stream{}; }
 
+void FeedScheduler::onStreamReprime(StreamKind kind, int64_t presentationNs) {
+    Stream& s = streamFor(kind);
+    s = Stream{};
+    if (presentationNs >= 0) {
+        s.hasReprimeFloor = true;
+        s.reprimeFloorNs = presentationNs;
+        // The old track's first accepted timestamp is not the new track's
+        // clock: rebase the shared timeline on presentation.
+        baseKnown_ = true;
+        basePtsNs_ = presentationNs;
+    }
+}
+
 void FeedScheduler::onAccepted(StreamKind kind, const Packet& pkt) {
     const int64_t pts = pkt.feedPtsNs();
     if (!baseKnown_) {
@@ -68,6 +81,8 @@ void FeedScheduler::onAccepted(StreamKind kind, const Packet& pkt) {
     s.lastAcceptedPtsNs = pts;
     s.hasAccepted = true;
     ++s.accepted;
+    const int64_t lead = leadNs(s);
+    if (s.accepted == 1 || lead < s.minLeadNs) s.minLeadNs = lead;
 }
 
 void FeedScheduler::onBufferFull(StreamKind kind, int64_t nowNs) {
@@ -84,6 +99,15 @@ int64_t FeedScheduler::lastAcceptedPtsNs(StreamKind kind) const {
     return streamFor(kind).lastAcceptedPtsNs;
 }
 
+int64_t FeedScheduler::minLeadNs(StreamKind kind) const {
+    const Stream& s = streamFor(kind);
+    return s.hasAccepted ? s.minLeadNs : 0;
+}
+
+uint64_t FeedScheduler::refusals(StreamKind kind) const {
+    return streamFor(kind).refusals;
+}
+
 int64_t FeedScheduler::clockNs() const {
     // A stale presentation sample must not hide a forward seek (base is
     // newer) nor block a backward seek (negative lead is harmless: it only
@@ -97,7 +121,12 @@ int64_t FeedScheduler::clockNs() const {
 
 int64_t FeedScheduler::leadNs(const Stream& s) const {
     if (!s.hasAccepted) return 0;
-    return s.acceptedEndNs - clockNs();
+    // A reprimed (switched) track is measured from the presentation point
+    // it restarted at, not from its own earlier timestamps.
+    const int64_t end = s.hasReprimeFloor && s.reprimeFloorNs > s.acceptedEndNs
+                            ? s.reprimeFloorNs
+                            : s.acceptedEndNs;
+    return end - clockNs();
 }
 
 bool FeedScheduler::eligible(const Stream& s, int64_t nowNs) const {

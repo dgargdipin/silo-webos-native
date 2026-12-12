@@ -131,6 +131,11 @@ public:
     // so the new stream is reprimed from the first accepted packet. The
     // shared clock base/presentation stay valid (same timeline).
     void onStreamReset(StreamKind kind);
+    // Audio switch: reset AND pace the new track from the current
+    // presentation time. A track whose timestamps start behind the clock
+    // would otherwise show a negative lead and feed to the queue caps
+    // instead of the feed-ahead horizon.
+    void onStreamReprime(StreamKind kind, int64_t presentationNs);
     // Controlled preroll escape (main-loop watchdog): before the first frame
     // a stream may be unable to reach drain under the normal horizon. When
     // set, eligibility ignores the horizon (queue caps and backoff still
@@ -142,6 +147,10 @@ public:
     bool hasAccepted(StreamKind kind) const;
     int64_t acceptedEndNs(StreamKind kind) const;
     int64_t lastAcceptedPtsNs(StreamKind kind) const;
+    // Smallest accepted-media lead observed for this stream (0 before any
+    // accepted packet). Negative means the stream was starved at a sample.
+    int64_t minLeadNs(StreamKind kind) const;
+    uint64_t refusals(StreamKind kind) const;
 
     // Next stream to attempt, or None when both heads are backed off or
     // beyond the horizon.
@@ -191,6 +200,12 @@ private:
         int64_t backoffUntilNs = 0;
         uint64_t accepted = 0;
         uint64_t refusals = 0;
+        int64_t minLeadNs = 0;
+        // Reprime floor (audio switch): the new track is paced as if it
+        // already reached the presentation point, even when its own
+        // timestamps start earlier.
+        bool hasReprimeFloor = false;
+        int64_t reprimeFloorNs = 0;
     };
 
     const Stream& streamFor(StreamKind kind) const {
@@ -212,6 +227,97 @@ private:
     bool prerollEscape_ = false;
     bool baseKnown_ = false;
     int64_t basePtsNs_ = 0;
+};
+
+// ---- Progress watchdog ----
+//
+// Feed-stage health policy on a caller-supplied clock (fake in tests).
+// Accepted packets alone must not postpone the first-frame decision: a
+// stream can accept packets forever and still decode nothing, so the
+// first-frame deadline is absolute from (load completion) and the preroll
+// escape it enables is itself time-bounded. After the first frame the
+// ordinary no-progress deadline applies. Drain/EOS owns the timeout from
+// the moment the caller disarms it.
+struct ProgressWatchdogConfig {
+    int64_t firstFrameDeadlineNs = 5000LL * 1000 * 1000;
+    int64_t prerollEscapeNs = 5000LL * 1000 * 1000;
+    int64_t noProgressDeadlineNs = 15000LL * 1000 * 1000;
+};
+
+enum class WatchdogAction { None, PrerollEscape, Fail };
+
+class ProgressWatchdog {
+public:
+    explicit ProgressWatchdog(ProgressWatchdogConfig cfg = {}) : cfg_(cfg) {}
+
+    // Load/seek: restart the absolute deadline and progress sampling. The
+    // counters are cumulative pipeline values, so a seek passes its current
+    // baseline; otherwise an old frame count would look like fresh progress.
+    void reset(int64_t nowNs, uint64_t frameReady = 0, uint64_t acceptedPackets = 0) {
+        armed_ = true;
+        started_ = true;
+        startedAtNs_ = nowNs;
+        lastProgressNs_ = nowNs;
+        escapeAtNs_ = 0;
+        escape_ = false;
+        haveFrame_ = false;
+        frameReady_ = frameReady;
+        accepted_ = acceptedPackets;
+    }
+    // Drain/EOS transition: the stage timeout owns the run from here.
+    void disarm() { armed_ = false; }
+
+    WatchdogAction tick(int64_t nowNs, bool loaded, uint64_t frameReady,
+                        uint64_t acceptedPackets) {
+        if (!armed_) return WatchdogAction::None;
+        if (!started_) reset(nowNs);
+        if (!loaded) {
+            // No pipeline yet: a load timeout is reported elsewhere, so the
+            // first-frame deadline starts when loading completes.
+            startedAtNs_ = nowNs;
+            lastProgressNs_ = nowNs;
+            frameReady_ = frameReady;
+            accepted_ = acceptedPackets;
+            return WatchdogAction::None;
+        }
+        const bool frameAdvanced = frameReady > frameReady_;
+        if (frameReady != frameReady_ || acceptedPackets != accepted_) {
+            frameReady_ = frameReady;
+            accepted_ = acceptedPackets;
+            lastProgressNs_ = nowNs;
+        }
+        if (frameAdvanced) {
+            haveFrame_ = true;
+            escape_ = false; // a frame ends the preroll phase for good
+        }
+        if (!haveFrame_) {
+            const int64_t elapsedNs = nowNs - startedAtNs_;
+            if (!escape_ && elapsedNs >= cfg_.firstFrameDeadlineNs) {
+                escape_ = true;
+                escapeAtNs_ = nowNs;
+                return WatchdogAction::PrerollEscape;
+            }
+            if (escape_ && nowNs - escapeAtNs_ >= cfg_.prerollEscapeNs)
+                return WatchdogAction::Fail;
+        }
+        if (nowNs - lastProgressNs_ >= cfg_.noProgressDeadlineNs)
+            return WatchdogAction::Fail;
+        return WatchdogAction::None;
+    }
+
+    bool prerollEscape() const { return escape_; }
+
+private:
+    ProgressWatchdogConfig cfg_;
+    bool armed_ = true;
+    bool started_ = false;
+    int64_t startedAtNs_ = 0;
+    int64_t lastProgressNs_ = 0;
+    int64_t escapeAtNs_ = 0;
+    bool escape_ = false;
+    bool haveFrame_ = false;
+    uint64_t frameReady_ = 0;
+    uint64_t accepted_ = 0;
 };
 
 } // namespace player

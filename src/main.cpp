@@ -188,12 +188,29 @@ int main() {
         std::chrono::steady_clock::time_point eosRequestedAt;
         int nextWaitMs = 16;    // scheduler wake deadline for the UI dispatch
         player::FeedScheduler sched;
-        // Progress watchdog (stage 1): bounded first-frame preroll escape and
-        // a no-progress failure so a zero-frame stream cannot hang.
-        std::chrono::steady_clock::time_point lastProgressAt = std::chrono::steady_clock::now();
-        uint64_t progressFrameReady = 0;
-        uint64_t progressAccepted = 0;
+        // Progress watchdog (stage 1): absolute first-frame deadline, a
+        // time-bounded preroll escape and a no-progress failure, so a
+        // zero-frame stream cannot hang and accepted packets cannot defer it.
+        player::ProgressWatchdog watchdog;
         bool prerollEscape = false;
+        // Schema support: run/clock/timing facts sampled on the frame thread.
+        std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point loopStartedAt = std::chrono::steady_clock::now();
+        uint64_t snapshotSeq = 0;
+        uint64_t sampledFrameReady = 0;
+        std::chrono::steady_clock::time_point lastFrameAt = std::chrono::steady_clock::now();
+        int64_t maxCallbackGapMs = 0;
+        struct TimingAcc {
+            uint64_t n = 0;
+            int64_t totalNs = 0;
+            int64_t maxNs = 0;
+            void add(int64_t ns) {
+                ++n;
+                totalNs += ns;
+                if (ns > maxNs) maxNs = ns;
+            }
+        };
+        TimingAcc demuxTiming, feedTiming, loopTiming;
         // A presentation sample is only fresh once a frame arrives after the
         // seek: the pipeline keeps the pre-seek PTS until the next FRAMEREADY.
         uint64_t seekFrameBase = 0;
@@ -489,12 +506,16 @@ int main() {
             s.presentErrors = surface.presentErrors();
 #ifdef SILO_HAVE_FFMPEG
             if (spike.pipe) {
-                s.player = player::pipelineStatsJson(spike.pipe->stats());
+                const player::PipelineStats st = spike.pipe->stats();
+                s.player = player::pipelineStatsJson(st);
                 try {
+                    using nlohmann::json;
                     auto pj = nlohmann::json::parse(s.player);
-                    std::lock_guard<std::mutex> clock(spike.cueMutex);
-                    pj["cue"] = {{"visible", spike.cueVisible}, {"x", spike.cueX}, {"y", spike.cueY},
-                                 {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
+                    {
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        pj["cue"] = {{"visible", spike.cueVisible}, {"x", spike.cueX}, {"y", spike.cueY},
+                                     {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
+                    }
                     pj["spikeMode"] = spike.mode;
                     pj["subtitlePackets"] = spike.subtitlePackets;
                     pj["bitmapCues"] = spike.bitmapCues.size();
@@ -517,17 +538,187 @@ int main() {
                     // not the synchronous setHdrInfo() return (may be deferred).
                     pj["hdrApplied"] = pj.value("hdrInfoOk", uint64_t{0}) > 0;
                     pj["hdrType"] = spike.videoTransfer == 16 ? "HDR10" : (spike.videoTransfer == 18 ? "HLG" : "none");
+
+                    // ---- player.schemaVersion = 1 (overnight memo §5) ----
+                    // Media timestamps are signed ns, durations/wall in ms on
+                    // steady_clock. Unavailable facts stay null: a firmware
+                    // resolution cap is not a stream dimension and a segment
+                    // dispatch is not a Play acceptance.
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto msSince = [&now](std::chrono::steady_clock::time_point t) {
+                        return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();
+                    };
+                    auto numberOrNull = [](int64_t v) -> json {
+                        return v < 0 ? json(nullptr) : json(v);
+                    };
+                    auto timing = [](uint64_t n, int64_t totalNs, int64_t maxNs) -> json {
+                        if (n == 0) return nullptr;
+                        return json{{"n", n},
+                                    {"avg", (double)totalNs / (double)n / 1e6},
+                                    {"p95", nullptr},
+                                    {"max", (double)maxNs / 1e6}};
+                    };
+                    // Freeze terminal measurements: idle rendering after done
+                    // must not overwrite the run's timing evidence.
+                    if (spike.stage < 3)
+                        spike.loopTiming.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 now - spike.loopStartedAt).count());
+                    spike.loopStartedAt = now;
+                    if (st.frameReady != spike.sampledFrameReady) {
+                        if (spike.sampledFrameReady > 0) {
+                            const int64_t gapMs = msSince(spike.lastFrameAt);
+                            if (gapMs > spike.maxCallbackGapMs) spike.maxCallbackGapMs = gapMs;
+                        }
+                        spike.sampledFrameReady = st.frameReady;
+                        spike.lastFrameAt = now;
+                    }
+                    const player::StreamInfo* v = spike.demux.findStream(player::StreamKind::Video);
+                    const player::StreamInfo* a = audioStreamAt(spike.demux, spike.audioIndex);
+                    auto acceptedEnd = [&](player::StreamKind kind) -> json {
+                        return spike.sched.hasAccepted(kind) ? json(spike.sched.acceptedEndNs(kind))
+                                                             : json(nullptr);
+                    };
+                    auto minLead = [&](player::StreamKind kind) -> json {
+                        return spike.sched.hasAccepted(kind) ? json(spike.sched.minLeadNs(kind))
+                                                             : json(nullptr);
+                    };
+                    auto leadMs = [&](player::StreamKind kind) -> json {
+                        if (!spike.sched.hasAccepted(kind) || st.presentationPtsNs < 0) return nullptr;
+                        return (spike.sched.acceptedEndNs(kind) - st.presentationPtsNs) / 1e6;
+                    };
+                    const json presentation = numberOrNull(st.presentationPtsNs);
+
+                    pj["schemaVersion"] = 1;
+                    pj["run"] = {
+                        {"id", nullptr}, // no app-generated run id exists
+                        {"gitSha", SILO_VERSION},
+                        {"binarySha256", nullptr},
+                        {"fixtureSha256", nullptr},
+                        {"mode", spike.mode},
+                        {"firmware", nullptr},
+                        {"elapsedMs", msSince(spike.startedAt)},
+                        {"snapshotSeq", ++spike.snapshotSeq},
+                    };
+                    const char* stageName = spike.stage == 1 ? "feeding"
+                                           : spike.stage == 2 ? "draining"
+                                           : spike.stage == 3 ? "done"
+                                           : spike.stage == 4 ? "failed" : "waiting";
+                    pj["session"] = {
+                        {"generation", st.generation},
+                        {"segmentId", nullptr},
+                        {"stage", stageName},
+                        {"outcome", spike.stage == 3 ? json("done")
+                                   : spike.stage == 4 ? json("failed") : json(nullptr)},
+                        {"loaded", st.loaded},
+                        {"playAccepted", st.playAccepted},
+                        {"playingObserved", st.playing},
+                        {"demuxEof", spike.demux.eof()},
+                        {"eosRequested", st.eosRequested},
+                        {"eosCompleted", st.eosCompleted},
+                        {"unloadCompleted", st.unloadCompleted},
+                    };
+                    pj["clock"] = {
+                        {"presentationPtsNs", presentation},
+                        {"presentationAgeMs", st.frameReady > 0 ? json(msSince(spike.lastFrameAt)) : json(nullptr)},
+                        {"frameReadyCount", st.frameReady},
+                        {"playbackRate", nullptr}, // not measured
+                        {"maxCallbackGapMs", st.frameReady > 1 ? json(spike.maxCallbackGapMs) : json(nullptr)},
+                        {"droppedFrames", st.droppedFrames},
+                    };
+                    pj["video"] = {
+                        {"streamIndex", spike.videoIndex >= 0 ? json(spike.videoIndex) : json(nullptr)},
+                        {"sourceCodec", v ? json(v->codecName) : json(nullptr)},
+                        {"wireCodec", v ? json(player::pipelineCodecName(v->codecName)) : json(nullptr)},
+                        {"profile", v ? json(v->profile) : json(nullptr)},
+                        {"fedPackets", st.fedVideoPackets},
+                        {"fedBytes", st.fedVideoBytes},
+                        {"lastFedPtsNs", numberOrNull(st.lastFedVideoPtsNs)},
+                        {"maxFedEndNs", acceptedEnd(player::StreamKind::Video)},
+                        {"leadMs", leadMs(player::StreamKind::Video)},
+                        {"minLeadMs", minLead(player::StreamKind::Video)},
+                        {"queuePackets", spike.videoQ.size()},
+                        {"queueBytes", spike.videoQ.bytes()},
+                        {"feedFullCount", spike.sched.refusals(player::StreamKind::Video)},
+                        {"maxFeedGapMs", nullptr}, // not measured
+                        {"width", v && v->width > 0 ? json(v->width) : json(nullptr)},
+                        {"height", v && v->height > 0 ? json(v->height) : json(nullptr)},
+                        {"fpsRate", v && v->fpsRate > 0 ? json(v->fpsRate) : json(nullptr)},
+                        {"fpsScale", v && v->fpsScale > 0 ? json(v->fpsScale) : json(nullptr)},
+                        {"hdrType", pj["hdrType"]},
+                        {"dvProfile", v && v->hasDovi ? json(v->dovi.profile) : json(nullptr)},
+                        {"dvCompatibilityId", v && v->hasDovi ? json(v->dovi.blSignalCompatibilityId) : json(nullptr)},
+                        {"elPresent", v && v->hasDovi ? json(v->dovi.elPresent) : json(nullptr)},
+                        {"rpuPresent", v && v->hasDovi ? json(v->dovi.rpuPresent) : json(nullptr)},
+                        {"exportedReady", surface.exportedReady()},
+                    };
+                    pj["audio"] = {
+                        {"streamIndex", spike.audioIndex >= 0 ? json(spike.audioIndex) : json(nullptr)},
+                        {"sourceCodec", spike.audioRoute.sourceCodec.empty() ? json(nullptr)
+                                                                             : json(spike.audioRoute.sourceCodec)},
+                        {"wireCodec", spike.audioRoute.wireCodec.empty() ? json(nullptr)
+                                                                         : json(spike.audioRoute.wireCodec)},
+                        {"profile", a ? json(a->profile) : json(nullptr)},
+                        {"fedPackets", st.fedAudioPackets},
+                        {"fedBytes", st.fedAudioBytes},
+                        {"lastFedPtsNs", numberOrNull(st.lastFedAudioPtsNs)},
+                        {"maxFedEndNs", acceptedEnd(player::StreamKind::Audio)},
+                        {"leadMs", leadMs(player::StreamKind::Audio)},
+                        {"minLeadMs", minLead(player::StreamKind::Audio)},
+                        {"queuePackets", spike.audioQ.size()},
+                        {"queueBytes", spike.audioQ.bytes()},
+                        {"feedFullCount", spike.sched.refusals(player::StreamKind::Audio)},
+                        {"maxFeedGapMs", nullptr}, // not measured
+                        {"sampleRateHz", a ? json(a->sampleRate) : json(nullptr)},
+                        {"channels", a ? json(a->channels) : json(nullptr)},
+                        {"layout", nullptr}, // not exposed by the demuxer
+                        {"framing", a && a->codecName == "aac"
+                                        ? json(a->extradata.empty() ? "adts" : "raw") : json(nullptr)},
+                        {"route", !spike.audioRoute.attached() ? json("none")
+                                  : spike.audioRoute.softwareOutput ? json("software")
+                                                                    : json("passthrough")},
+                        {"trackSelected", spike.activeAudio.load() >= 0
+                                              ? json(spike.activeAudio.load()) : json(nullptr)},
+                        {"bufferUsedBytes", nullptr},   // not observable
+                        {"bufferTotalBytes", nullptr},  // not observable
+                        {"presentedPtsNs", nullptr},    // independent audio clock unobservable
+                    };
+                    // Structured records for the typed group; the flat
+                    // recentEvents strings above stay for compatibility.
+                    json events = pj.contains("recentEventRecords")
+                                      ? pj["recentEventRecords"] : json::array();
+                    pj["pipeline"] = {
+                        {"bufferLowCount", nullptr}, // firmware does not identify the stream
+                        {"bufferFullCount", st.bufferFullEvents},
+                        {"feedErrors", st.feedErrors},
+                        {"errors", st.errors},
+                        {"firstError", st.firstError.empty() ? json(nullptr) : json(st.firstError)},
+                        {"lastError", st.lastError.empty() ? json(nullptr) : json(st.lastError)},
+                        {"recentEvents", std::move(events)},
+                    };
                     const auto rt = surface.renderTiming();
                     const auto sw = surface.swapTiming();
+                    // Flat compatibility fields (same measurements).
                     pj["renderMs"] = {{"avg", rt.avgMs}, {"max", rt.maxMs}, {"p95", rt.p95Ms}, {"n", rt.samples}};
                     pj["swapMs"] = {{"avg", sw.avgMs}, {"max", sw.maxMs}, {"p95", sw.p95Ms}, {"n", sw.samples}};
-                    s.player = pj.dump();
+                    pj["timing"] = {
+                        {"loopMs", timing(spike.loopTiming.n, spike.loopTiming.totalNs, spike.loopTiming.maxNs)},
+                        {"renderMs", {{"n", rt.samples}, {"avg", rt.avgMs}, {"p95", rt.p95Ms}, {"max", rt.maxMs}}},
+                        {"swapMs", {{"n", sw.samples}, {"avg", sw.avgMs}, {"p95", sw.p95Ms}, {"max", sw.maxMs}}},
+                        {"demuxMs", timing(spike.demuxTiming.n, spike.demuxTiming.totalNs, spike.demuxTiming.maxNs)},
+                        {"feedMs", timing(spike.feedTiming.n, spike.feedTiming.totalNs, spike.feedTiming.maxNs)},
+                    };
+                    // Invalid callback text must never escape: replace, not throw.
+                    s.player = pj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 } catch (...) {
                 }
             }
             if (spike.active && spike.stage == 4) {
                 // Surface spike failure in player JSON for /state asserts.
-                if (s.player == "{}") s.player = "{\"error\":\"" + spike.error + "\"}";
+                if (s.player == "{}") {
+                    nlohmann::json err;
+                    err["error"] = player::sanitizeUtf8(spike.error, 512);
+                    s.player = err.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                }
             }
             if (surface.exportedReady()) {
                 // Fold export state into the player object log-wise via route tag.
@@ -571,6 +762,7 @@ int main() {
                     .count();
             };
             auto fail = [&](const std::string& why) {
+                if (spike.stage == 4) return; // first failure is the diagnosis
                 spike.stage = 4;
                 spike.error = why;
                 std::cerr << "silo-spike: FAILED stage=" << spike.stage << " " << why << std::endl;
@@ -586,7 +778,6 @@ int main() {
                 spike.eosAttempts = 0;
                 spike.prerollEscape = false;
                 spike.sched.setPrerollEscape(false);
-                spike.lastProgressAt = std::chrono::steady_clock::now();
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -602,6 +793,10 @@ int main() {
                 // the next FRAMEREADY, so only a sample past this frame count
                 // is fresh (a backward seek would otherwise keep the old clock).
                 spike.seekFrameBase = spike.pipe->stats().frameReady;
+                // Post-seek watchdog baselines: the cumulative counters from
+                // the old segment are not fresh progress.
+                spike.watchdog.reset(monoNs(), spike.seekFrameBase,
+                                     spike.videoQ.accepted() + spike.audioQ.accepted());
                 const bool seeked = spike.demux.seekToNs(targetNs);
                 if (seeked) spike.pipe->armSeek();
                 spike.seekOk.store(flushed && seeked);
@@ -609,7 +804,8 @@ int main() {
                                " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
                 std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
                           << " seeked=" << seeked << std::endl;
-                return true;
+                // A failed seek is aborted, not treated as a landing.
+                return flushed && seeked;
             };
             // Shared by stage 1 (feed) and stage 2 (drain): presentation
             // keeps advancing after the feed stage exits, so cues must
@@ -723,6 +919,7 @@ int main() {
                     }
                 }
                 out.elapsedNs = monoNs() - startedNs;
+                spike.feedTiming.add(out.elapsedNs);
                 return out;
             };
             auto tryFeed = [&](player::PacketQueue& q) {
@@ -855,7 +1052,7 @@ int main() {
                         if (loadOk) {
                             spike.stage = 1;
                             spike.stageAt = std::chrono::steady_clock::now();
-                            spike.lastProgressAt = spike.stageAt;
+                            spike.watchdog.reset(monoNs());
                             server.logLine("spike: load sent window=" + spec.windowId);
                             if (spike.mode == "hdr" && v) {
                                 nlohmann::json hdr;
@@ -924,6 +1121,7 @@ int main() {
                                         spike.pipe->changeAudioCodec(route.wireCodec, route.optInfoJson);
                         if (ok) {
                             spike.audioRoute = route;
+                            spike.activeAudio.store(route.streamIndex);
                             spike.lateAudioOk.store(true);
                             server.logLine("spike: lateAudio attach ok source=" + route.sourceCodec +
                                            " wire=" + route.wireCodec);
@@ -958,9 +1156,12 @@ int main() {
                         spike.activeAudio.store(spike.secondAudioIndex);
                         // Success is only proven once a TARGET packet is
                         // accepted; the old track's accepted-media state is
-                        // invalid and the new one reprimes from its first
-                        // packet at the current presentation time.
-                        spike.sched.onStreamReset(player::StreamKind::Audio);
+                        // invalid and the new one reprimes from the current
+                        // presentation time (not the old track's base).
+                        spike.sched.onStreamReprime(
+                            player::StreamKind::Audio,
+                            freshPresentation && st.presentationPtsNs >= 0 ? st.presentationPtsNs
+                                                                          : 0);
                         spike.switchAcceptedBase = spike.audioQ.accepted();
                         spike.switched.store(true);
                         server.logLine("spike: audio switch dispatched source=" + route.sourceCodec +
@@ -973,11 +1174,14 @@ int main() {
                 if (spike.mode == "seek" && !spike.seekDone.load() && st.frameReady >= 3) {
                     spike.seekDone.store(true);
                     spike.framesAtSeek = st.frameReady;
-                    doSeek(1200000000LL);
+                    if (!doSeek(1200000000LL) && spike.stage == 1) fail("seek failed");
                 } else if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
-                           st.frameReady >= spike.framesAtSeek + 3) {
+                           freshPresentation && st.frameReady >= spike.framesAtSeek + 3) {
+                    // Seek two only after the pipeline delivered frames from
+                    // the seek-one segment (a stale pre-seek callback cannot
+                    // trigger it).
                     spike.seek2Done.store(true);
-                    doSeek(300000000LL);
+                    if (!doSeek(300000000LL) && spike.stage == 1) fail("seek2 failed");
                 }
                 // Fill queues from demux until full/EOF (bounded). A packet
                 // rejected by the queue is retained and retried; memory is
@@ -1001,7 +1205,10 @@ int main() {
                         continue;
                     }
                     player::Packet pkt;
-                    if (!spike.demux.readNext(pkt)) {
+                    const int64_t demuxStartedNs = monoNs();
+                    const bool readOk = spike.demux.readNext(pkt);
+                    spike.demuxTiming.add(monoNs() - demuxStartedNs);
+                    if (!readOk) {
                         if (!spike.demux.eof() && !spike.demux.error().empty())
                             fail("demux: " + spike.demux.error());
                         break;
@@ -1148,30 +1355,24 @@ int main() {
                 }
                 // Bounded progress watchdog. Before the first frame the
                 // feed-ahead horizon can stop feeding before drain; escape it
-                // once, then fail if neither a frame nor an accepted packet
-                // moves. Runs once loaded (a loaded pipeline that never
-                // starts playing is the same no-progress case), so a
-                // zero-frame stream cannot hang.
-                if (!st.loaded) {
-                    spike.lastProgressAt = std::chrono::steady_clock::now();
-                } else if (spike.stage == 1) {
-                    const uint64_t accepted = spike.videoQ.accepted() + spike.audioQ.accepted();
-                    if (st.frameReady != spike.progressFrameReady ||
-                        accepted != spike.progressAccepted) {
-                        spike.progressFrameReady = st.frameReady;
-                        spike.progressAccepted = accepted;
-                        spike.lastProgressAt = std::chrono::steady_clock::now();
-                    }
-                    const int64_t idleMs = msSince(spike.lastProgressAt);
+                // for a bounded window. The first-frame deadline is absolute:
+                // accepted packets keep resetting the no-progress idle time,
+                // so they must not be able to defer the preroll decision.
+                if (spike.stage == 1) {
                     if (st.frameReady > 0 && spike.prerollEscape) {
                         spike.prerollEscape = false;
                         spike.sched.setPrerollEscape(false);
-                    } else if (st.frameReady == 0 && !spike.prerollEscape && idleMs > 5000) {
+                    }
+                    const uint64_t accepted = spike.videoQ.accepted() + spike.audioQ.accepted();
+                    const player::WatchdogAction action =
+                        spike.watchdog.tick(monoNs(), st.loaded, st.frameReady, accepted);
+                    if (action == player::WatchdogAction::PrerollEscape) {
                         spike.prerollEscape = true;
                         spike.sched.setPrerollEscape(true);
-                        server.logLine("spike: no first frame after 5s; controlled preroll escape");
+                        server.logLine("spike: no first frame by deadline; controlled preroll escape");
+                    } else if (action == player::WatchdogAction::Fail) {
+                        fail("no playback progress (no frame or accepted packet)");
                     }
-                    if (idleMs > 15000) fail("no playback progress (no frame or accepted packet)");
                 }
                 // Switch success needs an accepted TARGET packet, not just a
                 // successful changeAudioCodec() dispatch.
@@ -1180,16 +1381,21 @@ int main() {
                         spike.switchOk.store(true);
                         server.logLine("spike: audio switch target accepted packets=" +
                                        std::to_string(spike.audioQ.accepted() - spike.switchAcceptedBase));
-                    } else if (!spike.switchNoTargetLogged && spike.demux.eof() &&
-                               spike.audioQ.empty()) {
-                        spike.switchNoTargetLogged = true;
-                        server.logLine("spike: audio switch no target packets accepted");
+                    } else if (spike.demux.eof() && spike.audioQ.empty()) {
+                        // Dispatch alone is not a switch: without one accepted
+                        // target packet the mode must fail, not report done.
+                        if (!spike.switchNoTargetLogged) {
+                            spike.switchNoTargetLogged = true;
+                            server.logLine("spike: audio switch no target packets accepted");
+                        }
+                        fail("audio switch: no target packet accepted");
                     }
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
                     (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {
                     spike.stage = 2;
                     spike.stageAt = std::chrono::steady_clock::now();
+                    spike.watchdog.disarm(); // drain/EOS timeout owns the run now
                     server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
@@ -1211,6 +1417,7 @@ int main() {
                         std::cout << "silo-spike: lateAudio attach (drain) -> " << ok << std::endl;
                         if (ok) {
                             spike.audioRoute = route;
+                            spike.activeAudio.store(route.streamIndex);
                             spike.lateAudioOk.store(true);
                             server.logLine("spike: lateAudio attach ok in drain source=" + route.sourceCodec +
                                            " wire=" + route.wireCodec);
@@ -1230,12 +1437,17 @@ int main() {
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
                 // PTS is observed, fire seek 2 from here and re-enter feed.
                 if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
-                    st.presentationPtsNs >= 1000000000LL) {
+                    st.frameReady > spike.seekFrameBase && st.presentationPtsNs >= 1000000000LL) {
+                    // Fresh presentation only: the pipeline keeps the pre-seek
+                    // PTS until the next FRAMEREADY, and that stale sample is
+                    // already past the landing threshold.
                     spike.seek2Done.store(true);
                     server.logLine("spike: seek2 from drain stage");
                     if (doSeek(300000000LL)) {
                         spike.stage = 1;
                         spike.stageAt = std::chrono::steady_clock::now();
+                    } else if (spike.stage == 2) {
+                        fail("seek2 failed");
                     }
                 } else if (!spike.eosSent) {
                     // Request-before-call bookkeeping lives in the adapter

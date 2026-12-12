@@ -55,10 +55,19 @@ public:
         }
     }
 
-    void recordError(const std::string& msg) {
+    void recordError(const std::string& raw) {
+        const std::string msg = sanitizeUtf8(raw, 512);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.lastError = msg;
+        if (stats_.firstError.empty()) stats_.firstError = msg;
         stats_.errors++;
+    }
+
+    // mutex_ held: publish the EOS bookkeeping counters.
+    void syncEosStats() {
+        stats_.eosSettled = eos_.settled();
+        stats_.eosRequested = eos_.requested();
+        stats_.eosCompleted = eos_.completed();
     }
 
     bool load(const LoadSpec& spec, std::string& error) override {
@@ -75,10 +84,12 @@ public:
             playOk_ = false;
             playFailed_ = false;
             stats_.startupFailed = false;
+            stats_.playAccepted = false;
+            stats_.generation++;
             // New load generation: no pending or settled EOS may survive.
-            eosRequested_ = 0;
-            eosPending_ = 0;
-            stats_.eosSettled = false;
+            // (Unload, unlike load, keeps the settled evidence.)
+            eos_ = EosTracker{};
+            syncEosStats();
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
         StarfishMediaAPIs* api = api_.get();
@@ -177,10 +188,12 @@ public:
             stats_.feedOk++;
             if (packet.kind == StreamKind::Video) {
                 stats_.fedVideoPackets++;
+                stats_.fedVideoBytes += packet.size();
                 stats_.lastFedVideoPtsNs = packet.feedPtsNs();
             }
             if (packet.kind == StreamKind::Audio) {
                 stats_.fedAudioPackets++;
+                stats_.fedAudioBytes += packet.size();
                 stats_.lastFedAudioPtsNs = packet.feedPtsNs();
             }
             return FeedResult::Ok;
@@ -238,8 +251,11 @@ public:
         pendingSeg_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            eosPending_ = 0;
-            stats_.eosSettled = false;
+            // A flush starts a new segment generation: fence every older
+            // EOS callback so it cannot settle a request made after this.
+            stats_.generation++;
+            eos_.reset();
+            syncEosStats();
         }
         return ok;
     }
@@ -249,6 +265,8 @@ public:
         if (!api) return false;
         bool ok = false;
         guarded([&] { ok = api->Play(); return ok; }, "Play");
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.playAccepted = ok;
         return ok;
     }
 
@@ -265,28 +283,26 @@ public:
         if (!api) return false;
         // Reserve the request BEFORE entering the ABI: the firmware may call
         // back synchronously from inside pushEOS(), and that completion must
-        // settle this request, not a later one.
+        // settle this request, not a later one. A callback with no pending
+        // request (late prior segment, duplicate) is rejected by EosTracker.
+        uint64_t requestId = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            eosPending_ = ++eosRequested_;
-            stats_.eosSettled = false;
+            requestId = eos_.request();
+            syncEosStats();
         }
         bool ok = false;
         guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
         if (!ok) {
-            bool settledInline = false;
-            {
-                std::lock_guard<std::mutex> lock(mutex_);
-                // A synchronous completion during the call wins over a false
-                // return: the pipeline demonstrably saw the EOS.
-                if (eosPending_ == eosRequested_) {
-                    eosPending_ = 0;
-                    stats_.lastError = "pushEOS failed";
-                } else {
-                    settledInline = true;
-                }
-            }
-            return settledInline;
+            std::lock_guard<std::mutex> lock(mutex_);
+            // A synchronous completion during the call wins over a false
+            // return: the pipeline demonstrably saw this EOS.
+            if (eos_.completed() == requestId && eos_.pending() == 0) return true;
+            eos_.cancel(requestId);
+            syncEosStats();
+            stats_.lastError = "pushEOS failed";
+            if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+            return false;
         }
         return true;
     }
@@ -510,7 +526,9 @@ private:
     }
 
     void onEvent(int type, int64_t numValue, const char* strValue) {
-        const std::string str = strValue ? strValue : "";
+        // Firmware text is untrusted and may be truncated mid-sequence: it
+        // must never reach the JSON serializer as invalid UTF-8.
+        const std::string str = sanitizeUtf8(strValue ? strValue : "", 160);
         bool notify = false;
         bool wantPlay = false;
         std::string wantHdr;
@@ -531,9 +549,20 @@ private:
                     : type == PF_EVENT_TYPE_STR_ERROR ? "STR_ERROR" : "OTHER";
                 std::string ev = std::string(name) + "(" + std::to_string(type) + ") num=" +
                                  std::to_string((long long)numValue);
-                if (!str.empty()) ev += " str=" + str.substr(0, 160);
+                if (!str.empty()) ev += " str=" + str;
                 stats_.recentEvents.push_back(std::move(ev));
                 while (stats_.recentEvents.size() > 40) stats_.recentEvents.pop_front();
+                PipelineEvent rec;
+                rec.seq = ++eventSeq_;
+                rec.timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                      std::chrono::steady_clock::now().time_since_epoch())
+                                      .count();
+                rec.generation = stats_.generation;
+                rec.type = name;
+                rec.numValue = numValue;
+                rec.text = str;
+                stats_.recentEventRecords.push_back(std::move(rec));
+                while (stats_.recentEventRecords.size() > 40) stats_.recentEventRecords.pop_front();
             }
             switch (type) {
                 case PF_EVENT_TYPE_FRAMEREADY:
@@ -560,22 +589,25 @@ private:
                     stats_.unloadCompleted++;
                     stats_.loaded = false;
                     stats_.playing = false;
-                    eosPending_ = 0;
-                    stats_.eosSettled = false;
+                    // Deliberately keep settled EOS evidence: unload is the
+                    // normal end of a run and the runner asserts on it. Only
+                    // an unsettled request dies with the pipeline; a new
+                    // load/flush fences the generation.
+                    eos_.cancel(eos_.pending());
+                    syncEosStats();
                     stats_.lastEvent = "unloadCompleted";
                     notify = true;
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
                     stats_.endOfStream++;
-                    // The firmware event carries no request id: a completion
-                    // can only settle the request that was already reserved
-                    // before the ABI call. Duplicates find no pending request
-                    // and cannot re-settle it; flush/load/unload fence the
-                    // rest (no perfect attribution of a late duplicate).
-                    if (eosPending_ != 0) {
-                        eosPending_ = 0;
-                        stats_.eosSettled = true;
-                    }
+                    // The firmware event carries no request id: EosTracker
+                    // settles only the request reserved before the ABI call,
+                    // exactly once. A callback after flush/load has no
+                    // pending request and is rejected. (A callback racing
+                    // between reservation and ABI return cannot be told
+                    // apart without an id.)
+                    eos_.onCallback();
+                    syncEosStats();
                     stats_.lastEvent = "endOfStream";
                     notify = true;
                     break;
@@ -601,12 +633,14 @@ private:
                 case PF_EVENT_TYPE_INT_ERROR:
                     stats_.errors++;
                     stats_.lastError = "INT_ERROR " + str;
+                    if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
                     std::fprintf(stderr, "silo-player: INT_ERROR num=%lld str=%s\n",
                                  (long long)numValue, str.c_str());
                     break;
                 case PF_EVENT_TYPE_STR_ERROR:
                     stats_.errors++;
                     stats_.lastError = "STR_ERROR " + str;
+                    if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
                     std::fprintf(stderr, "silo-player: STR_ERROR num=%lld str=%s\n",
                                  (long long)numValue, str.c_str());
                     break;
@@ -622,6 +656,7 @@ private:
             playOk_ = ok;
             playFailed_ = !ok;
             stats_.startupFailed = !ok;
+            stats_.playAccepted = ok;
             if (ok) {
                 stats_.playing = true;
                 stats_.lastEvent = "playing";
@@ -639,12 +674,12 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
-    uint64_t eosRequested_ = 0;  // guarded by mutex_: last reserved request
-    uint64_t eosPending_ = 0;    // guarded by mutex_: request awaiting a callback
     bool playOk_ = false;     // guarded by mutex_
     bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
+    EosTracker eos_;        // guarded by mutex_
+    uint64_t eventSeq_ = 0;  // guarded by mutex_
 };
 
 } // namespace
