@@ -593,8 +593,17 @@ int main() {
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
                     if (v && v->hasDovi && v->dovi.profile > 0) {
                         // Kodi parity: signal the DV profile the demuxer saw.
-                        spec.dolbyProfile = v->dovi.profile;
-                        spec.dolbyDualTrack = v->dovi.elPresent;
+                        // A record is only trusted for HEVC/AV1 video with an
+                        // RPU (the metadata the native path consumes); track
+                        // type reflects the layers actually fed.
+                        const bool dvCodec = v->codecName == "hevc" || v->codecName == "av1";
+                        if (dvCodec && v->dovi.rpuPresent) {
+                            spec.dolbyProfile = v->dovi.profile;
+                            spec.dolbyDualTrack = v->dovi.elPresent;
+                        } else {
+                            server.logLine("spike: DV record ignored (codec=" + v->codecName +
+                                           " rpu=" + (v->dovi.rpuPresent ? "1" : "0") + ")");
+                        }
                     }
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");

@@ -113,6 +113,8 @@ public:
         // segmentEvent before the packet. H264/HEVC tolerate its absence;
         // VP9/AV1 produced zero frames without it.
         pendingStart_ = true;
+        pendingSeek_ = false; // stale work from a previous Load generation
+        pendingSeg_ = false;
         return true;
     }
 
@@ -395,7 +397,7 @@ private:
         const SegResult seg = trySendSegmentEvent(api);
         std::lock_guard<std::mutex> lock(mutex_);
         if (seg == SegResult::Ok) {
-            stats_.startSegmentOk++;
+            stats_.startSegmentAccepted++;
             stats_.lastEvent = "start-applied";
         } else if (seg == SegResult::NullPipeline) {
             pendingSeg_ = true;

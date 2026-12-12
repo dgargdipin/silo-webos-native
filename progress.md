@@ -322,3 +322,13 @@ vendoring manifest/README (final review)`):
   relaunch -> /state poll (/tmp/fastrun.sh). TV app dir cleaned of stale
   core dumps (326MB -> 39.8MB) and the loop deletes the pushed media and
   core.* after every run; desktop copy also removed.
+- Codex Lead review of phase 8-9 diff (provisional: its sandbox could not run
+  git; findings applied selectively): fixed stale startup/seek state across
+  Load generations (load() now clears pendingSeek_/pendingSeg_ before arming
+  pendingStart_); renamed startSegmentOk -> startSegmentAccepted (it counts a
+  dispatched segment event, not proven decode success); DV record is only
+  trusted for HEVC/AV1 video with an RPU present, and trackType reflects the
+  layers actually fed; added payload tests for P7 dual / P10 AV1 single / no
+  DV node. Remaining Lead items (not done): promote late-audio from spike to
+  product rule only after A/V-sync + audible gates; panel DV-mode capture;
+  P7/P8.4/P10 samples; real VP8 sample.

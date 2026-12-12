@@ -23,7 +23,7 @@ struct PipelineStats {
     uint64_t feedErrors = 0;
     uint64_t fedVideoPackets = 0;
     uint64_t fedAudioPackets = 0;
-    uint64_t startSegmentOk = 0;
+    uint64_t startSegmentAccepted = 0; // sendSegmentEvent dispatch succeeded
     uint64_t seeksApplied = 0;
     uint64_t seekOkCount = 0;
     uint64_t hdrInfoSent = 0;

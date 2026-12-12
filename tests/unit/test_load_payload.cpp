@@ -121,3 +121,29 @@ TEST_CASE("load payload: Kodi buffering/streamQuality/adaptive blocks") {
     const auto j2 = nlohmann::json::parse(player::buildLoadPayload(bare));
     CHECK(j2["args"][0]["option"].contains("adaptiveStreaming") == false);
 }
+
+TEST_CASE("load payload: DolbyHdrInfo dual-layer and AV1 profile 10") {
+    // trackType must describe the layers being fed (Kodi :622-626).
+    player::LoadSpec dual;
+    dual.videoCodec = "H265";
+    dual.dolbyProfile = 7;
+    dual.dolbyDualTrack = true;
+    auto j = nlohmann::json::parse(player::buildLoadPayload(dual));
+    auto& c = j["args"][0]["option"]["externalStreamingInfo"]["contents"]["DolbyHdrInfo"];
+    CHECK(c["profileId"] == 7);
+    CHECK(c["trackType"] == "dual");
+    CHECK(c["encryptionType"] == "clear");
+
+    player::LoadSpec av1;
+    av1.videoCodec = "AV1";
+    av1.dolbyProfile = 10;
+    j = nlohmann::json::parse(player::buildLoadPayload(av1));
+    c = j["args"][0]["option"]["externalStreamingInfo"]["contents"]["DolbyHdrInfo"];
+    CHECK(c["profileId"] == 10);
+    CHECK(c["trackType"] == "single");
+    // No DV record => no DolbyHdrInfo node at all (plain HDR10/HLG path).
+    player::LoadSpec plain;
+    plain.videoCodec = "H265";
+    j = nlohmann::json::parse(player::buildLoadPayload(plain));
+    CHECK(!j["args"][0]["option"]["externalStreamingInfo"]["contents"].contains("DolbyHdrInfo"));
+}
