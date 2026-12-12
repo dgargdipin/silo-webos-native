@@ -48,7 +48,8 @@ class PacketQueue {
 public:
     explicit PacketQueue(QueueLimits limits = {}) : limits_(limits) {}
 
-    PushResult push(Packet pkt);
+    // Takes an rvalue ref so a rejected packet stays valid for retry.
+    PushResult push(Packet&& pkt);
     const Packet* head() const { return queue_.empty() ? nullptr : &queue_.front(); }
     bool popAccepted(); // remove head after pipeline Ok
     void clear();

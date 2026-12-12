@@ -216,9 +216,14 @@ int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
 void RangeAvio::releaseContext() { ctx_ = nullptr; }
 
 void RangeAvio::close() {
-    // avio_context_free frees the AVIO buffer; only av_free it if no
-    // context ever took ownership.
-    if (ctx_) { avio_context_free(&ctx_); ctx_ = nullptr; if (impl_) impl_->avioBuf = nullptr; }
+    // FFmpeg does not own a caller-supplied AVIO buffer: it must be
+    // freed here (pinned FFmpeg leaves it to the embedder).
+    if (ctx_) {
+        av_freep(&ctx_->buffer);
+        avio_context_free(&ctx_);
+        ctx_ = nullptr;
+        if (impl_) impl_->avioBuf = nullptr;
+    }
     if (impl_) {
         if (impl_->avioBuf) { av_free(impl_->avioBuf); impl_->avioBuf = nullptr; }
         impl_->window.clear(); impl_->memory.clear(); impl_->memoryMode = false;

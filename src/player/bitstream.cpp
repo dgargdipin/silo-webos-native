@@ -17,6 +17,28 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
         }
     }
     static const unsigned char kHdr10PlusId[] = {0xB5, 0x00, 0x3C, 0x00, 0x01};
+    // SEI payloads are RBSP: emulation-prevention bytes (00 00 03) must be
+    // removed before parsing lengths and inserted back when emitting.
+    auto unescape = [](const unsigned char* d, size_t n) {
+        std::string out;
+        for (size_t i = 0; i < n; ++i) {
+            if (i + 2 < n && d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 3) {
+                out.append("\0\0", 2);
+                i += 2;
+            } else {
+                out.push_back((char)d[i]);
+            }
+        }
+        return out;
+    };
+    auto escapeInto = [](std::string& out, const std::string& rbsp) {
+        int zeros = 0;
+        for (unsigned char c : rbsp) {
+            if (zeros >= 2 && c <= 3) { out.push_back(3); zeros = 0; }
+            out.push_back((char)c);
+            zeros = (c == 0) ? zeros + 1 : 0;
+        }
+    };
     std::string out;
     bool changed = false;
     auto emit = [&](const char* p, size_t n) { out.append("\x00\x00\x00\x01", 4); out.append(p, n); };
@@ -25,35 +47,42 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
         const size_t len = nal.end > nal.begin ? nal.end - nal.begin : 0;
         const int type = len >= 2 ? ((d[0] >> 1) & 0x3F) : -1;
         if (type != 39) { emit((const char*)d, len); continue; } // not SEI prefix
-        std::string kept((const char*)d, 2); // NAL header
-        size_t off = 2;
+        const std::string rbsp = unescape(d + 2, len - 2);
+        std::string keptRbsp;
+        size_t off = 0;
         bool dropped = false;
-        while (off < len && d[off] != 0x80) { // 0x80 = rbsp_trailing_bits end
+        while (off < rbsp.size() && (unsigned char)rbsp[off] != 0x80) {
             size_t payloadType = 0;
-            while (off < len && d[off] == 0xFF) { payloadType += 255; ++off; }
-            if (off >= len) break;
-            payloadType += d[off++];
+            while (off < rbsp.size() && (unsigned char)rbsp[off] == 0xFF) { payloadType += 255; ++off; }
+            if (off >= rbsp.size()) break;
+            payloadType += (unsigned char)rbsp[off++];
             size_t payloadSize = 0;
-            while (off < len && d[off] == 0xFF) { payloadSize += 255; ++off; }
-            if (off >= len) break;
-            payloadSize += d[off++];
-            if (off + payloadSize > len) break;
+            while (off < rbsp.size() && (unsigned char)rbsp[off] == 0xFF) { payloadSize += 255; ++off; }
+            if (off >= rbsp.size()) break;
+            payloadSize += (unsigned char)rbsp[off++];
+            if (off + payloadSize > rbsp.size()) break;
             const bool hdr10plus = payloadType == 4 && payloadSize >= sizeof(kHdr10PlusId) &&
-                std::memcmp(d + off, kHdr10PlusId, sizeof(kHdr10PlusId)) == 0;
-            if (hdr10plus) dropped = true;
-            else {
+                std::memcmp(rbsp.data() + off, kHdr10PlusId, sizeof(kHdr10PlusId)) == 0;
+            if (hdr10plus) {
+                dropped = true;
+            } else {
                 size_t t = payloadType, s2 = payloadSize;
-                while (t >= 255) { kept += '\xFF'; t -= 255; }
-                kept += (char)t;
-                while (s2 >= 255) { kept += '\xFF'; s2 -= 255; }
-                kept += (char)s2;
-                kept.append((const char*)d + off, payloadSize);
+                while (t >= 255) { keptRbsp += '\xFF'; t -= 255; }
+                keptRbsp += (char)t;
+                while (s2 >= 255) { keptRbsp += '\xFF'; s2 -= 255; }
+                keptRbsp += (char)s2;
+                keptRbsp.append(rbsp, off, payloadSize);
             }
             off += payloadSize;
         }
         if (!dropped) { emit((const char*)d, len); continue; }
         changed = true;
-        if (kept.size() > 2) { kept += (char)0x80; emit(kept.data(), kept.size()); }
+        if (!keptRbsp.empty()) {
+            keptRbsp += (char)0x80;
+            std::string nalOut((const char*)d, 2); // NAL header is never escaped
+            escapeInto(nalOut, keptRbsp);
+            emit(nalOut.data(), nalOut.size());
+        }
     }
     return changed ? out : annexb;
 }

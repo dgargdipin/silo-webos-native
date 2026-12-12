@@ -2,7 +2,7 @@
 
 namespace player {
 
-PushResult PacketQueue::push(Packet pkt) {
+PushResult PacketQueue::push(Packet&& pkt) {
     if (queue_.size() >= limits_.maxPackets) {
         ++rejected_;
         return PushResult::FullPackets;

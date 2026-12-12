@@ -332,3 +332,25 @@ vendoring manifest/README (final review)`):
   DV node. Remaining Lead items (not done): promote late-audio from spike to
   product rule only after A/V-sync + audible gates; panel DV-mode capture;
   P7/P8.4/P10 samples; real VP8 sample.
+- Phase 10 (autonomous Codex loop): Codex Lead reviewed the overall M1 diff
+  (session resumed in yolo mode inside a throwaway worktree) and produced
+  file:line findings. Fixed this batch: (1) changeAudioCodec dlsym member
+  pointer read 8 bytes from a 4-byte ARM address - now builds the two-word
+  ARM EABI member pointer explicitly and handles a missing symbol;
+  (2) Feed is gated until LOADCOMPLETED+Play (no ABI calls before the
+  pipeline is playing); (3) PacketQueue::push takes an rvalue ref so a
+  rejected packet (Full/TooFarAhead) is retained and retried, never
+  dropped, with a unit test; (4) DV records are only signalled for
+  HEVC/AV1, known profiles, RPU+BL present, and dual only when the EL is in
+  the single fed track (separate-EL-track case logs and stays single),
+  plus a dvhe/dvh1-without-record warning; (5) late-audio attach now uses
+  the actual codec name/options (AAC/AC3/EAC3) instead of hardcoded AAC,
+  and drain keeps feeding audio after attach; (6) EOS/unload results are
+  checked and reported (eos ok=, unloadOk=); (7) frame HDR side data is
+  size-checked and videoFullRangeFlag compares AVCOL_RANGE_JPEG (2);
+  (8) RangeAvio frees its caller-owned AVIO buffer before the context;
+  (9) HDR10+ SEI stripper now RBSP-unescapes before parsing and re-escapes
+  kept payloads, with a mixed-SEI unit test; (10) a startup-deferred
+  segment no longer increments the seek counter. Host suite + cross build
+  green; on-TV controls after the batch: AV1 video-only 10 frames,
+  lateaudio 11 frames + 88 audio packets + clean unload.

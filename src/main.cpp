@@ -46,6 +46,30 @@ extern "C" {
 #endif
 #endif
 
+#ifdef TARGET_WEBOS
+namespace {
+// Audio codec name + Kodi-shape option payload for a late attach
+// (changeAudioCodec) on an already-running pipeline.
+std::string audioAttachCodec(const player::StreamInfo& a) {
+    std::string n = player::pipelineCodecName(a.codecName);
+    return n.empty() ? "AAC" : n;
+}
+std::string audioAttachOpt(const player::StreamInfo& a) {
+    using nlohmann::json;
+    json opt;
+    if (a.codecName == "aac") {
+        opt["aacInfo"] = {{"channels", a.channels},
+                          {"profile", a.profile + 1},
+                          {"format", a.extradata.empty() ? "adts" : "raw"},
+                          {"frequency", a.sampleRate / 1000.0}};
+    } else if (a.codecName == "eac3" || a.codecName == "ac3") {
+        opt["ac3PlusInfo"] = {{"channels", a.channels}, {"frequency", a.sampleRate / 1000.0}};
+    }
+    return opt.dump();
+}
+} // namespace
+#endif
+
 int main() {
     std::cout << "silo " << silo::version() << std::endl;
 #ifdef SILO_HAVE_FFMPEG
@@ -143,6 +167,8 @@ int main() {
         std::atomic<bool> switchOk{false};
         std::atomic<bool> lateAudioOk{false};
         int lateAudioAttempts = 0;
+        player::Packet pendingPkt;   // queue-rejected packet, retried next loop
+        bool hasPendingPkt = false;
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
@@ -591,19 +617,33 @@ int main() {
                         spec.audioCodec.clear();
                     }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
-                    if (v && v->hasDovi && v->dovi.profile > 0) {
-                        // Kodi parity: signal the DV profile the demuxer saw.
-                        // A record is only trusted for HEVC/AV1 video with an
-                        // RPU (the metadata the native path consumes); track
-                        // type reflects the layers actually fed.
+                    if (v && v->hasDovi) {
+                        // Kodi parity: signal the DV profile the demuxer saw,
+                        // but only when the record describes the stream we
+                        // actually feed. Ambiguous DV is not signalled.
+                        const auto& dv = v->dovi;
                         const bool dvCodec = v->codecName == "hevc" || v->codecName == "av1";
-                        if (dvCodec && v->dovi.rpuPresent) {
-                            spec.dolbyProfile = v->dovi.profile;
-                            spec.dolbyDualTrack = v->dovi.elPresent;
+                        const bool knownProfile = dv.profile == 5 || dv.profile == 7 ||
+                                                  dv.profile == 8 || dv.profile == 10;
+                        int videoTracks = 0;
+                        for (const auto& st2 : spike.demux.streams())
+                            if (st2.kind == player::StreamKind::Video) videoTracks++;
+                        if (dvCodec && knownProfile && dv.rpuPresent && dv.blPresent &&
+                            !(dv.elPresent && videoTracks > 1)) {
+                            spec.dolbyProfile = dv.profile;
+                            // EL is only signalled as dual when it is in the
+                            // single track we feed (separate EL track is not).
+                            spec.dolbyDualTrack = dv.elPresent;
                         } else {
-                            server.logLine("spike: DV record ignored (codec=" + v->codecName +
-                                           " rpu=" + (v->dovi.rpuPresent ? "1" : "0") + ")");
+                            server.logLine("spike: DV record not signalled (codec=" + v->codecName +
+                                           " profile=" + std::to_string(dv.profile) +
+                                           " rpu=" + (dv.rpuPresent ? "1" : "0") +
+                                           " bl=" + (dv.blPresent ? "1" : "0") +
+                                           " el=" + (dv.elPresent ? "1" : "0") +
+                                           " videoTracks=" + std::to_string(videoTracks) + ")");
                         }
+                    } else if (v && player::hasDolbyVisionTag(v->codecTag)) {
+                        server.logLine("spike: DV tag " + v->codecTag + " without a DOVI record - native DV unverified");
                     }
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
@@ -643,7 +683,7 @@ int main() {
                                     hdr["vui"] = {{"transferCharacteristics", v->colorTransfer},
                                                   {"colorPrimaries", v->colorPrimaries},
                                                   {"matrixCoeffs", v->colorSpace},
-                                                  {"videoFullRangeFlag", v->colorRange == 1}};
+                                                  {"videoFullRangeFlag", v->colorRange == 2}}; // AVCOL_RANGE_JPEG
                                     const bool ok = spike.pipe->setHdrInfo(hdr.dump());
                                     spike.hdrApplied.store(ok);
                                     const auto hst = spike.pipe->stats();
@@ -672,12 +712,7 @@ int main() {
                     spike.lateAudioAttempts++;
                     const auto* a = spike.demux.findStream(player::StreamKind::Audio);
                     if (a) {
-                        nlohmann::json opt;
-                        opt["aacInfo"] = {{"channels", a->channels},
-                                          {"profile", a->profile + 1},
-                                          {"format", a->extradata.empty() ? "adts" : "raw"},
-                                          {"frequency", a->sampleRate / 1000.0}};
-                        const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                        const bool ok = spike.pipe->changeAudioCodec(audioAttachCodec(*a), audioAttachOpt(*a));
                         if (ok) {
                             spike.lateAudioOk.store(true);
                             server.logLine("spike: lateAudio attach ok (video-only Load then AAC)");
@@ -719,8 +754,19 @@ int main() {
                     spike.seek2Done.store(true);
                     doSeek(300000000LL);
                 }
-                // Fill queues from demux until full/EOF (bounded).
+                // Fill queues from demux until full/EOF (bounded). A packet
+                // rejected by the queue is retained and retried (never
+                // dropped - TooFarAhead is transient as presentation moves).
                 while (!spike.demux.eof()) {
+                    if (spike.hasPendingPkt) {
+                        player::PacketQueue& pq =
+                            spike.pendingPkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
+                        if (pq.push(std::move(spike.pendingPkt)) == player::PushResult::Ok)
+                            spike.hasPendingPkt = false;
+                        else
+                            break;
+                        continue;
+                    }
                     player::Packet pkt;
                     if (!spike.demux.readNext(pkt)) {
                         if (!spike.demux.eof() && !spike.demux.error().empty())
@@ -770,12 +816,23 @@ int main() {
                         std::vector<player::Packet> outs;
                         if (!spike.transcoder.transcode(pkt, outs)) { fail("audio transcode failed"); break; }
                         bool full = false;
-                        for (auto& o : outs) if (spike.audioQ.push(std::move(o)) != player::PushResult::Ok) { full = true; break; }
+                        for (auto& o : outs) {
+                            if (spike.audioQ.push(std::move(o)) != player::PushResult::Ok) {
+                                spike.pendingPkt = std::move(o);
+                                spike.hasPendingPkt = true;
+                                full = true;
+                                break;
+                            }
+                        }
                         if (full) break;
                         continue;
                     }
                     player::PacketQueue& q = pkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
-                    if (q.push(std::move(pkt)) != player::PushResult::Ok) break;
+                    if (q.push(std::move(pkt)) != player::PushResult::Ok) {
+                        spike.pendingPkt = std::move(pkt);
+                        spike.hasPendingPkt = true;
+                        break;
+                    }
                 }
                 auto tryFeed = [&](player::PacketQueue& q) {
                     const player::Packet* head = q.head();
@@ -797,7 +854,11 @@ int main() {
                     }
                     // BufferFull: retain head, retry next loop iteration.
                 };
-                if (spike.stage == 1 && spike.mode == "vfirst") {
+                if (spike.stage == 1 && !(st.loaded && st.playing)) {
+                    // Kodi feeds only after LOADCOMPLETED -> Play(). Packets
+                    // stay queued; never call the ABI before the pipeline is
+                    // playing (observed wedge class in the lifetime spike).
+                } else if (spike.stage == 1 && spike.mode == "vfirst") {
                     // Experiment: starve audio until the video queue is empty
                     // (tests whether audio-before/with-video breaks VPx/AV1).
                     for (int i = 0; i < 64 && spike.stage == 1 && spike.videoQ.head(); ++i)
@@ -835,21 +896,18 @@ int main() {
                     spike.lateAudioAttempts++;
                     const auto* a = spike.demux.findStream(player::StreamKind::Audio);
                     if (a) {
-                        nlohmann::json opt;
-                        opt["aacInfo"] = {{"channels", a->channels},
-                                          {"profile", a->profile + 1},
-                                          {"format", a->extradata.empty() ? "adts" : "raw"},
-                                          {"frequency", a->sampleRate / 1000.0}};
-                        const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                        const bool ok = spike.pipe->changeAudioCodec(audioAttachCodec(*a), audioAttachOpt(*a));
                         std::cout << "silo-spike: lateAudio attach (drain) -> " << ok << std::endl;
                         if (ok) {
                             spike.lateAudioOk.store(true);
-                            server.logLine("spike: lateAudio attach ok in drain");
-                            while (const player::Packet* head = spike.audioQ.head()) {
-                                if (spike.pipe->feed(*head) != player::FeedResult::Ok) break;
-                                spike.audioQ.popAccepted();
-                            }
+                            server.logLine("spike: lateAudio attach ok in drain codec=" + audioAttachCodec(*a));
                         }
+                    }
+                }
+                if (spike.mode == "lateaudio" && spike.lateAudioOk.load()) {
+                    while (const player::Packet* head = spike.audioQ.head()) {
+                        if (spike.pipe->feed(*head) != player::FeedResult::Ok) break;
+                        spike.audioQ.popAccepted();
                     }
                 }
                 renderCueOverlay(st.presentationPtsNs);
@@ -867,16 +925,19 @@ int main() {
                     spike.drainMs = 0;
                 } else if (!spike.eosSent && st.frameReady > 0 &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
-                    spike.pipe->pushEos();
+                    const bool eosOk = spike.pipe->pushEos();
                     spike.eosSent = true;
-                    server.logLine("spike: eos sent");
+                    server.logLine(std::string("spike: eos sent ok=") + (eosOk ? "1" : "0"));
                 }
                 if (spike.stage == 2 && spike.eosSent &&
                     spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
                     std::string err;
-                    spike.pipe->unload(1500, err);
+                    const bool unloaded = spike.pipe->unload(1500, err);
                     spike.stage = 3;
-                    server.logLine("spike: done frameReady=" + std::to_string(spike.pipe->stats().frameReady));
+                    server.logLine(std::string("spike: done frameReady=") +
+                                   std::to_string(spike.pipe->stats().frameReady) +
+                                   " unloadOk=" + (unloaded ? "1" : "0") +
+                                   (unloaded ? "" : " unloadErr=" + err));
                     std::cout << "silo-spike: done" << std::endl;
                 } else if (spike.drainMs > 8000) {
                     fail("drain timeout");

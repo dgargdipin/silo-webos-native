@@ -293,7 +293,13 @@ bool Demuxer::finishOpen(std::string& error) {
             if (info.colorTransfer == 2) info.colorTransfer = frame->color_trc;
             if (info.colorSpace == 2) info.colorSpace = frame->colorspace;
             if (!info.hasMasteringPrimaries || !info.hasMasteringLuminance) {
-                if (const AVMasteringDisplayMetadata* md = (const AVMasteringDisplayMetadata*)av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+                const AVFrameSideData* sd =
+                    av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA);
+                const AVMasteringDisplayMetadata* md =
+                    (sd && sd->size >= sizeof(AVMasteringDisplayMetadata))
+                        ? (const AVMasteringDisplayMetadata*)sd->data
+                        : nullptr;
+                if (md) {
                     if (md->has_primaries) {
                         info.hasMasteringPrimaries = true;
                         for (int c = 0; c < 3; ++c) {
@@ -311,7 +317,13 @@ bool Demuxer::finishOpen(std::string& error) {
                 }
             }
             if (!info.hasContentLight) {
-                if (const AVContentLightMetadata* cl = (const AVContentLightMetadata*)av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+                const AVFrameSideData* sd =
+                    av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL);
+                const AVContentLightMetadata* cl =
+                    (sd && sd->size >= sizeof(AVContentLightMetadata))
+                        ? (const AVContentLightMetadata*)sd->data
+                        : nullptr;
+                if (cl) {
                     info.hasContentLight = true;
                     info.maxCLL = (int)cl->MaxCLL;
                     info.maxFALL = (int)cl->MaxFALL;

@@ -24,3 +24,30 @@ TEST_CASE("stripHevcHdr10PlusSei: drops HDR10+, keeps rest") {
     const std::string plain = nal({0x40, 0x01, 0xAA});
     CHECK(player::stripHevcHdr10PlusSei(plain) == plain);
 }
+
+TEST_CASE("stripHevcHdr10PlusSei: RBSP unescape/escape (mixed SEI survives)") {
+    // Build the SEI RBSP, escape it as a real encoder would (00 00 0x ->
+    // 00 00 03 0x), then check the stripper parses unescaped payloads and
+    // re-escapes the kept one byte-exactly.
+    auto escape = [](const std::string& rbsp) {
+        std::string out;
+        int zeros = 0;
+        for (unsigned char c : rbsp) {
+            if (zeros >= 2 && c <= 3) { out.push_back(3); zeros = 0; }
+            out.push_back((char)c);
+            zeros = (c == 0) ? zeros + 1 : 0;
+        }
+        return out;
+    };
+    const std::string hdr = std::string("\x04\x07\xB5\x00\x3C\x00\x01\xAA\xBB", 9);
+    const std::string keep = std::string("\x05\x04\x00\x00\x01\x02", 6); // user data, needs escaping
+    const std::string rbsp = hdr + keep + '\x80';
+    std::vector<unsigned char> sei = {0x4E, 0x01};
+    for (unsigned char c : escape(rbsp)) sei.push_back(c);
+    const std::string in = nal(sei);
+    const std::string out = player::stripHevcHdr10PlusSei(in);
+    CHECK(out.find(std::string("\xB5\x00\x3C\x00\x01", 5)) == std::string::npos);
+    std::vector<unsigned char> expect = {0x4E, 0x01};
+    for (unsigned char c : escape(keep + '\x80')) expect.push_back(c);
+    CHECK(out == nal(expect)); // kept payload re-escaped exactly, no damage
+}

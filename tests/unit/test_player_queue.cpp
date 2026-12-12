@@ -72,8 +72,20 @@ TEST_CASE("packet queue: producer mutating source bytes cannot affect queued pac
     p.kind = player::StreamKind::Audio;
     p.data = std::make_shared<const std::string>(source);
     player::PacketQueue q;
-    REQUIRE(q.push(p) == player::PushResult::Ok);
+    REQUIRE(q.push(std::move(p)) == player::PushResult::Ok);
     source.assign("MUTATED!");
     REQUIRE(q.head() != nullptr);
     CHECK(*q.head()->data == "original");
+}
+
+TEST_CASE("packet queue: rejected push leaves the packet intact for retry") {
+    // Producer keeps ownership on rejection (FullPackets/FullBytes/
+    // TooFarAhead) so the identical packet can be retried later.
+    player::PacketQueue q(player::QueueLimits{1, 1024, 1600000000LL});
+    REQUIRE(q.push(makePacket(player::StreamKind::Video, 0, "first", 1)) == player::PushResult::Ok);
+    player::Packet second = makePacket(player::StreamKind::Video, 100, "second", 2);
+    CHECK(q.push(std::move(second)) == player::PushResult::FullPackets);
+    REQUIRE(second.data != nullptr);
+    CHECK(*second.data == "second");
+    CHECK(second.seq == 2);
 }

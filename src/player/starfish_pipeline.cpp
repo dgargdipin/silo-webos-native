@@ -235,11 +235,19 @@ public:
         StarfishMediaAPIs* api = api_.get();
         if (!api) return false;
         using Fn = bool (StarfishMediaAPIs::*)(const std::string&, const std::string&);
+        // ARM EABI member-function pointer = {code address, this-adjust}.
+        // dlsym returns a 4-byte address on ARM32: copying it as if it were
+        // the whole 8-byte member pointer read past the variable (garbage
+        // adjust word). Build both words explicitly instead.
+        struct Mfp { uintptr_t code; uintptr_t adjust; };
+        static_assert(sizeof(Mfp) == sizeof(Fn), "ARM32 member pointer is 2 words");
         static Fn fn = [] {
             void* p = dlsym(RTLD_DEFAULT,
                 "_ZN17StarfishMediaAPIs16changeAudioCodecERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_");
-            Fn f = nullptr;
-            if (p) std::memcpy(&f, &p, sizeof(f)); // member-ptr cast via storage
+            if (!p) return Fn(nullptr);
+            Mfp m{reinterpret_cast<uintptr_t>(p), 0};
+            Fn f;
+            std::memcpy(&f, &m, sizeof(f));
             return f;
         }();
         if (!fn) {
@@ -337,10 +345,17 @@ private:
         pendingSeg_ = false;
         std::lock_guard<std::mutex> lock(mutex_);
         if (r == SegResult::Ok) {
-            if (pendingSegTtdOk_) stats_.seekOkCount++;
-            stats_.lastEvent = "seek-applied";
-            std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld\n",
-                         (long long)pendingSegPts_);
+            // A deferred STARTUP segment is not a seek: keep the counters
+            // honest about which sequence actually completed.
+            if (pendingSegIsStart_) {
+                stats_.startSegmentAccepted++;
+                stats_.lastEvent = "start-applied";
+            } else {
+                if (pendingSegTtdOk_) stats_.seekOkCount++;
+                stats_.lastEvent = "seek-applied";
+            }
+            std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld start=%d\n",
+                         (long long)pendingSegPts_, (int)pendingSegIsStart_);
         }
     }
 
@@ -403,6 +418,7 @@ private:
             pendingSeg_ = true;
             pendingSegTtdOk_ = ttd;
             pendingSegPts_ = ptsNs;
+            pendingSegIsStart_ = true;
             stats_.lastEvent = "start-deferred";
         } else {
             stats_.lastEvent = "start-segment-failed";
@@ -426,6 +442,7 @@ private:
             pendingSeg_ = true;
             pendingSegTtdOk_ = ttd;
             pendingSegPts_ = ptsNs;
+            pendingSegIsStart_ = false;
             stats_.lastEvent = "seek-deferred";
         } else {
             stats_.lastEvent = "seek-applied";
@@ -514,6 +531,7 @@ private:
     bool pendingSeek_ = false; // main-thread only (feed path)
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
+    bool pendingSegIsStart_ = false;
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
 };
