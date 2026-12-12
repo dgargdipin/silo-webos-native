@@ -16,17 +16,30 @@ std::string sanitizeUtf8(const char* data, size_t size, size_t maxBytes) {
         size_t len = 0;
         if (c < 0x80) {
             len = 1;
-        } else if ((c & 0xE0) == 0xC0) {
+        } else if (c >= 0xC2 && c <= 0xDF) { // C0/C1 can only be overlong
             len = 2;
-        } else if ((c & 0xF0) == 0xE0) {
+        } else if (c >= 0xE0 && c <= 0xEF) {
             len = 3;
-        } else if ((c & 0xF8) == 0xF0) {
+        } else if (c >= 0xF0 && c <= 0xF4) { // F5.. can only exceed U+10FFFF
             len = 4;
         }
         const bool truncatedTail = len > 0 && i + len > size;
         bool valid = len > 0 && !truncatedTail;
+        uint32_t cp = len == 1 ? c : len == 2 ? (c & 0x1F) : len == 3 ? (c & 0x0F) : (c & 0x07);
         for (size_t k = 1; valid && k < len; ++k) {
-            if ((static_cast<unsigned char>(data[i + k]) & 0xC0) != 0x80) valid = false;
+            const unsigned char b = static_cast<unsigned char>(data[i + k]);
+            if ((b & 0xC0) != 0x80) {
+                valid = false;
+                break;
+            }
+            cp = (cp << 6) | (b & 0x3F);
+        }
+        // Well-formed continuation bytes are not enough: overlong encodings,
+        // UTF-16 surrogates and values beyond U+10FFFF are not Unicode scalars.
+        if (valid) {
+            const uint32_t minCp = len == 1 ? 0 : len == 2 ? 0x80 : len == 3 ? 0x800 : 0x10000;
+            const bool surrogate = cp >= 0xD800 && cp <= 0xDFFF;
+            if (cp < minCp || surrogate || cp > 0x10FFFF) valid = false;
         }
         const size_t outLen = valid ? len : sizeof(kReplacement) - 1;
         // Truncate on a boundary: never emit half a sequence or half U+FFFD.
@@ -75,8 +88,8 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     // Explicit validity: -1 is not a substitute for an unavailable or
     // legitimately negative media timestamp.
     j["presentationPtsNs"] = s.hasPresentationPts ? json(s.presentationPtsNs) : json(nullptr);
-    j["lastFedVideoPtsNs"] = s.lastFedVideoPtsNs;
-    j["lastFedAudioPtsNs"] = s.lastFedAudioPtsNs;
+    j["lastFedVideoPtsNs"] = s.hasLastFedVideoPts ? json(s.lastFedVideoPtsNs) : json(nullptr);
+    j["lastFedAudioPtsNs"] = s.hasLastFedAudioPts ? json(s.lastFedAudioPtsNs) : json(nullptr);
     j["lastEvent"] = s.lastEvent;
     j["lastError"] = s.lastError;
     j["firstError"] = s.firstError;

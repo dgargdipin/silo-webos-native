@@ -197,11 +197,13 @@ public:
                 stats_.fedVideoPackets++;
                 stats_.fedVideoBytes += packet.size();
                 stats_.lastFedVideoPtsNs = packet.feedPtsNs();
+                stats_.hasLastFedVideoPts = true;
             }
             if (packet.kind == StreamKind::Audio) {
                 stats_.fedAudioPackets++;
                 stats_.fedAudioBytes += packet.size();
                 stats_.lastFedAudioPtsNs = packet.feedPtsNs();
+                stats_.hasLastFedAudioPts = true;
             }
             return FeedResult::Ok;
         }
@@ -582,6 +584,13 @@ private:
             }
             switch (type) {
                 case PF_EVENT_TYPE_FRAMEREADY:
+                    // Timestamp the callback here, where it arrives: sampling
+                    // the counter from the frame loop measures observation
+                    // latency, not the pipeline's callback gap.
+                    frameGap_.observe(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now().time_since_epoch())
+                                          .count());
+                    stats_.maxCallbackGapMs = frameGap_.maxGapMs();
                     // A late FRAMEREADY from the old segment must not republish
                     // a presentation while the seek sequence is still armed:
                     // flush() invalidated it, and the first post-seek video
@@ -708,6 +717,7 @@ private:
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
     EosTracker eos_;        // guarded by mutex_
+    CallbackGap frameGap_;  // guarded by mutex_
     uint64_t eventSeq_ = 0;  // guarded by mutex_
 };
 

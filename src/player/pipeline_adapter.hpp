@@ -52,7 +52,11 @@ struct PipelineStats {
     int64_t presentationPtsNs = -1;
     bool hasPresentationPts = false; // explicit validity: a media PTS may be negative
     int64_t lastFedVideoPtsNs = -1;
+    bool hasLastFedVideoPts = false; // explicit validity: -1 is a legal media PTS
     int64_t lastFedAudioPtsNs = -1;
+    bool hasLastFedAudioPts = false;
+    // Largest gap between FRAMEREADY callbacks, timed when they arrive.
+    int64_t maxCallbackGapMs = 0;
     std::string lastEvent;
     std::string lastError;
     std::string firstError; // first recorded error survives later overwrites
@@ -73,6 +77,27 @@ struct PipelineStats {
 // JSON for debug /state.player (nlohmann, defined in pipeline_adapter.cpp).
 // Never throws on invalid UTF-8 in recorded callback text (replaced).
 std::string pipelineStatsJson(const PipelineStats& stats);
+
+// Inter-callback gap tracker: every callback is timestamped when it arrives
+// (steady_clock ms), never inferred from a frame-loop sample of a counter,
+// which measures observation latency instead of the callback itself.
+class CallbackGap {
+public:
+    void observe(int64_t nowMs) {
+        if (hasLast_) {
+            const int64_t gapMs = nowMs - lastMs_;
+            if (gapMs > maxMs_) maxMs_ = gapMs;
+        }
+        lastMs_ = nowMs;
+        hasLast_ = true;
+    }
+    int64_t maxGapMs() const { return maxMs_; }
+
+private:
+    int64_t lastMs_ = 0;
+    int64_t maxMs_ = 0;
+    bool hasLast_ = false;
+};
 
 // Bounded, valid-UTF-8 copy of untrusted firmware/callback text: invalid
 // sequences become U+FFFD and truncation never splits a sequence, so the

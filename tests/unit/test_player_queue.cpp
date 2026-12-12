@@ -682,6 +682,39 @@ TEST_CASE("callback text: sanitizeUtf8 truncates on a boundary and replaces inva
     CHECK(sanitizeUtf8("\xFF", 2) == "");
 }
 
+TEST_CASE("callback text: sanitizeUtf8 accepts only Unicode scalar values") {
+    using player::sanitizeUtf8;
+    const std::string rep = "\xEF\xBF\xBD"; // U+FFFD
+    // Well-formed boundary scalars survive byte-for-byte.
+    CHECK(sanitizeUtf8("\xC2\x80", 16) == "\xC2\x80");         // U+0080
+    CHECK(sanitizeUtf8("\xE0\xA0\x80", 16) == "\xE0\xA0\x80"); // U+0800
+    CHECK(sanitizeUtf8("\xED\x9F\xBF", 16) == "\xED\x9F\xBF"); // U+D7FF
+    CHECK(sanitizeUtf8("\xEE\x80\x80", 16) == "\xEE\x80\x80"); // U+E000
+    CHECK(sanitizeUtf8("\xF4\x8F\xBF\xBF", 16) == "\xF4\x8F\xBF\xBF"); // U+10FFFF
+    // Overlong encodings: continuation bytes are fine, the scalar is not.
+    CHECK(sanitizeUtf8("\xC0\xAF", 16) == rep + rep);
+    CHECK(sanitizeUtf8("\xE0\x80\xAF", 16) == rep + rep + rep);
+    CHECK(sanitizeUtf8("\xF0\x80\x80\xAF", 16) == rep + rep + rep + rep);
+    // UTF-16 surrogates are not scalars.
+    CHECK(sanitizeUtf8("\xED\xA0\x80", 16) == rep + rep + rep); // U+D800
+    CHECK(sanitizeUtf8("\xED\xBF\xBF", 16) == rep + rep + rep); // U+DFFF
+    // Beyond U+10FFFF (and the F5..FF leads that can only exceed it).
+    CHECK(sanitizeUtf8("\xF4\x90\x80\x80", 16) == rep + rep + rep + rep);
+    CHECK(sanitizeUtf8("\xF5\x80\x80\x80", 16) == rep + rep + rep + rep);
+}
+
+TEST_CASE("callback gap: timestamped when the callback arrives") {
+    player::CallbackGap gap;
+    gap.observe(1000);
+    gap.observe(1080);
+    gap.observe(1090);
+    CHECK(gap.maxGapMs() == 80);
+    gap.observe(1200);
+    CHECK(gap.maxGapMs() == 110);
+    gap.observe(1199); // a non-monotonic sample cannot lower the maximum
+    CHECK(gap.maxGapMs() == 110);
+}
+
 TEST_CASE("pipeline stats json: invalid callback text cannot throw") {
     player::PipelineStats st;
     st.lastError = std::string("bad \xFF\xFE");
@@ -739,6 +772,23 @@ TEST_CASE("pipeline stats json: presentation validity is explicit") {
     st.presentationPtsNs = -40000000;
     j = nlohmann::json::parse(player::pipelineStatsJson(st));
     CHECK(j["presentationPtsNs"] == -40000000);
+}
+
+TEST_CASE("pipeline stats json: last fed timestamps have explicit validity") {
+    player::PipelineStats st;
+    auto j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    // Nothing fed yet: unavailable, not a substituted -1.
+    CHECK(j["lastFedVideoPtsNs"].is_null());
+    CHECK(j["lastFedAudioPtsNs"].is_null());
+    // AAC priming can put a packet before zero: a valid negative PTS is a
+    // value, and even -1 is legal once validity is explicit.
+    st.hasLastFedAudioPts = true;
+    st.lastFedAudioPtsNs = -1024000;
+    st.hasLastFedVideoPts = true;
+    st.lastFedVideoPtsNs = -1;
+    j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    CHECK(j["lastFedAudioPtsNs"] == -1024000);
+    CHECK(j["lastFedVideoPtsNs"] == -1);
 }
 
 TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadlocks") {

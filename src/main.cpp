@@ -203,7 +203,17 @@ int main() {
         uint64_t snapshotSeq = 0;
         uint64_t sampledFrameReady = 0;
         std::chrono::steady_clock::time_point lastFrameAt = std::chrono::steady_clock::now();
-        int64_t maxCallbackGapMs = 0;
+        // Lead sampled before each pump: presentation advances between accepted
+        // packets, so the scheduler's per-accept minimum alone misses it.
+        struct SampledLead {
+            int64_t minNs = 0;
+            bool has = false;
+        };
+        SampledLead videoLead, audioLead;
+        // Terminal render/swap measurements, frozen when the run ends so idle
+        // rendering cannot overwrite the evidence.
+        platform::RollingTiming::Snapshot frozenRender, frozenSwap;
+        bool timingFrozen = false;
         struct TimingAcc {
             uint64_t n = 0;
             int64_t totalNs = 0;
@@ -564,9 +574,6 @@ int main() {
                     const auto msSince = [&now](std::chrono::steady_clock::time_point t) {
                         return std::chrono::duration_cast<std::chrono::milliseconds>(now - t).count();
                     };
-                    auto numberOrNull = [](int64_t v) -> json {
-                        return v < 0 ? json(nullptr) : json(v);
-                    };
                     auto timing = [](uint64_t n, int64_t totalNs, int64_t maxNs) -> json {
                         if (n == 0) return nullptr;
                         return json{{"n", n},
@@ -581,10 +588,6 @@ int main() {
                                                  now - spike.loopStartedAt).count());
                     spike.loopStartedAt = now;
                     if (st.frameReady != spike.sampledFrameReady) {
-                        if (spike.sampledFrameReady > 0) {
-                            const int64_t gapMs = msSince(spike.lastFrameAt);
-                            if (gapMs > spike.maxCallbackGapMs) spike.maxCallbackGapMs = gapMs;
-                        }
                         spike.sampledFrameReady = st.frameReady;
                         spike.lastFrameAt = now;
                     }
@@ -595,8 +598,12 @@ int main() {
                                                              : json(nullptr);
                     };
                     auto minLead = [&](player::StreamKind kind) -> json {
-                        return spike.sched.hasAccepted(kind) ? json(spike.sched.minLeadNs(kind))
-                                                             : json(nullptr);
+                        if (!spike.sched.hasAccepted(kind)) return nullptr;
+                        const auto& sampled =
+                            kind == player::StreamKind::Video ? spike.videoLead : spike.audioLead;
+                        int64_t ns = spike.sched.minLeadNs(kind);
+                        if (sampled.has && sampled.minNs < ns) ns = sampled.minNs;
+                        return json(ns / 1e6); // the schema field is milliseconds
                     };
                     auto leadMs = [&](player::StreamKind kind) -> json {
                         if (!spike.sched.hasAccepted(kind) || !st.hasPresentationPts) return nullptr;
@@ -638,7 +645,7 @@ int main() {
                         {"presentationAgeMs", st.frameReady > 0 ? json(msSince(spike.lastFrameAt)) : json(nullptr)},
                         {"frameReadyCount", st.frameReady},
                         {"playbackRate", nullptr}, // not measured
-                        {"maxCallbackGapMs", st.frameReady > 1 ? json(spike.maxCallbackGapMs) : json(nullptr)},
+                        {"maxCallbackGapMs", st.frameReady > 1 ? json(st.maxCallbackGapMs) : json(nullptr)},
                         {"droppedFrames", st.droppedFrames},
                     };
                     pj["video"] = {
@@ -648,7 +655,7 @@ int main() {
                         {"profile", v ? json(v->profile) : json(nullptr)},
                         {"fedPackets", st.fedVideoPackets},
                         {"fedBytes", st.fedVideoBytes},
-                        {"lastFedPtsNs", numberOrNull(st.lastFedVideoPtsNs)},
+                        {"lastFedPtsNs", st.hasLastFedVideoPts ? json(st.lastFedVideoPtsNs) : json(nullptr)},
                         {"maxFedEndNs", acceptedEnd(player::StreamKind::Video)},
                         {"leadMs", leadMs(player::StreamKind::Video)},
                         {"minLeadMs", minLead(player::StreamKind::Video)},
@@ -676,7 +683,7 @@ int main() {
                         {"profile", a ? json(a->profile) : json(nullptr)},
                         {"fedPackets", st.fedAudioPackets},
                         {"fedBytes", st.fedAudioBytes},
-                        {"lastFedPtsNs", numberOrNull(st.lastFedAudioPtsNs)},
+                        {"lastFedPtsNs", st.hasLastFedAudioPts ? json(st.lastFedAudioPtsNs) : json(nullptr)},
                         {"maxFedEndNs", acceptedEnd(player::StreamKind::Audio)},
                         {"leadMs", leadMs(player::StreamKind::Audio)},
                         {"minLeadMs", minLead(player::StreamKind::Audio)},
@@ -711,8 +718,15 @@ int main() {
                         {"lastError", st.lastError.empty() ? json(nullptr) : json(st.lastError)},
                         {"recentEvents", std::move(events)},
                     };
-                    const auto rt = surface.renderTiming();
-                    const auto sw = surface.swapTiming();
+                    // Terminal measurements are final: idle rendering after
+                    // done keeps adding samples and would overwrite them.
+                    if (spike.stage >= 3 && !spike.timingFrozen) {
+                        spike.frozenRender = surface.renderTiming();
+                        spike.frozenSwap = surface.swapTiming();
+                        spike.timingFrozen = true;
+                    }
+                    const auto rt = spike.timingFrozen ? spike.frozenRender : surface.renderTiming();
+                    const auto sw = spike.timingFrozen ? spike.frozenSwap : surface.swapTiming();
                     // Flat compatibility fields (same measurements).
                     pj["renderMs"] = {{"avg", rt.avgMs}, {"max", rt.maxMs}, {"p95", rt.p95Ms}, {"n", rt.samples}};
                     pj["swapMs"] = {{"avg", sw.avgMs}, {"max", sw.maxMs}, {"p95", sw.p95Ms}, {"n", sw.samples}};
@@ -777,6 +791,18 @@ int main() {
                            std::chrono::steady_clock::now() - t)
                     .count();
             };
+            // Sample the live lead whenever a valid presentation sample arrives:
+            // the scheduler only records a minimum on acceptance, so starvation
+            // that happens between feeds would otherwise be invisible.
+            auto sampleLead = [&](player::StreamKind kind, int64_t presentationNs) {
+                if (!spike.sched.hasAccepted(kind)) return;
+                auto& sample = kind == player::StreamKind::Video ? spike.videoLead : spike.audioLead;
+                const int64_t leadNs = spike.sched.acceptedEndNs(kind) - presentationNs;
+                if (!sample.has || leadNs < sample.minNs) {
+                    sample.minNs = leadNs;
+                    sample.has = true;
+                }
+            };
             auto fail = [&](const std::string& why) {
                 if (spike.stage == 4) return; // first failure is the diagnosis
                 spike.stage = 4;
@@ -790,6 +816,8 @@ int main() {
                 spike.pendingTranscoded.clear();
                 spike.hasPendingPkt = false; // retained packet belongs to the old position
                 spike.sched.onSeek();
+                spike.videoLead = {};
+                spike.audioLead = {}; // old-segment minima are stale after a seek
                 spike.eosSent = false;
                 spike.eosAttempts = 0;
                 spike.switchSkipVideoUntilNs = -1; // old-position dedupe no longer applies
@@ -1123,8 +1151,11 @@ int main() {
                 // next FRAMEREADY, and a stale sample would defeat the
                 // feed-ahead horizon after a backward seek.
                 const bool freshPresentation = st.frameReady > spike.seekFrameBase && st.hasPresentationPts;
-                if (freshPresentation)
+                if (freshPresentation) {
                     spike.sched.onPresentation(st.presentationPtsNs);
+                    sampleLead(player::StreamKind::Video, st.presentationPtsNs);
+                    sampleLead(player::StreamKind::Audio, st.presentationPtsNs);
+                }
                 renderCueOverlay(freshPresentation ? st.presentationPtsNs : -1);
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
                     spike.lateAudioAttempts < 3) {
@@ -1196,6 +1227,7 @@ int main() {
                             // The old track's accepted-media state is invalid:
                             // the new one reprimes from the presentation point.
                             spike.sched.onStreamReprime(player::StreamKind::Audio, reprimeNs);
+                            spike.audioLead = {}; // the old track's lead samples are stale
                             server.logLine("spike: audio switch reprime demux at " +
                                            std::to_string(reprimeNs));
                         }
@@ -1449,8 +1481,11 @@ int main() {
             } else if (spike.stage == 2) { // drain then EOS/unload
                 const auto st = spike.pipe->stats();
                 // Same freshness rule as stage 1: only post-seek samples.
-                if (st.frameReady > spike.seekFrameBase && st.hasPresentationPts)
+                if (st.frameReady > spike.seekFrameBase && st.hasPresentationPts) {
                     spike.sched.onPresentation(st.presentationPtsNs);
+                    sampleLead(player::StreamKind::Video, st.presentationPtsNs);
+                    sampleLead(player::StreamKind::Audio, st.presentationPtsNs);
+                }
                 // lateaudio: frames only appear during drain on this
                 // firmware, so attach audio here (before EOS) and feed it.
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 1 &&
