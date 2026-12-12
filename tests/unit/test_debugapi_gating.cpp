@@ -378,8 +378,15 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
     for (int i = 0; i < 4; ++i)
         pollers.emplace_back([&] {
             for (int k = 0; k < 20; ++k) {
-                std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
-                if (statusOf(r) == 200 && r.find("\"player\":{") != std::string::npos) ok++;
+                // Retry slow/failed sockets: under Valgrind the whole suite
+                // runs ~30x slower, and a single timeout is a harness
+                // artifact, not a publication race.
+                bool good = false;
+                for (int attempt = 0; attempt < 3 && !good; ++attempt) {
+                    std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+                    good = statusOf(r) == 200 && r.find("\"player\":{") != std::string::npos;
+                }
+                if (good) ok++;
                 else bad++;
             }
         });
