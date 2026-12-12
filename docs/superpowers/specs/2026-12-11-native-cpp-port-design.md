@@ -56,7 +56,7 @@ designed so regressions are caught by machines, not by watching TV.
 
 ## 3. Constraints
 
-- Target: LG OLED48C46LA (webOS commercial, aarch64), 1920×1080 UI (panel is
+- Target: LG OLED48C46LA (webOS commercial; native triple `arm-webos-linux-gnueabi` 32-bit Cortex-A53 softfp — Lead-corrected 2026-12-12, see `docs/kodi-reference.md`), 1920×1080 UI (panel is
   4K; UI canvas 1080p as today), dev-mode IPK install via laptop ares CLI —
   same distribution path as the web app.
 - **No native toolchain exists on the dev box today** (only JS ares CLI).
@@ -98,7 +98,7 @@ builder's brief, correctable at approval.
 
 ## 5. Architecture (calls, correctable)
 
-**Stack**: C++20, CMake, cross-built for aarch64 webOS.
+**Stack**: C++20, CMake, cross-built for arm-webos-linux-gnueabi webOS (Lead-corrected 2026-12-12).
 - *Windowing/render*: Wayland surface + EGL/GLES2 (Kodi-proven path). Custom
   retained-mode widget tree — deliberately DOM-shaped (elements, styles,
   focus chain) so the debug API (§5.1) and golden-rect tests mirror today's

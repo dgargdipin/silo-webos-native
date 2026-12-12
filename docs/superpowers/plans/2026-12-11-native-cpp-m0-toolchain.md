@@ -6,13 +6,13 @@
 
 **Architecture:** New repo `silo-webos-native`. CMake with host + aarch64-webOS toolchain files; Wayland/EGL hello surface; FFmpeg/libass as bundled static cross-builds; a flag-gated HTTP debug server (`/state`, `/screenshot`, `/input`) whose capture path (glReadPixels → PNG) doubles as the on-TV verification oracle. Kodi webOS source is consulted as reference (GPL noted where code is copied).
 
-**Tech Stack:** C++20, CMake, webOS OSE/commercial SDK sysroot (LG dev account held), Wayland + EGL/GLES2, FFmpeg (libavformat/libavcodec/libavutil), libass, libcurl, doctest, ASan/UBSan/LSan, valgrind, stb_image_write (single-header, PNG encode). LG tooling evaluated in Task 1: webOS CLI (ares — already in use; its templates are web/service-only, native packaging follows Kodi's `appinfo.json` type `native` route), webOS Studio VS Code extension (owner-side optional), webOS TV Simulator (candidate M2 test target if it runs native IPKs and exposes automation; replaces deprecated Emulator, for webOS TV 22+), Resource Monitor (M5 on-TV CPU/memory baselines; supersedes deprecated Beanviser per LG SDK introduction page, fetched 2026-12-11).
+**Tech Stack:** C++20, CMake, webOS OSE/commercial SDK sysroot (LG dev account held), Wayland + EGL/GLES2, FFmpeg (libavformat/libavcodec/libavutil), libass, libcurl, doctest, ASan/UBSan/LSan, valgrind, stb_image_write (single-header, PNG encode). Target triple `arm-webos-linux-gnueabi` (Lead-corrected; see docs/kodi-reference.md). LG tooling evaluated in Task 1: webOS CLI (ares — already in use; its templates are web/service-only, native packaging follows Kodi's `appinfo.json` type `native` route), webOS Studio VS Code extension (owner-side optional), webOS TV Simulator (candidate M2 test target if it runs native IPKs and exposes automation; replaces deprecated Emulator, for webOS TV 22+), Resource Monitor (M5 on-TV CPU/memory baselines; supersedes deprecated Beanviser per LG SDK introduction page, fetched 2026-12-11).
 
 **Spec:** `docs/superpowers/specs/2026-12-11-native-cpp-port-design.md` (read together; § references below are to it)
 
 ## Global Constraints
 
-- C++20 + CMake; host build (x86_64 Linux) and aarch64-webOS build from the same tree.
+- C++20 + CMake; host build (x86_64 Linux) and arm-webos-linux-gnueabi build (32-bit Cortex-A53 softfp — Lead-corrected 2026-12-12 from Kodi binary+source evidence, spec §3 amended) from the same tree.
 - UI canvas 1920×1080, safe-x 88px (spec §5.2); no other resolutions in M0.
 - Debug API inert by default: flag file + per-boot token required; loopback bind unless LAN flag set (spec §5.1 as amended).
 - Same Ether `apiv2` contract; **no server changes** (spec §2 non-goals).
@@ -160,7 +160,7 @@ git add CMakeLists.txt src tests
 
 **Interfaces:**
 - Consumes: sysroot from Task 1.
-- Produces: static `third_party/ffmpeg/lib/libavformat.a` (+avcodec/avutil), `third_party/libass/lib/libass.a` for aarch64-webOS; CMake imported targets `FFmpeg::avformat` etc. Script is reproducible from clean checkout (pinned FFmpeg/libass versions recorded in script header).
+- Produces: static `third_party/ffmpeg/lib/libavformat.a` (+avcodec/avutil), `third_party/libass/lib/libass.a` for arm-webos-linux-gnueabi; CMake imported targets `FFmpeg::avformat` etc. Script is reproducible from clean checkout (pinned FFmpeg/libass versions recorded in script header).
 
 - [ ] **Step 1: Write build script skeleton with failing assert**
 
@@ -173,7 +173,7 @@ Expected: FAIL initially on missing deps — fix dep/config errors iteratively (
 
 - [ ] **Step 3: Arch assertion**
 
-Add to script end: `file third_party/ffmpeg/lib/libavformat.a | grep -q "aarch64"` else exit 3. Run again.
+Add to script end: `file third_party/ffmpeg/lib/libavformat.a | grep -q "ARM"` (32-bit arm-webos-linux-gnueabi per Lead correction) else exit 3. Run again.
 Expected: PASS (exit 0), libs present.
 
 - [ ] **Step 4: Host variant + link test**
