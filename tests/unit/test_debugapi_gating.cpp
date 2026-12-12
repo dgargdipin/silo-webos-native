@@ -414,15 +414,19 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
                 // status or a malformed body is a real failure and is never
                 // retried -- that would mask it.
                 bool good = false;
+                std::string last;
                 for (int attempt = 0; attempt < 3 && !good; ++attempt) {
                     bool timedOut = false;
-                    std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"), &timedOut);
+                    last = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"), &timedOut);
                     if (timedOut) continue;
-                    good = validState(r);
+                    good = validState(last);
                     break;
                 }
                 if (good) ok++;
-                else bad++;
+                else {
+                    std::fprintf(stderr, "BAD /state response: %.200s\n", last.c_str());
+                    bad++;
+                }
             }
         });
     for (auto& t : pollers) t.join();
