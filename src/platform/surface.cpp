@@ -8,6 +8,8 @@
 
 #include "surface.hpp"
 
+#include <chrono>
+
 #include <array>
 #include <cstdio>
 #include <cstdlib>
@@ -356,7 +358,9 @@ bool Surface::init(const std::string& versionText) {
 }
 
 bool Surface::render() {
-    glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 1.0f);
+    // Transparent clear: the exported video plane is composited BELOW this
+    // EGL surface, so an opaque clear hides the picture entirely.
+    glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     if (!program_ || !textTexture_ || textW_ <= 0) return true;
     glDisable(GL_DEPTH_TEST);
@@ -415,13 +419,18 @@ bool Surface::render() {
 }
 
 void Surface::drawFrame() {
+    using Clock = std::chrono::steady_clock;
+    const auto renderStart = Clock::now();
     render();
+    renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - renderStart).count());
+    const auto swapStart = Clock::now();
     if (eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_)) {
         ++frames_;
     } else {
         ++presentErrors_;
         if (presentErrors_ == 1) logEgl("eglSwapBuffers failed");
     }
+    swapTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - swapStart).count());
 }
 
 void Surface::setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx) {

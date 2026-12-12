@@ -72,6 +72,13 @@ std::string buildLoadPayload(const LoadSpec& spec) {
     if (spec.needAudio && !spec.audioCodec.empty()) {
         contents["codec"]["audio"] = spec.audioCodec;
         if (spec.immersiveAtmos) contents["immersive"] = "ATMOS";
+        if (!spec.audioOptJson.empty()) {
+            // Kodi passes the same object as optInfo (SetupAudio): options
+            // such as dtsInfo/ac3PlusInfo/aacInfo ride next to esInfo.
+            const json opt = json::parse(spec.audioOptJson, nullptr, false);
+            if (opt.is_object())
+                for (auto it = opt.begin(); it != opt.end(); ++it) contents[it.key()] = it.value();
+        }
     }
 
     json payload;

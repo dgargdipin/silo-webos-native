@@ -22,6 +22,9 @@ struct LoadSpec {
     int fpsScale = 0;
     int64_t ptsToDecodeNs = 0;
     bool immersiveAtmos = false;
+    // Kodi codec-specific audio options merged into `contents` (e.g.
+    // {"dtsInfo":{"channels":6,"frequency":48}}); empty = none.
+    std::string audioOptJson;
     int maxWidth = 0; // >0 => option.adaptiveStreaming caps (Kodi :710-716;
     int maxHeight = 0; //  filled by adapter from smp::util::getMaxVideoResolution)
     int maxFrameRate = 0;

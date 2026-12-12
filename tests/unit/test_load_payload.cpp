@@ -147,3 +147,23 @@ TEST_CASE("load payload: DolbyHdrInfo dual-layer and AV1 profile 10") {
     j = nlohmann::json::parse(player::buildLoadPayload(plain));
     CHECK(!j["args"][0]["option"]["externalStreamingInfo"]["contents"].contains("DolbyHdrInfo"));
 }
+
+TEST_CASE("load payload: codec-specific audio options merge into contents") {
+    // Kodi SetupAudio passes optInfo = contents, so dtsInfo etc. sit
+    // beside esInfo (MediaPipelineWebOS.cpp :850-947 @ eb23114).
+    player::LoadSpec spec;
+    spec.videoCodec = "H265";
+    spec.audioCodec = "DTS";
+    spec.needAudio = true;
+    spec.audioOptJson = R"({"dtsInfo":{"channels":6,"frequency":48}})";
+    const auto j = nlohmann::json::parse(player::buildLoadPayload(spec));
+    const auto& c = j["args"][0]["option"]["externalStreamingInfo"]["contents"];
+    CHECK(c["dtsInfo"]["channels"] == 6);
+    CHECK(c["dtsInfo"]["frequency"] == 48);
+    CHECK(c["codec"]["audio"] == "DTS");
+    // Malformed options are ignored, never crash or corrupt the payload.
+    player::LoadSpec bad = spec;
+    bad.audioOptJson = "{not json";
+    const auto j2 = nlohmann::json::parse(player::buildLoadPayload(bad));
+    CHECK(!j2["args"][0]["option"]["externalStreamingInfo"]["contents"].contains("dtsInfo"));
+}

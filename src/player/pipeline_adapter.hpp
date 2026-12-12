@@ -34,6 +34,8 @@ struct PipelineStats {
     int maxResFps = 0;
     bool maxResOk = false;
     int64_t presentationPtsNs = -1;
+    int64_t lastFedVideoPtsNs = -1;
+    int64_t lastFedAudioPtsNs = -1;
     std::string lastEvent;
     std::string lastError;
     bool loaded = false;

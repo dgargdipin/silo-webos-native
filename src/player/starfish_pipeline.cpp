@@ -171,8 +171,14 @@ public:
         if (result.find("Ok") != std::string::npos) {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedOk++;
-            if (packet.kind == StreamKind::Video) stats_.fedVideoPackets++;
-            if (packet.kind == StreamKind::Audio) stats_.fedAudioPackets++;
+            if (packet.kind == StreamKind::Video) {
+                stats_.fedVideoPackets++;
+                stats_.lastFedVideoPtsNs = packet.feedPtsNs();
+            }
+            if (packet.kind == StreamKind::Audio) {
+                stats_.fedAudioPackets++;
+                stats_.lastFedAudioPtsNs = packet.feedPtsNs();
+            }
             return FeedResult::Ok;
         }
         {

@@ -16,6 +16,7 @@
 extern "C" { // FFmpeg 8 headers carry no extern "C" guards (Kodi wraps likewise)
 #include <libavutil/avutil.h>
 #include <libavformat/avformat.h>
+#include <libavcodec/defs.h>
 }
 #endif
 
@@ -472,6 +473,10 @@ int main() {
                     // not the synchronous setHdrInfo() return (may be deferred).
                     pj["hdrApplied"] = pj.value("hdrInfoOk", uint64_t{0}) > 0;
                     pj["hdrType"] = spike.videoTransfer == 16 ? "HDR10" : (spike.videoTransfer == 18 ? "HLG" : "none");
+                    const auto rt = surface.renderTiming();
+                    const auto sw = surface.swapTiming();
+                    pj["renderMs"] = {{"avg", rt.avgMs}, {"max", rt.maxMs}, {"p95", rt.p95Ms}, {"n", rt.samples}};
+                    pj["swapMs"] = {{"avg", sw.avgMs}, {"max", sw.maxMs}, {"p95", sw.p95Ms}, {"n", sw.samples}};
                     s.player = pj.dump();
                 } catch (...) {
                 }
@@ -638,6 +643,33 @@ int main() {
                         spec.audioCodec.clear();
                     }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
+                    if (a && spec.audioCodec == "DTS") { // Kodi :900-916 variants
+#ifdef AV_PROFILE_DTS_HD_MA_X
+                        if (a->profile == AV_PROFILE_DTS_HD_MA_X ||
+                            a->profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
+                            spec.audioCodec = "DTSX";
+#endif
+#ifdef AV_PROFILE_DTS_ES
+                        if (a->profile == AV_PROFILE_DTS_ES) spec.audioCodec = "DTSE";
+#endif
+                    }
+                    if (a && spec.needAudio) {
+                        // Kodi SetupAudio (:850-947): codec-specific options.
+                        nlohmann::json aopt;
+                        if (a->codecName == "aac") {
+                            aopt["aacInfo"] = {{"channels", a->channels},
+                                               {"profile", a->profile + 1},
+                                               {"format", a->extradata.empty() ? "adts" : "raw"},
+                                               {"frequency", a->sampleRate / 1000.0}};
+                        } else if (a->codecName == "eac3" || a->codecName == "ac3") {
+                            aopt["ac3PlusInfo"] = {{"channels", a->channels},
+                                                   {"frequency", a->sampleRate / 1000.0}};
+                        } else if (a->codecName == "dts") {
+                            aopt["dtsInfo"] = {{"channels", a->channels},
+                                               {"frequency", a->sampleRate / 1000.0}};
+                        }
+                        if (!aopt.empty()) spec.audioOptJson = aopt.dump();
+                    }
                     bool dvBlocked = false;
                     if (v && v->hasDovi) {
                         // Kodi parity: signal the DV profile the demuxer saw,
@@ -1026,6 +1058,12 @@ int main() {
                     }
                 } else if (!spike.eosSent && st.frameReady > 0 &&
                            spike.videoQ.empty() && spike.audioQ.empty() &&
+                           // EOS ends the pipeline's tracks: sending it while
+                           // playback is still far behind the last fed packet
+                           // cut audio short (observed: DTS stops, video goes
+                           // on). Wait until presentation catches up.
+                           (st.lastFedVideoPtsNs < 0 || st.presentationPtsNs < 0 ||
+                            st.presentationPtsNs + 1000000000LL >= st.lastFedVideoPtsNs) &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
                     const bool eosOk = spike.pipe->pushEos();
                     if (eosOk) {

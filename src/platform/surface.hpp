@@ -6,6 +6,8 @@
 #include <string>
 #include <vector>
 
+#include "platform/rolling_timing.hpp"
+
 namespace platform {
 
 // Known clear color (Task 5 frame assert). Duplicated in
@@ -37,6 +39,9 @@ public:
     // Atomic: read from the debug-server thread (Task 6 state provider).
     uint64_t frames() const { return frames_.load(); }
     uint64_t presentErrors() const { return presentErrors_.load(); }
+    // Frame-generation observability (/state): rolling render/swap ms.
+    RollingTiming::Snapshot renderTiming() const { return renderTiming_.snapshot(); }
+    RollingTiming::Snapshot swapTiming() const { return swapTiming_.snapshot(); }
 
     // Exported video plane (M1): wl_webos_foreign video_object assigned
     // during init; windowId feeds the Starfish Load payload.
@@ -53,6 +58,8 @@ private:
     int height_ = 1080;
     std::atomic<uint64_t> frames_{0};
     std::atomic<uint64_t> presentErrors_{0};
+    RollingTiming renderTiming_;
+    RollingTiming swapTiming_;
 
     // Opaque impl handles (wl_display* etc.) kept as void* so the
     // header needs no Wayland/EGL headers.
