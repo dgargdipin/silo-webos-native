@@ -487,3 +487,13 @@ vendoring manifest/README (final review)`):
   own backpressure), mirroring Kodi's dedicated feed threads. Owner
   confirms audio now works on-TV (HDR10+/DTS:X). Earlier codec-specific
   theories (EOS timing, DTS options, AAC) were not the cause.
+- Phase 22 (gpt-6.3-astra recovery audit received; see
+  docs/superpowers/audits/2026-12-12-recovery-audit.md). It rates M1 red:
+  the player is a transport harness whose success rate overstates quality.
+  Headline findings: audio fed >2.5s behind presentation near the end (the
+  BUFFERLOW starvation we then fixed with burst feeding), AAC timestamp
+  discrepancy, broken AAC transcode path, initial audio-track selection
+  defect, and a heap use-after-free in the host suite. The UAF was in a
+  test we wrote (a JSON reference held across reassignment in
+  test_load_payload.cpp) - fixed; ASan+UBSan suite now passes. The audit's
+  prioritized recovery plan (P0.1-P2) is the working backlog.
