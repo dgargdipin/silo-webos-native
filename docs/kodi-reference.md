@@ -27,7 +27,7 @@ Sysroot order per lead review R2/§5.4 (Kodi practice first; OSE/commercial fall
 | Source repo | `github.com/sundermann/xbmc` (fork; **not** `xbmc/xbmc` upstream — upstream `master` has no `platform/webos`, only legacy `RendererStarfish`) |
 | Pinned commit | `eb2311443987a91a762cb7b5eea17b3bb64fc7d0` (`master`, 2026-07-07, "Merge PR #28519…") |
 | Local clone | `/tmp/kodi-src` (sparse: `xbmc/platform xbmc/cores/VideoPlayer xbmc/windowing cmake tools/depends tools/webOS`) |
-| Binary corroboration | `/tmp/kodibin/usr/palm/applications/org.xbmc.kodi/kodi-webos` — v22.90.701 (appinfo.json), ELF **32-bit ARM**, Jenkins paths `…/workspace/webos-dockerlinux_webosgles@2/…`, `-mcpu=cortex-a53 -mfloat-abi=softfp`, GCC 16.2 headers embedded. Symbols match pinned source API surface (`CMediaPipelineWebOS::FeedVideoData/FeedAudioData/Flush/SetHDR/…`, `StarfishMediaAPIs::Feed/changeAudioCodec/setHdrInfo/pushEOS`). Binary is newer than pin (Oct-2026 build artifacts); re-pin at Dev clone time and record the new hash here. |
+| Binary corroboration | `/tmp/kodibin/usr/palm/applications/org.xbmc.kodi/kodi-webos` — v22.90.701 (appinfo.json), ELF **32-bit ARM**, Jenkins paths `…/workspace/webos-dockerlinux_webosgles@2/…`, `-mcpu=cortex-a53 -mfloat-abi=softfp`, GCC 16.2 headers embedded. Symbols match pinned source API surface (`CMediaPipelineWebOS::FeedVideoData/FeedAudioData/Flush/SetHDR/…`, `StarfishMediaAPIs::Feed/changeAudioCodec/setHdrInfo/pushEOS`). Binary is newer than pin (Oct-2026 build artifacts); pin stays fixed at `eb2311443987a91a762cb7b5eea17b3bb64fc7d0` regardless (lead-review §5.1) — do not re-pin silently. |
 | webOS layout (**not** `xbmc/platform/webos`) | `xbmc/platform/linux/{PlatformWebOS,WebOSTVPlatformConfig,AppParamParserWebOS}.*`, `xbmc/cores/VideoPlayer/{MediaPipelineWebOS,VideoPlayerWebOS,VideoPlayerVideoWebOS,VideoPlayerAudioWebOS}.*`, `xbmc/windowing/wayland/{WinSystemWaylandWebOS,SeatWebOS,ShellSurfaceWebOSShell,OSScreenSaverWebOS}.*`, `cmake/platform/linux/webos.cmake`, `tools/depends/target/webos-{userland,wayland-extensions}`, `tools/webOS/{packaging,verify-symbols.sh}` |
 | Target triple (**not aarch64**) | `arm-webos-linux-gnueabi` — `tools/depends/README.md:55-56`, binary strings. 32-bit Cortex-A53, softfp. Spec/plan "aarch64" wording is superseded by this pin (see lead review). |
 | License | GPL-2.0-or-later (file headers, e.g. `MediaPipelineWebOS.h:1-7`). Any copied code carries GPL obligations (spec §3). |
@@ -114,15 +114,14 @@ All citations below are `file:line` in the pinned tree.
 
 - Load: if DV, `contents.DolbyHdrInfo{encryptionType,profileId,trackType:dual|single}` (`:622-626`).
 - Bitstream converter (`SetupBitstreamConverter:956-1011`): **HDR10+ SEI always removed** ("webOS doesn't
-  support HDR10+", `:981-982`); DV profile 7 → converted to profile 8 with EL dropped when setting on
+  support HDR10+", `:976-977`); DV profile 7 → converted to profile 8 with EL dropped when setting on
   (`:985-991`); optional zero-Level5 (`:976`); DV removed entirely ⇒ `hdrType` downgraded to HDR10 (`:1007-1010`).
 - `SetHDR` (`:1013-1088`): separate `setHdrInfo(JSON)` — `hdrType` HDR10/HLG from color-transfer
   (`ms_hdrInfoMap:102-105`), `sei{primaries×50000, whitePoint, min/maxMasteringLuminance×10000, MaxCLL/MaxFALL}`
   (key `sei`, or `mediaSei` on webOS <5), `vui{transfer,primaries,matrix,fullRange}`. **Empty SEI ⇒ return
-  early and let TV self-detect** (`:1079-1083`) — root-cause guard against TV crashes on SEI-less messages.
+  early and let TV self-detect** (`:1071-1072`) — root-cause guard against TV crashes on SEI-less messages.
 - **Spikes (M1):** (a) DV P7 EL-drop conversion visual check (Dune DV8-class fixture, spec §6);
-  (b) HDR10+ removal ⇒ HDR10 fallback acceptable?; (c) per-frame RPU/dynamic metadata — Kodi relies on
-  in-stream SEI/RPU via bitstream converter, no per-packet API call seen ⇒ treat as in-band.
+  (b) HDR10+ removal ⇒ HDR10 fallback acceptable?; (c) per-frame RPU/dynamic metadata — **inferred only, not proven** (no per-packet API call seen in Kodi source ⇒ treat as in-band) → M1 spike must confirm on-TV.
 - Display: `IsHDRDisplay() ⇒ WebOSTVPlatformConfig::SupportsHDR()` (`WinSystemWaylandWebOS.cpp:245-248`).
 
 ## 8. Sysroot (Task 1 input; ruling in lead review §5)
@@ -160,6 +159,7 @@ container as bitmap overlays. Single clock: pipeline PTS (§2).
 ## 10. Verification commands (re-runnable by reviewer)
 
 ```bash
+git clone --filter=blob:none --sparse https://github.com/sundermann/xbmc /tmp/kodi-src && cd /tmp/kodi-src && git checkout eb2311443987a91a762cb7b5eea17b3bb64fc7d0 && git sparse-checkout set xbmc/platform xbmc/cores/VideoPlayer xbmc/windowing cmake tools/depends tools/webOS
 grep -rn "CMediaPipelineWebOS" /tmp/kodi-src/xbmc/cores/VideoPlayer/MediaPipelineWebOS.h | head
 grep -n "FeedVideoData\|mediaTransportType\|changeAudioCodec\|setHdrInfo" /tmp/kodi-src/xbmc/cores/VideoPlayer/MediaPipelineWebOS.cpp
 file /tmp/kodibin/usr/palm/applications/org.xbmc.kodi/kodi-webos   # ELF 32-bit ARM

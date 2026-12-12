@@ -36,7 +36,7 @@ Canonical contract: `docs/kodi-reference.md` (this file rules; it does not dupli
    FeedAudioData,Flush,SetHDR,OpenAudioStream,PlayerCallback}`, `StarfishMediaAPIs::{Feed,
    changeAudioCodec,setHdrInfo,pushEOS,flush}`, `libplayerAPIs.so.1` DT_NEEDED-string all present
    in the binary and in pinned source. Binary is a newer Jenkins build than the pin — provenance
-   recorded separately (R1); re-pin at Dev clone.
+   recorded separately (R1); pin fixed, do not re-pin.
 5. **`appinfo.json` type `native`** with `nativeLifeCycleInterfaceVersion:2`, `requiredMemory:500`
    matches `tools/webOS/packaging/appinfo.json.in` verbatim.
 
@@ -52,8 +52,8 @@ Canonical contract: `docs/kodi-reference.md` (this file rules; it does not dupli
    first post-flush packet does `setTimeToDecode` (+`setContentInfo` fallback <webOS11) +
    `sendSegmentEvent()` (`:1178-1210`).
 4. **Audio switch — proven no-restart iff webOS ≥ 6** via `changeAudioCodec` (`:297-339`);
-   below 6 it unloads (restart). **Kodi silently swallows `changeAudioCodec` failure and returns
-   success (`:318-320`) — we must not copy that bug** (R6).
+   below 6 it unloads (restart). **Kodi logs `changeAudioCodec` failure (`LOGERROR`, `:318-319`) but continues
+   as if successful (`:318-320`) — we must not copy that bug** (R6).
 5. **Plane — proven exported video plane**, not EGL textures: `webos_foreign` export →
    `windowId` in Load (`WinSystemWaylandWebOS.cpp:91-112`; `MediaPipelineWebOS.cpp:630-633`);
    ACB fallback (`:634-649`). UI/libass = GLES on normal surface above plane (z-order spike, §6).
@@ -61,7 +61,7 @@ Canonical contract: `docs/kodi-reference.md` (this file rules; it does not dupli
    `:850-954`; FFmpeg→AC3/EAC3 encode loop `:1430-1570`.
 7. **HDR/DV — proven, with lossy choices.** `DolbyHdrInfo` at load (`:622-626`); converter strips
    HDR10+ always, converts DV P7→P8 dropping EL (`:956-1011`); `SetHDR` early-returns on empty SEI
-   (`:1013-1088`, guard at `:1079-1083`).
+   (`:1013-1088`, guard at `:1071-1072`).
 
 ## 4. Codex consultation (2026-12-12, read-only)
 
@@ -101,7 +101,7 @@ Exit 0, ~86.6k tokens. **Outcome: my answers ratified with corrections; rulings 
   0 = both cross-links pass + ELF ABI check. Demonstrate all three exits. (Adopted verbatim in §5.)
 
 Disagreements with my draft: none on contract substance; R2 wording/provenance and R6 silent-failure
-bug are genuine corrections, folded into `docs/kodi-reference.md` §8.
+bug are genuine corrections; R6 mechanism recorded in `docs/kodi-reference.md` §4, wording corrected per Task 2 review (logs-but-continues, not silent).
 
 ## 5. Binding Dev instructions — Tasks 1–2
 
