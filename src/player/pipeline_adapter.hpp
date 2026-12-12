@@ -50,6 +50,7 @@ struct PipelineStats {
     int maxResFps = 0;
     bool maxResOk = false;
     int64_t presentationPtsNs = -1;
+    bool hasPresentationPts = false; // explicit validity: a media PTS may be negative
     int64_t lastFedVideoPtsNs = -1;
     int64_t lastFedAudioPtsNs = -1;
     std::string lastEvent;
@@ -59,6 +60,7 @@ struct PipelineStats {
     bool startupFailed = false; // Play() was rejected for this Load
     bool playAccepted = false;  // Play() itself succeeded for this Load
     bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
+    bool eosRearmBlocked = false; // prior-generation callback not quiesced yet
     uint64_t eosRequested = 0;
     uint64_t eosCompleted = 0;
     // Last raw Starfish callbacks (bounded), for on-TV debugging.
@@ -87,14 +89,25 @@ inline std::string sanitizeUtf8(const std::string& text, size_t maxBytes) {
 // between reservation and ABI return remains indistinguishable -- no id.)
 class EosTracker {
 public:
-    // Reserve a request before the ABI call; returns its id.
+    // Reserve a request before the ABI call; returns its id. Returns 0 while
+    // a callback from a prior generation has not quiesced: arming would let
+    // it settle this request (the firmware event carries no request id).
     uint64_t request() {
+        if (fenced_) return 0;
         settled_ = false;
         pending_ = ++requested_;
         return pending_;
     }
-    // A callback settles only the reserved request, exactly once.
+    // A callback settles only the reserved request, exactly once. The first
+    // callback after a fence is attributed to the prior generation and
+    // discarded (the firmware delivers ENDOFSTREAM in order and the event
+    // carries no request id, so this is the only attribution available).
     bool onCallback() {
+        if (fenced_) {
+            fenced_ = false;
+            ++staleRejected_;
+            return false;
+        }
         if (pending_ == 0) return false; // stale prior-segment or duplicate
         completed_ = pending_;
         pending_ = 0;
@@ -108,6 +121,10 @@ public:
     // Load/flush: fence every older generation. Settled evidence is NOT
     // cleared here on unload -- the caller decides (see unload path).
     void reset() {
+        // Quiescence before rearming: a request still in flight at the fence
+        // may still produce one callback, and it belongs to the old
+        // generation. It must be consumed before a new request can settle.
+        if (pending_ != 0) fenced_ = true;
         pending_ = 0;
         settled_ = false;
         ++generation_;
@@ -118,13 +135,17 @@ public:
     uint64_t pending() const { return pending_; }
     uint64_t generation() const { return generation_; }
     bool settled() const { return settled_; }
+    bool quiescent() const { return !fenced_; }
+    uint64_t staleRejected() const { return staleRejected_; }
 
 private:
     uint64_t generation_ = 0;
     uint64_t requested_ = 0;
     uint64_t completed_ = 0;
     uint64_t pending_ = 0;
+    uint64_t staleRejected_ = 0;
     bool settled_ = false;
+    bool fenced_ = false; // a callback from before the last reset may still arrive
 };
 
 enum class FeedResult { Ok, BufferFull, Error };

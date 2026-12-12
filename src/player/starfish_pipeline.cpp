@@ -11,6 +11,7 @@
 
 #include "player/pipeline_adapter.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -66,6 +67,7 @@ public:
     // mutex_ held: publish the EOS bookkeeping counters.
     void syncEosStats() {
         stats_.eosSettled = eos_.settled();
+        stats_.eosRearmBlocked = !eos_.quiescent();
         stats_.eosRequested = eos_.requested();
         stats_.eosCompleted = eos_.completed();
     }
@@ -81,14 +83,18 @@ public:
             // set readiness during the call; resetting after would erase it.
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.playing = false;
+            stats_.hasPresentationPts = false;
+            stats_.presentationPtsNs = -1;
             playOk_ = false;
             playFailed_ = false;
             stats_.startupFailed = false;
             stats_.playAccepted = false;
             stats_.generation++;
             // New load generation: no pending or settled EOS may survive.
-            // (Unload, unlike load, keeps the settled evidence.)
-            eos_ = EosTracker{};
+            // reset() keeps cumulative evidence and fences a callback still in
+            // flight from the prior generation. (Unload, unlike load, keeps
+            // the settled evidence.)
+            eos_.reset();
             syncEosStats();
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
@@ -137,7 +143,7 @@ public:
         // segmentEvent before the packet. H264/HEVC tolerate its absence;
         // VP9/AV1 produced zero frames without it.
         pendingStart_ = true;
-        pendingSeek_ = false; // stale work from a previous Load generation
+        pendingSeek_.store(false); // stale work from a previous Load generation
         pendingSeg_ = false;
         return true;
     }
@@ -158,8 +164,8 @@ public:
             if (playFailed_) return FeedResult::Error;
             if (!(playOk_ && stats_.playing)) return FeedResult::BufferFull;
         }
-        if (packet.kind == StreamKind::Video && pendingSeek_) {
-            pendingSeek_ = false;
+        if (packet.kind == StreamKind::Video && pendingSeek_.load()) {
+            pendingSeek_.store(false);
             applySeekSequence(api, packet.feedPtsNs());
         } else if (packet.kind == StreamKind::Video && pendingSeg_) {
             retryPendingSegmentEvent(api);
@@ -247,13 +253,18 @@ public:
         // A flush invalidates any deferred startup/seek dispatch and any
         // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
-        pendingSeek_ = false;
+        pendingSeek_.store(false);
         pendingSeg_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // A flush starts a new segment generation: fence every older
             // EOS callback so it cannot settle a request made after this.
             stats_.generation++;
+            // The published presentation belongs to the old segment: the
+            // pipeline keeps it until the next FRAMEREADY, so a late sample
+            // would otherwise look fresh after the seek.
+            stats_.hasPresentationPts = false;
+            stats_.presentationPtsNs = -1;
             eos_.reset();
             syncEosStats();
         }
@@ -290,7 +301,11 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             requestId = eos_.request();
             syncEosStats();
+            if (requestId == 0) stats_.lastEvent = "eos-rearm-blocked";
         }
+        // Quiescence before rearming: a callback from the prior generation may
+        // still arrive and the event carries no request id to attribute it.
+        if (requestId == 0) return false;
         bool ok = false;
         guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
         if (!ok) {
@@ -367,7 +382,7 @@ public:
         return fireHdrPayload(api_.get(), payloadJson);
     }
 
-    void armSeek() override { pendingSeek_ = true; }
+    void armSeek() override { pendingSeek_.store(true); }
 
     PipelineStats stats() const override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -566,9 +581,18 @@ private:
             }
             switch (type) {
                 case PF_EVENT_TYPE_FRAMEREADY:
-                    stats_.presentationPtsNs = numValue;
+                    // A late FRAMEREADY from the old segment must not republish
+                    // a presentation while the seek sequence is still armed:
+                    // flush() invalidated it, and the first post-seek video
+                    // feed applies the sequence and clears the fence.
+                    if (pendingSeek_.load()) {
+                        stats_.lastEvent = "frameReady-fenced";
+                    } else {
+                        stats_.presentationPtsNs = numValue;
+                        stats_.hasPresentationPts = true;
+                        stats_.lastEvent = "frameReady";
+                    }
                     stats_.frameReady++;
-                    stats_.lastEvent = "frameReady";
                     notify = true;
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED:
@@ -590,10 +614,10 @@ private:
                     stats_.loaded = false;
                     stats_.playing = false;
                     // Deliberately keep settled EOS evidence: unload is the
-                    // normal end of a run and the runner asserts on it. Only
-                    // an unsettled request dies with the pipeline; a new
-                    // load/flush fences the generation.
-                    eos_.cancel(eos_.pending());
+                    // normal end of a run and the runner asserts on it. An
+                    // unsettled request is fenced (not settled) so its late
+                    // callback cannot settle the next run's request.
+                    if (eos_.pending() != 0) eos_.reset();
                     syncEosStats();
                     stats_.lastEvent = "unloadCompleted";
                     notify = true;
@@ -670,7 +694,7 @@ private:
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
     bool pendingStart_ = false; // main-thread only (feed path)
-    bool pendingSeek_ = false; // main-thread only (feed path)
+    std::atomic<bool> pendingSeek_{false}; // read by the callback thread
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;

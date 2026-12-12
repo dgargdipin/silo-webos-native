@@ -72,7 +72,9 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["maxResWidth"] = s.maxResWidth;
     j["maxResHeight"] = s.maxResHeight;
     j["maxResFps"] = s.maxResFps;
-    j["presentationPtsNs"] = s.presentationPtsNs;
+    // Explicit validity: -1 is not a substitute for an unavailable or
+    // legitimately negative media timestamp.
+    j["presentationPtsNs"] = s.hasPresentationPts ? json(s.presentationPtsNs) : json(nullptr);
     j["lastFedVideoPtsNs"] = s.lastFedVideoPtsNs;
     j["lastFedAudioPtsNs"] = s.lastFedAudioPtsNs;
     j["lastEvent"] = s.lastEvent;
@@ -82,6 +84,7 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["startupFailed"] = s.startupFailed;
     j["playAccepted"] = s.playAccepted;
     j["eosSettled"] = s.eosSettled;
+    j["eosRearmBlocked"] = s.eosRearmBlocked;
     j["eosRequested"] = s.eosRequested;
     j["eosCompleted"] = s.eosCompleted;
     json events = json::array();

@@ -180,6 +180,11 @@ int main() {
         };
         std::vector<BitmapCue> bitmapCues;
         std::string mode = "retain"; // spike.mode file: retain|overwrite|pressure
+        // Staged/launch identity (SILO_RUN_ID and the artifact hashes the
+        // runner computed for what it staged). Empty means unavailable.
+        std::string runId;
+        std::string binarySha256;
+        std::string fixtureSha256;
         uint64_t bufferFullRetries = 0;
         uint64_t overwritten = 0;
         bool eosSent = false;
@@ -249,6 +254,17 @@ int main() {
         int64_t seekLogTargetNs = -1; // main-thread: log first post-seek video pkt
         int videoTransfer = -1;
     } spike;
+    {
+        // The runner stages exact artifacts and passes their identity at
+        // launch: /state.run must echo it instead of hardcoding null.
+        const auto launchIdentity = [](const char* name) {
+            const char* value = std::getenv(name);
+            return value && *value ? std::string(value) : std::string();
+        };
+        spike.runId = launchIdentity("SILO_RUN_ID");
+        spike.binarySha256 = launchIdentity("SILO_BINARY_SHA256");
+        spike.fixtureSha256 = launchIdentity("SILO_FIXTURE_SHA256");
+    }
 #ifdef SILO_HAVE_FFMPEG
     {
         std::error_code ec;
@@ -583,17 +599,17 @@ int main() {
                                                              : json(nullptr);
                     };
                     auto leadMs = [&](player::StreamKind kind) -> json {
-                        if (!spike.sched.hasAccepted(kind) || st.presentationPtsNs < 0) return nullptr;
+                        if (!spike.sched.hasAccepted(kind) || !st.hasPresentationPts) return nullptr;
                         return (spike.sched.acceptedEndNs(kind) - st.presentationPtsNs) / 1e6;
                     };
-                    const json presentation = numberOrNull(st.presentationPtsNs);
+                    const json presentation = st.hasPresentationPts ? json(st.presentationPtsNs) : json(nullptr);
 
                     pj["schemaVersion"] = 1;
                     pj["run"] = {
-                        {"id", nullptr}, // no app-generated run id exists
+                        {"id", spike.runId.empty() ? json(nullptr) : json(spike.runId)},
                         {"gitSha", SILO_VERSION},
-                        {"binarySha256", nullptr},
-                        {"fixtureSha256", nullptr},
+                        {"binarySha256", spike.binarySha256.empty() ? json(nullptr) : json(spike.binarySha256)},
+                        {"fixtureSha256", spike.fixtureSha256.empty() ? json(nullptr) : json(spike.fixtureSha256)},
                         {"mode", spike.mode},
                         {"firmware", nullptr},
                         {"elapsedMs", msSince(spike.startedAt)},
@@ -1106,8 +1122,8 @@ int main() {
                 // scheduler: the pipeline keeps the pre-seek PTS until the
                 // next FRAMEREADY, and a stale sample would defeat the
                 // feed-ahead horizon after a backward seek.
-                const bool freshPresentation = st.frameReady > spike.seekFrameBase;
-                if (freshPresentation && st.presentationPtsNs >= 0)
+                const bool freshPresentation = st.frameReady > spike.seekFrameBase && st.hasPresentationPts;
+                if (freshPresentation)
                     spike.sched.onPresentation(st.presentationPtsNs);
                 renderCueOverlay(freshPresentation ? st.presentationPtsNs : -1);
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
@@ -1160,8 +1176,7 @@ int main() {
                         // presentation time (not the old track's base).
                         spike.sched.onStreamReprime(
                             player::StreamKind::Audio,
-                            freshPresentation && st.presentationPtsNs >= 0 ? st.presentationPtsNs
-                                                                          : 0);
+                            freshPresentation ? st.presentationPtsNs : 0);
                         spike.switchAcceptedBase = spike.audioQ.accepted();
                         spike.switched.store(true);
                         server.logLine("spike: audio switch dispatched source=" + route.sourceCodec +
@@ -1401,7 +1416,7 @@ int main() {
             } else if (spike.stage == 2) { // drain then EOS/unload
                 const auto st = spike.pipe->stats();
                 // Same freshness rule as stage 1: only post-seek samples.
-                if (st.frameReady > spike.seekFrameBase && st.presentationPtsNs >= 0)
+                if (st.frameReady > spike.seekFrameBase && st.hasPresentationPts)
                     spike.sched.onPresentation(st.presentationPtsNs);
                 // lateaudio: frames only appear during drain on this
                 // firmware, so attach audio here (before EOS) and feed it.
@@ -1431,13 +1446,15 @@ int main() {
                                          return feedValidated(p);
                                      });
                 }
-                renderCueOverlay(st.frameReady > spike.seekFrameBase ? st.presentationPtsNs : -1);
+                renderCueOverlay(st.frameReady > spike.seekFrameBase && st.hasPresentationPts
+                                     ? st.presentationPtsNs : -1);
                 // Seek-mode sequencing: post-seek frames trickle in only
                 // during drain (all packets were feed-ahead accepted before
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
                 // PTS is observed, fire seek 2 from here and re-enter feed.
                 if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
-                    st.frameReady > spike.seekFrameBase && st.presentationPtsNs >= 1000000000LL) {
+                    st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
+                    st.presentationPtsNs >= 1000000000LL) {
                     // Fresh presentation only: the pipeline keeps the pre-seek
                     // PTS until the next FRAMEREADY, and that stale sample is
                     // already past the landing threshold.

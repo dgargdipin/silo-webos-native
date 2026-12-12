@@ -538,6 +538,39 @@ TEST_CASE("eos tracker: settles one request, rejects duplicates and stale callba
     CHECK(eos.completed() == third);
 }
 
+TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed request") {
+    player::EosTracker eos;
+    CHECK(eos.request() == 1);
+    eos.reset(); // flush/load while request 1 was still in flight
+    CHECK_FALSE(eos.quiescent());
+    // No rearm before quiescence: the firmware event carries no request id.
+    CHECK(eos.request() == 0);
+    // The first callback after the fence is attributed to the old generation
+    // and discarded.
+    CHECK_FALSE(eos.onCallback());
+    CHECK_FALSE(eos.settled());
+    CHECK(eos.staleRejected() == 1);
+    CHECK(eos.quiescent());
+    CHECK(eos.request() == 2);
+    CHECK(eos.onCallback());
+    CHECK(eos.settled());
+    CHECK(eos.completed() == 2);
+    CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
+}
+
+TEST_CASE("eos tracker: reset without an in-flight request does not fence") {
+    player::EosTracker eos;
+    eos.reset();
+    CHECK(eos.quiescent());
+    CHECK(eos.request() == 1);
+    eos.cancel(1); // pushEOS reported failure: nothing is in flight
+    eos.reset();
+    CHECK(eos.quiescent());
+    CHECK(eos.request() == 2);
+    CHECK(eos.onCallback());
+    CHECK(eos.completed() == 2);
+}
+
 TEST_CASE("callback text: sanitizeUtf8 truncates on a boundary and replaces invalid bytes") {
     using player::sanitizeUtf8;
     CHECK(sanitizeUtf8("hello", 10) == "hello");
@@ -576,6 +609,18 @@ TEST_CASE("pipeline stats json: invalid callback text cannot throw") {
     CHECK(j["recentEventRecords"][0]["generation"] == 2);
     CHECK(j["recentEventRecords"][0]["type"] == "FRAMEREADY");
     CHECK(j["recentEventRecords"][0]["numValue"] == 42);
+}
+
+TEST_CASE("pipeline stats json: presentation validity is explicit") {
+    player::PipelineStats st;
+    auto j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    // No FRAMEREADY yet: unavailable, not a substituted -1.
+    CHECK(j["presentationPtsNs"].is_null());
+    // A negative media timestamp is a legitimate value once published.
+    st.hasPresentationPts = true;
+    st.presentationPtsNs = -40000000;
+    j = nlohmann::json::parse(player::pipelineStatsJson(st));
+    CHECK(j["presentationPtsNs"] == -40000000);
 }
 
 TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadlocks") {
