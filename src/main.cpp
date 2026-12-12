@@ -170,6 +170,8 @@ int main() {
         player::Packet pendingPkt;   // queue-rejected packet, retried next loop
         bool hasPendingPkt = false;
         int videoIndex = -1;         // only this video track is fed
+        uint64_t eosAtSend = 0;      // ENDOFSTREAM count when EOS was pushed
+        int eosAttempts = 0;
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
@@ -781,6 +783,10 @@ int main() {
                             fail("demux: " + spike.demux.error());
                         break;
                     }
+                    if (pkt.kind == player::StreamKind::Video && spike.videoIndex >= 0 &&
+                        pkt.streamIndex != spike.videoIndex) {
+                        continue; // other video track (e.g. separate DV EL): not fed
+                    }
                     if (pkt.kind == player::StreamKind::Video && spike.converter.active()) {
                         player::Packet converted;
                         if (!spike.converter.convert(pkt, converted)) {
@@ -788,10 +794,6 @@ int main() {
                             break;
                         }
                         pkt = std::move(converted);
-                    }
-                    if (pkt.kind == player::StreamKind::Video && spike.videoIndex >= 0 &&
-                        pkt.streamIndex != spike.videoIndex) {
-                        continue; // other video track (e.g. separate DV EL): not fed
                     }
                     if (pkt.kind == player::StreamKind::Subtitle) {
                         spike.subtitlePackets++;
@@ -892,6 +894,11 @@ int main() {
                     }
                     // BufferFull: retain head, retry next loop iteration.
                 };
+                if (spike.stage == 1 && st.startupFailed) fail("Play rejected by pipeline");
+                if (spike.stage == 1 && !st.loaded) {
+                    spike.drainMs += 16; // reuse timer for the Load wait
+                    if (spike.drainMs > 15000) fail("LOADCOMPLETED timeout");
+                }
                 if (spike.stage == 1 && !(st.loaded && st.playing)) {
                     // Kodi feeds only after LOADCOMPLETED -> Play(). Packets
                     // stay queued; never call the ABI before the pipeline is
@@ -964,19 +971,27 @@ int main() {
                 } else if (!spike.eosSent && st.frameReady > 0 &&
                            spike.videoQ.empty() && spike.audioQ.empty() &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
+                    spike.eosAtSend = st.endOfStream;
                     const bool eosOk = spike.pipe->pushEos();
-                    spike.eosSent = true;
+                    if (eosOk) {
+                        spike.eosSent = true;
+                    } else if (++spike.eosAttempts >= 3) {
+                        fail("pushEos failed");
+                    }
                     server.logLine(std::string("spike: eos sent ok=") + (eosOk ? "1" : "0"));
                 }
-                if (spike.stage == 2 && spike.eosSent && st.endOfStream > 0 &&
+                if (spike.stage == 2 && spike.eosSent && st.endOfStream > spike.eosAtSend &&
                     spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
                     std::string err;
                     const bool unloaded = spike.pipe->unload(1500, err);
-                    spike.stage = 3;
-                    server.logLine(std::string("spike: done frameReady=") +
-                                   std::to_string(spike.pipe->stats().frameReady) +
-                                   " unloadOk=" + (unloaded ? "1" : "0") +
-                                   (unloaded ? "" : " unloadErr=" + err));
+                    if (!unloaded) {
+                        fail("unload failed: " + err);
+                    } else {
+                        spike.stage = 3;
+                        server.logLine(std::string("spike: done frameReady=") +
+                                       std::to_string(spike.pipe->stats().frameReady) +
+                                       " unloadOk=1");
+                    }
                     std::cout << "silo-spike: done" << std::endl;
                 } else if (spike.drainMs > 8000) {
                     fail("drain timeout");

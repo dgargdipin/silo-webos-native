@@ -388,3 +388,13 @@ vendoring manifest/README (final review)`):
   A truncated SEI after HDR10+ keeps the original NAL (no partial
   rewrite). Host suite green; cross green; on-TV control H264+AAC
   12 frames, endOfStream=1, unloadOk=1.
+- Phase 14 (Codex review batch 4): startup failure is surfaced (/state
+  startupFailed) and main fails instead of hanging when Play is rejected;
+  the wait for LOADCOMPLETED is bounded (15s). EOS is only marked sent on
+  a successful pushEos (3 attempts max), done requires a fresh
+  ENDOFSTREAM callback after that push and a successful unload (unload
+  failure now fails the run, no false done). The selected-video-track
+  filter runs before the Annex-B converter. SEI completion requires
+  explicitly consumed RBSP trailing bits (a truncated type/size field is
+  truncation, never a partial rewrite). Host green, cross green, on-TV
+  control H264+AAC 12 frames endOfStream=1 unloadOk=1.

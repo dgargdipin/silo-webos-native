@@ -51,6 +51,7 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
         std::string keptRbsp;
         size_t off = 0;
         bool dropped = false;
+        bool sawTrailing = false;
         while (off < rbsp.size() &&
                !((unsigned char)rbsp[off] == 0x80 && off + 1 == rbsp.size())) { // rbsp_trailing_bits
             size_t payloadType = 0;
@@ -78,8 +79,10 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
         }
         // A malformed/truncated SEI must never be partially rewritten:
         // only rewrite when parsing reached the RBSP trailing bits.
-        const bool complete = off >= rbsp.size() ||
-                              ((unsigned char)rbsp[off] == 0x80 && off + 1 == rbsp.size());
+        if (off < rbsp.size() && (unsigned char)rbsp[off] == 0x80 && off + 1 == rbsp.size())
+            sawTrailing = true;
+        // Exhaustion inside a type/size field is truncation, not completion.
+        const bool complete = sawTrailing;
         if (!dropped || !complete) { emit((const char*)d, len); continue; }
         changed = true;
         if (!keptRbsp.empty()) {

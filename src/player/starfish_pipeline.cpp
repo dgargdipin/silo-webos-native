@@ -74,6 +74,7 @@ public:
             stats_.playing = false;
             playOk_ = false;
             playFailed_ = false;
+            stats_.startupFailed = false;
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
         StarfishMediaAPIs* api = api_.get();
@@ -553,6 +554,7 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             playOk_ = ok;
             playFailed_ = !ok;
+            stats_.startupFailed = !ok;
             if (ok) {
                 stats_.playing = true;
                 stats_.lastEvent = "playing";

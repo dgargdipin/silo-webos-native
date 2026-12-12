@@ -37,6 +37,7 @@ struct PipelineStats {
     std::string lastEvent;
     std::string lastError;
     bool loaded = false;
+    bool startupFailed = false; // Play() was rejected for this Load
     bool playing = false;
 };
 

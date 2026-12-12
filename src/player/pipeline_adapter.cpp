@@ -34,6 +34,7 @@ j["endOfStream"] = s.endOfStream;
     j["lastEvent"] = s.lastEvent;
     j["lastError"] = s.lastError;
     j["loaded"] = s.loaded;
+    j["startupFailed"] = s.startupFailed;
     j["playing"] = s.playing;
     return j.dump();
 }
