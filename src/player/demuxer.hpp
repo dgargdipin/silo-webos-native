@@ -16,6 +16,7 @@ struct StreamInfo {
     int width = 0;
     int height = 0;
     int sampleRate = 0;
+    int profile = 0; // codecpar profile (e.g. AAC LC = 1)
     int channels = 0;
     int64_t durationNs = 0;
     std::vector<uint8_t> extradata; // codecpar extradata (for Annex-B bsf)
@@ -45,6 +46,9 @@ public:
     bool eof() const { return eof_; }
     const std::string& error() const { return error_; }
 
+    // Restrict returned audio packets to one stream (-1 = all audio).
+    void selectAudioStream(int streamIndex) { selectedAudio_ = streamIndex; }
+
     // Seek to the nearest keyframe at/before targetNs (video stream
     // time base via AVSEEK_FLAG_BACKWARD). Returns false on failure.
     bool seekToNs(int64_t targetNs);
@@ -53,6 +57,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::vector<StreamInfo> streams_;
+    int selectedAudio_ = -1;
     int64_t durationNs_ = 0;
     bool eof_ = false;
     std::string error_;

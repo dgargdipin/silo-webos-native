@@ -49,6 +49,13 @@ public:
     virtual bool play() = 0;
     virtual bool pause() = 0;
     virtual bool pushEos() = 0;
+    virtual bool setTimeToDecode(int64_t ptsNs) { (void)ptsNs; return false; }
+    virtual bool sendSegmentEvent() { return false; }
+    // No-restart audio codec switch (webOS >= 6). Default: unsupported.
+    virtual bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) {
+        (void)codecName; (void)optInfoJson;
+        return false;
+    }
     virtual PipelineStats stats() const = 0;
 };
 

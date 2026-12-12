@@ -88,6 +88,7 @@ bool Demuxer::open(const std::string& path, std::string& error) {
         info.width = par->width;
         info.height = par->height;
         info.sampleRate = par->sample_rate;
+        info.profile = par->profile;
         info.channels = par->ch_layout.nb_channels;
         info.durationNs = rescaleToNs(st->duration, st->time_base);
         if (par->extradata && par->extradata_size > 0)
@@ -99,6 +100,7 @@ bool Demuxer::open(const std::string& path, std::string& error) {
 
 bool Demuxer::readNext(Packet& out) {
     if (!isOpen() || eof_) return false;
+    while (true) {
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) {
         error_ = "av_packet_alloc failed";
@@ -117,6 +119,11 @@ bool Demuxer::readNext(Packet& out) {
         return false;
     }
     const AVStream* st = impl_->fmt->streams[pkt->stream_index];
+    if (selectedAudio_ >= 0 && st->codecpar->codec_type == AVMEDIA_TYPE_AUDIO &&
+        pkt->stream_index != selectedAudio_) {
+        av_packet_free(&pkt);
+        continue;
+    }
     Packet p;
     const StreamInfo* info = nullptr;
     for (const auto& s : streams_)
@@ -135,6 +142,7 @@ bool Demuxer::readNext(Packet& out) {
     av_packet_free(&pkt);
     out = std::move(p);
     return true;
+    } // while(true): skip non-selected audio packets
 }
 
 bool Demuxer::seekToNs(int64_t targetNs) {

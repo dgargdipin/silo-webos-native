@@ -26,6 +26,10 @@ extern "C" {
 #ifdef TARGET_WEBOS
 #include <cstdlib>
 
+#include <atomic>
+#include <thread>
+
+#include <luna-service2/lunaservice.h>
 #include <nlohmann/json.hpp>
 
 #include "platform/debug_server.hpp"
@@ -105,6 +109,18 @@ int main() {
         bool cueVisible = false;
         int cueX = 0, cueY = 0, cueW = 0, cueH = 0;
         int64_t lastCuePtsNs = -1;
+        // Spike 4: Luna config capture + audio switch state.
+        std::atomic<int> platformCode{-1};
+        std::atomic<bool> supportHDR{false};
+        std::string edidType; // guarded by cueMutex
+        std::atomic<bool> switched{false};
+        std::atomic<bool> seekDone{false};
+        std::atomic<bool> seekOk{false};
+        uint64_t framesAtSeek = 0;
+        std::atomic<bool> switchOk{false};
+        int secondAudioIndex = -1;
+        int secondProfile = 0, secondChannels = 0, secondRate = 0;
+        bool secondRaw = true;
     } spike;
 #ifdef SILO_HAVE_FFMPEG
     {
@@ -118,7 +134,7 @@ int main() {
                 std::string m;
                 if (modeFile && std::getline(modeFile, m)) {
                     while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                    if (m == "overwrite" || m == "pressure") spike.mode = m;
+                    if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek") spike.mode = m;
                 }
             }
             if (spike.demux.open(appDir + "/fixture.mkv", err)) {
@@ -153,6 +169,57 @@ int main() {
                     }
                 }
 #endif
+                if (spike.mode == "switch") {
+                    // Record the second audio stream; selection stays
+                    // "all" until the mid-playback switch (Kodi usage:
+                    // switch happens on a running pipeline).
+                    bool first = true;
+                    for (const auto& st : spike.demux.streams()) {
+                        if (st.kind != player::StreamKind::Audio) continue;
+                        if (first) {
+                            first = false;
+                        } else {
+                            spike.secondAudioIndex = st.index;
+                            spike.secondProfile = st.profile;
+                            spike.secondChannels = st.channels;
+                            spike.secondRate = st.sampleRate;
+                            spike.secondRaw = !st.extradata.empty();
+                        }
+                    }
+                    std::cout << "silo: switch mode, target audio stream=" << spike.secondAudioIndex << std::endl;
+                }
+                // Luna config capture (detached; LSCallOneReply pumps internally).
+                std::thread([](Spike* sp) {
+                    LSError lserr{};
+                    LSHandle* sh = nullptr;
+                    if (!LSRegister(nullptr, &sh, &lserr) || !sh) return;
+                    std::string* out = new std::string();
+                    auto cb = [](LSHandle*, LSMessage* msg, void* ctx) -> bool {
+                        const char* payload = msg ? LSMessageGetPayload(msg) : nullptr;
+                        if (payload) *(std::string*)ctx = payload;
+                        return false;
+                    };
+                    LSError err2{};
+                    LSCallOneReply(sh, "luna://com.webos.service.config/getConfigs",
+                                   "{\"configNames\":[\"tv.model.*\",\"tv.nyx.*\"]}",
+                                   cb, out, nullptr, &err2);
+                    try {
+                        auto j = nlohmann::json::parse(*out);
+                        auto cfg = j.value("configs", nlohmann::json::object());
+                        if (cfg.contains("tv.nyx.platformCode") && cfg["tv.nyx.platformCode"].is_number())
+                            sp->platformCode.store(cfg["tv.nyx.platformCode"].get<int>());
+                        if (cfg.contains("tv.model.supportHDR") && cfg["tv.model.supportHDR"].is_boolean())
+                            sp->supportHDR.store(cfg["tv.model.supportHDR"].get<bool>());
+                        std::lock_guard<std::mutex> lk(sp->cueMutex);
+                        if (cfg.contains("tv.model.edidType") && cfg["tv.model.edidType"].is_string())
+                            sp->edidType = cfg["tv.model.edidType"].get<std::string>();
+                    } catch (...) {
+                    }
+                    std::fprintf(stderr, "silo: luna config platformCode=%d edid=%s hdr=%d\n",
+                                 sp->platformCode.load(), sp->edidType.c_str(), (int)sp->supportHDR.load());
+                    { LSError e3{}; LSUnregister(sh, &e3); }
+                    delete out;
+                }, &spike).detach();
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
                 std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
@@ -193,6 +260,14 @@ int main() {
                                  {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
                     pj["spikeMode"] = spike.mode;
                     pj["spikeStage"] = spike.stage;
+                    pj["platformCode"] = spike.platformCode.load();
+                    pj["supportHDR"] = spike.supportHDR.load();
+                    pj["edidType"] = spike.edidType;
+                    pj["audioSwitched"] = spike.switched.load();
+                    pj["audioSwitchOk"] = spike.switchOk.load();
+                    pj["seekDone"] = spike.seekDone.load();
+                    pj["seekOk"] = spike.seekOk.load();
+                    pj["framesAtSeek"] = spike.framesAtSeek;
                     s.player = pj.dump();
                 } catch (...) {
                 }
@@ -309,6 +384,37 @@ int main() {
                     }
                 }
 #endif
+                if (spike.mode == "switch" && !spike.switched.load() &&
+                    spike.secondAudioIndex >= 0 && st.frameReady >= 3) {
+                    spike.switched.store(true);
+                    spike.demux.selectAudioStream(spike.secondAudioIndex);
+                    nlohmann::json opt;
+                    opt["aacInfo"] = {{"channels", spike.secondChannels},
+                                      {"profile", spike.secondProfile + 1},
+                                      {"format", spike.secondRaw ? "raw" : "adts"},
+                                      {"frequency", spike.secondRate / 1000.0}};
+                    const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                    spike.switchOk.store(ok);
+                    server.logLine(std::string("spike: audio switch changeAudioCodec=") + (ok ? "ok" : "FAILED"));
+                    std::cout << "silo-spike: audio switch -> " << ok << std::endl;
+                }
+                if (spike.mode == "seek" && !spike.seekDone.load() && st.frameReady >= 3) {
+                    spike.seekDone.store(true);
+                    spike.framesAtSeek = st.frameReady;
+                    spike.videoQ.clear();
+                    spike.audioQ.clear();
+                    const bool flushed = spike.pipe->flush();
+                    const bool seeked = spike.demux.seekToNs(1200000000LL);
+                    bool ttd = false;
+                    if (seeked) ttd = spike.pipe->setTimeToDecode(1200000000LL);
+                    const bool seg = seeked && ttd && spike.pipe->sendSegmentEvent();
+                    spike.seekOk.store(flushed && seeked && ttd && seg);
+                    server.logLine(std::string("spike: seek flush=") + (flushed ? "ok" : "FAIL") +
+                                   " seek=" + (seeked ? "ok" : "FAIL") + " ttd=" + (ttd ? "ok" : "FAIL") +
+                                   " seg=" + (seg ? "ok" : "FAIL"));
+                    std::cout << "silo-spike: seek flushed=" << flushed << " seeked=" << seeked
+                              << " ttd=" << ttd << " seg=" << seg << std::endl;
+                }
                 // Fill queues from demux until full/EOF (bounded).
                 while (!spike.demux.eof()) {
                     player::Packet pkt;

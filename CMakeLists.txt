@@ -48,7 +48,11 @@ if(CMAKE_SYSROOT)
   target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp
     src/player/starfish_pipeline.cpp)
   find_library(SILO_PLAYERAPIS_LIBRARY NAMES playerAPIs REQUIRED)
-  target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY})
+  find_library(SILO_PF_LIBRARY NAMES pf-1.0 REQUIRED)
+  target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY} ${SILO_PF_LIBRARY} luna-service2 dl)
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(SILO_GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
+  target_link_libraries(silo PRIVATE PkgConfig::SILO_GLIB2)
   target_link_libraries(silo PRIVATE EGL GLESv2 wayland-client wayland-egl wayland-webos-client)
   # TV firmware libstdc++ is older than the SDK's (GLIBCXX_3.4.32 missing
   # on device, measured Task 5); Kodi likewise ships no libstdc++ NEEDED.

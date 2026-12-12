@@ -14,9 +14,14 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
+#include <dlfcn.h>
+
 #include <starfish-media-pipeline/StarfishMediaAPIs.h>
+#include <player-factory/custompipeline.hpp>
+#include <player-factory/customplayer.hpp>
 
 namespace player {
 namespace {
@@ -179,6 +184,52 @@ public:
         bool ok = false;
         guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
         return ok;
+    }
+
+    bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) override {
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
+        using Fn = bool (StarfishMediaAPIs::*)(const std::string&, const std::string&);
+        static Fn fn = [] {
+            void* p = dlsym(RTLD_DEFAULT,
+                "_ZN17StarfishMediaAPIs16changeAudioCodecERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_");
+            Fn f = nullptr;
+            if (p) std::memcpy(&f, &p, sizeof(f)); // member-ptr cast via storage
+            return f;
+        }();
+        if (!fn) {
+            recordError("changeAudioCodec symbol missing on this firmware");
+            return false;
+        }
+        bool ok = false;
+        guarded([&] { ok = (api->*fn)(codecName, optInfoJson); return ok; }, "changeAudioCodec");
+        return ok;
+    }
+
+    bool setTimeToDecode(int64_t ptsNs) override {
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
+        const std::string payload = buildSetTimeToDecodePayload(ptsNs);
+        bool ok = false;
+        guarded([&] { ok = api->setTimeToDecode(payload.c_str()); return ok; }, "setTimeToDecode");
+        return ok;
+    }
+
+    // Kodi seek sequence after flush: setTimeToDecode on first new video
+    // packet, then segment event on the pipeline (contract §3).
+    bool sendSegmentEvent() override {
+        StarfishMediaAPIs* api = api_.get();
+        if (!api || !api->player) return false;
+        bool ok = false;
+        guarded([&] {
+            auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+            auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(player->getPipeline().get());
+            if (!pipeline) return false;
+            pipeline->sendSegmentEvent();
+            return true;
+        }, "sendSegmentEvent");
+        (void)ok;
+        return true;
     }
 
     PipelineStats stats() const override {
