@@ -26,8 +26,16 @@
 # only, no .a) so libass links those from the sysroot; fribidi+harfbuzz
 # are absent from the sysroot, hence bundled static builds below.
 # Host deps: system freetype/fontconfig/fribidi/harfbuzz via pkg-config
-# (`--host` on a box without a C compiler re-execs in the pinned
-# gcc:bookworm Docker image, same pattern as tools/host-build.sh).
+# (`--host` on a box without a C compiler re-execs in Docker: derived
+# silo-tools:m0 image if present, else pinned gcc:bookworm + apt —
+# same pattern as tools/host-build.sh, see tools/Dockerfile.silo-tools).
+#
+# Stamp-skip (Task 5 Step 0): if the built libs exist AND the stamp
+# ($BUILDROOT/.silo-stamp-$MODE) matches fingerprint = hash(script +
+# mode + version-pin-derived config + prefixes + SDK root), skip the
+# rebuild. FORCE_REBUILD=1 overrides. ccache (when on PATH) wraps the
+# autotools CC/CXX; harfbuzz's meson cross file keeps direct SDK paths
+# (shortcut: meson binary entries take no wrapper prefix here).
 # Prerequisites: meson/ninja/pkg-config (+make/tar/sha512sum/curl-or-wget)
 # on PATH; cross needs WEBOS_SDK_ROOT sysroot (default ~/webos-sdk/…);
 # compiler-less boxes: run cross in pinned gcc:bookworm Docker (see report).
@@ -55,15 +63,24 @@ REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 # from tools/host-build.sh + system libass deps, run as the host uid/gid.
 if [ "$MODE" = host ] && ! command -v cc >/dev/null 2>&1 && ! command -v gcc >/dev/null 2>&1 \
    && [ -z "${SILO_FFMPEG_IN_DOCKER:-}" ]; then
+  if docker image inspect silo-tools:m0 >/dev/null 2>&1; then
+    DOCKER_IMAGE='silo-tools:m0'
+  else
+    DOCKER_IMAGE='gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeba33f90460'
+  fi
+  CCACHE_HOST_DIR=${SILO_CCACHE_DIR:-$HOME/.cache/silo-ccache}
+  mkdir -p "$CCACHE_HOST_DIR"
   exec docker run --rm \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e HOME=/tmp \
-    -e SILO_FFMPEG_IN_DOCKER=1 \
-    -v "$REPO:$REPO" -w "$REPO" \
-    'gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeba33f90460' \
+    -e SILO_FFMPEG_IN_DOCKER=1 -e CCACHE_DIR=/ccache -e FORCE_REBUILD="${FORCE_REBUILD:-}" \
+    -v "$REPO:$REPO" -v "$CCACHE_HOST_DIR:/ccache" -w "$REPO" \
+    "$DOCKER_IMAGE" \
     sh -c '
       set -eu
-      apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-        pkg-config libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev >/dev/null
+      if [ -z "${SILO_TOOLS_IMAGE:-}" ]; then
+        apt-get update -qq && apt-get install -y -qq --no-install-recommends \
+          pkg-config ccache libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev >/dev/null
+      fi
       exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups \
         "$0" --host
     ' "$REPO/tools/build-ffmpeg.sh"
@@ -102,6 +119,38 @@ FFMPEG_PREFIX="$REPO/third_party/ffmpeg$SUFFIX"
 LIBASS_PREFIX="$REPO/third_party/libass$SUFFIX"
 DEPS_PREFIX="$REPO/third_party/deps$SUFFIX"
 JOBS=$(nproc 2>/dev/null || echo 4)
+FFMPEG_VER=8.1.2
+LIBASS_VER=0.17.3
+SUB_DECODERS=ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
+FFMPEG_COMMON="--prefix=$FFMPEG_PREFIX --enable-static --disable-shared --enable-pic
+  --extra-version=silo-m0 --target-os=linux --enable-pthreads --disable-autodetect
+  --disable-programs --disable-doc --disable-avdevice --disable-avfilter
+  --disable-swscale --disable-swresample
+  --disable-encoders --disable-muxers --disable-network
+  --disable-decoders --enable-decoder=$SUB_DECODERS"
+
+# Stamp-skip: fingerprint covers this script (all configure lines + pins),
+# mode, config strings and prefixes; any edit invalidates the stamp.
+STAMP_FILE="$BUILDROOT/.silo-stamp-$MODE"
+stamp_fingerprint() {
+  { sha256sum "$0" | cut -d' ' -f1
+    printf 'MODE=%s TRIPLE=%s\nFFMPEG=%s LIBASS=%s\nSUB_DECODERS=%s\nFFMPEG_COMMON=%s\nPREFIXES=%s %s %s SDK=%s\n' \
+      "$MODE" "$TRIPLE" "$FFMPEG_VER" "$LIBASS_VER" "$SUB_DECODERS" "$FFMPEG_COMMON" \
+      "$FFMPEG_PREFIX" "$LIBASS_PREFIX" "$DEPS_PREFIX" "${SDK_ROOT:-}"
+  } | sha256sum | cut -d' ' -f1
+}
+libs_exist() {
+  [ -f "$FFMPEG_PREFIX/lib/libavformat.a" ] && [ -f "$LIBASS_PREFIX/lib/libass.a" ] || return 1
+  if [ "$MODE" = cross ]; then
+    [ -f "$DEPS_PREFIX/lib/libharfbuzz.a" ] && [ -f "$DEPS_PREFIX/lib/libfribidi.a" ]
+  fi
+}
+if [ -z "${FORCE_REBUILD:-}" ] && libs_exist && command -v sha256sum >/dev/null 2>&1; then
+  if [ -f "$STAMP_FILE" ] && [ "$(cat "$STAMP_FILE")" = "$(stamp_fingerprint)" ]; then
+    echo "build-ffmpeg: stamp match ($MODE) — built libs present, skipping rebuild (FORCE_REBUILD=1 to override)"
+    exit 0
+  fi
+fi
 
 fetch() { # name url sha512
   f="$SRCDIR/$1"
@@ -119,8 +168,6 @@ extract() { # tarball destdir
   tar -xf "$SRCDIR/$1" -C "$BUILDROOT/$2" --strip-components=1
 }
 
-FFMPEG_VER=8.1.2
-LIBASS_VER=0.17.3
 fetch ffmpeg-$FFMPEG_VER.tar.xz https://mirrors.kodi.tv/build-deps/sources/ffmpeg-$FFMPEG_VER.tar.xz b3adc16fe426217bb607da01c4137cee0a9788fc08e077874336db185d2b7287746a7dc94cf0181ea92cd8afcdb06094ee9456e2986112354f84538cb9a5ed0b
 fetch libass-$LIBASS_VER.tar.xz https://mirrors.kodi.tv/build-deps/sources/libass-$LIBASS_VER.tar.xz c8da55d38159d45838b359547ac1f83aa40665448b71e404ec8bdce68e0b3f46e80ab88c0194697bff0275d88ca86d58a0cf8a8cbc6dfc3ee1dc40d33d532dfc
 
@@ -128,7 +175,11 @@ if [ "$MODE" = cross ]; then
   fetch fribidi-1.0.16.tar.xz https://mirrors.kodi.tv/build-deps/sources/fribidi-1.0.16.tar.xz e3a56f36155f6813e3609473639fc533de742309f561c463012dc90b412a1ac7694b765d92669b2cbfaee973ca0e92fa5e926e68a1a078921f26ef17d82ab651
   fetch harfbuzz-14.2.0.tar.xz https://mirrors.kodi.tv/build-deps/sources/harfbuzz-14.2.0.tar.xz 5c9367cf28516c5932c84bcd392dba737cd7e451c864c4fe3bd38c49b38c822fdaa07b197c24e361ce14e2bbec2dc018e220693a0bfe39cefc5336e928b8b4c9
 
-  export CC="$SDK_ROOT/bin/$TRIPLE-gcc" CXX="$SDK_ROOT/bin/$TRIPLE-g++"
+  if command -v ccache >/dev/null 2>&1; then
+    export CC="ccache $SDK_ROOT/bin/$TRIPLE-gcc" CXX="ccache $SDK_ROOT/bin/$TRIPLE-g++"
+  else
+    export CC="$SDK_ROOT/bin/$TRIPLE-gcc" CXX="$SDK_ROOT/bin/$TRIPLE-g++"
+  fi
   export AR="$SDK_ROOT/bin/$TRIPLE-ar" RANLIB="$SDK_ROOT/bin/$TRIPLE-ranlib" STRIP="$SDK_ROOT/bin/$TRIPLE-strip"
   # Bundled deps first, then sysroot freetype/fontconfig. SYSTEM_* dirs keep
   # pkg-config from emitting host paths for the sysroot .pc files (prefix=/usr).
@@ -189,6 +240,8 @@ EOF
   ninja -C "$BUILDROOT/harfbuzz-build" -j"$JOBS"
   ninja -C "$BUILDROOT/harfbuzz-build" install
 else
+  if [ -z "${CC:-}" ] && command -v ccache >/dev/null 2>&1; then CC="ccache cc"; fi
+  if [ -z "${CXX:-}" ] && command -v ccache >/dev/null 2>&1; then CXX="ccache c++"; fi
   export CC=${CC:-cc} CXX=${CXX:-c++}
   export AR=${AR:-ar}
   unset PKG_CONFIG_LIBDIR PKG_CONFIG_SYSTEM_INCLUDE_PATH PKG_CONFIG_SYSTEM_LIBRARY_PATH
@@ -205,13 +258,6 @@ LIBASS_HOST=; [ "$MODE" = cross ] && LIBASS_HOST="--host=$TRIPLE"
 
 echo "build-ffmpeg: FFmpeg $FFMPEG_VER (static, $MODE)"
 extract ffmpeg-$FFMPEG_VER.tar.xz ffmpeg
-SUB_DECODERS=ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
-FFMPEG_COMMON="--prefix=$FFMPEG_PREFIX --enable-static --disable-shared --enable-pic
-  --extra-version=silo-m0 --target-os=linux --enable-pthreads --disable-autodetect
-  --disable-programs --disable-doc --disable-avdevice --disable-avfilter
-  --disable-swscale --disable-swresample
-  --disable-encoders --disable-muxers --disable-network
-  --disable-decoders --enable-decoder=$SUB_DECODERS"
 if [ "$MODE" = cross ]; then
   # shellcheck disable=SC2086
   ( cd "$BUILDROOT/ffmpeg" \
@@ -246,4 +292,8 @@ for lib in "$FFMPEG_PREFIX/lib/libavformat.a" "$LIBASS_PREFIX/lib/libass.a"; do
   echo "build-ffmpeg: arch assertion PASS ($MODE): $lib"
   file "$TMPD/$FIRST_OBJ"
 done
+if command -v sha256sum >/dev/null 2>&1; then
+  stamp_fingerprint > "$STAMP_FILE"
+  echo "build-ffmpeg: stamp written ($MODE) -> $STAMP_FILE"
+fi
 echo "build-ffmpeg: done ($MODE) -> $FFMPEG_PREFIX, $LIBASS_PREFIX"

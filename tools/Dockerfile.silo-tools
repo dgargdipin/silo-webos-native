@@ -1,0 +1,26 @@
+# Derived tooling image for host/cross builds (Task 5 Step 0).
+# One apt run at image-build time instead of per-invocation installs in
+# tools/host-build.sh / tools/build-ffmpeg.sh (which fall back to the
+# pinned gcc:bookworm + per-run apt when this image is absent).
+#
+# Build:  docker build -f tools/Dockerfile.silo-tools -t silo-tools:m0 tools/
+# Rebuild when this file changes; scripts detect it via
+# `docker image inspect silo-tools:m0` (or SILO_TOOLS_IMAGE=1 baked below).
+#
+# Deviation (measured, Task 5 Step 0): valgrind is NOT preinstalled.
+# Its Depends: libc6-dbg pins the exact libc6 version, forcing
+# libc6/libc6-dev 2.36-9+deb12u10 -> deb12u15 at image build; the
+# upgraded headers break this image's GCC 15.2 (<mutex> fails in
+# bits/std_mutex.h) — the same hazard tools/host-build.sh documents
+# for per-run valgrind installs. Workarounds (--no-upgrade, force-
+# depends dpkg) were tested and fail (valgrind refuses to run without
+# matching libc6-dbg). So VALGRIND=1 keeps the proven path: install
+# after the build inside the container (host-build.sh does this when
+# `command -v valgrind` fails). All other tools are preinstalled.
+FROM gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeba33f90460
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      cmake meson ninja-build ccache file pkg-config curl \
+      libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev \
+ && rm -rf /var/lib/apt/lists/*
+ENV SILO_TOOLS_IMAGE=1

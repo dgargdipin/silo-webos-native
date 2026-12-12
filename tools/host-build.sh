@@ -1,8 +1,14 @@
 #!/bin/sh
 # Host build+test in Docker (this box has no host cmake/gcc).
-# Pinned gcc:bookworm (g++ 15.2.0, Debian 12); cmake 3.25.1 apt-installed
-# per run (~seconds). Build runs as the host uid/gid via setpriv so
-# build-host/ stays host-owned, not root-owned.
+# Prefer derived image silo-tools:m0 (tools/Dockerfile.silo-tools:
+# digest-pinned gcc:bookworm + cmake/meson/ninja/valgrind/ccache/file/
+# pkg-config preinstalled, one apt run at image build). Fallback when
+# absent: pinned gcc:bookworm (g++ 15.2.0, Debian 12) + per-run apt.
+# ccache: host-persisted ~/.cache/silo-ccache (override SILO_CCACHE_DIR)
+# bind-mounted at /ccache; wired via CMAKE_*_COMPILER_LAUNCHER unless
+# BUILD_ARGS sets a launcher. Warm hits make incremental rebuilds
+# near-instant; cold cache behaves like a normal build. Build runs as
+# the host uid/gid via setpriv so build-host/ stays host-owned.
 #
 # Usage:
 #   tools/host-build.sh [extra ctest args...]
@@ -25,24 +31,40 @@
 # build variants (plain <-> sanitizer <-> valgrind).
 set -eu
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-IMAGE='gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeba33f90460'
+if docker image inspect silo-tools:m0 >/dev/null 2>&1; then
+  IMAGE='silo-tools:m0'
+else
+  IMAGE='gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeba33f90460'
+fi
+CCACHE_HOST_DIR=${SILO_CCACHE_DIR:-$HOME/.cache/silo-ccache}
+mkdir -p "$CCACHE_HOST_DIR"
+case "${BUILD_ARGS:-}" in
+  *COMPILER_LAUNCHER*) LAUNCH_ARGS='' ;;
+  *) LAUNCH_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache' ;;
+esac
 exec docker run --rm \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e HOME=/tmp \
   -e BUILD_ARGS="${BUILD_ARGS:-}" -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
-  -e VALGRIND="${VALGRIND:-}" \
-  -v "$REPO:/src" -w /src \
+  -e VALGRIND="${VALGRIND:-}" -e LAUNCH_ARGS="$LAUNCH_ARGS" \
+  -e CCACHE_DIR=/ccache \
+  -v "$REPO:/src" -v "$CCACHE_HOST_DIR:/ccache" -w /src \
   "$IMAGE" \
   sh -c '
     set -eu
-    apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake $EXTRA_PACKAGES >/dev/null
+    if [ -z "${SILO_TOOLS_IMAGE:-}" ]; then
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ccache $EXTRA_PACKAGES >/dev/null
+    elif [ -n "${EXTRA_PACKAGES:-}" ]; then
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends $EXTRA_PACKAGES >/dev/null
+    fi
     setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups sh -c '\''
       set -eu
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
-      cmake -S . -B build-host $BUILD_ARGS
+      cmake -S . -B build-host $LAUNCH_ARGS $BUILD_ARGS
       cmake --build build-host
+      command -v ccache >/dev/null && ccache --show-stats | grep -E "Hits:|Misses:" || true
     '\'' sh
-    if [ -n "$VALGRIND" ]; then
+    if [ -n "$VALGRIND" ] && ! command -v valgrind >/dev/null 2>&1; then
       apt-get install -y -qq --no-install-recommends valgrind >/dev/null
     fi
     exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups sh -c '\''
