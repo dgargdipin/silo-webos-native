@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,14 @@ public:
     uint64_t frames() const { return frames_.load(); }
     uint64_t presentErrors() const { return presentErrors_.load(); }
 
+    // Exported video plane (M1): wl_webos_foreign video_object assigned
+    // during init; windowId feeds the Starfish Load payload.
+    bool exportedReady() const { return exportedReady_.load(); }
+    std::string exportedWindowId() const;
+    // Foreign-protocol callback entry (called on the Wayland dispatch
+    // thread with the assigned window id).
+    void onExportedWindowId(const char* windowId, uint32_t exportedType);
+
 private:
     bool render(); // clear + text quad, no swap
 
@@ -49,6 +58,11 @@ private:
     void* eglContext_ = nullptr;
     void* eglWindow_ = nullptr;
     void* wlSurface_ = nullptr;
+    void* compositor_ = nullptr;
+    void* exported_ = nullptr;
+    mutable std::mutex exportedMutex_;
+    std::string exportedWindowId_;
+    std::atomic<bool> exportedReady_{false};
     unsigned int textTexture_ = 0;
     unsigned int program_ = 0;
     int textW_ = 0;

@@ -1,0 +1,8 @@
+1
+00:00:00,200 --> 00:00:00,900
+BOTTOMCUE first line
+
+2
+00:00:01,100 --> 00:00:01,800
+{\an8}TOPCUE second line
+

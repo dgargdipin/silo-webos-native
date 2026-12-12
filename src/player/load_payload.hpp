@@ -1,0 +1,34 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+
+#include "player/packet_queue.hpp"
+
+namespace player {
+
+// Subset of the Kodi Load payload (docs/kodi-reference.md §1) needed by
+// the BUFFERSTREAM adapter. Field spelling follows the wire protocol
+// exactly, including Kodi's "seperatedPTS".
+struct LoadSpec {
+    std::string appId = "dev.ether.silowebos.native";
+    std::string windowId; // exported Wayland foreign window id ("" = none yet)
+    std::string videoCodec; // pipeline name, e.g. "H264", "HEVC"
+    std::string audioCodec; // pipeline name, e.g. "AAC", "EAC3" ("" if none)
+    bool needAudio = true;
+    int width = 0;
+    int height = 0;
+    int fpsRate = 0;
+    int fpsScale = 0;
+    int64_t ptsToDecodeNs = 0;
+    bool immersiveAtmos = false;
+};
+
+std::string buildLoadPayload(const LoadSpec& spec);
+std::string buildFeedPayload(const Packet& packet);
+std::string buildSetTimeToDecodePayload(int64_t ptsNs);
+// Pipeline codec name for an FFmpeg codec name ("h264" -> "H264", ...).
+// Returns "" for unsupported codecs.
+std::string pipelineCodecName(const std::string& ffmpegCodecName);
+
+} // namespace player

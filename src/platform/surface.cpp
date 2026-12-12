@@ -22,6 +22,7 @@
 #include <wayland-client-protocol.h>
 #include <wayland-egl.h>
 #include <wayland-webos-shell-client-protocol.h>
+#include <wayland-webos-foreign-client-protocol.h>
 
 namespace platform {
 namespace {
@@ -177,6 +178,7 @@ struct Globals {
     wl_compositor* compositor = nullptr;
     wl_shell* shell = nullptr;
     wl_webos_shell* webosShell = nullptr;
+    wl_webos_foreign* webosForeign = nullptr;
 };
 
 void registryHandler(void* data, wl_registry* reg, uint32_t name, const char* iface, uint32_t version) {
@@ -188,6 +190,8 @@ void registryHandler(void* data, wl_registry* reg, uint32_t name, const char* if
         g->shell = (wl_shell*)wl_registry_bind(reg, name, &wl_shell_interface, 1);
     else if (std::strcmp(iface, "wl_webos_shell") == 0)
         g->webosShell = (wl_webos_shell*)wl_registry_bind(reg, name, &wl_webos_shell_interface, version < 2 ? version : 2);
+    else if (std::strcmp(iface, "wl_webos_foreign") == 0)
+        g->webosForeign = (wl_webos_foreign*)wl_registry_bind(reg, name, &wl_webos_foreign_interface, version < 1 ? version : (version > 2 ? 2 : version));
 }
 void registryRemover(void*, wl_registry*, uint32_t) {}
 
@@ -204,7 +208,42 @@ void onExposed(void*, wl_webos_shell_surface*, wl_array* rects) {
 void onStateAbout(void*, wl_webos_shell_surface*, uint32_t) {}
 void onAddonStatus(void*, wl_webos_shell_surface*, uint32_t) {}
 
+void onWindowIdAssigned(void* data, wl_webos_exported*, const char* window_id, uint32_t exported_type) {
+    if (data) static_cast<Surface*>(data)->onExportedWindowId(window_id, exported_type);
+}
+
 } // namespace
+
+std::string Surface::exportedWindowId() const {
+    std::lock_guard<std::mutex> lock(exportedMutex_);
+    return exportedWindowId_;
+}
+
+void Surface::onExportedWindowId(const char* windowId, uint32_t exportedType) {
+    {
+        std::lock_guard<std::mutex> lock(exportedMutex_);
+        exportedWindowId_ = windowId ? windowId : "";
+    }
+    exportedReady_.store(true);
+    std::fprintf(stderr, "silo-surface: exported window id assigned type=%u id=%s\n",
+                 exportedType, exportedWindowId_.c_str());
+    // Full-frame crop/upscale regions (Kodi SetExportedWindow pattern):
+    // original == source == destination == whole surface.
+    if (exported_ && compositor_) {
+        auto* exp = (wl_webos_exported*)exported_;
+        auto* comp = (wl_compositor*)compositor_;
+        wl_region* orig = wl_compositor_create_region(comp);
+        wl_region* src = wl_compositor_create_region(comp);
+        wl_region* dst = wl_compositor_create_region(comp);
+        wl_region_add(orig, 0, 0, width_, height_);
+        wl_region_add(src, 0, 0, width_, height_);
+        wl_region_add(dst, 0, 0, width_, height_);
+        wl_webos_exported_set_crop_region(exp, orig, src, dst);
+        wl_region_destroy(orig);
+        wl_region_destroy(src);
+        wl_region_destroy(dst);
+    }
+}
 
 bool Surface::init(const std::string& versionText) {
     const char* wd = std::getenv("WAYLAND_DISPLAY");
@@ -226,6 +265,7 @@ bool Surface::init(const std::string& versionText) {
 
     wl_surface* surf = wl_compositor_create_surface(globals.compositor);
     wlSurface_ = surf;
+    compositor_ = globals.compositor;
 
     wl_egl_window* eglWin = wl_egl_window_create(surf, width_, height_);
     eglWindow_ = eglWin;
@@ -249,6 +289,19 @@ bool Surface::init(const std::string& versionText) {
         wl_shell_surface_set_class(sh, kAppId);
         wl_shell_surface_set_title(sh, "Silo");
         wl_shell_surface_set_toplevel(sh);
+    }
+
+    // Exported video plane (M1): ask the compositor for a video_object
+    // window id on this surface; the pipeline Load payload carries it.
+    if (globals.webosForeign) {
+        wl_webos_exported* exp = wl_webos_foreign_export_element(
+            globals.webosForeign, surf, WL_WEBOS_FOREIGN_WEBOS_EXPORTED_TYPE_VIDEO_OBJECT);
+        exported_ = exp;
+        static const wl_webos_exported_listener exportedListener{onWindowIdAssigned};
+        wl_webos_exported_add_listener(exp, &exportedListener, this);
+        std::fprintf(stderr, "silo-surface: foreign export requested\n");
+    } else {
+        std::fprintf(stderr, "silo-surface: no wl_webos_foreign global (exported plane unavailable)\n");
     }
 
     // EGL display: Wayland platform display (Kodi pattern), fallback plain.

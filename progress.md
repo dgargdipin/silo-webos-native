@@ -191,3 +191,9 @@ vendoring manifest/README (final review)`):
   `tools/build-ffmpeg.sh`'s header.
 - **Host tests** — fresh `tools/host-build.sh` exit 0: build green,
   ctest 1/1 PASS (`unit`, 2.53 s).
+
+## M1 spike progress (2026-12-12, autonomous continuation)
+- Spike 1 (R10 ABI/service smoke) PASS on-TV: exported window `_Window_Id_17`, Load (args-wrapped BUFFERSTREAM payload) -> loadCompleted, all 206 fixture packets accepted (30V+176A), Annex-B conversion via FFmpeg h264_mp4toannexb bsf required for FRAMEREADY (AVCC direct feed produced 0 frames), frameReady=12 advancing PTS to 1.933s, EOS + clean unloadCompleted, 0 errors. Physical panel picture is owner-eyeball territory (same carried item class as M0 waiver (i)).
+- Crash lesson: bare Load payload (no {"args":[...]}) -> TV lib throws std::out_of_range "No such node (args)" -> SIGABRT. Adapter now wraps payload + try/catch-guards every Starfish call (never let ABI exceptions escape).
+- Codec names corrected per Kodi map: HEVC->"H265", EAC3->"AC3 PLUS".
+- Host suite: 20 cases / 561 assertions (queue, payload, demuxer+annexb, debugapi gating).

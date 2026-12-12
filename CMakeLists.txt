@@ -37,14 +37,18 @@ if(SILO_GIT_STAMPED)
   add_compile_definitions(SILO_GIT_STAMPED=1)
 endif()
 
-add_executable(silo src/main.cpp)
+add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp
+  src/player/pipeline_adapter.cpp)
 target_include_directories(silo PRIVATE src third_party)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
 # Cross-only: sysroot EGL/GLES are link-only stubs (device provides
 # real libs at runtime, R10); host builds keep the version-print demo.
 if(CMAKE_SYSROOT)
-  target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp)
+  target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp
+    src/player/starfish_pipeline.cpp)
+  find_library(SILO_PLAYERAPIS_LIBRARY NAMES playerAPIs REQUIRED)
+  target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY})
   target_link_libraries(silo PRIVATE EGL GLESv2 wayland-client wayland-egl wayland-webos-client)
   # TV firmware libstdc++ is older than the SDK's (GLIBCXX_3.4.32 missing
   # on device, measured Task 5); Kodi likewise ships no libstdc++ NEEDED.
@@ -64,6 +68,7 @@ find_package(Libass)
 if(FFmpeg_FOUND)
   target_link_libraries(silo PRIVATE FFmpeg::avformat)
   target_compile_definitions(silo PRIVATE SILO_HAVE_FFMPEG=1)
+  target_sources(silo PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp)
 elseif(CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT)
   message(FATAL_ERROR "FFmpeg not found for cross build — run tools/build-ffmpeg.sh")
 endif()
@@ -80,7 +85,16 @@ if(NOT CMAKE_CROSSCOMPILING)
   enable_testing()
   find_package(Threads REQUIRED)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
-    tests/unit/test_debugapi_gating.cpp src/platform/debug_server.cpp)
+    tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
+    tests/unit/test_load_payload.cpp src/platform/debug_server.cpp
+    src/player/packet_queue.cpp src/player/load_payload.cpp
+    src/player/pipeline_adapter.cpp)
+  if(FFmpeg_FOUND)
+    target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp tests/unit/test_demuxer.cpp)
+    target_link_libraries(unit PRIVATE FFmpeg::avformat)
+    target_compile_definitions(unit PRIVATE SILO_HAVE_FFMPEG=1)
+    target_compile_definitions(unit PRIVATE SILO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+  endif()
   target_link_libraries(unit PRIVATE Threads::Threads)
   target_include_directories(unit PRIVATE src third_party third_party/doctest)
   add_test(NAME unit COMMAND unit)
