@@ -147,12 +147,14 @@ is set — shipped in the production IPK inert-by-flag, owner-approved):
   `__siloSubTrace` equivalent: subtitle inventory, served path, cue
   counts, current cue, track states) and recent log lines.
 - `GET /screenshot` — PNG readback of the current frame (headless or on-TV).
+- `POST /input` — inject remote keys (up/down/left/right/enter/back/
+  long-press) through the same handler the physical remote uses. This is
+  what lets the dev/QA cycle reproduce on-TV issues and drive scripted
+  passes without a human at the panel; headless integration tests use the
+  same handler in-process.
 
-No input-injection or command endpoints: headless integration tests drive
-key handling in-process through the same functions the remote handler
-calls; on-TV verification is state/screenshot assertion after human
-remote steps. Transport reachability through the laptop tunnel is an
-M0/M2 spike.
+No command-execution endpoint. Transport reachability through the laptop
+tunnel is an M0/M2 spike.
 
 ### 5.2 Layout/focus engine (the part that must feel native)
 
@@ -185,12 +187,14 @@ Layers, cheapest first; all run locally in the port repo, CI-ready:
 4. **Integration**: mock Ether server (recorded responses, scripted failures:
    422/503, changed-identity, transport-refused) driving full screen flows
    through the debug API (`/input` + `/state` assertions) headlessly.
-5. **On-TV QA**: human-driven remote passes (today's Customer routines)
-   verified by debug-API `/state` + `/screenshot` assertions pulled over
-   the tunnel — e.g. subtitle select at t≈3:17 asserts current-cue text
-   and placement fields in state, HUD traversal asserted via focused
-   element id in state after each press. Automation of the presses
-   themselves lives in layer 4 (headless, in-process).
+5. **On-TV QA**: scripted passes over the tunnel via debug-API `/input`
+   (keys) with `/state` + `/screenshot` assertions — replicating today's
+   CDP-driven Customer routines exactly (cold boot, CW play, subtitle
+   select at t≈3:17 top-cue check, deep-resume switch, HUD traversal,
+   episode-rail traversal, Versions pick flow). This is the parent/QA
+   reproduction path; removing it was considered and rejected at design
+   review (owner, 2026-12-11) because on-device issues must be
+   reproducible without a human at the panel.
 6. **Media matrix**: generated fixtures (SRT/ASS/WebVTT/SSA/PGS, uppercase
    tags, top placement, colors, italics) + real-file spot checks (Mentalist
    E11 top cue, LOTR HEVC, Dune DV8) asserting cue placement/readback via
