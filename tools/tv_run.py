@@ -46,6 +46,12 @@ def mono_ms():
     return time.monotonic() * 1000.0
 
 
+def generate_run_id(stamp=None):
+    """Run id unique even when two runs start in the same wall-clock second."""
+    stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    return "run-%s-%s" % (stamp, os.urandom(6).hex())
+
+
 def player_of(state):
     p = state.get("player") if isinstance(state, dict) else None
     return p if isinstance(p, dict) else {}
@@ -107,24 +113,29 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
     max_video_end = num(video_g, "maxFedEndNs")
     max_audio_end = num(audio_g, "maxFedEndNs")
 
-    def lead(accepted_end, last_pts):
+    def lead(accepted_end):
         # player.schemaVersion=1: leadMs = (maxFedEndNs - presentationPtsNs)/1e6.
-        # Positive means fed ahead of the clock; negative is starvation. With
-        # no published end, last accepted PTS is a conservative lower bound
-        # on the same signed quantity.
-        anchor = accepted_end if accepted_end is not None else last_pts
-        if pres is None or anchor is None:
+        # Positive means fed ahead of the clock; negative is starvation. The
+        # last accepted PTS is not the accepted end: without maxFedEndNs the
+        # lead is unavailable (null), never a different fact.
+        if pres is None or accepted_end is None:
             return None
-        return round((anchor - pres) / 1e6, 3)
+        return round((accepted_end - pres) / 1e6, 3)
 
     first_failure = None
     if p.get("startupFailed"):
         first_failure = "startup-failed: " + str(p.get("lastError") or "")
+    elif pipeline_g.get("firstError"):
+        first_failure = str(pipeline_g.get("firstError"))
+    elif pipeline_g.get("lastError") is not None:
+        first_failure = str(pipeline_g.get("lastError"))
     elif p.get("lastError"):
         first_failure = str(p["lastError"])
 
     stage_names = {1: "feeding", 2: "draining", 3: "done", 4: "failed"}
     stage = session_g.get("stage")
+    if isinstance(stage, int):
+        stage = stage_names.get(stage, stage)
     if stage is None:
         stage = stage_names.get(as_int(p.get("spikeStage")))
 
@@ -154,8 +165,11 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "mode": run_g.get("mode"),
             "firmware": run_g.get("firmware"),
             "platformCode": flat("platformCode"),
-            "elapsedMs": round(elapsed_ms, 1),
-            "snapshotSeq": seq,
+            "elapsedMs": (as_int(run_g.get("elapsedMs"))
+                          if typed and run_g.get("elapsedMs") is not None
+                          else round(elapsed_ms, 1)),
+            "snapshotSeq": (as_int(run_g.get("snapshotSeq"))
+                            if typed and run_g.get("snapshotSeq") is not None else seq),
         },
         "session": {
             "generation": session_g.get("generation"),
@@ -164,8 +178,8 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "loaded": session_g.get("loaded") if "loaded" in session_g else flat_bool("loaded"),
             # startSegmentAccepted is only a segment dispatch, not Play().
             "playAccepted": session_g.get("playAccepted"),
-            "playingObserved": (session_g.get("playingObserved")
-                                if "playingObserved" in session_g else flat_bool("playing")),
+            # A flat "playing" is Play()'s return, not observed presentation.
+            "playingObserved": session_g.get("playingObserved"),
             "demuxEof": session_g.get("demuxEof"),
             "eosRequested": session_g.get("eosRequested"),
             "eosCompleted": session_g.get("eosCompleted"),
@@ -204,10 +218,11 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "queueBytes": as_int(video_g.get("queueBytes")),
             "fedPackets": num(video_g, "fedPackets", "fedVideoPackets"),
             "fedBytes": as_int(video_g.get("fedBytes")),
-            "feedFull": num(video_g, "feedFullCount", "bufferFullEvents"),
+            # Aggregate BufferFull is pipeline-level, not a per-stream fact.
+            "feedFull": as_int(video_g.get("feedFullCount")),
             "minLeadMs": as_int(video_g.get("minLeadMs")),
             "maxFeedGapMs": as_int(video_g.get("maxFeedGapMs")),
-            "acceptedLeadMs": lead(max_video_end, last_video),
+            "acceptedLeadMs": lead(max_video_end),
         },
         "audio": {
             "streamIndex": as_int(audio_g.get("streamIndex")),
@@ -225,10 +240,11 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "fedBytes": as_int(audio_g.get("fedBytes")),
             "queuePackets": as_int(audio_g.get("queuePackets")),
             "queueBytes": as_int(audio_g.get("queueBytes")),
-            "feedFull": num(audio_g, "feedFullCount", "bufferFullEvents"),
+            # Aggregate BufferFull is pipeline-level, not a per-stream fact.
+            "feedFull": as_int(audio_g.get("feedFullCount")),
             "minLeadMs": as_int(audio_g.get("minLeadMs")),
             "maxFeedGapMs": as_int(audio_g.get("maxFeedGapMs")),
-            "acceptedLeadMs": lead(max_audio_end, last_audio),
+            "acceptedLeadMs": lead(max_audio_end),
             # Independent audio presentation stays null: the shared pipeline
             # clock is not proof of audio output and the video PTS is never
             # copied into it (audit 4.4).
@@ -254,24 +270,53 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
         },
         "timing": {name: timing(name) for name in
                    ("loopMs", "renderMs", "swapMs", "demuxMs", "feedMs")},
+        # Compatibility counters, filled from the typed group that owns the
+        # same fact when the app publishes one. Unavailable stays null.
         "counters": {
             "loads": flat("loads"),
             "loadCompleted": flat("loadCompleted"),
             "unloads": flat("unloads"),
-            "unloadCompleted": flat("unloadCompleted"),
-            "frameReady": flat("frameReady"),
-            "errors": flat("errors"),
+            "unloadCompleted": num(session_g, "unloadCompleted", "unloadCompleted"),
+            "frameReady": num(clock_g, "frameReadyCount", "frameReady"),
+            "errors": num(pipeline_g, "errors", "errors"),
             "feedOk": flat("feedOk"),
-            "feedErrors": flat("feedErrors"),
-            "fedVideoPackets": flat("fedVideoPackets"),
-            "fedAudioPackets": flat("fedAudioPackets"),
+            "feedErrors": num(pipeline_g, "feedErrors", "feedErrors"),
+            "fedVideoPackets": num(video_g, "fedPackets", "fedVideoPackets"),
+            "fedAudioPackets": num(audio_g, "fedPackets", "fedAudioPackets"),
             "endOfStream": flat("endOfStream"),
             "eosSettled": flat_bool("eosSettled"),
-            "droppedFrames": flat("droppedFrames"),
+            "droppedFrames": num(clock_g, "droppedFrames", "droppedFrames"),
             "lastEvent": p.get("lastEvent"),
-            "lastError": p.get("lastError"),
+            "lastError": (pipeline_g.get("lastError", p.get("lastError"))
+                            if typed else p.get("lastError")),
         },
     }
+
+
+def artifact_identity(snap, run_meta, require_all=False):
+    """Mismatch detail when device artifact identity is not fully verified.
+
+    Schema v1 promises both hashes. An actual mismatch always fails. A hash
+    the app has not published yet only fails once ``require_all`` is set (the
+    ok decision): early snapshots may precede publication, but a complete run
+    must publish BOTH -- one matching hash is not evidence for the other
+    artifact. A legacy app that publishes no identity is not guessed at.
+    """
+    keys = ("binarySha256", "fixtureSha256")
+    published = [(k, snap["run"].get(k)) for k in keys]
+    if not any(run_meta.get(k) is not None for k in keys):
+        return None
+    if snap.get("schemaVersion") != 1 and not any(v is not None for _, v in published):
+        return None
+    for key, pub in published:
+        want = run_meta.get(key)
+        if pub is None:
+            if require_all:
+                return "%s: device did not publish a hash" % key
+            continue
+        if want is not None and pub != want:
+            return "%s: device %s != staged %s" % (key, pub, want)
+    return None
 
 
 # ------------------------------------------------------------- event history
@@ -313,14 +358,18 @@ class EventHistory:
 
 def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
              consecutive_http_failures, fixture_present, binary_present, run_id_changed,
-             expected_run_id=None, artifact_mismatch=None):
+             expected_run_id=None, artifact_mismatch=None, eos_settled_seen=False):
     """Return (outcome, detail) or (None, None).
 
     Rule order is deliberate: identity and input evidence come before playback
     criteria, and "ok" is only returned for a terminal state with positive
-    frame progression, a successful terminal stage and a completed unload.
+    frame progression, an explicit successful terminal stage and a completed
+    unload. ``eos_settled_seen`` carries settled EOS evidence observed earlier:
+    unload clears the live flag, which must not erase the fact.
     """
     c = snap["counters"]
+    session = snap["session"]
+    pipeline = snap["pipeline"]
     p = player_of(raw)
     log = " ".join(str(x) for x in raw.get("log") or []) if isinstance(raw.get("log"), list) else ""
     elapsed = now_ms - first_seen_ms
@@ -352,12 +401,25 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
         return "zero-frame-timeout", "fedVideoPackets=%d frameReady=0 after %dms" % (
             fed_video, args.zero_frame_after_ms)
 
+    # A canonical typed failure text is an error even when the flat counter is
+    # absent: a v1 app may publish only the pipeline group.
+    errors = c["errors"] or 0
+    if pipeline.get("firstError"):
+        errors = max(errors, 1)
+
     unloads = c["unloads"] or 0
     unload_done = c["unloadCompleted"] or 0
     unload_pending = unloads > unload_done
-    failed_stage = "spike-failed" in log
-    successful_stage = "spike: done" in log or unload_done > 0
-    terminal = (failed_stage or successful_stage or c["eosSettled"] is True
+    stage = str(session.get("stage") or "").strip().lower()
+    outcome = str(session.get("outcome") or "").strip().lower()
+    failed_stage = ("spike-failed" in log or stage in ("failed", "error")
+                    or outcome in ("failed", "error", "rejected", "timeout", "cancelled"))
+    successful_stage = ("spike: done" in log or stage == "done"
+                        or outcome in ("ok", "success", "completed", "done"))
+    eos_settled = (bool(c["eosSettled"]) or bool(session.get("eosCompleted"))
+                   or bool(eos_settled_seen))
+    terminal = (failed_stage or successful_stage or eos_settled
+                or unloads > 0 or unload_done > 0
                 or any(m in log for m in TERMINAL_LOG_MARKERS))
     identity_ok = (snap["run"]["idSource"] == "app"
                    and (expected_run_id is None or snap["run"]["id"] == expected_run_id)
@@ -365,25 +427,32 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
     if terminal:
         if failed_stage:
             return "rejected-criteria", "app reported spike-failed"
-        # A requested unload still in flight is not a terminal result yet:
-        # keep observing instead of accepting or rejecting early.
-        if unload_pending:
-            return None, None
-        if args.expect_unload and not unload_done:
-            return "rejected-criteria", "terminal without unloadCompleted"
-        if not successful_stage:
-            return "rejected-criteria", "terminal without successful stage/unload"
-        if frames <= 0:
+        # EOS can settle before unload is dispatched, and unload clears the
+        # live EOS flag. Wait for the terminal stage, but never past the
+        # deadline: a pending unload is not an indefinite extension.
+        complete = successful_stage and unload_done > 0
+        if frames <= 0 and (complete or unload_done > 0):
             return "rejected-criteria", "terminal with frameReady=0 (no frame progression)"
-        if args.expect_eos and not c["eosSettled"]:
+        if not complete:
+            if elapsed > args.deadline_ms:
+                if unload_pending:
+                    return "timeout", "unload pending past deadline (unloads=%d completed=%d)" % (
+                        unloads, unload_done)
+                return "timeout", "terminal evidence without successful stage and unload in %dms" % (
+                    args.deadline_ms)
+            return None, None
+        if args.expect_eos and not eos_settled:
             return "rejected-criteria", "terminal without eosSettled"
         if args.expect_min_frames and frames < args.expect_min_frames:
             return "rejected-criteria", "frameReady=%d < %d" % (frames, args.expect_min_frames)
         if args.expect_video_packets and fed_video < args.expect_video_packets:
             return "rejected-criteria", "fedVideoPackets=%d < %d" % (fed_video,
                                                                      args.expect_video_packets)
-        if c["errors"] is not None and c["errors"] > args.max_errors:
-            return "rejected-criteria", "errors=%d > %d" % (c["errors"], args.max_errors)
+        if errors > args.max_errors:
+            detail = "errors=%d > %d" % (errors, args.max_errors)
+            if pipeline.get("firstError"):
+                detail += " firstError=" + str(pipeline.get("firstError"))
+            return "rejected-criteria", detail
         if not identity_ok:
             return "run-id-unavailable", "app /state has no matching run.id"
         return "ok", "terminal reached"
@@ -464,8 +533,16 @@ def self_test():
         return normalize_state(r, {"id": "run-1"}, 1, 100.0)
 
     t = 10000.0
-    # A complete terminal run: frames progressed, successful stage, unload
-    # completed and the app's own run.id matches the generated id.
+
+    def call(state, case_args=a, now=6000.0, fixture=True, binary=True,
+             http_fails=0, rid_changed=None, artifact=None, eos_seen=False,
+             expected="run-1"):
+        return classify(snap(state), state, case_args, t, t + now, True,
+                        http_fails, fixture, binary, rid_changed, expected,
+                        artifact, eos_seen)
+
+    # A complete terminal run: frames progressed, explicit successful stage,
+    # unload completed and the app's own run.id matches the generated id.
     good = typed(run={"id": "run-1"}, session={"stage": "done", "playAccepted": True},
                  clock={"presentationPtsNs": 0},
                  video={"lastFedPtsNs": 9, "maxFedEndNs": 10},
@@ -473,68 +550,140 @@ def self_test():
     good["player"].update(frameReady=12, unloads=1, unloadCompleted=1, eosSettled=True,
                          fedVideoPackets=20, errors=0)
     cases = [
-        ("ok", good, a, True, True, 0, None),
+        ("ok", good, {}),
         ("codec-mismatch", {"route": "spike", "player": {"schemaVersion": 1, "frameReady": 1,
                                                    "video": {"sourceCodec": "AV1"}},
-                             "log": []}, _selftest_args(expect_codec="H265"), True, True, 0, None),
-        ("missing-file", good, a, False, True, 0, None),
-        ("zero-frame-timeout", raw(frameReady=0, fedVideoPackets=40), a, True, True, 0, None),
-        ("rejected-feed", raw(frameReady=0, feedErrors=2), a, True, True, 0, None),
-        ("timeout", typed(run={"id": "run-1"}, frameReady=0, fedVideoPackets=0),
-         a, True, True, 0, None),
-        ("crash", raw(frameReady=1), a, True, True, 3, None),
-        ("run-id-changed", good, a, True, True, 0, "expected run-1 got run-9"),
+                             "log": []}, {"case_args": _selftest_args(expect_codec="H265")}),
+        ("missing-file", good, {"fixture": False}),
+        ("zero-frame-timeout", raw(frameReady=0, fedVideoPackets=40), {}),
+        ("rejected-feed", raw(frameReady=0, feedErrors=2), {}),
+        ("timeout", typed(run={"id": "run-1"}, frameReady=0, fedVideoPackets=0), {}),
+        ("crash", raw(frameReady=1), {"http_fails": 3}),
+        ("run-id-changed", good, {"rid_changed": "expected run-1 got run-9"}),
         # A terminal state with no frame progression is never ok.
-        ("rejected-criteria", raw(frameReady=0, unloads=1, unloadCompleted=1, eosSettled=True),
-         a, True, True, 0, None),
-        # EOS before unload: rejected when no unload is pending, waited when one is.
-        ("rejected-criteria", raw(frameReady=12, unloads=0, unloadCompleted=0, eosSettled=True),
-         a, True, True, 0, None),
+        ("rejected-criteria", raw(frameReady=0, unloads=1, unloadCompleted=1, eosSettled=True), {}),
+        # EOS settles before unload is dispatched: wait for the terminal stage
+        # instead of rejecting early; at the deadline it is a timeout.
+        ("timeout", raw(frameReady=12, unloads=0, unloadCompleted=0, eosSettled=True), {}),
     ]
     seen = {}
     failures = []
-    for want, state, case_args, fixture, binary, http_fails, rid_changed in cases:
-        got, detail = classify(snap(state), state, case_args, t, t + 6000, True,
-                               http_fails, fixture, binary, rid_changed, "run-1")
+    for want, state, over in cases:
+        got, detail = call(state, **over)
         seen[want] = got
         if got != want:
             failures.append("%s -> %s (%s)" % (want, got, detail))
 
-    # Pending unload is not terminal yet: keep waiting, do not accept or reject.
-    pending = raw(frameReady=12, unloads=1, unloadCompleted=0, eosSettled=True)
-    got_pending, _ = classify(snap(pending), pending, a, t, t + 1000, True, 0, True, True, None, "run-1")
-    if got_pending is not None:
-        failures.append("pending unload -> " + str(got_pending))
-
     # No app run.id: distinct identity outcome; the host id is never identity.
     host = raw(frameReady=12, unloads=1, unloadCompleted=1, eosSettled=True,
                fedVideoPackets=20, errors=0)
-    got_host, _ = classify(snap(host), host, a, t, t + 1000, True, 0, True, True, None, "run-1")
-    if got_host != "run-id-unavailable":
-        failures.append("run-id-unavailable -> " + str(got_host))
-    got_mismatch, _ = classify(snap(good), good, a, t, t + 1000, True, 0, True, True, None, "run-2")
-    if got_mismatch != "run-id-unavailable":
-        failures.append("run.id mismatch -> " + str(got_mismatch))
+    host["log"] = ["spike: done"]
+    if call(host, now=1000.0)[0] != "run-id-unavailable":
+        failures.append("host-only run id must not satisfy identity")
+    if call(good, now=1000.0, expected="run-2")[0] != "run-id-unavailable":
+        failures.append("run.id mismatch must not satisfy identity")
 
-    # Honesty: unknown audio presentation stays null, leads are signed
-    # accepted-end minus presentation (negative = starvation).
+    # NEW-2: a pending unload is waited for, but still hits its deadline.
+    pending = raw(frameReady=12, unloads=1, unloadCompleted=0, eosSettled=True)
+    if call(pending, now=1000.0)[0] is not None:
+        failures.append("pending unload must wait before the deadline")
+    if call(pending, now=6000.0)[0] != "timeout":
+        failures.append("pending unload past deadline must time out")
+
+    # NEW-1: settled EOS evidence survives the unload that clears the live
+    # flag, and the terminal stage is waited for.
+    late = typed(run={"id": "run-1"}, session={"stage": "done", "unloadCompleted": 1},
+                 clock={"presentationPtsNs": 0})
+    late["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
+                          fedVideoPackets=20, errors=0)
+    if call(late, now=1000.0, eos_seen=True)[0] != "ok":
+        failures.append("settled EOS before unload must satisfy --expect-eos")
+    if call(late, now=1000.0, eos_seen=False)[0] != "rejected-criteria":
+        failures.append("missing EOS evidence must still reject --expect-eos")
+    no_stage = typed(run={"id": "run-1"}, session={"unloadCompleted": 1})
+    no_stage["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
+                              fedVideoPackets=20, errors=0, eosSettled=True)
+    if call(no_stage)[0] != "timeout":
+        failures.append("unload without terminal stage must not be ok")
+    no_unload = typed(run={"id": "run-1"}, session={"stage": "done"})
+    no_unload["player"].update(frameReady=12, unloads=1, unloadCompleted=0,
+                               fedVideoPackets=20, errors=0, eosSettled=True)
+    if call(no_unload)[0] != "timeout":
+        failures.append("terminal stage without unload must not be ok")
+
+    # NEW-IMP-1: the zero-frame cutoff leaves room for the player's 5s preroll
+    # escape and drain instead of racing it.
+    window_args = _selftest_args(zero_frame_after_ms=20000.0, deadline_ms=60000)
+    no_frames = raw(frameReady=0, fedVideoPackets=40)
+    if call(no_frames, case_args=window_args, now=15000.0)[0] is not None:
+        failures.append("zero-frame must wait through the escape window")
+    if call(no_frames, case_args=window_args, now=21000.0)[0] != "zero-frame-timeout":
+        failures.append("zero-frame after the escape window must reject")
+
+    # NEW-IMP-2 / #8: typed pipeline failures count even with no flat counter.
+    typed_err = typed(run={"id": "run-1"}, session={"stage": "done", "unloadCompleted": 1},
+                      pipeline={"firstError": "feed failed"})
+    typed_err["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
+                               fedVideoPackets=20, eosSettled=True)
+    got, detail = call(typed_err, now=1000.0)
+    if got != "rejected-criteria" or "firstError" not in str(detail):
+        failures.append("typed pipeline firstError -> %s (%s)" % (got, detail))
+    typed_count = typed(run={"id": "run-1"}, session={"stage": "done", "unloadCompleted": 1},
+                        pipeline={"errors": 2})
+    typed_count["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
+                                 fedVideoPackets=20, eosSettled=True)
+    if call(typed_count, now=1000.0)[0] != "rejected-criteria":
+        failures.append("typed pipeline errors must reject")
+
+    # #4: lead is only the accepted end minus presentation; an unavailable end
+    # stays null instead of substituting the last accepted PTS.
     n = snap(typed(clock={"presentationPtsNs": 5000000000},
                    audio={"lastFedPtsNs": 4000000000},
                    video={"lastFedPtsNs": 4500000000}))
     if n["audio"]["presentedPtsNs"] is not None:
         failures.append("audio.presentedPtsNs must stay null")
-    if n["audio"]["acceptedLeadMs"] != -1000.0 or n["video"]["acceptedLeadMs"] != -500.0:
-        failures.append("stream leads wrong: %r %r" % (n["audio"]["acceptedLeadMs"],
-                                                       n["video"]["acceptedLeadMs"]))
+    if n["audio"]["acceptedLeadMs"] is not None or n["video"]["acceptedLeadMs"] is not None:
+        failures.append("lead without maxFedEndNs must stay null")
+    if n["audio"]["maxAcceptedEndNs"] is not None:
+        failures.append("maxAcceptedEndNs must be null when unavailable")
     n_end = snap(typed(clock={"presentationPtsNs": 5000000000},
-                       audio={"lastFedPtsNs": 4000000000, "maxFedEndNs": 4100000000}))
-    if n_end["audio"]["acceptedLeadMs"] != -900.0:
-        failures.append("maxFedEndNs must be the lead anchor: %r" %
-                        n_end["audio"]["acceptedLeadMs"])
+                       audio={"lastFedPtsNs": 4000000000, "maxFedEndNs": 4100000000},
+                       video={"maxFedEndNs": 4800000000}))
+    if n_end["audio"]["acceptedLeadMs"] != -900.0 or n_end["video"]["acceptedLeadMs"] != -200.0:
+        failures.append("maxFedEndNs must be the only lead anchor: %r %r" %
+                        (n_end["audio"]["acceptedLeadMs"], n_end["video"]["acceptedLeadMs"]))
 
-    # Capability caps and segment dispatch are not stream dimensions or
-    # Play acceptance; unavailable facts stay null.
-    flat = snap(raw(maxResWidth=3840, maxResHeight=2160, startSegmentAccepted=3))
+    # #6: collision-resistant ids and both device hashes required.
+    ids = [generate_run_id("20261212-120000") for _ in range(200)]
+    if len(set(ids)) != len(ids) or not all(i.startswith("run-20261212-120000-") for i in ids):
+        failures.append("run ids must be unique within one second")
+    meta = {"binarySha256": "b" * 64, "fixtureSha256": "f" * 64}
+    both = snap(typed(run={"binarySha256": "b" * 64, "fixtureSha256": "f" * 64}))
+    one = snap(typed(run={"binarySha256": "b" * 64}))
+    wrong = snap(typed(run={"binarySha256": "b" * 64, "fixtureSha256": "x" * 64}))
+    legacy = snap(raw())
+    if artifact_identity(both, meta) is not None:
+        failures.append("both matching hashes must verify")
+    if artifact_identity(one, meta) is not None:
+        failures.append("an unpublished hash must not fail an early snapshot")
+    if artifact_identity(one, meta, require_all=True) is None:
+        failures.append("one matching hash is not both")
+    if artifact_identity(wrong, meta) is None:
+        failures.append("a wrong device hash must fail")
+    if artifact_identity(legacy, meta) is not None:
+        failures.append("legacy app with no published identity must not invent one")
+
+    # NEW-IMP-3 / #8: flat "playing" is Play()'s return and aggregate
+    # BufferFull is pipeline-level, not per-stream facts. Capability caps and
+    # segment dispatch are not stream dimensions or Play acceptance either.
+    flat = snap(raw(maxResWidth=3840, maxResHeight=2160, startSegmentAccepted=3,
+                    playing=True, bufferFullEvents=5))
+    if flat["session"]["playingObserved"] is not None:
+        failures.append("flat playing must not become playingObserved")
+    if flat["video"]["feedFull"] is not None or flat["audio"]["feedFull"] is not None:
+        failures.append("aggregate BufferFull must not be attributed to a stream")
+    if flat["pipeline"]["bufferFullCount"] != 5:
+        failures.append("aggregate BufferFull must stay pipeline-level")
     if flat["video"]["width"] is not None or flat["video"]["height"] is not None:
         failures.append("resolution caps must not become stream dimensions")
     if flat["session"]["playAccepted"] is not None:
@@ -611,11 +760,14 @@ def main():
     ap.add_argument("--expect-min-frames", type=int, default=0)
     ap.add_argument("--expect-video-packets", type=int, default=0)
     ap.add_argument("--max-errors", type=int, default=0)
-    ap.add_argument("--expect-unload", action="store_true")
+    ap.add_argument("--expect-unload", action="store_true",
+                    help="accepted for compatibility; ok always requires a completed unload")
     ap.add_argument("--expect-eos", action="store_true")
     ap.add_argument("--allow-feed-errors", action="store_true")
     ap.add_argument("--zero-frame-packets", type=int, default=30)
-    ap.add_argument("--zero-frame-after-ms", type=float, default=5000.0)
+    ap.add_argument("--zero-frame-after-ms", type=float, default=20000.0,
+                    help="grace before zero-frame rejection; must exceed the player's "
+                         "5s preroll escape plus its drain window")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
     args.deadline_ms = args.timeout * 1000.0
@@ -646,8 +798,9 @@ def main():
 
 def run_locked(args, token, fixture_present, binary_present):
     stamp = time.strftime("%Y%m%d-%H%M%S")
+    run_id = args.run_id or generate_run_id(stamp)
     if os.path.isdir(args.out) and os.listdir(args.out):
-        archive = args.out + ".prev-" + stamp
+        archive = args.out + ".prev-" + stamp + "-" + os.urandom(3).hex()
         os.rename(args.out, archive)
         print("tv_run: archived previous evidence -> " + archive, flush=True)
     os.makedirs(args.out, exist_ok=True)
@@ -657,7 +810,7 @@ def run_locked(args, token, fixture_present, binary_present):
     run_meta = {
         # Always generated: an existing process can only pass by echoing this
         # exact id in /state.run.id.
-        "id": args.run_id or ("run-" + stamp),
+        "id": run_id,
         # Only an app-published run.id can verify identity. --allow-host-run-id
         # just labels the artifact source; classify() never accepts it for ok.
         "idSource": "host" if args.allow_host_run_id else "unavailable",
@@ -720,6 +873,7 @@ def run_locked(args, token, fixture_present, binary_present):
     last_snap = None
     last_raw = None
     seq = 0
+    eos_settled_seen = False
     with open(snaps_path, "w") as snap_file:
         while True:
             now = mono_ms()
@@ -751,13 +905,15 @@ def run_locked(args, token, fixture_present, binary_present):
                         run_id_changed = "run.id changed %s -> %s" % (observed_run_id, rid)
                     observed_run_id = rid
                 # Device-published artifact identity, when available, must
-                # match exactly what this run staged.
-                for key in ("binarySha256", "fixtureSha256"):
-                    published = snap["run"][key]
-                    local = run_meta[key]
-                    if (artifact_mismatch is None and published is not None
-                            and local is not None and published != local):
-                        artifact_mismatch = "%s: device %s != staged %s" % (key, published, local)
+                # match exactly what this run staged. Both hashes are required
+                # once the app publishes identity (see artifact_identity).
+                mismatch = artifact_identity(snap, run_meta)
+                if artifact_mismatch is None and mismatch:
+                    artifact_mismatch = mismatch
+                # An unload clears the live EOS flag; keep the settled fact so
+                # --expect-eos is not lost across the terminal stage.
+                if snap["counters"]["eosSettled"] or snap["session"]["eosCompleted"]:
+                    eos_settled_seen = True
                 if snap["session"]["firstFailure"]:
                     first_failure = first_failure or snap["session"]["firstFailure"]
                 last_snap, last_raw = snap, raw
@@ -771,7 +927,13 @@ def run_locked(args, token, fixture_present, binary_present):
                 outcome, detail = classify(last_snap, last_raw, args, first_seen, now,
                                            ever_reachable, consecutive_failures, fixture_present,
                                            binary_present, run_id_changed, run_meta["id"],
-                                           artifact_mismatch)
+                                           artifact_mismatch, eos_settled_seen)
+                if outcome == "ok":
+                    # ok is the only outcome that must prove BOTH device
+                    # artifact hashes; early snapshots may precede publication.
+                    missing = artifact_identity(last_snap, run_meta, require_all=True)
+                    if missing:
+                        outcome, detail = "artifact-mismatch", missing
                 if outcome:
                     final = {"outcome": outcome, "detail": detail,
                              "firstFailure": first_failure,
@@ -801,9 +963,15 @@ def run_locked(args, token, fixture_present, binary_present):
                 else:
                     frozen = final["finalSnapshot"]["counters"]
                     later = last_snap["counters"]
+                    frozen_pipe = final["finalSnapshot"]["pipeline"]
+                    later_pipe = last_snap["pipeline"]
                     log = raw.get("log") if isinstance(raw.get("log"), list) else []
                     if ((later["feedErrors"] or 0) > (frozen["feedErrors"] or 0)
                             or (later["errors"] or 0) > (frozen["errors"] or 0)
+                            or (later_pipe["feedErrors"] or 0) > (frozen_pipe["feedErrors"] or 0)
+                            or (later_pipe["errors"] or 0) > (frozen_pipe["errors"] or 0)
+                            or (later_pipe["firstError"]
+                                and later_pipe["firstError"] != frozen_pipe["firstError"])
                             or (later["unloads"] or 0) != (frozen["unloads"] or 0)
                             or "spike-failed" in " ".join(str(x) for x in log)):
                         downgrade = "failure observed after terminal state"
