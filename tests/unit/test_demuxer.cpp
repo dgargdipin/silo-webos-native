@@ -347,3 +347,29 @@ TEST_CASE("demuxer: parseDoviConfig reads AVDOVIDecoderConfigurationRecord") {
     CHECK(player::parseDoviConfig(nullptr, 0).profile == -1);
     CHECK(player::parseDoviConfig(bytes.data(), 3).profile == -1);
 }
+
+TEST_CASE("demuxer: classifyDovi accepts real tuples and rejects ambiguity") {
+    using player::DoviRoute;
+    auto rec = [](int profile, bool bl, bool el, bool rpu, int ccid) {
+        player::DoviConfig c;
+        c.profile = profile; c.blPresent = bl; c.elPresent = el;
+        c.rpuPresent = rpu; c.blSignalCompatibilityId = ccid;
+        return c;
+    };
+    // P5 (DV-only), P7 single-track dual, P8.1, P8.4, P10.0, P10.1.
+    CHECK(player::classifyDovi(rec(5, true, false, true, 0), "hevc", 1) == DoviRoute::DvOnly);
+    CHECK(player::classifyDovi(rec(7, true, true, true, 6), "hevc", 1) == DoviRoute::Native);
+    CHECK(player::classifyDovi(rec(8, true, false, true, 1), "hevc", 1) == DoviRoute::Native);
+    CHECK(player::classifyDovi(rec(8, true, false, true, 4), "hevc", 1) == DoviRoute::Native);
+    CHECK(player::classifyDovi(rec(10, true, false, true, 0), "av1", 1) == DoviRoute::DvOnly);
+    CHECK(player::classifyDovi(rec(10, true, false, true, 1), "av1", 1) == DoviRoute::Native);
+    // Mismatched codec/profile pairs, missing metadata, P8 with EL,
+    // unsupported ccid, and separate EL track are all rejected.
+    CHECK(player::classifyDovi(rec(8, true, false, true, 1), "av1", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(10, true, false, true, 1), "hevc", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(8, true, false, false, 1), "hevc", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(8, true, true, true, 1), "hevc", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(8, true, false, true, 6), "hevc", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(7, true, true, true, 6), "hevc", 2) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(5, true, false, true, 1), "hevc", 1) == DoviRoute::None);
+}

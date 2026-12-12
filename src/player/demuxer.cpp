@@ -100,6 +100,35 @@ DoviConfig parseDoviConfig(const uint8_t* data, size_t size) {
     return out;
 }
 
+DoviRoute classifyDovi(const DoviConfig& dv, const std::string& codecName, int videoTracks) {
+    if (!dv.rpuPresent || !dv.blPresent) return DoviRoute::None;
+    const bool hevc = codecName == "hevc";
+    const bool av1 = codecName == "av1";
+    switch (dv.profile) {
+        case 5: // single-layer DV-only HEVC
+            if (!hevc || dv.elPresent || dv.blSignalCompatibilityId != 0) return DoviRoute::None;
+            return DoviRoute::DvOnly;
+        case 7: // dual-layer BL+EL+RPU HEVC
+            if (!hevc) return DoviRoute::None;
+            // A separate EL track is not fed by us: ambiguous, do not signal.
+            if (dv.elPresent && videoTracks > 1) return DoviRoute::None;
+            return DoviRoute::Native;
+        case 8: // single-layer with HDR10 (1) or HLG (4) base
+            if (!hevc || dv.elPresent) return DoviRoute::None;
+            if (dv.blSignalCompatibilityId != 1 && dv.blSignalCompatibilityId != 4)
+                return DoviRoute::None;
+            return DoviRoute::Native;
+        case 10: // DV in AV1
+            if (!av1 || dv.elPresent) return DoviRoute::None;
+            if (dv.blSignalCompatibilityId == 0) return DoviRoute::DvOnly;
+            if (dv.blSignalCompatibilityId == 1 || dv.blSignalCompatibilityId == 4)
+                return DoviRoute::Native;
+            return DoviRoute::None;
+        default:
+            return DoviRoute::None;
+    }
+}
+
 bool hasDolbyVisionTag(const std::string& codecTag) {
     return codecTag == "dvhe" || codecTag == "dvh1";
 }

@@ -21,6 +21,12 @@ struct DoviConfig {
 };
 DoviConfig parseDoviConfig(const uint8_t* data, size_t size);
 
+// What the DV record allows us to play. None = ambiguous/unsupported
+// (never signal DV); Native = DV with a usable base layer; DvOnly =
+// DV-only picture (P5, P10.0) with no HDR10/HLG fallback.
+enum class DoviRoute { None, Native, DvOnly };
+DoviRoute classifyDovi(const DoviConfig& dv, const std::string& codecName, int videoTracks);
+
 struct StreamInfo {
     int index = -1;
     StreamKind kind = StreamKind::Unknown;

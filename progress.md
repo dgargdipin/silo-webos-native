@@ -398,3 +398,10 @@ vendoring manifest/README (final review)`):
   explicitly consumed RBSP trailing bits (a truncated type/size field is
   truncation, never a partial rewrite). Host green, cross green, on-TV
   control H264+AAC 12 frames endOfStream=1 unloadOk=1.
+- Phase 15: DV route classifier (host-tested) replaces ad-hoc checks:
+  codec/profile pairs are validated (P5/7/8 HEVC only, P10 AV1 only),
+  RPU+BL required, EL only for P7 and only when the fed track carries it
+  (separate EL track => ambiguous, no DV signal), P8 requires ccid 1 or 4,
+  P10 ccid 0 = DV-only else 1/4, P5 requires ccid 0. On-TV P7 awaken-girl
+  after the change: dvOnly=0, el=1, 63 frames, 1033 audio packets, 0
+  errors, unloadOk=1.

@@ -627,17 +627,16 @@ int main() {
                         // but only when the record describes the stream we
                         // actually feed. Ambiguous DV is not signalled.
                         const auto& dv = v->dovi;
-                        const bool dvCodec = v->codecName == "hevc" || v->codecName == "av1";
-                        const bool knownProfile = dv.profile == 5 || dv.profile == 7 ||
-                                                  dv.profile == 8 || dv.profile == 10;
                         int videoTracks = 0;
                         for (const auto& st2 : spike.demux.streams())
                             if (st2.kind == player::StreamKind::Video) videoTracks++;
-                        if (dvCodec && knownProfile && dv.rpuPresent && dv.blPresent &&
-                            !(dv.elPresent && videoTracks > 1)) {
+                        const player::DoviRoute route =
+                            player::classifyDovi(dv, v->codecName, videoTracks);
+                        if (route != player::DoviRoute::None) {
                             server.logLine("spike: DV native profile=" + std::to_string(dv.profile) +
                                            " el=" + (dv.elPresent ? "1" : "0") +
                                            " ccid=" + std::to_string(dv.blSignalCompatibilityId) +
+                                           " dvOnly=" + (route == player::DoviRoute::DvOnly ? "1" : "0") +
                                            " audio=" + (a ? a->codecName : "none"));
                             spec.dolbyProfile = dv.profile;
                             // EL is only signalled as dual when it is in the
