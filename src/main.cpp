@@ -2,6 +2,8 @@
 #include <filesystem>
 #include <cstring>
 #include <fstream>
+#include <algorithm>
+#include <mutex>
 #include <iostream>
 #include <string>
 
@@ -23,6 +25,8 @@ extern "C" {
 
 #ifdef TARGET_WEBOS
 #include <cstdlib>
+
+#include <nlohmann/json.hpp>
 
 #include "platform/debug_server.hpp"
 #include "platform/surface.hpp"
@@ -93,6 +97,14 @@ int main() {
         int waitMs = 0;
         int drainMs = 0;
         bool eosSent = false;
+        // libass cue state (spike 3; guarded by cueMutex for /state reads)
+        void* assLib = nullptr;
+        void* assRen = nullptr;
+        void* assTrack = nullptr;
+        std::mutex cueMutex;
+        bool cueVisible = false;
+        int cueX = 0, cueY = 0, cueW = 0, cueH = 0;
+        int64_t lastCuePtsNs = -1;
     } spike;
 #ifdef SILO_HAVE_FFMPEG
     {
@@ -114,6 +126,33 @@ int main() {
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
                     std::cout << "silo: annexb converter " << (conv ? "on" : "off") << " for " << v->codecName << std::endl;
                 }
+#ifdef SILO_HAVE_LIBASS
+                {
+                    std::ifstream assFile(appDir + "/spike.ass");
+                    if (assFile) {
+                        std::string assData((std::istreambuf_iterator<char>(assFile)), std::istreambuf_iterator<char>());
+                        auto* lib = ass_library_init();
+                        if (lib) {
+                            auto* ren = ass_renderer_init(lib);
+                            if (ren) {
+                                {
+                                    std::ifstream fontFile(appDir + "/DejaVuSans.ttf", std::ios::binary);
+                                    std::string fontData((std::istreambuf_iterator<char>(fontFile)), std::istreambuf_iterator<char>());
+                                    if (!fontData.empty())
+                                        ass_add_font(lib, "DejaVu Sans", fontData.data(), (int)fontData.size());
+                                }
+                                ass_set_frame_size(ren, 1920, 1080);
+                                ass_set_fonts(ren, nullptr, "sans-serif", 0, nullptr, 0); // update=0: never sync-build fontconfig cache (hangs in jailer HOME)
+                                auto* track = ass_read_memory(lib, (char*)assData.data(), assData.size(), nullptr);
+                                spike.assLib = lib;
+                                spike.assRen = ren;
+                                spike.assTrack = track;
+                                std::cout << "silo: libass " << (track ? "track loaded" : "track FAILED") << std::endl;
+                            }
+                        }
+                    }
+                }
+#endif
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
                 std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
@@ -145,7 +184,19 @@ int main() {
             s.frames = surface.frames();
             s.presentErrors = surface.presentErrors();
 #ifdef SILO_HAVE_FFMPEG
-            if (spike.pipe) s.player = player::pipelineStatsJson(spike.pipe->stats());
+            if (spike.pipe) {
+                s.player = player::pipelineStatsJson(spike.pipe->stats());
+                try {
+                    auto pj = nlohmann::json::parse(s.player);
+                    std::lock_guard<std::mutex> clock(spike.cueMutex);
+                    pj["cue"] = {{"visible", spike.cueVisible}, {"x", spike.cueX}, {"y", spike.cueY},
+                                 {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
+                    pj["spikeMode"] = spike.mode;
+                    pj["spikeStage"] = spike.stage;
+                    s.player = pj.dump();
+                } catch (...) {
+                }
+            }
             if (spike.active && spike.stage == 4) {
                 // Surface spike failure in player JSON for /state asserts.
                 if (s.player == "{}") s.player = "{\"error\":\"" + spike.error + "\"}";
@@ -209,6 +260,55 @@ int main() {
                     spike.videoQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
                     spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
                 }
+#ifdef SILO_HAVE_LIBASS
+                if (spike.assRen && spike.assTrack && st.presentationPtsNs >= 0 &&
+                    st.presentationPtsNs != spike.lastCuePtsNs) {
+                    spike.lastCuePtsNs = st.presentationPtsNs;
+                    int changed = 0;
+                    ASS_Image* img = ass_render_frame((ASS_Renderer*)spike.assRen, (ASS_Track*)spike.assTrack,
+                                                      st.presentationPtsNs / 1000000, &changed);
+                    bool anyImg = false;
+                    int ux0 = 1920, uy0 = 1080, ux1 = 0, uy1 = 0;
+                    std::vector<uint8_t> canvas;
+                    if (img) {
+                        canvas.assign(1920u * 1080u * 4u, 0);
+                        for (ASS_Image* im = img; im; im = im->next) {
+                            if (!im->bitmap || im->w <= 0 || im->h <= 0) continue;
+                            anyImg = true;
+                            ux0 = std::min(ux0, im->dst_x);
+                            uy0 = std::min(uy0, im->dst_y);
+                            ux1 = std::max(ux1, im->dst_x + im->w);
+                            uy1 = std::max(uy1, im->dst_y + im->h);
+                            for (int yy = 0; yy < im->h; ++yy) {
+                                const int dy = im->dst_y + yy;
+                                if (dy < 0 || dy >= 1080) continue;
+                                for (int xx = 0; xx < im->w; ++xx) {
+                                    const int dx = im->dst_x + xx;
+                                    if (dx < 0 || dx >= 1920) continue;
+                                    const uint8_t a = im->bitmap[(size_t)yy * im->stride + xx];
+                                    if (!a) continue;
+                                    uint8_t* px4 = &canvas[((size_t)dy * 1920 + dx) * 4];
+                                    px4[0] = 255; px4[1] = 255; px4[2] = 255;
+                                    if (a > px4[3]) px4[3] = a;
+                                }
+                            }
+                        }
+                    }
+                    if (anyImg) {
+                        surface.setOverlay(canvas, 1920, 1080, 0, 0);
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = true;
+                        spike.cueX = ux0;
+                        spike.cueY = uy0;
+                        spike.cueW = ux1 - ux0;
+                        spike.cueH = uy1 - uy0;
+                    } else {
+                        surface.clearOverlay();
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = false;
+                    }
+                }
+#endif
                 // Fill queues from demux until full/EOF (bounded).
                 while (!spike.demux.eof()) {
                     player::Packet pkt;

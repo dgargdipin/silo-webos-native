@@ -375,6 +375,39 @@ bool Surface::render() {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    // Overlay quad (subtitle bitmap) above the exported video plane.
+    {
+        std::vector<uint8_t> px;
+        int ow = 0, oh = 0, ox = 0, oy = 0;
+        bool present = false;
+        {
+            std::lock_guard<std::mutex> lock(overlayMutex_);
+            present = overlayPresent_;
+            if (present) {
+                px = overlayPixels_;
+                ow = overlayW_; oh = overlayH_; ox = overlayX_; oy = overlayY_;
+            }
+        }
+        if (present && ow > 0 && oh > 0) {
+            if (!overlayTexture_) glGenTextures(1, &overlayTexture_);
+            glBindTexture(GL_TEXTURE_2D, overlayTexture_);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+            const float ox0 = -1.0f + 2.0f * (float)ox / width_;
+            const float ox1 = -1.0f + 2.0f * (float)(ox + ow) / width_;
+            // GL y up: image top row at oy from top.
+            const float oy1 = 1.0f - 2.0f * (float)oy / height_;
+            const float oy0 = 1.0f - 2.0f * (float)(oy + oh) / height_;
+            const float overts[] = {ox0, oy0, ox1, oy0, ox0, oy1, ox1, oy1};
+            const float ouv[] = {0, 1, 1, 1, 0, 0, 1, 0};
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, overts);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, ouv);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        }
+    }
     glDisable(GL_BLEND);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
@@ -389,6 +422,22 @@ void Surface::drawFrame() {
         ++presentErrors_;
         if (presentErrors_ == 1) logEgl("eglSwapBuffers failed");
     }
+}
+
+void Surface::setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx) {
+    std::lock_guard<std::mutex> lock(overlayMutex_);
+    overlayPixels_ = rgba;
+    overlayW_ = w;
+    overlayH_ = h;
+    overlayX_ = xPx;
+    overlayY_ = yPx;
+    overlayPresent_ = w > 0 && h > 0 && rgba.size() == (size_t)w * h * 4;
+}
+
+void Surface::clearOverlay() {
+    std::lock_guard<std::mutex> lock(overlayMutex_);
+    overlayPresent_ = false;
+    overlayPixels_.clear();
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {

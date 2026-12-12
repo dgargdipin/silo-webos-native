@@ -27,6 +27,10 @@ public:
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
     bool captureFramePNG(std::string& pngOut);
     void dispatchEvents(int timeoutMs); // pump Wayland events up to timeout
+    // M1 overlay: RGBA bitmap quad at pixel rect (GLES layer above the
+    // exported video plane). Thread-safe setters; upload happens in render().
+    void setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx);
+    void clearOverlay();
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -64,6 +68,11 @@ private:
     std::string exportedWindowId_;
     std::atomic<bool> exportedReady_{false};
     unsigned int textTexture_ = 0;
+    unsigned int overlayTexture_ = 0;
+    mutable std::mutex overlayMutex_;
+    std::vector<uint8_t> overlayPixels_;
+    int overlayW_ = 0, overlayH_ = 0, overlayX_ = 0, overlayY_ = 0;
+    bool overlayPresent_ = false;
     unsigned int program_ = 0;
     int textW_ = 0;
     int textH_ = 0;

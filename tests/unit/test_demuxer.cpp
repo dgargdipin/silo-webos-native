@@ -119,3 +119,71 @@ TEST_CASE("annexb converter: first video packet gains Annex-B start codes") {
     CHECK(done);
 }
 #endif
+
+#ifdef SILO_HAVE_LIBASS
+extern "C" {
+#include <ass/ass.h>
+}
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+
+TEST_CASE("libass probe: parse spike.ass + render cue frames") {
+    std::string path;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike.ass";
+        if (std::filesystem::exists(cand)) { path = cand; break; }
+    }
+    REQUIRE_FALSE(path.empty());
+    std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    std::string data = ss.str();
+    ASS_Library* lib = ass_library_init();
+    REQUIRE(lib != nullptr);
+    {
+        std::string fontPath;
+        for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+            std::string cand = base + "/DejaVuSans.ttf";
+            if (std::filesystem::exists(cand)) { fontPath = cand; break; }
+        }
+        REQUIRE_FALSE(fontPath.empty());
+        std::ifstream fontFile(fontPath, std::ios::binary);
+        std::string fontData((std::istreambuf_iterator<char>(fontFile)), std::istreambuf_iterator<char>());
+        REQUIRE(!fontData.empty());
+        ass_add_font(lib, "DejaVu Sans", fontData.data(), (int)fontData.size());
+    }
+    ASS_Renderer* ren = ass_renderer_init(lib);
+    REQUIRE(ren != nullptr);
+    ass_set_frame_size(ren, 1920, 1080);
+    ass_set_fonts(ren, nullptr, "sans-serif", 0, nullptr, 1);
+    ASS_Track* track = ass_read_memory(lib, (char*)data.data(), data.size(), nullptr);
+    REQUIRE(track != nullptr);
+    std::printf("libass probe: events=%d PlayRes=%dx%d\n", track->n_events, track->PlayResX, track->PlayResY);
+    for (int i = 0; i < track->n_events; ++i) {
+        ASS_Event* ev = &track->events[i];
+        std::printf("  event[%d] start=%lld end=%lld layer=%d style=%d text=%.40s\n", i,
+                    (long long)ev->Start, (long long)(ev->Start + ev->Duration), ev->Layer, ev->Style, ev->Text ? ev->Text : "(null)");
+    }
+    for (long long now : {500LL, 1300LL}) {
+        int changed = 0;
+        ASS_Image* img = ass_render_frame(ren, track, now, &changed);
+        int count = 0;
+        long nonzero = 0;
+        for (ASS_Image* im = img; im; im = im->next) {
+            count++;
+            if (im->bitmap) {
+                for (int i = 0; i < im->w * im->h; ++i)
+                    if (im->bitmap[i]) nonzero++;
+            }
+            std::printf("  t=%lld img w=%d h=%d dst=%d,%d stride=%d nonzero=%ld\n",
+                        now, im->w, im->h, im->dst_x, im->dst_y, im->stride, nonzero);
+        }
+        std::printf("libass probe t=%lld images=%d changed=%d\n", now, count, changed);
+        CHECK(count >= 1);
+    }
+    ass_free_track(track);
+    ass_renderer_done(ren);
+    ass_library_done(lib);
+}
+#endif
