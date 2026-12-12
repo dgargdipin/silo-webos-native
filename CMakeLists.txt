@@ -10,4 +10,31 @@ if(CMAKE_SYSROOT)
   add_compile_definitions(TARGET_WEBOS)
 endif()
 
+# Version stamp: git describe (fallback for tarball/no-git trees).
+find_package(Git QUIET)
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE SILO_VERSION
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+endif()
+if(NOT SILO_VERSION)
+  set(SILO_VERSION "0.0.0-dev")
+endif()
+add_compile_definitions(SILO_VERSION="${SILO_VERSION}")
+
+add_executable(silo src/main.cpp)
+target_include_directories(silo PRIVATE src)
+
+# Host-only unit tests (doctest, vendored single header). Skipped when
+# cross-compiling for webOS; run via tools/host-build.sh (Docker).
+if(NOT CMAKE_CROSSCOMPILING)
+  enable_testing()
+  add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp)
+  target_include_directories(unit PRIVATE src third_party/doctest)
+  add_test(NAME unit COMMAND unit)
+endif()
+
 # TODO(Task 4+): hello Wayland/EGL surface target; FFmpeg/libass bundled static cross-builds.
