@@ -15,9 +15,19 @@ Artifact identity is the executable the TV runs, not the container it came in:
 an IPK is hashed through its packaged ELF (or --binary-elf names the staged
 ELF), and the fixture hash is of the artifact actually staged
 (--staged-fixture, or a hash the stage command declares in
-SILO_STAGE_MANIFEST). The run identity goes to staging and launch in the
-environment and to launch-env.sh (SILO_LAUNCH_ENV_FILE), which a launch
-wrapper can source on the TV so it reaches the app process; /state must echo it.
+SILO_STAGE_MANIFEST). A stage declaration that contradicts an explicitly
+pinned artifact is an input failure, never an override. The run identity goes
+to staging and launch in the environment and to launch-env.sh
+(SILO_LAUNCH_ENV_FILE), which a launch wrapper can source on the TV so it
+reaches the app process; /state must echo it.
+
+The runner also writes spike.identity.json (SILO_STAGE_IDENTITY), the file the
+app reads once at startup: a JSON object with "id" (the run id), and
+"binarySha256"/"fixtureSha256" (64 lowercase hex digits, or null when that
+artifact was not staged). The stage command installs it in the app directory;
+after the stage manifest is merged the runner rewrites the same path with the
+exact final identity, so the launch wrapper must refresh it before the app
+starts.
 
 Token: SILO_DEBUG_TOKEN or --token-file (never logged).
 Exit: 0 only for outcome "ok"; every other outcome is nonzero and named in
@@ -169,6 +179,41 @@ def read_staged_identity(path):
     return identity
 
 
+def merge_staged_identity(expected, declared):
+    """The run identity with stage declarations checked against expectations.
+
+    A declaration may fill a hash the inputs did not pin, but it must never
+    replace one: the stage command does not get to redefine the artifact the
+    caller explicitly supplied. A conflict is a ValueError; ``expected`` is
+    left untouched so the pinned identity survives the failure.
+    """
+    merged = dict(expected)
+    for key, value in declared.items():
+        pinned = expected.get(key)
+        if pinned is not None and value != pinned:
+            raise ValueError("%s: stage manifest declares %s but the pinned artifact is %s"
+                             % (key, value, pinned))
+        merged[key] = value
+    return merged
+
+
+def identity_document(run_meta):
+    """The spike.identity.json document the app reads once at startup.
+
+    Format: a JSON object with "id" (the run id the app must echo in
+    /state.run.id) and "binarySha256"/"fixtureSha256" (64 lowercase hex
+    digits of the ELF the TV runs and the staged fixture, or null when that
+    artifact is unavailable). Extra keys are not part of the format.
+    """
+    return {"id": run_meta.get("id"),
+            "binarySha256": run_meta.get("binarySha256"),
+            "fixtureSha256": run_meta.get("fixtureSha256")}
+
+
+def write_identity_file(path, run_meta):
+    write_json(path, identity_document(run_meta))
+
+
 def write_launch_env(path, identity):
     """Shell snippet exporting the run identity for the TV-side launcher.
 
@@ -278,17 +323,25 @@ def eos_completion(session, counters):
         return False, settled_gen, settled_req
     if settled_req is not None:
         # Exact identity published: zero means nothing has settled yet, and a
-        # completion from another generation belongs to that generation.
+        # completion is only the current request when BOTH its generation and
+        # its request id match. A missing generation cannot prove the current
+        # one, and counters that contradict the settled id are inconsistent.
         if settled_req <= 0:
             return False, settled_gen, settled_req
-        if settled_gen is not None and settled_gen != gen:
+        if gen is None or settled_gen != gen:
             return False, settled_gen, settled_req
-        if req is not None and req > settled_req:
+        if req is not None and settled_req != req:
+            return False, settled_gen, settled_req
+        if comp is not None and settled_req != comp:
+            return False, settled_gen, settled_req
+        if req is not None and comp is not None and comp > req:
             return False, settled_gen, settled_req
         return True, settled_gen, settled_req
     if req is None or comp is None:
         return flat, None, None
-    return req > 0 and comp >= req, gen, comp
+    # Legacy counters with no settled identity: the last request is settled
+    # only when it is also the last completion, exactly.
+    return req > 0 and comp == req, gen, comp
 
 
 # ------------------------------------------------------- state normalization
@@ -666,9 +719,10 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
         stored = eos_settled_generations.get(generation)
         requested = as_int(session.get("eosRequested"))
         # A legacy boolean has no request id, so it counts only when the app
-        # publishes none either; a numbered completion must cover the request.
+        # publishes none either; a numbered completion must match the current
+        # request exactly.
         if (stored is not None
-                and (requested is None or (stored is not True and stored >= requested))):
+                and (requested is None or (stored is not True and stored == requested))):
             eos_settled = True
     terminal = (failed_stage or successful_stage or eos_settled
                 or unloads > 0 or unload_done > 0
@@ -1114,6 +1168,30 @@ def self_test():
             failures.append("a malformed staged hash must be rejected")
         except ValueError:
             pass
+        # NEW BLOCKER: a stage manifest declaration never replaces an
+        # explicitly pinned artifact; it may only fill an unpinned hash.
+        pinned = {"binarySha256": "b" * 64, "fixtureSha256": "f" * 64}
+        if merge_staged_identity(pinned, {}) != pinned:
+            failures.append("no stage declaration must preserve the pinned identity")
+        if merge_staged_identity(pinned, {"binarySha256": "b" * 64}) != pinned:
+            failures.append("a matching stage declaration must preserve the pinned identity")
+        for conflicting in ({"binarySha256": "c" * 64},
+                            {"fixtureSha256": "e" * 64},
+                            {"binarySha256": "c" * 64, "fixtureSha256": "e" * 64}):
+            try:
+                merge_staged_identity(pinned, conflicting)
+                failures.append("a conflicting stage declaration must be rejected: %r" % conflicting)
+            except ValueError:
+                pass
+        filled = merge_staged_identity({"binarySha256": None, "fixtureSha256": None},
+                                       {"fixtureSha256": "a" * 64})
+        if filled != {"binarySha256": None, "fixtureSha256": "a" * 64}:
+            failures.append("an unpinned hash may be filled by the stage manifest: %r" % filled)
+        # The app-facing identity document carries the exact run identity.
+        doc = identity_document({"id": "run-1", "binarySha256": "b" * 64,
+                                 "fixtureSha256": None, "idSource": "app"})
+        if doc != {"id": "run-1", "binarySha256": "b" * 64, "fixtureSha256": None}:
+            failures.append("identity document must carry exactly the run identity: %r" % doc)
         # The launch env file is the transportable form of the run identity.
         env_path = os.path.join(tmp, "launch-env.sh")
         write_launch_env(env_path, {"SILO_RUN_ID": "run-1", "SILO_FIXTURE_SHA256": "a b"})
@@ -1122,6 +1200,70 @@ def self_test():
         if ("export SILO_RUN_ID=run-1\n" not in content
                 or "export SILO_FIXTURE_SHA256='a b'\n" not in content):
             failures.append("launch env must export a quoted identity: %r" % content)
+
+    # NEW BLOCKER at the run_locked seam: a stage manifest that contradicts
+    # both explicitly pinned artifacts must not produce a run, and the pinned
+    # identity must survive in the evidence. A matching declaration keeps it
+    # in the app-facing spike.identity.json and launch environment.
+    with tempfile.TemporaryDirectory() as tmp:
+        elf_path = os.path.join(tmp, "silo")
+        fixture_path = os.path.join(tmp, "fixture.mkv")
+        with open(elf_path, "wb") as f:
+            f.write(ELF_MAGIC + b"runner-identity")
+        with open(fixture_path, "wb") as f:
+            f.write(b"fixture-identity")
+        pinned_bin = sha256_file(elf_path)
+        pinned_fix = sha256_file(fixture_path)
+        declared_path = os.path.join(tmp, "declared.json")
+
+        def mocked_run(declared, launch=""):
+            with open(declared_path, "w") as f:
+                json.dump(declared, f)
+            out = tempfile.mkdtemp(dir=tmp)
+            args = argparse.Namespace(
+                out=out, run_id="run-1", allow_host_run_id=False,
+                binary=elf_path, binary_elf="", fixture=fixture_path,
+                staged_fixture="", pre_cmd="", cleanup_cmd="", flag=[],
+                stage_cmd="cp %s \"$SILO_STAGE_MANIFEST\"" % shlex.quote(declared_path),
+                launch_cmd=launch, state_url="http://127.0.0.1:1/state")
+            return run_locked(args, "tok", {}), out
+
+        code, out = mocked_run({"binarySha256": "c" * 64, "fixtureSha256": "e" * 64})
+        with open(os.path.join(out, "final.json")) as f:
+            final = json.load(f)
+        with open(os.path.join(out, "manifest.json")) as f:
+            manifest = json.load(f)
+        with open(os.path.join(out, "spike.identity.json")) as f:
+            staged_identity = json.load(f)
+        if code == 0 or final["outcome"] != "artifact-error":
+            failures.append("a conflicting stage manifest must not run: %r %r"
+                            % (code, final.get("outcome")))
+        if manifest["binarySha256"] != pinned_bin or manifest["fixtureSha256"] != pinned_fix:
+            failures.append("a conflicting stage manifest must preserve the pinned identity")
+        if staged_identity != {"id": "run-1", "binarySha256": pinned_bin,
+                               "fixtureSha256": pinned_fix}:
+            failures.append("the app identity must stay pinned on conflict: %r" % staged_identity)
+
+        code, out = mocked_run({"binarySha256": pinned_bin, "fixtureSha256": pinned_fix},
+                               launch="exit 7")
+        with open(os.path.join(out, "final.json")) as f:
+            final = json.load(f)
+        with open(os.path.join(out, "spike.identity.json")) as f:
+            staged_identity = json.load(f)
+        with open(os.path.join(out, "launch-env.sh")) as f:
+            launch_env = f.read()
+        if code == 0 or final["outcome"] != "launch-failed":
+            failures.append("a matching stage manifest must reach launch: %r %r"
+                            % (code, final.get("outcome")))
+        if staged_identity != {"id": "run-1", "binarySha256": pinned_bin,
+                               "fixtureSha256": pinned_fix}:
+            failures.append("the app identity must carry the exact staged identity: %r"
+                            % staged_identity)
+        if ("export SILO_STAGE_IDENTITY=" not in launch_env
+                or "export SILO_BINARY_SHA256=" + pinned_bin not in launch_env
+                or "export SILO_FIXTURE_SHA256=" + pinned_fix not in launch_env):
+            failures.append("launch env must transport the identity file and hashes: %r"
+                            % launch_env)
 
     # NEW-BLOCKER: --expect-eos requires a completion matching the current
     # generation; completed=1/requested=2 across generations must fail.
@@ -1168,7 +1310,19 @@ def self_test():
     if eos_case(2, 2, 2, settled_generation=2, settled_request=2)[0] != "ok":
         failures.append("a request settled in the current generation must satisfy --expect-eos")
     if eos_case(2, 2, 2, settled_generation=2, settled_request=1)[0] != "rejected-criteria":
-        failures.append("a settled request must cover the current request")
+        failures.append("a settled request must match the current request")
+    # Previous EOS blocker: exact ids, generation and consistent counters.
+    # A settled id beyond what was requested or completed is inconsistent.
+    if eos_case(2, 2, 2, settled_generation=2, settled_request=3)[0] != "rejected-criteria":
+        failures.append("requested=2/settled=3 must not satisfy --expect-eos")
+    if eos_case(2, 2, 1, settled_generation=2, settled_request=2)[0] != "rejected-criteria":
+        failures.append("completed=1/settled=2 must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_request=2)[0] != "rejected-criteria":
+        failures.append("a settled request without a settled generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_generation=1, settled_request=2)[0] != "rejected-criteria":
+        failures.append("a settled generation mismatch must not satisfy --expect-eos")
+    if eos_case(2, 2, 3)[0] != "rejected-criteria":
+        failures.append("completed>requested must not satisfy --expect-eos")
     # An explicitly pending request is never settled, even beside a stale flag
     # or a matching completion count.
     if eos_case(2, 2, 1, {2: 1}, pending=2)[0] != "rejected-criteria":
@@ -1253,7 +1407,8 @@ def main():
                     help="the fixture artifact actually staged (default: --fixture)")
     ap.add_argument("--stage-cmd", default="",
                     help="staging command; gets SILO_BINARY/SILO_FIXTURE/SILO_RUN_ID, "
-                         "the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256 and "
+                         "the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256, "
+                         "SILO_STAGE_IDENTITY (install as spike.identity.json) and "
                          "SILO_STAGE_MANIFEST (declare what it staged there)")
     ap.add_argument("--launch-cmd", default="")
     ap.add_argument("--pre-cmd", default="", help="close/cleanup the previous app instance")
@@ -1321,6 +1476,7 @@ def run_locked(args, token, missing_paths):
     snaps_path = os.path.join(args.out, "snapshots.jsonl")
     final_path = os.path.join(args.out, "final.json")
     stage_manifest = os.path.join(args.out, "staged.json")
+    identity_file = os.path.join(args.out, "spike.identity.json")
     launch_env_file = os.path.join(args.out, "launch-env.sh")
     host_start = time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
@@ -1346,6 +1502,7 @@ def run_locked(args, token, missing_paths):
             "fixture": args.fixture or None,
             "stagedFixture": args.staged_fixture or None,
             "stageManifest": stage_manifest,
+            "stageIdentity": identity_file,
             "launchEnvFile": launch_env_file,
             "binarySha256": run_meta["binarySha256"],
             "fixtureSha256": run_meta["fixtureSha256"],
@@ -1389,11 +1546,19 @@ def run_locked(args, token, missing_paths):
     # The app publishes this staged identity back in /state.run, so both the
     # staging and launch commands receive it; hashes let it echo the artifacts
     # instead of hardcoding null. The stage command declares the artifacts it
-    # actually staged in SILO_STAGE_MANIFEST, which outranks the pre-staging
-    # inputs, and the launch command also gets SILO_LAUNCH_ENV_FILE so a
-    # TV-side wrapper can carry the same identity into the app process.
+    # actually staged in SILO_STAGE_MANIFEST: that may fill an unpinned hash,
+    # but a declaration that contradicts an explicitly supplied artifact is
+    # rejected. The launch command also gets SILO_LAUNCH_ENV_FILE and
+    # SILO_STAGE_IDENTITY so a TV-side wrapper can carry the same identity into
+    # the app process.
+    # The app reads spike.identity.json once at startup. The stage command may
+    # install this first copy; the final identity is rewritten below once the
+    # stage manifest is merged, and the launch wrapper refreshes it from the
+    # same path before starting the app.
+    write_identity_file(identity_file, run_meta)
     stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture,
-                 "SILO_STAGE_MANIFEST": stage_manifest, **identity_env()}
+                 "SILO_STAGE_MANIFEST": stage_manifest,
+                 "SILO_STAGE_IDENTITY": identity_file, **identity_env()}
     for flag in args.flag:
         k, _, v = flag.partition("=")
         stage_env["SILO_FLAG_" + k.replace("-", "_").upper()] = v
@@ -1405,10 +1570,16 @@ def run_locked(args, token, missing_paths):
                                  run_meta)
 
     try:
-        run_meta.update(read_staged_identity(stage_manifest))
+        declared = read_staged_identity(stage_manifest)
+        # A stage declaration may fill an unpinned hash but never override an
+        # explicitly supplied artifact: reject the conflict, keep the pinned
+        # identity, and do not launch.
+        run_meta.update(merge_staged_identity(run_meta, declared))
     except (ValueError, OSError) as e:
         return early_failure(final_path, "artifact-error", str(e), run_meta)
+    write_identity_file(identity_file, run_meta)
     launch_env = identity_env()
+    launch_env["SILO_STAGE_IDENTITY"] = identity_file
     write_launch_env(launch_env_file, launch_env)
     write_manifest()
     code = run_cmd(args.launch_cmd, label="launch",

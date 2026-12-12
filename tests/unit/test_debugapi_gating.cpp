@@ -373,6 +373,14 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
     cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
     debugapi::Server srv;
     REQUIRE(srv.start(cfg));
+    // Publish one valid snapshot synchronously before any poller starts: the
+    // default empty player ("{}") is not a state a poller may receive as the
+    // first answer, and the publisher thread alone races the first poll.
+    {
+        debugapi::State first = helloState();
+        first.player = "{\"frameReady\":0}";
+        srv.publishState(std::move(first));
+    }
     std::atomic<bool> stop{false};
     std::thread publisher([&] {
         uint64_t n = 0;
