@@ -15,8 +15,8 @@ struct StreamInfo {
     std::string codecName; // FFmpeg name, e.g. "h264", "aac", "ass", "subrip"
     int width = 0;
     int height = 0;
-    int fpsRate = 0;  // avg_frame_rate (videoFpsValue for load esInfo)
-    int fpsScale = 0; // avg_frame_rate denominator
+    int fpsRate = 0;  // effective fps numerator (videoFpsValue for load esInfo)
+    int fpsScale = 0; // effective fps denominator
     int sampleRate = 0;
     int profile = 0; // codecpar profile (e.g. AAC LC = 1)
     int channels = 0;
@@ -40,6 +40,37 @@ struct StreamInfo {
     int maxCLL = 0, maxFALL = 0;
 };
 
+// One demuxer chapter in nanoseconds (loadChapters output).
+struct Chapter {
+    int64_t startNs = 0;
+    int64_t endNs = 0;
+    std::string name;
+    bool operator==(const Chapter&) const = default;
+};
+
+// Chapter as read from AVFormatContext (rational time base + title).
+struct RawChapter {
+    int timeBaseNum = 1;
+    int timeBaseDen = 1;
+    int64_t start = 0;
+    int64_t end = 0;
+    std::string title;
+};
+
+// Sorts by start and synthesizes a leading empty 0-start chapter when
+// the first chapter does not start at 0 (player expects chapter 0 at
+// 00:00:00). Adapted from Kodi CDVDDemuxUtils::LoadChapters
+// (GPL-2.0-or-later, xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
+// @ eb23114; see docs/kodi-reference.md).
+std::vector<Chapter> loadChapters(std::vector<RawChapter> input);
+
+// Effective frame rate for esInfo videoFpsValue/videoFpsScale: prefer
+// avg_frame_rate; when it is 0/0 (common for VP9/AV1 in MKV) fall back
+// to r_frame_rate. Returns {0,0} when neither is valid. Kodi sets these
+// from the stream hint fpsrate/fpsscale (VideoPlayer @ eb23114).
+struct FpsRateScale { int rate = 0; int scale = 0; bool operator==(const FpsRateScale&) const = default; };
+FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen);
+
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;
 // packets are copied into immutable Packet payloads. Compiled only
 // when FFmpeg is found (SILO_HAVE_FFMPEG); the Impl hides FFmpeg types.
@@ -56,6 +87,7 @@ public:
     bool isOpen() const;
 
     const std::vector<StreamInfo>& streams() const { return streams_; }
+    const std::vector<Chapter>& chapters() const { return chapters_; }
     const StreamInfo* findStream(StreamKind kind) const;
     int64_t durationNs() const { return durationNs_; }
 
@@ -77,6 +109,7 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::vector<StreamInfo> streams_;
+    std::vector<Chapter> chapters_;
     int selectedAudio_ = -1;
     int64_t durationNs_ = 0;
     bool eof_ = false;

@@ -281,3 +281,32 @@ TEST_CASE("demuxer: codec-matrix fixtures inventory") {
         CHECK(packets > 0);
     }
 }
+
+// Adapted from Kodi TestDVDDemuxUtils (GPL-2.0-or-later,
+// xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp
+// @ eb23114): same chapter table/semantics, AVChapter -> RawChapter,
+// milliseconds -> nanoseconds, gtest -> doctest.
+TEST_CASE("loadChapters: Kodi DVDDemuxUtils table") {
+    const int64_t S = 1000000000LL;
+    using player::Chapter;
+    using player::RawChapter;
+    const struct { std::vector<RawChapter> in; std::vector<Chapter> want; } kCases[] = {
+        {{{1, 1, 0, 1, "A"}, {1, 1, 1, 2, "B"}}, {{0, 1 * S, "A"}, {1 * S, 2 * S, "B"}}},
+        {{{1, 1000, 0, 10000, "A"}, {20, 500, 250, 500, "B"}}, {{0, 10 * S, "A"}, {10 * S, 20 * S, "B"}}},
+        {{{1, 1, 0, 11, "A"}, {1, 1, 10, 20, "B"}}, {{0, 11 * S, "A"}, {10 * S, 20 * S, "B"}}},
+        {{{1, 1, 0, 0, "A"}, {1, 1, 10, 10, "B"}}, {{0, 0, "A"}, {10 * S, 10 * S, "B"}}},
+        {{{1, 1, 0, 0, "A"}, {1, 1, 10, 0, "B"}}, {{0, 0, "A"}, {10 * S, 0, "B"}}},
+        {{{1, 1, 10, 20, "B"}, {1, 1, 0, 10, "A"}}, {{0, 10 * S, "A"}, {10 * S, 20 * S, "B"}}},
+        {{{1, 1, 1, 2, "A"}}, {{0, 0, ""}, {1 * S, 2 * S, "A"}}},
+    };
+    for (const auto& c : kCases) CHECK(player::loadChapters(c.in) == c.want);
+    CHECK(player::loadChapters({}).empty());
+}
+
+TEST_CASE("pickFpsRateScale: avg preferred, r_frame_rate fallback (VP9/AV1)") {
+    using player::pickFpsRateScale;
+    CHECK(pickFpsRateScale(15, 1, 30, 1) == player::FpsRateScale{15, 1});
+    CHECK(pickFpsRateScale(0, 0, 15, 1) == player::FpsRateScale{15, 1});
+    CHECK(pickFpsRateScale(0, 1, 24000, 1001) == player::FpsRateScale{24000, 1001});
+    CHECK(pickFpsRateScale(0, 0, 0, 0) == player::FpsRateScale{0, 0});
+}

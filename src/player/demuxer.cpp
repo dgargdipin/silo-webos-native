@@ -13,6 +13,7 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 
+#include <algorithm>
 #include <cmath>
 #include <utility>
 
@@ -50,8 +51,36 @@ void Demuxer::close() {
     }
     if (impl_) impl_->avio.reset();
     streams_.clear();
+    chapters_.clear();
     durationNs_ = 0;
     eof_ = false;
+}
+
+// Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
+// DVDDemuxUtils.cpp @ eb23114): convert via time_base, sort by start,
+// synthesize a leading empty chapter at 0 when the first starts later.
+std::vector<Chapter> loadChapters(std::vector<RawChapter> input) {
+    std::vector<Chapter> result;
+    result.reserve(input.size());
+    for (const auto& c : input) {
+        const int64_t den = c.timeBaseDen == 0 ? 1 : c.timeBaseDen;
+        Chapter out;
+        out.startNs = (c.start * (int64_t)c.timeBaseNum * 1000000000LL) / den;
+        out.endNs = (c.end * (int64_t)c.timeBaseNum * 1000000000LL) / den;
+        out.name = c.title;
+        result.push_back(std::move(out));
+    }
+    std::sort(result.begin(), result.end(),
+              [](const Chapter& a, const Chapter& b) { return a.startNs < b.startNs; });
+    if (!result.empty() && result.front().startNs != 0)
+        result.insert(result.begin(), Chapter{0, 0, ""});
+    return result;
+}
+
+FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen) {
+    if (avgNum > 0 && avgDen > 0) return {avgNum, avgDen};
+    if (rNum > 0 && rDen > 0) return {rNum, rDen};
+    return {};
 }
 
 bool Demuxer::open(const std::string& path, std::string& error) {
@@ -127,6 +156,23 @@ bool Demuxer::finishOpen(std::string& error) {
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
                       : 0;
     streams_.clear();
+    {
+        std::vector<RawChapter> raw;
+        raw.reserve(fmt->nb_chapters);
+        for (unsigned i = 0; i < fmt->nb_chapters; ++i) {
+            const AVChapter* c = fmt->chapters[i];
+            if (!c) continue;
+            RawChapter rc;
+            rc.timeBaseNum = c->time_base.num;
+            rc.timeBaseDen = c->time_base.den;
+            rc.start = c->start;
+            rc.end = c->end;
+            if (const AVDictionaryEntry* t = av_dict_get(c->metadata, "title", nullptr, 0))
+                rc.title = t->value;
+            raw.push_back(std::move(rc));
+        }
+        chapters_ = loadChapters(std::move(raw));
+    }
     for (unsigned i = 0; i < fmt->nb_streams; ++i) {
         const AVStream* st = fmt->streams[i];
         const AVCodecParameters* par = st->codecpar;
@@ -142,8 +188,10 @@ bool Demuxer::finishOpen(std::string& error) {
         info.codecName = name ? name : "";
         info.width = par->width;
         info.height = par->height;
-        info.fpsRate = st->avg_frame_rate.num;
-        info.fpsScale = st->avg_frame_rate.den;
+        const FpsRateScale fps = pickFpsRateScale(st->avg_frame_rate.num, st->avg_frame_rate.den,
+                                                  st->r_frame_rate.num, st->r_frame_rate.den);
+        info.fpsRate = fps.rate;
+        info.fpsScale = fps.scale;
         info.sampleRate = par->sample_rate;
         info.profile = par->profile;
         info.channels = par->ch_layout.nb_channels;
