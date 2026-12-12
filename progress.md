@@ -123,8 +123,7 @@ Fresh re-runs this session (no silent carry-over; every line below re-evidenced)
   clock/z-order → route-capability-then-audio-switch → seek/flush → HDR/DV, each gated
   via `/state` cue/track/PTS asserts. Folded into `docs/kodi-reference.md` §10.
 
-**M0 waiver table (for owner sign-off — no sign-off recorded yet; M0 stays open
-until the owner signs this table or the items land):** every executable Task 8
+**M0 waiver table (OWNER SIGNED 2026-12-12 — M0 CLOSED with waivers (i)–(iii) carried to M1 per table below):** every executable Task 8
 rerun PASSes. Any waiver must name criterion, impact, follow-up owner, and
 milestone (`codex-m1-consult-raw.md:21`):
 
@@ -135,7 +134,7 @@ milestone (`codex-m1-consult-raw.md:21`):
 | (iii) | Native lifecycle inventory — packaging type, launch/relaunch parameters, suspend/resume expectations (Codex closeout, raw:21) | Suspend/resume/relaunch under Silo's app ID is unexercised: exported-plane/feed-buffer/callback release on suspend and resume behavior are unknown | **Platform Dev + QA**: write the inventory and exercise launch/relaunch/suspend/resume/teardown in M1 playback, incl. buffer/callback/plane release | M1 playback lifecycle spike: accepted when the inventory is recorded and the cycle passes `/state` counter assertions with no leaked plane |
 
 **Pending sign-offs (listed, not omitted):** owner verdict on the waiver table
-above; Lead post-diff review of this record. **Bug-ledger disposition:** none
+above — RECORDED: owner waived 2026-12-12 (chat instruction "yeah waive it"), items (i)–(iii) carry to M1 as tabled; Lead post-diff review of this record — satisfied by M0 final whole-branch review (bede5b7f) + fix-wave re-review (5c86a3b2 APPROVED). **Bug-ledger disposition:** none
 open — no separate bug-ledger file exists in the repo; M0 defects found en route
 were fixed in-task (T5 exec-bit/`GLIBCXX_3.4.32`, T6 env-enablement) and none are
 carried open. No silent carry-over: if the owner does not sign the waiver, M0
