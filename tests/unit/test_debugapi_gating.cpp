@@ -2,6 +2,7 @@
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -33,7 +34,12 @@ std::string makeTempDir() {
 }
 
 // Minimal HTTP client: sends one request, reads until close/timeout.
-std::string httpRequestTo(const char* hostIp, uint16_t port, const std::string& req) {
+// timedOut is set only when the read ended on the socket timeout: that is a
+// transport artifact (the caller may retry it), unlike a complete response
+// with an error status or a malformed body.
+std::string httpRequestTo(const char* hostIp, uint16_t port, const std::string& req,
+                          bool* timedOut = nullptr) {
+    if (timedOut) *timedOut = false;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return "";
     sockaddr_in addr{};
@@ -53,7 +59,11 @@ std::string httpRequestTo(const char* hostIp, uint16_t port, const std::string& 
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     for (;;) {
         ssize_t n = recv(fd, buf, sizeof(buf), 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (timedOut && (errno == EAGAIN || errno == EWOULDBLOCK)) *timedOut = true;
+            break;
+        }
+        if (n == 0) break;
         resp.append(buf, (size_t)n);
         if (resp.find("\r\n\r\n") != std::string::npos) {
             size_t result = resp.find("\r\n\r\n") + 4;
@@ -68,8 +78,8 @@ std::string httpRequestTo(const char* hostIp, uint16_t port, const std::string& 
     return resp;
 }
 
-std::string httpRequest(uint16_t port, const std::string& req) {
-    return httpRequestTo("127.0.0.1", port, req);
+std::string httpRequest(uint16_t port, const std::string& req, bool* timedOut = nullptr) {
+    return httpRequestTo("127.0.0.1", port, req, timedOut);
 }
 
 // First non-loopback IPv4 of this host (for LAN-bind socket tests), or "" .
@@ -378,13 +388,18 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
     for (int i = 0; i < 4; ++i)
         pollers.emplace_back([&] {
             for (int k = 0; k < 20; ++k) {
-                // Retry slow/failed sockets: under Valgrind the whole suite
-                // runs ~30x slower, and a single timeout is a harness
-                // artifact, not a publication race.
+                // Retry only a transport timeout: under Valgrind the whole
+                // suite runs ~30x slower, and a single socket timeout is a
+                // harness artifact, not a publication race. An HTTP error
+                // status or a malformed body is a real failure and is never
+                // retried -- that would mask it.
                 bool good = false;
                 for (int attempt = 0; attempt < 3 && !good; ++attempt) {
-                    std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+                    bool timedOut = false;
+                    std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"), &timedOut);
+                    if (timedOut) continue;
                     good = statusOf(r) == 200 && r.find("\"player\":{") != std::string::npos;
+                    break;
                 }
                 if (good) ok++;
                 else bad++;

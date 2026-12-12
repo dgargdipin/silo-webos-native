@@ -80,26 +80,49 @@ def as_int(value):
     return None
 
 
+def as_ms(value):
+    """Milliseconds with the fraction intact.
+
+    int() truncates toward zero, so a -0.8 ms minimum lead (starvation) would
+    be reported as 0 and look healthy.
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return value
+    return None
+
+
 def terminal_flags(session, log):
     """(failed, successful) from the authoritative typed stage/outcome.
 
-    When the app publishes a typed stage or outcome it is authoritative: a
-    stale "spike: done" log marker cannot promote a non-terminal stage to
-    success. A failure in either source always wins.
+    When the app publishes a typed stage it is authoritative: only stage
+    ``done`` is success, even when a stale outcome says done. Without a stage
+    the typed outcome decides, and a stale "spike: done" log marker cannot
+    promote a non-terminal state to success. A failure in any source always
+    wins.
     """
     stage = str(session.get("stage") or "").strip().lower()
     outcome = str(session.get("outcome") or "").strip().lower()
     failed = ("spike-failed" in log or stage in FAILED_STAGES
               or outcome in FAILED_OUTCOMES)
-    if stage or outcome:
-        successful = stage == "done" or outcome in SUCCESS_OUTCOMES
+    if stage:
+        successful = stage == "done"
+    elif outcome:
+        successful = outcome in SUCCESS_OUTCOMES
     else:
         successful = "spike: done" in log
     return failed, successful
 
 
 def eos_completion(session, counters):
-    """Authoritative EOS completion for the snapshot's current generation.
+    """EOS evidence for the snapshot's current generation.
+
+    Returns (settled, requestId): settled is True when every reserved request
+    has settled, False when the app explicitly reports an unsettled or still
+    pending request, and None when it publishes no EOS fact. requestId is the
+    last completed request number (None when unknown), so saved evidence can
+    be matched against the current request instead of being one boolean.
 
     One firmware callback settles exactly one reserved request, so
     completed=1/requested=2 (one request still pending, possibly reserved
@@ -111,10 +134,10 @@ def eos_completion(session, counters):
     comp = as_int(session.get("eosCompleted"))
     flat = counters.get("eosSettled")
     if req is None or comp is None:
-        return bool(flat)
+        return flat, None
     if flat is False:
-        return False
-    return req > 0 and comp >= req
+        return False, comp
+    return req > 0 and comp >= req, comp
 
 
 # ------------------------------------------------------- state normalization
@@ -270,7 +293,7 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "fedBytes": as_int(video_g.get("fedBytes")),
             # Aggregate BufferFull is pipeline-level, not a per-stream fact.
             "feedFull": as_int(video_g.get("feedFullCount")),
-            "minLeadMs": as_int(video_g.get("minLeadMs")),
+            "minLeadMs": as_ms(video_g.get("minLeadMs")),
             "maxFeedGapMs": as_int(video_g.get("maxFeedGapMs")),
             "acceptedLeadMs": lead(max_video_end),
         },
@@ -292,7 +315,7 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "queueBytes": as_int(audio_g.get("queueBytes")),
             # Aggregate BufferFull is pipeline-level, not a per-stream fact.
             "feedFull": as_int(audio_g.get("feedFullCount")),
-            "minLeadMs": as_int(audio_g.get("minLeadMs")),
+            "minLeadMs": as_ms(audio_g.get("minLeadMs")),
             "maxFeedGapMs": as_int(audio_g.get("maxFeedGapMs")),
             "acceptedLeadMs": lead(max_audio_end),
             # Independent audio presentation stays null: the shared pipeline
@@ -476,15 +499,20 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
     unload_pending = unloads > unload_done
     failed_stage, successful_stage = terminal_flags(session, log)
     generation = session.get("generation")
-    # A completion counts only for the generation that requested it. Unload
-    # keeps settled evidence alive, so earlier observations are kept per
-    # generation instead of as one boolean.
-    eos_settled = eos_completion(session, c)
-    if eos_settled_generations:
-        if generation is not None:
-            eos_settled = eos_settled or generation in eos_settled_generations
-        else:
-            eos_settled = eos_settled or bool(eos_settled_generations.get(None))
+    # EOS evidence is kept per generation *and* request id: unload keeps a
+    # settled fact alive, but the completion of request 1 must not satisfy a
+    # later pending request 2 in the same generation. An explicit unsettled
+    # report is respected over saved evidence.
+    eos_state, _ = eos_completion(session, c)
+    eos_settled = eos_state is True
+    if eos_state is not False and eos_settled_generations:
+        stored = eos_settled_generations.get(generation)
+        requested = as_int(session.get("eosRequested"))
+        # A legacy boolean has no request id, so it counts only when the app
+        # publishes none either; a numbered completion must cover the request.
+        if (stored is not None
+                and (requested is None or (stored is not True and stored >= requested))):
+            eos_settled = True
     terminal = (failed_stage or successful_stage or eos_settled
                 or unloads > 0 or unload_done > 0
                 or any(m in log for m in TERMINAL_LOG_MARKERS))
@@ -734,6 +762,19 @@ def self_test():
     if call(stale_log, now=6000.0)[0] != "timeout":
         failures.append("a log marker must not overrule a non-terminal typed stage")
 
+    # #5: a typed stage is authoritative over the outcome beside it: a
+    # "done" outcome cannot promote stage "feeding" to success.
+    feeding_done = typed(run={"id": "run-1"},
+                         session={"stage": "feeding", "outcome": "done",
+                                  "unloadCompleted": 1},
+                         clock={"presentationPtsNs": 0})
+    feeding_done["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
+                                  fedVideoPackets=20, eosSettled=True)
+    if call(feeding_done, now=1000.0)[0] is not None:
+        failures.append("stage feeding with outcome done must keep waiting")
+    if call(feeding_done, now=6000.0)[0] != "timeout":
+        failures.append("stage feeding with outcome done must not be ok")
+
     # NEW-1: settled EOS evidence survives the unload that clears the live
     # flag, and the terminal stage is waited for.
     late = typed(run={"id": "run-1"}, session={"stage": "done", "unloadCompleted": 1},
@@ -820,6 +861,12 @@ def self_test():
     if n_end["audio"]["acceptedLeadMs"] != -900.0 or n_end["video"]["acceptedLeadMs"] != -200.0:
         failures.append("maxFedEndNs must be the only lead anchor: %r %r" %
                         (n_end["audio"]["acceptedLeadMs"], n_end["video"]["acceptedLeadMs"]))
+    # B units: a fractional minimum lead is preserved; -0.8 ms is starvation,
+    # not zero.
+    frac = snap(typed(video={"minLeadMs": -0.8}, audio={"minLeadMs": -0.2}))
+    if frac["video"]["minLeadMs"] != -0.8 or frac["audio"]["minLeadMs"] != -0.2:
+        failures.append("fractional minLeadMs must be preserved: %r %r" %
+                        (frac["video"]["minLeadMs"], frac["audio"]["minLeadMs"]))
 
     # #6: collision-resistant ids and both device hashes required.
     ids = [generate_run_id("20261212-120000") for _ in range(200)]
@@ -856,15 +903,16 @@ def self_test():
     # generation; completed=1/requested=2 across generations must fail.
     eos_args = _selftest_args(expect_eos=True)
 
-    def eos_case(generation, requested, completed, generations=None):
+    def eos_case(generation, requested, completed, generations=None,
+                 flat_settled=True):
         state = typed(run={"id": "run-1"},
                       session={"generation": generation, "stage": "done",
                                "eosRequested": requested, "eosCompleted": completed},
                       clock={"presentationPtsNs": 0})
-        # The flat settled flag survives unload and must not overrule the
-        # typed request/completion counters.
+        # An explicit flat flag is authoritative: True does not overrule the
+        # typed request/completion counters, False vetoes even saved evidence.
         state["player"].update(frameReady=12, unloads=1, unloadCompleted=1,
-                               fedVideoPackets=20, eosSettled=True)
+                               fedVideoPackets=20, eosSettled=flat_settled)
         return call(state, case_args=eos_args, now=1000.0,
                     eos_generations=generations or {})
 
@@ -874,6 +922,14 @@ def self_test():
         failures.append("a matching current-generation completion must satisfy --expect-eos")
     if eos_case(1, 1, 1)[0] != "ok":
         failures.append("a settled request must satisfy --expect-eos")
+    # Previous EOS blocker: request 1 settling in the same generation must not
+    # satisfy the still-pending request 2 (evidence is keyed by request id).
+    if eos_case(1, 2, 1, {1: 1})[0] != "rejected-criteria":
+        failures.append("settled request 1 must not satisfy pending request 2")
+    if eos_case(1, 2, 2, {1: 1})[0] != "ok":
+        failures.append("saved request 1 evidence must not block a real request 2 completion")
+    if eos_case(1, 2, 2, {1: 2}, flat_settled=False)[0] != "rejected-criteria":
+        failures.append("explicit unsettled must not be overridden by saved evidence")
 
     # NEW-IMP-3 / #8: flat "playing" is Play()'s return and aggregate
     # BufferFull is pipeline-level, not per-stream facts. Capability caps and
@@ -1127,10 +1183,19 @@ def run_locked(args, token, fixture_present, binary_present):
                 if artifact_mismatch is None and mismatch:
                     artifact_mismatch = mismatch
                 # An unload clears the live EOS flag; keep the settled fact per
-                # generation so --expect-eos is not lost across the terminal
-                # stage and an older completion cannot satisfy a newer request.
-                if eos_completion(snap["session"], snap["counters"]):
-                    eos_settled_generations[snap["session"].get("generation")] = True
+                # generation and request id so --expect-eos is not lost across
+                # the terminal stage and request 1's completion cannot satisfy
+                # a newer request 2.
+                eos_state, eos_completed_id = eos_completion(
+                    snap["session"], snap["counters"])
+                if eos_state is True:
+                    gen = snap["session"].get("generation")
+                    prior = eos_settled_generations.get(gen)
+                    if eos_completed_id is None:
+                        if prior is None:
+                            eos_settled_generations[gen] = True
+                    elif prior is not True:
+                        eos_settled_generations[gen] = max(prior or 0, eos_completed_id)
                 # The zero-frame grace starts at the first Feed, not at startup.
                 if first_feed is None and snap["counters"]["fedVideoPackets"]:
                     first_feed = now
