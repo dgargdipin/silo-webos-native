@@ -37,6 +37,20 @@ endif()
 add_executable(silo src/main.cpp)
 target_include_directories(silo PRIVATE src)
 
+# FFmpeg/libass static libs from tools/build-ffmpeg.sh (third_party/, not
+# committed). Optional: absent libs warn (Find modules) and the demo just
+# prints the version line, so plain host unit-test builds still work.
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
+find_package(FFmpeg)
+find_package(Libass)
+if(FFmpeg_FOUND)
+  target_link_libraries(silo PRIVATE FFmpeg::avformat)
+  target_compile_definitions(silo PRIVATE SILO_HAVE_FFMPEG=1)
+endif()
+if(Libass_FOUND)
+  target_link_libraries(silo PRIVATE Libass::libass)
+endif()
+
 # Host-only unit tests (doctest, vendored single header). Skipped when
 # cross-compiling for webOS; run via tools/host-build.sh (Docker).
 if(NOT CMAKE_CROSSCOMPILING)
@@ -46,4 +60,4 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME unit COMMAND unit)
 endif()
 
-# TODO(Task 4+): hello Wayland/EGL surface target; FFmpeg/libass bundled static cross-builds.
+# TODO(Task 5+): hello Wayland/EGL surface target.

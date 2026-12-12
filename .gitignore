@@ -1,2 +1,10 @@
 /build-host/
 /build/
+# FFmpeg/libass build artifacts (tools/build-ffmpeg.sh; script is committed)
+/third_party/ffmpeg/
+/third_party/ffmpeg-host/
+/third_party/libass/
+/third_party/libass-host/
+/third_party/deps/
+/third_party/deps-host/
+/third_party/build/
