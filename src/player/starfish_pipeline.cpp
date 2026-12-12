@@ -72,7 +72,25 @@ public:
         bool notifyOk = false;
         guarded([&] { notifyOk = api->notifyForeground(); return notifyOk; }, "notifyForeground");
         if (!notifyOk) std::fprintf(stderr, "silo-player: notifyForeground failed\n");
-        const std::string payload = buildLoadPayload(spec);
+        // Kodi parity (:710): per-codec adaptive caps from firmware query.
+        LoadSpec spec2 = spec;
+        {
+            int32_t mw = 0, mh = 0, mf = 0;
+            bool ok = false;
+            guarded([&] { ok = smp::util::getMaxVideoResolution(spec.videoCodec, &mw, &mh, &mf); return ok; },
+                    "getMaxVideoResolution");
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.maxResOk = ok;
+            stats_.maxResWidth = mw;
+            stats_.maxResHeight = mh;
+            stats_.maxResFps = mf;
+            if (ok && mw > 0 && mh > 0 && mf > 0) {
+                spec2.maxWidth = mw;
+                spec2.maxHeight = mh;
+                spec2.maxFrameRate = mf;
+            }
+        }
+        const std::string payload = buildLoadPayload(spec2);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
             static_cast<StarfishPipeline*>(data)->onEvent(type, numValue, strValue);
         };

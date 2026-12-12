@@ -22,6 +22,9 @@ struct LoadSpec {
     int fpsScale = 0;
     int64_t ptsToDecodeNs = 0;
     bool immersiveAtmos = false;
+    int maxWidth = 0; // >0 => option.adaptiveStreaming caps (Kodi :710-716;
+    int maxHeight = 0; //  filled by adapter from smp::util::getMaxVideoResolution)
+    int maxFrameRate = 0;
     int dolbyProfile = 0; // >0 => contents.DolbyHdrInfo (Kodi @ eb23114 :622)
     bool dolbyDualTrack = false;
     bool dolbyEncrypted = false;

@@ -27,6 +27,10 @@ struct PipelineStats {
     uint64_t seekOkCount = 0;
     uint64_t hdrInfoSent = 0;
     uint64_t hdrInfoOk = 0;
+    int maxResWidth = 0; // firmware getMaxVideoResolution(videoCodec) at load
+    int maxResHeight = 0;
+    int maxResFps = 0;
+    bool maxResOk = false;
     int64_t presentationPtsNs = -1;
     std::string lastEvent;
     std::string lastError;

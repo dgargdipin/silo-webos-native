@@ -92,3 +92,32 @@ TEST_CASE("load payload: DolbyHdrInfo + pipeline names VP9/AV1") {
     CHECK(player::pipelineCodecName("vp9") == "VP9");
     CHECK(player::pipelineCodecName("av1") == "AV1");
 }
+
+TEST_CASE("load payload: Kodi buffering/streamQuality/adaptive blocks") {
+    // Kodi MediaPipelineWebOS.cpp @ eb23114 :683-716, constants :78-85.
+    player::LoadSpec spec;
+    spec.videoCodec = "VP9";
+    spec.maxWidth = 3840;
+    spec.maxHeight = 2160;
+    spec.maxFrameRate = 60;
+    const auto j = nlohmann::json::parse(player::buildLoadPayload(spec));
+    const auto& opt = j["args"][0]["option"];
+    const auto& esi = opt["externalStreamingInfo"];
+    CHECK(esi["streamQualityInfo"] == true);
+    CHECK(esi["streamQualityInfoNonFlushable"] == true);
+    CHECK(esi["streamQualityInfoCorruptedFrame"] == true);
+    const auto& bc = esi["bufferingCtrInfo"];
+    CHECK(bc["preBufferByte"] == 0);
+    CHECK(bc["srcBufferLevelVideo"]["minimum"] == 1048576);
+    CHECK(bc["srcBufferLevelVideo"]["maximum"] == 8388608);
+    CHECK(bc["srcBufferLevelAudio"]["maximum"] == 2097152);
+    CHECK(opt["adaptiveStreaming"]["adaptiveResolution"] == true);
+    CHECK(opt["adaptiveStreaming"]["maxWidth"] == 3840);
+    CHECK(opt["adaptiveStreaming"]["maxHeight"] == 2160);
+    CHECK(opt["adaptiveStreaming"]["maxFrameRate"] == 60);
+    // No caps queried => no adaptive block (Kodi logs error, continues).
+    player::LoadSpec bare;
+    bare.videoCodec = "H264";
+    const auto j2 = nlohmann::json::parse(player::buildLoadPayload(bare));
+    CHECK(j2["args"][0]["option"].contains("adaptiveStreaming") == false);
+}

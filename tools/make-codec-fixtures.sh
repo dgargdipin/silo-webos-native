@@ -20,6 +20,10 @@ OUT="$REPO/tests/fixtures"
   -c:a aac -b:a 64k -ac 1 "$OUT/spike-vp9.mkv" >/dev/null 2>&1 || echo "vp9 mux failed" >&2
 "$FFMPEG_BIN" -y -f lavfi -i testsrc2=size=320x180:rate=15:duration=2 \
   -f lavfi -i sine=frequency=440:duration=2:sample_rate=44100 \
+  -map 0:v -map 1:a -c:v libvpx -b:v 200k -pix_fmt yuv420p \
+  -c:a aac -b:a 64k -ac 1 "$OUT/spike-vp8.mkv" >/dev/null 2>&1 || echo "vp8 mux failed" >&2
+"$FFMPEG_BIN" -y -f lavfi -i testsrc2=size=320x180:rate=15:duration=2 \
+  -f lavfi -i sine=frequency=440:duration=2:sample_rate=44100 \
   -map 0:v -map 1:a -c:v libsvtav1 -preset 10 -pix_fmt yuv420p \
   -c:a aac -b:a 64k -ac 1 "$OUT/spike-av1.mkv" >/dev/null 2>&1 || echo "av1 mux failed" >&2
 # Audio fixtures: h264 video + target audio codec (experimental encoders
@@ -39,7 +43,7 @@ for spec in "ac3 ac3" "eac3 eac3" "opus libopus" "mp3 libmp3lame" "dts dca" "tru
     -map 0:v -map 1:a -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -g 15 \
     -c:a $enc $abr -ac $ach $extra "$OUT/spike-$name.mkv" >/dev/null 2>&1 || echo "$name mux failed" >&2
 done
-for f in vp9 av1 ac3 eac3 opus mp3 dts truehd; do
+for f in vp9 vp8 av1 ac3 eac3 opus mp3 dts truehd; do
   echo "== spike-$f.mkv"
   "$FFMPEG_BIN" -hide_banner -i "$OUT/spike-$f.mkv" 2>&1 | grep -E "Stream" || true
 done

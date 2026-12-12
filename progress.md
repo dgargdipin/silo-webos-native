@@ -236,3 +236,24 @@ vendoring manifest/README (final review)`):
     dynamic json; dovi_tool absent) — on-TV HELD.
   - Kodi tests (5): TestStreamUtils/TestDVDDemuxUtils adapted; inventory +
     GPL provenance in docs/kodi-reference.md §12.
+- Phase 6 (resume session 01a26a0b, 2026-12-12): Kodi Load parity completed —
+  `bufferingCtrInfo` + `streamQualityInfo*` blocks (Kodi :78-85,683-716
+  constants) and per-codec `adaptiveStreaming` caps from firmware
+  `smp::util::getMaxVideoResolution` (adapter-guarded, recorded in /state
+  maxResOk/Width/Height/Fps). Firmware advertises VP9/AV1 4096x2304@60 and
+  VP8 1920x1088@60. On-TV reruns with full parity (/tmp/codec-vp9d.log,
+  /tmp/codec-vp8.log, /tmp/codec-av1b.log): VP9, VP8 (new fixture
+  spike-vp8.mkv, libvpx encoder), AV1 all still frameReady=0, loads=1,
+  errors=0, fedVideo=30 accepted, drain timeout. Fixtures decode 30/30
+  frames host-side (imageio ffmpeg). Falsified hypotheses: fps esInfo
+  (phase 2b), Load blocks (this phase). Kodi feed for VP8/VP9/AV1 is raw
+  pass-through with no converter (SetupBitstreamConverter is
+  H264/HEVC/AVS-only) — identical to ours. DISPOSITION: OPEN, firmware
+  BUFFERSTREAM VP8/VP9/AV1 decode appears non-functional on webOS 10.3.1
+  despite caps query; no upstream Kodi issue found (sundermann/xbmc
+  search, 0 hits). Host suite green incl. new payload-block test; cross
+  build green. AC4 remains NOT TESTED (no AC4 encoder exists in ffmpeg;
+  verified 0 encoder hits). PGS/DVDSub on-TV remains BLOCKED: re-attempted
+  video->dvdsub authoring (drawtext frames, -c:s and -c:1 dvdsub,
+  filter_complex pal8) — ffmpeg refuses non-subtitle input for the dvdsub
+  encoder; bitmap rect->RGBA stays unit-test-gated on a future fixture.

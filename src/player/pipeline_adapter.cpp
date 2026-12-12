@@ -24,6 +24,10 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["seekOkCount"] = s.seekOkCount;
     j["hdrInfoSent"] = s.hdrInfoSent;
     j["hdrInfoOk"] = s.hdrInfoOk;
+    j["maxResOk"] = s.maxResOk;
+    j["maxResWidth"] = s.maxResWidth;
+    j["maxResHeight"] = s.maxResHeight;
+    j["maxResFps"] = s.maxResFps;
     j["presentationPtsNs"] = s.presentationPtsNs;
     j["lastEvent"] = s.lastEvent;
     j["lastError"] = s.lastError;

@@ -84,6 +84,29 @@ std::string buildLoadPayload(const LoadSpec& spec) {
     payload["option"]["seekMode"] = "keep-rate";
     payload["option"]["useDroppedFrameEvent"] = true;
     payload["option"]["externalStreamingInfo"]["contents"] = contents;
+    // Kodi Load parity (MediaPipelineWebOS.cpp @ eb23114 :683-716):
+    // streamQualityInfo flags + bufferingCtrInfo (0/1MB/2MB/8MB constants
+    // :78-85) + per-codec adaptiveStreaming caps from the firmware query.
+    // VP9/AV1 produced zero frames without this block (H264 unaffected).
+    auto& esi = payload["option"]["externalStreamingInfo"];
+    esi["streamQualityInfo"] = true;
+    esi["streamQualityInfoNonFlushable"] = true;
+    esi["streamQualityInfoCorruptedFrame"] = true;
+    esi["bufferingCtrInfo"]["preBufferByte"] = 0;
+    esi["bufferingCtrInfo"]["bufferMinLevel"] = 0;
+    esi["bufferingCtrInfo"]["bufferMaxLevel"] = 0;
+    esi["bufferingCtrInfo"]["qBufferLevelVideo"] = 0;
+    esi["bufferingCtrInfo"]["srcBufferLevelVideo"]["minimum"] = 1 * 1024 * 1024;
+    esi["bufferingCtrInfo"]["srcBufferLevelVideo"]["maximum"] = 8 * 1024 * 1024;
+    esi["bufferingCtrInfo"]["qBufferLevelAudio"] = 0;
+    esi["bufferingCtrInfo"]["srcBufferLevelAudio"]["minimum"] = 1 * 1024 * 1024;
+    esi["bufferingCtrInfo"]["srcBufferLevelAudio"]["maximum"] = 2 * 1024 * 1024;
+    if (spec.maxWidth > 0 && spec.maxHeight > 0 && spec.maxFrameRate > 0) {
+        payload["option"]["adaptiveStreaming"]["adaptiveResolution"] = true;
+        payload["option"]["adaptiveStreaming"]["maxWidth"] = spec.maxWidth;
+        payload["option"]["adaptiveStreaming"]["maxHeight"] = spec.maxHeight;
+        payload["option"]["adaptiveStreaming"]["maxFrameRate"] = spec.maxFrameRate;
+    }
     // Kodi wraps the descriptor: {"args": [<payload>]} — the TV library
     // throws "No such node (args)" (observed on-device SIGABRT) without it.
     json wrapped;
