@@ -205,3 +205,20 @@ grep -rn "CMediaPipelineWebOS" /tmp/kodi-src/xbmc/cores/VideoPlayer/MediaPipelin
 grep -n "FeedVideoData\|mediaTransportType\|changeAudioCodec\|setHdrInfo" /tmp/kodi-src/xbmc/cores/VideoPlayer/MediaPipelineWebOS.cpp
 file /tmp/kodibin/usr/palm/applications/org.xbmc.kodi/kodi-webos   # ELF 32-bit ARM
 ```
+
+## 12. Kodi unit-test inventory (Phase 5, pin eb2311443987)
+
+Provenance: sparse clone `/tmp/kodi-src` (sundermann/xbmc @ eb23114 per §11).
+Adapted code is GPL-2.0-or-later (Kodi file headers); each port carries an
+`Adapted from Kodi ... (GPL-2.0-or-later, ... @ eb23114)` attribution in-source.
+
+| Kodi test | Disposition | Silo home |
+|---|---|---|
+| `xbmc/utils/test/TestStreamUtils.cpp` (GetCodecPriority) | ADAPTED | `audioCodecPriority()` + test_load_payload.cpp |
+| `xbmc/cores/VideoPlayer/DVDDemuxers/test/TestDVDDemuxUtils.cpp` (LoadChapters) | ADAPTED | `loadChapters()` + test_demuxer.cpp |
+| `xbmc/utils/BitstreamConverter.{cpp,h}` (no dedicated unit test in pin) | logic ADAPTED, test AUTHORED | `stripHevcHdr10PlusSei()` + test_bitstream.cpp (synthetic) |
+| `xbmc/cores/VideoPlayer/test/TestVideoPlayer.cpp` | COUPLED — needs full VideoPlayer app/player state; not portable to host unit harness | on-TV spike modes instead |
+| `xbmc/utils/test/Test*.cpp` (Variant, RingBuffer, etc.) | COUPLED/irrelevant — Kodi framework types, not this port's surfaces | — |
+| DVDSubtitles tests (none present in sparse set at pin) | N/A at pin | subtitle_decoder tested via authored test_subtitle_decoder.cpp |
+
+Sparse-expand note: to re-verify, add `xbmc/cores/VideoPlayer/DVDDemuxers/test xbmc/utils/test` — the two adapted cases above are already materialized in /tmp/kodi-src.
