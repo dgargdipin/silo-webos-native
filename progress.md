@@ -289,3 +289,19 @@ vendoring manifest/README (final review)`):
   startSegmentOk. VP9 on-TV still frameReady=0 (startSegmentOk=1). Codex
   (gpt-6.2-sol xhigh) produced the M1 media-matrix closeout plan
   (docs/superpowers/plans/2026-12-12-m1-media-matrix-closeout.md).
+- Phase 8 (resume session, Codex-as-Lead plan + real samples): AV1 and VP9
+  REAL-WORLD samples PASS on-TV - av1-jellyfin.mp4 (1080p60 10-bit,
+  frameReady=28 pts 5.35s, 0 errors) and vp9-real.webm (Profile 2 10-bit,
+  frameReady=35 pts 6.9s, 0 errors). MP4->MKV remux of the AV1 sample also
+  PASS (container ruled out). 320x180 synthetic fixtures still 0 frames.
+  ROOT CAUSE ISOLATED: declaring an audio codec in Load is sufficient to
+  break VPx/AV1 video decode on this firmware - `declonly` (audio declared,
+  zero audio packets fed) => frameReady=0; `noaudio` (audio undeclared, no
+  packets) => frameReady=10 on the same AV1 fixture; `vfirst` (audio
+  declared, fed after all video) => frameReady=0. H264/HEVC+AAC are
+  unaffected. No resolution/bit-depth/container effect (all ruled out).
+  WORKAROUND PROVEN: `lateaudio` mode - Load video-only, then
+  changeAudioCodec("AAC", aacInfo) after frames appear and feed audio:
+  frameReady=10, fedAudioPackets=88, errors=0, clean done. This avoids
+  demoting content; the remaining question is attach timing in real
+  continuous playback (spike feeds ahead, so audio landed during drain).

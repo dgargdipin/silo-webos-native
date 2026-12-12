@@ -141,6 +141,8 @@ int main() {
         std::atomic<bool> seekOk{false};
         uint64_t framesAtSeek = 0;
         std::atomic<bool> switchOk{false};
+        std::atomic<bool> lateAudioOk{false};
+        int lateAudioAttempts = 0;
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
@@ -160,7 +162,7 @@ int main() {
             std::string m;
             if (modeFile && std::getline(modeFile, m)) {
                 while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs" || m == "transcode") spike.mode = m;
+                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs" || m == "transcode" || m == "vfirst" || m == "noaudio" || m == "declonly" || m == "lateaudio") spike.mode = m;
             }
             if (spike.mode == "range") {
                 std::ifstream urlFile(appDir + "/spike.url");
@@ -584,6 +586,10 @@ int main() {
                         spec.audioCodec = tc ? "AC3" : "";
                         server.logLine(std::string("spike: transcode open=") + (tc ? "ok" : "FAILED") + " src=" + a->codecName);
                     }
+                    if ((spike.mode == "noaudio" || spike.mode == "lateaudio") && a) {
+                        // experiment: audio present in file, undeclared at Load
+                        spec.audioCodec.clear();
+                    }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
@@ -647,6 +653,26 @@ int main() {
                     spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
                 }
                 renderCueOverlay(st.presentationPtsNs);
+                if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
+                    spike.lateAudioAttempts < 3) {
+                    spike.lateAudioAttempts++;
+                    const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    if (a) {
+                        nlohmann::json opt;
+                        opt["aacInfo"] = {{"channels", a->channels},
+                                          {"profile", a->profile + 1},
+                                          {"format", a->extradata.empty() ? "adts" : "raw"},
+                                          {"frequency", a->sampleRate / 1000.0}};
+                        const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                        if (ok) {
+                            spike.lateAudioOk.store(true);
+                            server.logLine("spike: lateAudio attach ok (video-only Load then AAC)");
+                        } else {
+                            server.logLine("spike: lateAudio attach FAILED");
+                        }
+                        std::cout << "silo-spike: lateAudio attach -> " << ok << std::endl;
+                    }
+                }
                 if (spike.mode == "switch" && !spike.switched.load() &&
                     spike.secondAudioIndex >= 0 && st.frameReady >= 3 && spike.switchAttempts < 3) {
                     spike.switchAttempts++;
@@ -757,7 +783,18 @@ int main() {
                     }
                     // BufferFull: retain head, retry next loop iteration.
                 };
-                if (spike.stage == 1 && spike.mode == "pressure") {
+                if (spike.stage == 1 && spike.mode == "vfirst") {
+                    // Experiment: starve audio until the video queue is empty
+                    // (tests whether audio-before/with-video breaks VPx/AV1).
+                    for (int i = 0; i < 64 && spike.stage == 1 && spike.videoQ.head(); ++i)
+                        tryFeed(spike.videoQ);
+                    if (spike.stage == 1 && !spike.videoQ.head()) tryFeed(spike.audioQ);
+                } else if (spike.stage == 1 && spike.mode == "lateaudio") {
+                    tryFeed(spike.videoQ);
+                    if (spike.lateAudioOk.load()) tryFeed(spike.audioQ);
+                } else if (spike.stage == 1 && (spike.mode == "noaudio" || spike.mode == "declonly")) {
+                    tryFeed(spike.videoQ); // audio packets stay queued, never fed
+                } else if (spike.stage == 1 && spike.mode == "pressure") {
                     // Drain as fast as the pipeline accepts; count refusals.
                     for (int i = 0; i < 64 && spike.stage == 1 && (spike.videoQ.head() || spike.audioQ.head()); ++i) {
                         const uint64_t before = spike.bufferFullRetries;
@@ -769,13 +806,38 @@ int main() {
                     if (spike.stage == 1) tryFeed(spike.videoQ);
                     if (spike.stage == 1) tryFeed(spike.audioQ);
                 }
-                if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() && spike.audioQ.empty()) {
+                if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
+                    (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {
                     spike.stage = 2;
                     server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
                 spike.drainMs += 16;
                 const auto st = spike.pipe->stats();
+                // lateaudio: frames only appear during drain on this
+                // firmware, so attach audio here (before EOS) and feed it.
+                if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 1 &&
+                    spike.lateAudioAttempts < 3) {
+                    spike.lateAudioAttempts++;
+                    const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    if (a) {
+                        nlohmann::json opt;
+                        opt["aacInfo"] = {{"channels", a->channels},
+                                          {"profile", a->profile + 1},
+                                          {"format", a->extradata.empty() ? "adts" : "raw"},
+                                          {"frequency", a->sampleRate / 1000.0}};
+                        const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
+                        std::cout << "silo-spike: lateAudio attach (drain) -> " << ok << std::endl;
+                        if (ok) {
+                            spike.lateAudioOk.store(true);
+                            server.logLine("spike: lateAudio attach ok in drain");
+                            while (const player::Packet* head = spike.audioQ.head()) {
+                                if (spike.pipe->feed(*head) != player::FeedResult::Ok) break;
+                                spike.audioQ.popAccepted();
+                            }
+                        }
+                    }
+                }
                 renderCueOverlay(st.presentationPtsNs);
                 // Seek-mode sequencing: post-seek frames trickle in only
                 // during drain (all packets were feed-ahead accepted before
