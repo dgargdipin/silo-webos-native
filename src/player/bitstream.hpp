@@ -9,6 +9,15 @@
 
 namespace player {
 
+// Removes HDR10+ SEI messages (user_data_registered_itu_t_t35,
+// payloadType 4, country 0xB5 / provider 0x003C / code 0x0001) from an
+// HEVC Annex-B access unit. Adapted from Kodi CBitstreamConverter
+// SetRemoveHdr10Plus (GPL-2.0-or-later, xbmc/cores/VideoPlayer/
+// VideoPlayer|BitstreamConverter @ eb23114): webOS pipeline does not
+// support HDR10+; Kodi strips it and falls back to HDR10 via setHdrInfo.
+// Pure (no FFmpeg): returns input unchanged when no HDR10+ SEI present.
+std::string stripHevcHdr10PlusSei(const std::string& annexb);
+
 // AVCC -> Annex-B conversion for H.264/HEVC elementary packets via
 // FFmpeg's mp4toannexb bitstream filters (the Starfish RAW feed expects
 // Annex-B; Kodi does the same conversion in CBitstreamConverter).

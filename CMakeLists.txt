@@ -102,7 +102,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/player/packet_queue.cpp src/player/load_payload.cpp
     src/player/pipeline_adapter.cpp)
   if(FFmpeg_FOUND)
-    target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp src/player/subtitle_decoder.cpp tests/unit/test_demuxer.cpp tests/unit/test_subtitle_decoder.cpp)
+    target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp src/player/subtitle_decoder.cpp tests/unit/test_demuxer.cpp tests/unit/test_subtitle_decoder.cpp tests/unit/test_bitstream.cpp)
     target_link_libraries(unit PRIVATE FFmpeg::avformat)
     target_compile_definitions(unit PRIVATE SILO_HAVE_FFMPEG=1)
     if(CURL_FOUND)

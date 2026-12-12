@@ -22,6 +22,9 @@ struct LoadSpec {
     int fpsScale = 0;
     int64_t ptsToDecodeNs = 0;
     bool immersiveAtmos = false;
+    int dolbyProfile = 0; // >0 => contents.DolbyHdrInfo (Kodi @ eb23114 :622)
+    bool dolbyDualTrack = false;
+    bool dolbyEncrypted = false;
 };
 
 std::string buildLoadPayload(const LoadSpec& spec);
@@ -30,5 +33,9 @@ std::string buildSetTimeToDecodePayload(int64_t ptsNs);
 // Pipeline codec name for an FFmpeg codec name ("h264" -> "H264", ...).
 // Returns "" for unsupported codecs.
 std::string pipelineCodecName(const std::string& ffmpegCodecName);
+// Audio codec preference rank for stream selection (higher wins).
+// Adapted from Kodi StreamUtils::GetCodecPriority (GPL-2.0-or-later,
+// xbmc/utils/StreamUtils.cpp @ eb23114; see docs/kodi-reference.md).
+int audioCodecPriority(const std::string& ffmpegCodecName);
 
 } // namespace player

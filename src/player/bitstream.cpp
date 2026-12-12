@@ -1,5 +1,64 @@
 #include "player/bitstream.hpp"
 
+#include <cstring>
+#include <vector>
+
+namespace player {
+
+std::string stripHevcHdr10PlusSei(const std::string& annexb) {
+    struct Nal { size_t begin, end; };
+    std::vector<Nal> nals;
+    for (size_t i = 0; i + 2 < annexb.size(); ++i) {
+        if ((unsigned char)annexb[i] == 0 && (unsigned char)annexb[i + 1] == 0 &&
+            (unsigned char)annexb[i + 2] == 1) {
+            if (!nals.empty()) nals.back().end = (i > 0 && (unsigned char)annexb[i - 1] == 0 && nals.back().begin < i - 1) ? i - 1 : i;
+            nals.push_back({i + 3, annexb.size()});
+            i += 2;
+        }
+    }
+    static const unsigned char kHdr10PlusId[] = {0xB5, 0x00, 0x3C, 0x00, 0x01};
+    std::string out;
+    bool changed = false;
+    auto emit = [&](const char* p, size_t n) { out.append("\x00\x00\x00\x01", 4); out.append(p, n); };
+    for (const auto& nal : nals) {
+        const auto* d = (const unsigned char*)annexb.data() + nal.begin;
+        const size_t len = nal.end > nal.begin ? nal.end - nal.begin : 0;
+        const int type = len >= 2 ? ((d[0] >> 1) & 0x3F) : -1;
+        if (type != 39) { emit((const char*)d, len); continue; } // not SEI prefix
+        std::string kept((const char*)d, 2); // NAL header
+        size_t off = 2;
+        bool dropped = false;
+        while (off < len && d[off] != 0x80) { // 0x80 = rbsp_trailing_bits end
+            size_t payloadType = 0;
+            while (off < len && d[off] == 0xFF) { payloadType += 255; ++off; }
+            if (off >= len) break;
+            payloadType += d[off++];
+            size_t payloadSize = 0;
+            while (off < len && d[off] == 0xFF) { payloadSize += 255; ++off; }
+            if (off >= len) break;
+            payloadSize += d[off++];
+            if (off + payloadSize > len) break;
+            const bool hdr10plus = payloadType == 4 && payloadSize >= sizeof(kHdr10PlusId) &&
+                std::memcmp(d + off, kHdr10PlusId, sizeof(kHdr10PlusId)) == 0;
+            if (hdr10plus) dropped = true;
+            else {
+                size_t t = payloadType, s2 = payloadSize;
+                while (t >= 255) { kept += '\xFF'; t -= 255; }
+                kept += (char)t;
+                while (s2 >= 255) { kept += '\xFF'; s2 -= 255; }
+                kept += (char)s2;
+                kept.append((const char*)d + off, payloadSize);
+            }
+            off += payloadSize;
+        }
+        if (!dropped) { emit((const char*)d, len); continue; }
+        changed = true;
+        if (kept.size() > 2) { kept += (char)0x80; emit(kept.data(), kept.size()); }
+    }
+    return changed ? out : annexb;
+}
+} // namespace player
+
 #ifdef SILO_HAVE_FFMPEG
 
 #define __STDC_CONSTANT_MACROS
@@ -103,6 +162,8 @@ bool AnnexBConverter::convert(const Packet& in, Packet& out) {
     }
     av_packet_free(&opkt);
     if (!any) return false;
+    if (codec_ == "hevc") // webOS pipeline rejects HDR10+ SEI (Kodi parity)
+        *joined = stripHevcHdr10PlusSei(*joined);
     out = in;
     out.data = std::shared_ptr<const std::string>(std::move(joined));
     return true;

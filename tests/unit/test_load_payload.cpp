@@ -59,3 +59,36 @@ TEST_CASE("setTimeToDecode payload + codec names") {
     CHECK(player::pipelineCodecName("dts") == "DTS");
     CHECK(player::pipelineCodecName("wmv3").empty());
 }
+
+// Adapted from Kodi TestStreamUtils (GPL-2.0-or-later,
+// xbmc/utils/test/TestStreamUtils.cpp @ eb23114): same assertions,
+// gtest -> doctest, StreamUtils::GetCodecPriority -> audioCodecPriority.
+TEST_CASE("audio codec priority: Kodi StreamUtils table") {
+    CHECK(player::audioCodecPriority("") == 0);
+    CHECK(player::audioCodecPriority("ac3") == 1);
+    CHECK(player::audioCodecPriority("dts") == 2);
+    CHECK(player::audioCodecPriority("eac3") == 3);
+    CHECK(player::audioCodecPriority("eac3_ddp_atmos") == 4);
+    CHECK(player::audioCodecPriority("dtshd_hra") == 5);
+    CHECK(player::audioCodecPriority("dtshd_ma") == 6);
+    CHECK(player::audioCodecPriority("truehd") == 7);
+    CHECK(player::audioCodecPriority("flac") == 8);
+    CHECK(player::audioCodecPriority("dtshd_ma_x") == 9);
+    CHECK(player::audioCodecPriority("dtshd_ma_x_imax") == 10);
+    CHECK(player::audioCodecPriority("truehd_atmos") == 11);
+    CHECK(player::audioCodecPriority("aac") == 0); // not in Kodi table
+    CHECK(player::audioCodecPriority("opus") == 0);
+}
+
+TEST_CASE("load payload: DolbyHdrInfo + pipeline names VP9/AV1") {
+    player::LoadSpec spec;
+    spec.videoCodec = "H265";
+    spec.dolbyProfile = 8;
+    const auto j = nlohmann::json::parse(player::buildLoadPayload(spec));
+    const auto& c = j["args"][0]["option"]["externalStreamingInfo"]["contents"];
+    CHECK(c["DolbyHdrInfo"]["profileId"] == 8);
+    CHECK(c["DolbyHdrInfo"]["trackType"] == "single");
+    CHECK(c["DolbyHdrInfo"]["encryptionType"] == "clear");
+    CHECK(player::pipelineCodecName("vp9") == "VP9");
+    CHECK(player::pipelineCodecName("av1") == "AV1");
+}

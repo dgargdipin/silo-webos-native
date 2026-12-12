@@ -13,6 +13,7 @@ struct StreamInfo {
     int index = -1;
     StreamKind kind = StreamKind::Unknown;
     std::string codecName; // FFmpeg name, e.g. "h264", "aac", "ass", "subrip"
+    std::string codecTag; // fourcc from codecpar.codec_tag, e.g. "dvhe"/"dvh1"/"hvc1"
     int width = 0;
     int height = 0;
     int fpsRate = 0;  // effective fps numerator (videoFpsValue for load esInfo)
@@ -70,6 +71,12 @@ std::vector<Chapter> loadChapters(std::vector<RawChapter> input);
 // from the stream hint fpsrate/fpsscale (VideoPlayer @ eb23114).
 struct FpsRateScale { int rate = 0; int scale = 0; bool operator==(const FpsRateScale&) const = default; };
 FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen);
+
+// True for Dolby Vision codec tags dvhe/dvh1 (Kodi MediaPipelineWebOS
+// SetupBitstreamConverter @ eb23114; files without either tag but with
+// DV side data fall back to hvc1->dvh1 / else dvhe there — not done here:
+// FFmpeg 8.1.2 headers expose no Dolby RPU frame side-data enum).
+bool hasDolbyVisionTag(const std::string& codecTag);
 
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;
 // packets are copied into immutable Packet payloads. Compiled only

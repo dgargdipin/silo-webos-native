@@ -310,3 +310,11 @@ TEST_CASE("pickFpsRateScale: avg preferred, r_frame_rate fallback (VP9/AV1)") {
     CHECK(pickFpsRateScale(0, 1, 24000, 1001) == player::FpsRateScale{24000, 1001});
     CHECK(pickFpsRateScale(0, 0, 0, 0) == player::FpsRateScale{0, 0});
 }
+
+TEST_CASE("hasDolbyVisionTag: dvhe/dvh1 only") {
+    CHECK(player::hasDolbyVisionTag("dvhe"));
+    CHECK(player::hasDolbyVisionTag("dvh1"));
+    CHECK(!player::hasDolbyVisionTag("hvc1"));
+    CHECK(!player::hasDolbyVisionTag("hev1"));
+    CHECK(!player::hasDolbyVisionTag(""));
+}

@@ -83,6 +83,10 @@ FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen) {
     return {};
 }
 
+bool hasDolbyVisionTag(const std::string& codecTag) {
+    return codecTag == "dvhe" || codecTag == "dvh1";
+}
+
 bool Demuxer::open(const std::string& path, std::string& error) {
     close();
     error_.clear();
@@ -186,6 +190,8 @@ bool Demuxer::finishOpen(std::string& error) {
         }
         const char* name = avcodec_get_name(par->codec_id);
         info.codecName = name ? name : "";
+        { const uint32_t t = par->codec_tag; // little-endian fourcc
+          info.codecTag = {char(t & 0xFF), char((t >> 8) & 0xFF), char((t >> 16) & 0xFF), char((t >> 24) & 0xFF)}; }
         info.width = par->width;
         info.height = par->height;
         const FpsRateScale fps = pickFpsRateScale(st->avg_frame_rate.num, st->avg_frame_rate.den,

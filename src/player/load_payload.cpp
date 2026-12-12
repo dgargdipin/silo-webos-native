@@ -31,6 +31,24 @@ std::string pipelineCodecName(const std::string& ffmpegCodecName) {
     return "";
 }
 
+// Adapted from Kodi StreamUtils::GetCodecPriority (GPL-2.0-or-later,
+// xbmc/utils/StreamUtils.cpp @ eb23114). Lossless formats rank above
+// lossy passthrough codecs; unknown codecs rank 0.
+int audioCodecPriority(const std::string& ffmpegCodecName) {
+    if (ffmpegCodecName == "truehd_atmos") return 11;
+    if (ffmpegCodecName == "dtshd_ma_x_imax") return 10;
+    if (ffmpegCodecName == "dtshd_ma_x") return 9;
+    if (ffmpegCodecName == "flac") return 8;
+    if (ffmpegCodecName == "truehd") return 7;
+    if (ffmpegCodecName == "dtshd_ma") return 6;
+    if (ffmpegCodecName == "dtshd_hra") return 5;
+    if (ffmpegCodecName == "eac3_ddp_atmos") return 4;
+    if (ffmpegCodecName == "eac3") return 3;
+    if (ffmpegCodecName == "dts") return 2;
+    if (ffmpegCodecName == "ac3") return 1;
+    return 0;
+}
+
 std::string buildLoadPayload(const LoadSpec& spec) {
     using nlohmann::json;
     json contents;
@@ -44,6 +62,11 @@ std::string buildLoadPayload(const LoadSpec& spec) {
     if (spec.fpsRate > 0 && spec.fpsScale > 0) {
         contents["esInfo"]["videoFpsValue"] = spec.fpsRate;
         contents["esInfo"]["videoFpsScale"] = spec.fpsScale;
+    }
+    if (spec.dolbyProfile > 0) {
+        contents["DolbyHdrInfo"]["encryptionType"] = spec.dolbyEncrypted ? "all" : "clear";
+        contents["DolbyHdrInfo"]["profileId"] = spec.dolbyProfile;
+        contents["DolbyHdrInfo"]["trackType"] = spec.dolbyDualTrack ? "dual" : "single";
     }
     contents["codec"]["video"] = spec.videoCodec;
     if (spec.needAudio && !spec.audioCodec.empty()) {
