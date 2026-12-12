@@ -170,9 +170,13 @@ int main() {
         std::string mode = "retain"; // spike.mode file: retain|overwrite|pressure
         uint64_t bufferFullRetries = 0;
         uint64_t overwritten = 0;
-        int waitMs = 0;
-        int drainMs = 0;
         bool eosSent = false;
+        // Monotonic stage/drain deadlines (no synthetic +=16 timers).
+        std::chrono::steady_clock::time_point stageAt = std::chrono::steady_clock::now();
+        std::chrono::steady_clock::time_point eosRequestedAt;
+        uint64_t eosBefore = 0; // ENDOFSTREAM count when EOS was requested
+        int nextWaitMs = 16;    // scheduler wake deadline for the UI dispatch
+        player::FeedScheduler sched;
         // libass cue state (spike 3; guarded by cueMutex for /state reads)
         void* assLib = nullptr;
         void* assRen = nullptr;
@@ -437,6 +441,7 @@ int main() {
                 }, spike.cfgState).detach();
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
+                spike.stageAt = std::chrono::steady_clock::now();
                 std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
             } else {
                 std::cout << "silo: spike fixture open failed: " << err << std::endl;
@@ -528,9 +533,20 @@ int main() {
     for (;;) {
         surface.drawFrame();
         server.serviceScreenshot(); // EGL-affine capture for /screenshot
-        surface.dispatchEvents(16);
+        surface.dispatchEvents(spike.nextWaitMs);
 #ifdef SILO_HAVE_FFMPEG
         if (spike.active) {
+            spike.nextWaitMs = 16;
+            const auto monoNs = [] {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            };
+            const auto msSince = [](const std::chrono::steady_clock::time_point& t) {
+                return std::chrono::duration_cast<std::chrono::milliseconds>(
+                           std::chrono::steady_clock::now() - t)
+                    .count();
+            };
             auto fail = [&](const std::string& why) {
                 spike.stage = 4;
                 spike.error = why;
@@ -540,7 +556,12 @@ int main() {
             auto doSeek = [&](int64_t targetNs) -> bool {
                 spike.videoQ.clear();
                 spike.audioQ.clear();
+                spike.pendingTranscoded.clear();
                 spike.hasPendingPkt = false; // retained packet belongs to the old position
+                spike.sched.onSeek();
+                spike.eosSent = false;
+                spike.eosAttempts = 0;
+                spike.eosBefore = 0;
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -642,7 +663,6 @@ int main() {
 #endif
             };
             if (spike.stage == 0) { // wait for exported window id
-                spike.waitMs += 16;
                 if (surface.exportedReady()) {
                     const auto* v = spike.demux.findStream(player::StreamKind::Video);
                     const auto* a = audioStreamAt(spike.demux, spike.audioIndex);
@@ -757,6 +777,7 @@ int main() {
                         std::fprintf(stderr, "silo-spike: load returned ok=%d err=%s\n", (int)loadOk, err.c_str());
                         if (loadOk) {
                             spike.stage = 1;
+                            spike.stageAt = std::chrono::steady_clock::now();
                             server.logLine("spike: load sent window=" + spec.windowId);
                             if (spike.mode == "hdr" && v) {
                                 nlohmann::json hdr;
@@ -801,21 +822,14 @@ int main() {
                             fail("load: " + err);
                         }
                     }
-                } else if (spike.waitMs > 5000) {
+                } else if (msSince(spike.stageAt) > 5000) {
                     fail("timeout waiting for exported window id");
                 }
             } else if (spike.stage == 1) { // feed
                 const auto st = spike.pipe->stats();
-                if (spike.mode != "pressure") {
-                    // Gate from the very first packet: before any frame the
-                    // playhead is 0, so the 1.6s feed-ahead window applies
-                    // instead of dumping the whole file into the pipeline
-                    // (Kodi's m_started gate has the same intent, but its
-                    // Feed backpressure bounds it; ours accepted everything).
-                    const int64_t clock = st.presentationPtsNs >= 0 ? st.presentationPtsNs : 0;
-                    spike.videoQ.setPresentationPtsNs(clock, true);
-                    spike.audioQ.setPresentationPtsNs(clock, true);
-                }
+                // Only valid presentation samples reach the scheduler; an
+                // unknown clock must never be treated as zero.
+                if (st.presentationPtsNs >= 0) spike.sched.onPresentation(st.presentationPtsNs);
                 renderCueOverlay(st.presentationPtsNs);
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
                     spike.lateAudioAttempts < 3) {
@@ -879,8 +893,8 @@ int main() {
                     doSeek(300000000LL);
                 }
                 // Fill queues from demux until full/EOF (bounded). A packet
-                // rejected by the queue is retained and retried (never
-                // dropped - TooFarAhead is transient as presentation moves).
+                // rejected by the queue is retained and retried; memory is
+                // bounded here, feed-ahead pacing lives in the scheduler.
                 while (!spike.demux.eof()) {
                     if (!spike.pendingTranscoded.empty()) {
                         if (spike.audioQ.push(std::move(spike.pendingTranscoded.front())) ==
@@ -975,10 +989,8 @@ int main() {
                             while (true) {
                                 const auto r = spike.audioQ.push(std::move(pkt));
                                 if (r == player::PushResult::Ok) break;
-                                // Keep the existing preroll for a packet that
-                                // is merely ahead of the clock; evict only
-                                // under real capacity pressure.
-                                if (r == player::PushResult::TooFarAhead) break;
+                                // Bounded preroll: evict the oldest only under
+                                // real capacity pressure.
                                 if (!spike.audioQ.discardOldest()) break;
                             }
                             continue;
@@ -1017,9 +1029,11 @@ int main() {
                             std::memset(const_cast<char*>(head->data->data()), 0xFF, head->data->size());
                             spike.overwritten++;
                         }
+                        spike.sched.onAccepted(head->kind, *head);
                         q.popAccepted();
                     } else if (r == player::FeedResult::BufferFull) {
                         spike.bufferFullRetries++;
+                        spike.sched.onBufferFull(head->kind, monoNs());
                     } else if (r == player::FeedResult::Error) {
                         fail("feed error");
                     }
@@ -1027,8 +1041,7 @@ int main() {
                 };
                 if (spike.stage == 1 && st.startupFailed) fail("Play rejected by pipeline");
                 if (spike.stage == 1 && !st.loaded) {
-                    spike.drainMs += 16; // reuse timer for the Load wait
-                    if (spike.drainMs > 15000) fail("LOADCOMPLETED timeout");
+                    if (msSince(spike.stageAt) > 15000) fail("LOADCOMPLETED timeout");
                 }
                 if (spike.stage == 1 && !(st.loaded && st.playing)) {
                     // Kodi feeds only after LOADCOMPLETED -> Play(). Packets
@@ -1054,32 +1067,43 @@ int main() {
                         if (spike.bufferFullRetries > before) break;
                     }
                 } else {
-                    // Feed in PTS order and in bursts: one packet per 16ms
-                    // loop cannot sustain high-bitrate streams (observed
-                    // BUFFERLOW events, audio underrun, end stutter). Stop
-                    // the burst as soon as the pipeline refuses (BufferFull),
-                    // which is its own backpressure.
-                    for (int i = 0; i < 32 && spike.stage == 1; ++i) {
-                        const player::Packet* vh = spike.videoQ.head();
-                        const player::Packet* ah = spike.audioQ.head();
-                        if (!vh && !ah) break;
-                        const bool audioFirst = ah && (!vh || ah->feedPtsNs() <= vh->feedPtsNs());
-                        const uint64_t before = spike.bufferFullRetries;
-                        if (audioFirst) {
-                            tryFeed(spike.audioQ);
-                        } else {
-                            tryFeed(spike.videoQ);
-                        }
-                        if (spike.bufferFullRetries > before) break;
-                    }
+                    // Bounded multi-packet pump: per-stream lead targets,
+                    // video setup before dependent audio, decode order per
+                    // stream, per-stream backoff on BufferFull. Work per wake
+                    // is capped by attempts and elapsed time.
+                    const player::FeedPumpResult pump = spike.sched.pump(
+                        monoNs(), spike.videoQ, spike.audioQ,
+                        [&](player::FeedChoice, const player::Packet& p) {
+                            player::FeedOutcome out;
+                            const int64_t startedNs = monoNs();
+                            const auto r = spike.pipe->feed(p);
+                            out.elapsedNs = monoNs() - startedNs;
+                            if (r == player::FeedResult::Ok) {
+                                if (spike.mode == "overwrite" && p.data) {
+                                    std::memset(const_cast<char*>(p.data->data()), 0xFF, p.data->size());
+                                    spike.overwritten++;
+                                }
+                                out.attempt = player::FeedAttempt::Accepted;
+                            } else if (r == player::FeedResult::BufferFull) {
+                                spike.bufferFullRetries++;
+                                out.attempt = player::FeedAttempt::Refused;
+                            } else {
+                                out.attempt = player::FeedAttempt::Failed;
+                            }
+                            return out;
+                        });
+                    if (pump.failed) fail("feed error");
+                    const int64_t waitNs =
+                        spike.sched.nextWakeDelayNs(monoNs(), spike.videoQ, spike.audioQ);
+                    spike.nextWaitMs = (int)std::min<int64_t>((waitNs + 999999) / 1000000, 16);
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
                     (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {
                     spike.stage = 2;
+                    spike.stageAt = std::chrono::steady_clock::now();
                     server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
-                spike.drainMs += 16;
                 const auto st = spike.pipe->stats();
                 // lateaudio: frames only appear during drain on this
                 // firmware, so attach audio here (before EOS) and feed it.
@@ -1104,6 +1128,7 @@ int main() {
                 if (spike.mode == "lateaudio" && spike.lateAudioOk.load()) {
                     while (const player::Packet* head = spike.audioQ.head()) {
                         if (spike.pipe->feed(*head) != player::FeedResult::Ok) break;
+                        spike.sched.onAccepted(head->kind, *head);
                         spike.audioQ.popAccepted();
                     }
                 }
@@ -1118,29 +1143,34 @@ int main() {
                     server.logLine("spike: seek2 from drain stage");
                     if (doSeek(300000000LL)) {
                         spike.stage = 1;
-                        spike.eosSent = false;
-                        spike.eosAttempts = 0;
-                        spike.drainMs = 0;
+                        spike.stageAt = std::chrono::steady_clock::now();
                     }
-                } else if (!spike.eosSent && st.frameReady > 0 &&
-                           spike.videoQ.empty() && spike.audioQ.empty() &&
-                           // EOS ends the pipeline's tracks: sending it while
-                           // playback is still far behind the last fed packet
-                           // cut audio short (observed: DTS stops, video goes
-                           // on). Wait until presentation catches up.
-                           (st.lastFedVideoPtsNs < 0 || st.presentationPtsNs < 0 ||
-                            st.presentationPtsNs + 1000000000LL >= st.lastFedVideoPtsNs) &&
-                           spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
-                    const bool eosOk = spike.pipe->pushEos();
-                    if (eosOk) {
-                        spike.eosSent = true;
-                    } else if (++spike.eosAttempts >= 3) {
-                        fail("pushEos failed");
+                } else if (!spike.eosSent) {
+                    // Request-before-call bookkeeping: snapshot the
+                    // ENDOFSTREAM count so a completion from an earlier
+                    // segment can never satisfy this request.
+                    if (spike.videoQ.empty() && spike.audioQ.empty()) {
+                        spike.eosBefore = st.endOfStream;
+                        const bool eosOk = spike.pipe->pushEos();
+                        if (eosOk) {
+                            spike.eosSent = true;
+                            spike.eosRequestedAt = std::chrono::steady_clock::now();
+                        } else if (++spike.eosAttempts >= 3) {
+                            fail("pushEos failed");
+                        }
+                        server.logLine(std::string("spike: eos requested ok=") + (eosOk ? "1" : "0"));
+                    } else if (msSince(spike.stageAt) > 15000) {
+                        fail("media drain timeout");
                     }
-                    server.logLine(std::string("spike: eos sent ok=") + (eosOk ? "1" : "0"));
-                }
-                if (spike.stage == 2 && spike.eosSent && st.eosSettled &&
-                    spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
+                } else if (st.endOfStream > spike.eosBefore) {
+                    // Fresh completion for this request: unload with the
+                    // bounded watchdog. No synthetic post-EOS sleep.
+                    server.logLine(
+                        "spike: eos settled presentationNs=" + std::to_string(st.presentationPtsNs) +
+                        " videoAcceptedEndNs=" +
+                        std::to_string(spike.sched.acceptedEndNs(player::StreamKind::Video)) +
+                        " audioAcceptedEndNs=" +
+                        std::to_string(spike.sched.acceptedEndNs(player::StreamKind::Audio)));
                     std::string err;
                     const bool unloaded = spike.pipe->unload(1500, err);
                     if (!unloaded) {
@@ -1152,8 +1182,8 @@ int main() {
                                        " unloadOk=1");
                         std::cout << "silo-spike: done" << std::endl;
                     }
-                } else if (spike.drainMs > 8000) {
-                    fail("drain timeout");
+                } else if (msSince(spike.eosRequestedAt) > 10000) {
+                    fail("EOS completion timeout");
                 }
             }
         }

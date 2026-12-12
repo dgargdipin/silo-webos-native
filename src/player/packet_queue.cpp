@@ -11,13 +11,6 @@ PushResult PacketQueue::push(Packet&& pkt) {
         ++rejected_;
         return PushResult::FullBytes;
     }
-    if (presentationKnown_) {
-        const int64_t ahead = pkt.feedPtsNs() - presentationPtsNs_;
-        if (ahead > limits_.maxFeedAheadNs) {
-            ++rejected_;
-            return PushResult::TooFarAhead;
-        }
-    }
     bytes_ += pkt.size();
     queue_.push_back(std::move(pkt));
     ++pushed_;
@@ -42,6 +35,106 @@ bool PacketQueue::discardOldest() {
 void PacketQueue::clear() {
     queue_.clear();
     bytes_ = 0;
+}
+
+void FeedScheduler::onPresentation(int64_t ptsNs) {
+    presentationKnown_ = true;
+    presentationPtsNs_ = ptsNs;
+}
+
+void FeedScheduler::onSeek() {
+    video_ = Stream{};
+    audio_ = Stream{};
+    baseKnown_ = false;
+    basePtsNs_ = 0;
+}
+
+void FeedScheduler::onAccepted(StreamKind kind, const Packet& pkt) {
+    const int64_t pts = pkt.feedPtsNs();
+    if (!baseKnown_) {
+        baseKnown_ = true;
+        basePtsNs_ = pts;
+    }
+    Stream& s = streamFor(kind);
+    const int64_t end = pts + (pkt.durationNs > 0 ? pkt.durationNs : 0);
+    s.acceptedEndNs = s.hasAccepted && s.acceptedEndNs > end ? s.acceptedEndNs : end;
+    s.lastAcceptedPtsNs = pts;
+    s.hasAccepted = true;
+    ++s.accepted;
+}
+
+void FeedScheduler::onBufferFull(StreamKind kind, int64_t nowNs) {
+    Stream& s = streamFor(kind);
+    ++s.refusals;
+    s.backoffUntilNs = nowNs + cfg_.bufferFullBackoffNs;
+}
+
+bool FeedScheduler::hasAccepted(StreamKind kind) const { return streamFor(kind).hasAccepted; }
+
+int64_t FeedScheduler::acceptedEndNs(StreamKind kind) const { return streamFor(kind).acceptedEndNs; }
+
+int64_t FeedScheduler::lastAcceptedPtsNs(StreamKind kind) const {
+    return streamFor(kind).lastAcceptedPtsNs;
+}
+
+int64_t FeedScheduler::clockNs() const {
+    // A stale presentation sample must not hide a forward seek (base is
+    // newer) nor block a backward seek (negative lead is harmless: it only
+    // makes the stream more eligible, bounded by the queue caps).
+    if (baseKnown_ && presentationKnown_)
+        return basePtsNs_ > presentationPtsNs_ ? basePtsNs_ : presentationPtsNs_;
+    if (baseKnown_) return basePtsNs_;
+    if (presentationKnown_) return presentationPtsNs_;
+    return 0;
+}
+
+int64_t FeedScheduler::leadNs(const Stream& s) const {
+    if (!s.hasAccepted) return 0;
+    return s.acceptedEndNs - clockNs();
+}
+
+bool FeedScheduler::eligible(const Stream& s, int64_t nowNs) const {
+    if (nowNs < s.backoffUntilNs) return false;
+    // Always allow one packet per stream after a load/seek: the first valid
+    // segment timestamp defines the clock, so a large initial offset cannot
+    // deadlock before the pipeline reports presentation.
+    if (!s.hasAccepted) return true;
+    return leadNs(s) < cfg_.maxFeedAheadNs;
+}
+
+FeedChoice FeedScheduler::choose(int64_t nowNs, const PacketQueue& videoQ,
+                                 const PacketQueue& audioQ) const {
+    const bool vEligible = videoQ.head() && eligible(video_, nowNs);
+    const bool aEligible = audioQ.head() && eligible(audio_, nowNs);
+    // Initial video segment setup before dependent audio.
+    if (vEligible && !video_.hasAccepted) return FeedChoice::Video;
+    if (!vEligible && !aEligible) return FeedChoice::None;
+    if (vEligible && !aEligible) return FeedChoice::Video;
+    if (aEligible && !vEligible) return FeedChoice::Audio;
+    // Both eligible: the stream further behind its own target goes first.
+    // Equal deficit favours video (audio-first at equal PTS starved setup).
+    const int64_t vDeficit = cfg_.videoLeadTargetNs - leadNs(video_);
+    const int64_t aDeficit = cfg_.audioLeadTargetNs - leadNs(audio_);
+    return vDeficit >= aDeficit ? FeedChoice::Video : FeedChoice::Audio;
+}
+
+int64_t FeedScheduler::nextWakeDelayNs(int64_t nowNs, const PacketQueue& videoQ,
+                                       const PacketQueue& audioQ) const {
+    int64_t delayNs = cfg_.uiIntervalNs;
+    const Stream* streams[2] = {&video_, &audio_};
+    const PacketQueue* queues[2] = {&videoQ, &audioQ};
+    for (int i = 0; i < 2; ++i) {
+        if (!queues[i]->head()) continue;
+        const Stream& s = *streams[i];
+        if (nowNs < s.backoffUntilNs) {
+            const int64_t wait = s.backoffUntilNs - nowNs;
+            if (wait < delayNs) delayNs = wait;
+        } else if (!s.hasAccepted || leadNs(s) < cfg_.maxFeedAheadNs) {
+            return 0; // eligible now
+        }
+        // Horizon-blocked: wait for presentation to advance (UI tick).
+    }
+    return delayNs < 0 ? 0 : delayNs;
 }
 
 } // namespace player

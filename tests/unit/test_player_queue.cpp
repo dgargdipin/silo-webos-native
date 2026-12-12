@@ -1,6 +1,9 @@
 #include <doctest.h>
 
+#include <algorithm>
+#include <climits>
 #include <string>
+#include <vector>
 
 #include "player/packet_queue.hpp"
 
@@ -16,6 +19,97 @@ player::Packet makePacket(player::StreamKind kind, int64_t ptsNs, const std::str
     p.data = std::make_shared<const std::string>(bytes);
     p.seq = seq;
     return p;
+}
+
+// Media-timeline packet producer (one stream).
+struct MediaStream {
+    player::StreamKind kind;
+    int64_t intervalNs;
+    int64_t nextPtsNs = 0;
+    uint64_t seq = 1;
+};
+
+player::Packet nextPacket(MediaStream& s) {
+    player::Packet p;
+    p.kind = s.kind;
+    p.streamIndex = s.kind == player::StreamKind::Video ? 0 : 1;
+    p.hasPts = true;
+    p.ptsNs = s.nextPtsNs;
+    p.dtsNs = s.nextPtsNs;
+    p.durationNs = s.intervalNs;
+    p.data = std::make_shared<const std::string>("x");
+    p.seq = s.seq++;
+    s.nextPtsNs += s.intervalNs;
+    return p;
+}
+
+// Fake Starfish feed: accepts by default, can refuse a stream N times.
+struct FakePipe {
+    int64_t costNs = 50000; // 50 us per Feed
+    int videoRefusalsLeft = 0;
+    int audioRefusalsLeft = 0;
+    std::vector<uint64_t> videoFed;
+    std::vector<uint64_t> audioFed;
+
+    player::FeedOutcome operator()(player::FeedChoice choice, const player::Packet& p) {
+        player::FeedOutcome out;
+        out.elapsedNs = costNs;
+        int& refusals =
+            choice == player::FeedChoice::Video ? videoRefusalsLeft : audioRefusalsLeft;
+        if (refusals > 0) {
+            --refusals;
+            out.attempt = player::FeedAttempt::Refused;
+            return out;
+        }
+        out.attempt = player::FeedAttempt::Accepted;
+        (choice == player::FeedChoice::Video ? videoFed : audioFed).push_back(p.seq);
+        return out;
+    }
+};
+
+struct TraceResult {
+    uint64_t acceptedVideo = 0;
+    uint64_t acceptedAudio = 0;
+    int64_t minVideoLeadNs = INT64_MAX;
+    int64_t minAudioLeadNs = INT64_MAX;
+    size_t maxVideoQueue = 0;
+    size_t maxAudioQueue = 0;
+};
+
+// Replays a UI-driven trace: demux reads ahead independently of
+// presentation, the scheduler pumps at each irregular UI tick.
+TraceResult runTrace(int64_t uiIntervalNs, int64_t durationNs, int64_t audioIntervalNs,
+                     int64_t videoIntervalNs) {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    FakePipe pipe;
+    MediaStream video{player::StreamKind::Video, videoIntervalNs};
+    MediaStream audio{player::StreamKind::Audio, audioIntervalNs};
+    TraceResult result;
+    const int64_t lookAheadNs = 1600LL * 1000 * 1000;
+    for (int64_t nowNs = 0; nowNs < durationNs; nowNs += uiIntervalNs) {
+        while (video.nextPtsNs <= nowNs + lookAheadNs &&
+               videoQ.push(nextPacket(video)) == player::PushResult::Ok) {
+        }
+        while (audio.nextPtsNs <= nowNs + lookAheadNs &&
+               audioQ.push(nextPacket(audio)) == player::PushResult::Ok) {
+        }
+        sched.onPresentation(nowNs);
+        sched.pump(nowNs, videoQ, audioQ, pipe);
+        if (nowNs > 500LL * 1000 * 1000) { // after startup
+            if (sched.hasAccepted(player::StreamKind::Video))
+                result.minVideoLeadNs = std::min(result.minVideoLeadNs,
+                                                sched.acceptedEndNs(player::StreamKind::Video) - nowNs);
+            if (sched.hasAccepted(player::StreamKind::Audio))
+                result.minAudioLeadNs = std::min(result.minAudioLeadNs,
+                                                sched.acceptedEndNs(player::StreamKind::Audio) - nowNs);
+        }
+        result.maxVideoQueue = std::max(result.maxVideoQueue, videoQ.size());
+        result.maxAudioQueue = std::max(result.maxAudioQueue, audioQ.size());
+    }
+    result.acceptedVideo = videoQ.accepted();
+    result.acceptedAudio = audioQ.accepted();
+    return result;
 }
 
 } // namespace
@@ -36,7 +130,7 @@ TEST_CASE("packet queue: FIFO accept + pop accounting") {
 }
 
 TEST_CASE("packet queue: full queue retains head packet byte-for-byte") {
-    player::PacketQueue q(player::QueueLimits{2, 1024, 1600000000LL});
+    player::PacketQueue q(player::QueueLimits{2, 1024});
     REQUIRE(q.push(makePacket(player::StreamKind::Video, 0, "first", 10)) == player::PushResult::Ok);
     const std::string* headData = q.head()->data.get();
     REQUIRE(q.push(makePacket(player::StreamKind::Video, 100, "second", 11)) == player::PushResult::Ok);
@@ -50,20 +144,18 @@ TEST_CASE("packet queue: full queue retains head packet byte-for-byte") {
 }
 
 TEST_CASE("packet queue: byte bound enforced") {
-    player::PacketQueue q(player::QueueLimits{100, 5, 1600000000LL});
+    player::PacketQueue q(player::QueueLimits{100, 5});
     REQUIRE(q.push(makePacket(player::StreamKind::Audio, 0, "12345", 1)) == player::PushResult::Ok);
     CHECK(q.push(makePacket(player::StreamKind::Audio, 1, "x", 2)) == player::PushResult::FullBytes);
     CHECK(q.size() == 1);
 }
 
-TEST_CASE("packet queue: feed-ahead gate vs presentation PTS") {
-    player::PacketQueue q(player::QueueLimits{100, 1 << 20, 1600000000LL});
-    // Presentation unknown: anything accepted.
-    REQUIRE(q.push(makePacket(player::StreamKind::Video, 5000000000LL, "v", 1)) == player::PushResult::Ok);
-    q.clear();
-    q.setPresentationPtsNs(0, true);
-    CHECK(q.push(makePacket(player::StreamKind::Video, 1700000000LL, "v", 2)) == player::PushResult::TooFarAhead);
-    CHECK(q.push(makePacket(player::StreamKind::Video, 1600000000LL, "v", 3)) == player::PushResult::Ok);
+TEST_CASE("packet queue: memory bound is independent of presentation pacing") {
+    // The queue is a memory bound, not a pacing gate: a 30 s first timestamp
+    // is stored like any other packet (the scheduler owns feed-ahead).
+    player::PacketQueue q(player::QueueLimits{100, 1 << 20});
+    CHECK(q.push(makePacket(player::StreamKind::Video, 30000000000LL, "v", 1)) == player::PushResult::Ok);
+    CHECK(q.size() == 1);
 }
 
 TEST_CASE("packet queue: producer mutating source bytes cannot affect queued packet") {
@@ -79,13 +171,172 @@ TEST_CASE("packet queue: producer mutating source bytes cannot affect queued pac
 }
 
 TEST_CASE("packet queue: rejected push leaves the packet intact for retry") {
-    // Producer keeps ownership on rejection (FullPackets/FullBytes/
-    // TooFarAhead) so the identical packet can be retried later.
-    player::PacketQueue q(player::QueueLimits{1, 1024, 1600000000LL});
+    // Producer keeps ownership on rejection (FullPackets/FullBytes) so the
+    // identical packet can be retried later.
+    player::PacketQueue q(player::QueueLimits{1, 1024});
     REQUIRE(q.push(makePacket(player::StreamKind::Video, 0, "first", 1)) == player::PushResult::Ok);
     player::Packet second = makePacket(player::StreamKind::Video, 100, "second", 2);
     CHECK(q.push(std::move(second)) == player::PushResult::FullPackets);
     REQUIRE(second.data != nullptr);
     CHECK(*second.data == "second");
     CHECK(second.seq == 2);
+}
+
+TEST_CASE("feed scheduler: sustains lead at UI cadences for video and audio rates") {
+    // DTS-like audio (46.875 pkt/s and 93.75 pkt/s) plus 24/60 fps video at
+    // irregular UI intervals. The old one-packet-per-wake loop needs more
+    // iterations than the UI offers; the bounded pump must not starve.
+    const int64_t uiIntervals[] = {8, 12, 16, 25, 50}; // ms
+    const int64_t videoIntervals[] = {1000000000LL / 24, 1000000000LL / 60};
+    const int64_t audioIntervals[] = {1000000000LL * 32 / 1500, 1000000000LL * 16 / 1500}; // 46.875 / 93.75 pkt/s
+    const int64_t durationNs = 6LL * 1000 * 1000 * 1000;
+    for (const int64_t uiMs : uiIntervals) {
+        for (const int64_t videoNs : videoIntervals) {
+            for (const int64_t audioNs : audioIntervals) {
+                CAPTURE(uiMs);
+                CAPTURE(videoNs);
+                CAPTURE(audioNs);
+                const TraceResult r = runTrace(uiMs * 1000000, durationNs, audioNs, videoNs);
+                // Everything older than the 1.6 s look-ahead window was accepted.
+                const int64_t settledNs = durationNs - 2LL * 1000 * 1000 * 1000;
+                CHECK(r.acceptedVideo >= (uint64_t)(settledNs / videoNs));
+                CHECK(r.acceptedAudio >= (uint64_t)(settledNs / audioNs));
+                // Stable positive lead after startup, never starving.
+                CHECK(r.minVideoLeadNs >= 0);
+                CHECK(r.minAudioLeadNs >= 0);
+                // Bounded queues.
+                CHECK(r.maxVideoQueue <= 256);
+                CHECK(r.maxAudioQueue <= 256);
+            }
+        }
+    }
+}
+
+TEST_CASE("feed scheduler: reordered video keeps decode order, end timestamp is not the last PTS") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    const int64_t ptsMs[] = {0, 167, 84, 42}; // HEVC decode order
+    for (size_t i = 0; i < 4; ++i) {
+        player::Packet p = makePacket(player::StreamKind::Video, ptsMs[i] * 1000000, "v", i + 1);
+        p.durationNs = 42000000;
+        REQUIRE(videoQ.push(std::move(p)) == player::PushResult::Ok);
+    }
+    std::vector<uint64_t> fed;
+    sched.pump(0, videoQ, audioQ, [&](player::FeedChoice, const player::Packet& p) {
+        fed.push_back(p.seq);
+        player::FeedOutcome out;
+        out.elapsedNs = 1000;
+        out.attempt = player::FeedAttempt::Accepted;
+        return out;
+    });
+    CHECK(fed == std::vector<uint64_t>{1, 2, 3, 4}); // decode order preserved
+    CHECK(sched.lastAcceptedPtsNs(player::StreamKind::Video) == 42000000);
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) == 167000000 + 42000000);
+}
+
+TEST_CASE("feed scheduler: BufferFull backs off only the refused stream and retains head") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    for (uint64_t i = 1; i <= 40; ++i) {
+        REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, (int64_t)(i - 1) * 40000000, "v", i)) ==
+                player::PushResult::Ok);
+        REQUIRE(audioQ.push(makePacket(player::StreamKind::Audio, (int64_t)(i - 1) * 20000000, "a", i)) ==
+                player::PushResult::Ok);
+    }
+    const player::Packet* videoHead = videoQ.head();
+    const std::string* videoData = videoHead->data.get();
+    FakePipe pipe;
+    pipe.videoRefusalsLeft = 1;
+    const player::FeedPumpResult r = sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(r.refused == 1);
+    CHECK(pipe.videoFed.empty());
+    CHECK(!pipe.audioFed.empty()); // the other stream progressed
+    REQUIRE(videoQ.head() != nullptr);
+    CHECK(videoQ.head()->seq == 1);            // identical head retained
+    CHECK(videoQ.head()->data.get() == videoData);
+    // Only the video stream is backed off; with audio gone the next wake is
+    // the backoff deadline, not the UI tick.
+    audioQ.clear();
+    const int64_t delayNs = sched.nextWakeDelayNs(0, videoQ, audioQ);
+    CHECK(delayNs > 0);
+    CHECK(delayNs <= 4LL * 1000 * 1000);
+    // After the backoff the same head is retried and accepted.
+    pipe.videoRefusalsLeft = 0;
+    const player::FeedPumpResult r2 = sched.pump(4LL * 1000 * 1000, videoQ, audioQ, pipe);
+    CHECK(r2.accepted >= 1);
+    CHECK(pipe.videoFed.front() == 1);
+}
+
+TEST_CASE("feed scheduler: first timestamp beyond the horizon does not deadlock") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0); // stale/unknown zero must not be the clock
+    REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, 30000000000LL, "v", 1)) ==
+            player::PushResult::Ok);
+    const player::FeedPumpResult r =
+        sched.pump(0, videoQ, audioQ, [](player::FeedChoice, const player::Packet&) {
+            player::FeedOutcome out;
+            out.elapsedNs = 1000;
+            out.attempt = player::FeedAttempt::Accepted;
+            return out;
+        });
+    CHECK(r.accepted == 1);
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) == 30000000000LL);
+}
+
+TEST_CASE("feed scheduler: seek rebases accepted state on the new segment") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    for (uint64_t i = 1; i <= 5; ++i)
+        REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, (int64_t)i * 40000000, "v", i)) ==
+                player::PushResult::Ok);
+    FakePipe pipe;
+    sched.pump(0, videoQ, audioQ, pipe);
+    REQUIRE(sched.hasAccepted(player::StreamKind::Video));
+
+    videoQ.clear();
+    sched.onSeek();
+    sched.onPresentation(1000000000LL); // stale pre-seek sample
+    REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, 60000000000LL, "v", 100)) ==
+            player::PushResult::Ok);
+    REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, 60040000000LL, "v", 101)) ==
+            player::PushResult::Ok);
+    const player::FeedPumpResult r = sched.pump(2000000000LL, videoQ, audioQ, pipe);
+    CHECK(r.accepted == 2); // new base 60 s is ahead of the stale presentation
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) >= 60000000000LL);
+    CHECK(sched.nextWakeDelayNs(2000000000LL, videoQ, audioQ) == 16000000LL); // empty: UI tick
+}
+
+TEST_CASE("feed scheduler: horizon bounds accepted media ahead of presentation") {
+    player::PacketQueue videoQ(player::QueueLimits{1000, 1u << 20}), audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    for (uint64_t i = 0; i < 300; ++i) {
+        player::Packet p = makePacket(player::StreamKind::Video, (int64_t)i * 10000000, "v", i + 1);
+        p.durationNs = 10000000;
+        REQUIRE(videoQ.push(std::move(p)) == player::PushResult::Ok);
+    }
+    FakePipe pipe;
+    for (int wake = 0; wake < 100; ++wake) sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) <=
+          1600000000LL + 10000000LL);
+    CHECK(!videoQ.empty()); // retained, not dropped
+    CHECK(sched.nextWakeDelayNs(0, videoQ, audioQ) == 16000000LL); // wait for presentation
+}
+
+TEST_CASE("feed scheduler: drain has nothing to submit and keeps accepted end") {
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    sched.onPresentation(0);
+    REQUIRE(videoQ.push(makePacket(player::StreamKind::Video, 0, "v", 1)) == player::PushResult::Ok);
+    FakePipe pipe;
+    sched.pump(0, videoQ, audioQ, pipe);
+    const int64_t endNs = sched.acceptedEndNs(player::StreamKind::Video);
+    CHECK(videoQ.empty());
+    CHECK(sched.choose(1000000000LL, videoQ, audioQ) == player::FeedChoice::None);
+    CHECK(sched.nextWakeDelayNs(1000000000LL, videoQ, audioQ) == 16000000LL);
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) == endNs);
 }
