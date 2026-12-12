@@ -305,3 +305,20 @@ vendoring manifest/README (final review)`):
   frameReady=10, fedAudioPackets=88, errors=0, clean done. This avoids
   demoting content; the remaining question is attach timing in real
   continuous playback (spike feeds ahead, so audio landed during drain).
+- Phase 9 (resume session): Dolby Vision detection + signaling wired.
+  Demuxer reads AV_PKT_DATA_DOVI_CONF (AVDOVIDecoderConfigurationRecord
+  via libavutil/dovi_meta.h) into StreamInfo.dovi (profile, level, BL/EL/
+  RPU flags, bl_signal_compatibility_id) with a unit-tested
+  parseDoviConfig(); LoadSpec carries DolbyHdrInfo{profileId,trackType=
+  dual iff EL,encryptionType=clear} when a DV record is present (Kodi
+  MediaPipelineWebOS :622-626). On-TV via fast loop: P8.1 sample
+  (/tmp/samples/dv-p81.mp4, hvc1) 28 frames 0 errors; P5 sample
+  (dv-p5.mp4, dvh1, DV-only) 28 frames 0 errors; RPU NALs pass through
+  untouched (native, no strip). TV picture-mode confirmation remains an
+  owner eyeball item (same class as M0 waiver i). P7 (EL/dual) needs a
+  sample; P8.4/P10 not yet run.
+- Fast TV loop (no IPK per fixture): desktop HTTP server (192.168.1.16:
+  8765, firewall rule silo-fastmedia-8765) -> TV curl into app dir ->
+  relaunch -> /state poll (/tmp/fastrun.sh). TV app dir cleaned of stale
+  core dumps (326MB -> 39.8MB) and the loop deletes the pushed media and
+  core.* after every run; desktop copy also removed.

@@ -2,7 +2,10 @@
 
 #ifdef SILO_HAVE_FFMPEG
 
+#include <cstring>
 #include <filesystem>
+
+#include <libavutil/dovi_meta.h>
 #include <string>
 #include <vector>
 
@@ -317,4 +320,30 @@ TEST_CASE("hasDolbyVisionTag: dvhe/dvh1 only") {
     CHECK(!player::hasDolbyVisionTag("hvc1"));
     CHECK(!player::hasDolbyVisionTag("hev1"));
     CHECK(!player::hasDolbyVisionTag(""));
+}
+
+TEST_CASE("demuxer: parseDoviConfig reads AVDOVIDecoderConfigurationRecord") {
+    // Real record layout comes from libavutil/dovi_meta.h; build one
+    // through the struct so the test tracks FFmpeg's bitfield layout.
+    AVDOVIDecoderConfigurationRecord rec{};
+    rec.dv_version_major = 1;
+    rec.dv_version_minor = 0;
+    rec.dv_profile = 8;
+    rec.dv_level = 6;
+    rec.rpu_present_flag = 1;
+    rec.el_present_flag = 0;
+    rec.bl_present_flag = 1;
+    rec.dv_bl_signal_compatibility_id = 1;
+    std::vector<uint8_t> bytes(sizeof(rec));
+    std::memcpy(bytes.data(), &rec, sizeof(rec));
+    const player::DoviConfig c = player::parseDoviConfig(bytes.data(), bytes.size());
+    CHECK(c.profile == 8);
+    CHECK(c.level == 6);
+    CHECK(c.rpuPresent);
+    CHECK(!c.elPresent);
+    CHECK(c.blPresent);
+    CHECK(c.blSignalCompatibilityId == 1);
+    // Malformed/absent records stay unresolved (profile -1), never crash.
+    CHECK(player::parseDoviConfig(nullptr, 0).profile == -1);
+    CHECK(player::parseDoviConfig(bytes.data(), 3).profile == -1);
 }

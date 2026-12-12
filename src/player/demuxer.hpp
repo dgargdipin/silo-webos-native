@@ -9,6 +9,18 @@
 
 namespace player {
 
+// Dolby Vision configuration parsed from AV_PKT_DATA_DOVI_CONF
+// (AVDOVIDecoderConfigurationRecord, libavutil/dovi_meta.h).
+struct DoviConfig {
+    int profile = -1;          // dv_profile
+    int level = 0;             // dv_level
+    bool blPresent = false;    // base layer present
+    bool elPresent = false;    // enhancement layer present (dual track)
+    bool rpuPresent = false;   // RPU metadata present
+    int blSignalCompatibilityId = -1; // 1 = HDR10 base, 4 = HLG base, 0 = DV-only
+};
+DoviConfig parseDoviConfig(const uint8_t* data, size_t size);
+
 struct StreamInfo {
     int index = -1;
     StreamKind kind = StreamKind::Unknown;
@@ -23,6 +35,8 @@ struct StreamInfo {
     int channels = 0;
     int64_t durationNs = 0;
     std::vector<uint8_t> extradata; // codecpar extradata (for Annex-B bsf)
+    DoviConfig dovi;               // profile/layer flags (profile -1 = none)
+    bool hasDovi = false;
     // Colour description (BT601/BT709/BT2020..., SMPTE2084=16 PQ, ARIB_STD_B67=18 HLG)
     int colorPrimaries = 2;  // AVCOL_PRI_UNSPECIFIED
     int colorTransfer = 2;   // AVCOL_TRC_UNSPECIFIED

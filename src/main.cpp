@@ -591,6 +591,11 @@ int main() {
                         spec.audioCodec.clear();
                     }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
+                    if (v && v->hasDovi && v->dovi.profile > 0) {
+                        // Kodi parity: signal the DV profile the demuxer saw.
+                        spec.dolbyProfile = v->dovi.profile;
+                        spec.dolbyDualTrack = v->dovi.elPresent;
+                    }
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
                     } else {

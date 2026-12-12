@@ -6,7 +6,10 @@
 #define __STDC_CONSTANT_MACROS
 extern "C" {
 #include <libavcodec/avcodec.h>
+#include <cstring>
+
 #include <libavformat/avformat.h>
+#include <libavutil/dovi_meta.h>
 
 #include <libavutil/display.h>
 #include <libavutil/mastering_display_metadata.h>
@@ -81,6 +84,20 @@ FpsRateScale pickFpsRateScale(int avgNum, int avgDen, int rNum, int rDen) {
     if (avgNum > 0 && avgDen > 0) return {avgNum, avgDen};
     if (rNum > 0 && rDen > 0) return {rNum, rDen};
     return {};
+}
+
+DoviConfig parseDoviConfig(const uint8_t* data, size_t size) {
+    DoviConfig out;
+    if (!data || size < sizeof(AVDOVIDecoderConfigurationRecord)) return out;
+    AVDOVIDecoderConfigurationRecord rec{};
+    std::memcpy(&rec, data, sizeof(rec));
+    out.profile = rec.dv_profile;
+    out.level = rec.dv_level;
+    out.rpuPresent = rec.rpu_present_flag != 0;
+    out.elPresent = rec.el_present_flag != 0;
+    out.blPresent = rec.bl_present_flag != 0;
+    out.blSignalCompatibilityId = rec.dv_bl_signal_compatibility_id;
+    return out;
 }
 
 bool hasDolbyVisionTag(const std::string& codecTag) {
@@ -235,6 +252,11 @@ bool Demuxer::finishOpen(std::string& error) {
             info.hasContentLight = true;
             info.maxCLL = (int)cl->MaxCLL;
             info.maxFALL = (int)cl->MaxFALL;
+        }
+        if (const AVPacketSideData* dv = av_packet_side_data_get(
+                par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF)) {
+            info.dovi = parseDoviConfig(dv->data, dv->size);
+            info.hasDovi = info.dovi.profile > 0;
         }
         if (par->extradata && par->extradata_size > 0)
             info.extradata.assign(par->extradata, par->extradata + par->extradata_size);
