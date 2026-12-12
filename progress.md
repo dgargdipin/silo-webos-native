@@ -432,3 +432,8 @@ vendoring manifest/README (final review)`):
   P7 classification requires EL present, ccid 6 and one fed video track,
   and P7 DV-off additionally requires a PQ (HDR10) base. Host green,
   cross green. TV gate pending (desktop offline).
+- Phase 19 (Codex review batch 7): a failed DV-off converter reset now aborts
+  the run and the drain-stage seek cannot revive it (doSeek returns bool;
+  stage only resumes on success). P7 DV-off is refused outright until the
+  stripped HDR10 base can be verified (native DV is the supported route).
+  Host green, cross green. TV gate pending (desktop offline).

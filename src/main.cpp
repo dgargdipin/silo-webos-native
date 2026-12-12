@@ -507,7 +507,7 @@ int main() {
                 std::cerr << "silo-spike: FAILED stage=" << spike.stage << " " << why << std::endl;
                 server.logLine("spike-failed: " + why);
             };
-            auto doSeek = [&](int64_t targetNs) {
+            auto doSeek = [&](int64_t targetNs) -> bool {
                 spike.videoQ.clear();
                 spike.audioQ.clear();
                 spike.hasPendingPkt = false; // retained packet belongs to the old position
@@ -516,7 +516,10 @@ int main() {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
                     spike.cueVisible = false;
                 }
-                if (spike.dvOff && !spike.converter.reset()) fail("DV-off converter reset failed");
+                if (spike.dvOff && !spike.converter.reset()) {
+                    fail("DV-off converter reset failed");
+                    return false;
+                }
                 spike.seekLogTargetNs = targetNs;
                 const bool flushed = spike.pipe->flush();
                 const bool seeked = spike.demux.seekToNs(targetNs);
@@ -526,6 +529,7 @@ int main() {
                                " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
                 std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
                           << " seeked=" << seeked << std::endl;
+                return true;
             };
             // Shared by stage 1 (feed) and stage 2 (drain): presentation
             // keeps advancing after the feed stage exits, so cues must
@@ -656,9 +660,9 @@ int main() {
                             } else if (!spike.converter.active()) {
                                 dvBlocked = true;
                                 fail("DV-off requires the Annex-B converter");
-                            } else if (dv.profile == 7 && v->colorTransfer != 16) {
+                            } else if (dv.profile == 7) {
                                 dvBlocked = true;
-                                fail("P7 DV-off requires a verified HDR10 base layer");
+                                fail("P7 DV-off not verified; use native Dolby Vision");
                             } else {
                                 server.logLine("spike: DV off - playing HDR10/HLG base layer, RPU/EL stripped");
                             }
@@ -1011,11 +1015,12 @@ int main() {
                     st.presentationPtsNs >= 1000000000LL) {
                     spike.seek2Done.store(true);
                     server.logLine("spike: seek2 from drain stage");
-                    doSeek(300000000LL);
-                    spike.stage = 1;
-                    spike.eosSent = false;
-                    spike.eosAttempts = 0;
-                    spike.drainMs = 0;
+                    if (doSeek(300000000LL)) {
+                        spike.stage = 1;
+                        spike.eosSent = false;
+                        spike.eosAttempts = 0;
+                        spike.drainMs = 0;
+                    }
                 } else if (!spike.eosSent && st.frameReady > 0 &&
                            spike.videoQ.empty() && spike.audioQ.empty() &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
