@@ -4,8 +4,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <ifaddrs.h>
 #include <mutex>
 #include <netinet/in.h>
 #include <string>
@@ -31,13 +33,13 @@ std::string makeTempDir() {
 }
 
 // Minimal HTTP client: sends one request, reads until close/timeout.
-std::string httpRequest(uint16_t port, const std::string& req) {
+std::string httpRequestTo(const char* hostIp, uint16_t port, const std::string& req) {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return "";
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
-    inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
+    inet_pton(AF_INET, hostIp, &addr.sin_addr);
     if (connect(fd, (sockaddr*)&addr, sizeof(addr)) != 0) { close(fd); return "CONNECT-FAILED"; }
     size_t off = 0;
     while (off < req.size()) {
@@ -64,6 +66,26 @@ std::string httpRequest(uint16_t port, const std::string& req) {
     }
     close(fd);
     return resp;
+}
+
+std::string httpRequest(uint16_t port, const std::string& req) {
+    return httpRequestTo("127.0.0.1", port, req);
+}
+
+// First non-loopback IPv4 of this host (for LAN-bind socket tests), or "" .
+std::string hostNonLoopbackIPv4() {
+    ifaddrs* list = nullptr;
+    if (getifaddrs(&list) != 0) return "";
+    std::string found;
+    for (ifaddrs* p = list; p && found.empty(); p = p->ifa_next) {
+        if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET) continue;
+        char buf[INET_ADDRSTRLEN];
+        auto* sin = (sockaddr_in*)p->ifa_addr;
+        inet_ntop(AF_INET, &sin->sin_addr, buf, sizeof(buf));
+        if (std::strncmp(buf, "127.", 4) != 0) found = buf;
+    }
+    freeifaddrs(list);
+    return found;
 }
 
 int statusOf(const std::string& resp) {
@@ -222,4 +244,112 @@ TEST_CASE("debugapi gating: LAN bind requires second flag") {
     std::string resp = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "sekrit"));
     CHECK(statusOf(resp) == 200);
     srv.stop();
+}
+
+TEST_CASE("debugapi gating: env-only enablement does NOT start server (round 1)") {
+    // Restore prior env on exit (other cases share this process).
+    const char* names[] = {"SILO_DEBUG", "SILO_DEBUG_TOKEN", "SILO_DEBUG_LAN"};
+    struct Saved { const char* name; const char* value; } saved[3];
+    for (int i = 0; i < 3; ++i) saved[i] = {names[i], std::getenv(names[i])};
+    setenv("SILO_DEBUG", "1", 1);
+    setenv("SILO_DEBUG_TOKEN", "sekrit", 1);
+    setenv("SILO_DEBUG_LAN", "1", 1);
+
+    std::string dir = makeTempDir();
+    REQUIRE_FALSE(dir.empty());
+    // No flag/token/lan files at all: env must not substitute for any of them.
+    debugapi::Config cfg = debugapi::loadConfig(dir + "/missing.flag", dir + "/missing.token",
+                                                dir + "/missing.lan", 0);
+    CHECK_FALSE(cfg.enabled);
+    CHECK(cfg.token.empty());
+    CHECK_FALSE(cfg.lan);
+    CHECK_FALSE(cfg.bindAny());
+    debugapi::Server srv;
+    CHECK_FALSE(srv.start(cfg));
+    CHECK_FALSE(srv.running());
+
+    for (auto& s : saved) (s.value ? setenv(s.name, s.value, 1) : unsetenv(s.name));
+}
+
+TEST_CASE("debugapi: LAN bind socket-tested via non-loopback IPv4") {
+    std::string hostIp = hostNonLoopbackIPv4();
+    if (hostIp.empty()) { WARN("no non-loopback IPv4 on this host; LAN socket test skipped"); return; }
+    std::string req = "GET /state HTTP/1.1\r\nHost: x\r\n\r\n";
+
+    // lan=false: loopback only -> non-loopback connect refused, loopback 200.
+    debugapi::Config loopCfg;
+    loopCfg.enabled = true; loopCfg.token = "sekrit"; loopCfg.lan = false; loopCfg.port = 0;
+    debugapi::Server srvLoop;
+    REQUIRE(srvLoop.start(loopCfg));
+    CHECK(statusOf(httpRequestTo(hostIp.c_str(), srvLoop.port(), header(req, "sekrit"))) == -1);
+    CHECK(statusOf(httpRequest(srvLoop.port(), header(req, "sekrit"))) == 200);
+    srvLoop.stop();
+
+    // lan=true + token: non-loopback answers 200 with token, 401 without.
+    debugapi::Config lanCfg = loopCfg;
+    lanCfg.lan = true;
+    debugapi::Server srvLan;
+    REQUIRE(srvLan.start(lanCfg));
+    CHECK(statusOf(httpRequestTo(hostIp.c_str(), srvLan.port(), header(req, "sekrit"))) == 200);
+    CHECK(statusOf(httpRequestTo(hostIp.c_str(), srvLan.port(), header(req, "wrong"))) == 401);
+    srvLan.stop();
+}
+
+TEST_CASE("debugapi: superseded /screenshot request gets 503, never stale PNG") {
+    debugapi::Config cfg;
+    cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+    debugapi::Server srv;
+    std::atomic<int> captures{0};
+    srv.setScreenshotProvider([&](std::string& out) {
+        out = "PNG-" + std::to_string(++captures);
+        return true;
+    });
+    REQUIRE(srv.start(cfg));
+    std::string req = header("GET /screenshot HTTP/1.1\r\nHost: x\r\n\r\n", "t");
+    std::string respA, respB;
+    std::thread a([&] { respA = httpRequest(srv.port(), req); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // A pending (gen 1)
+    std::thread b([&] { respB = httpRequest(srv.port(), req); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200)); // B supersedes (gen 2)
+    std::atomic<bool> stopSvc{false}; // only now service: captures once, for B
+    std::thread svc([&] {
+        while (!stopSvc.load()) {
+            srv.serviceScreenshot();
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+    });
+    b.join();
+    a.join(); // A times out at its 2 s deadline without receiving B's PNG
+    stopSvc = true;
+    svc.join();
+    CHECK(statusOf(respB) == 200);
+    CHECK(respB.find("PNG-1") != std::string::npos);
+    CHECK(statusOf(respA) == 503);
+    CHECK(captures.load() == 1);
+    srv.stop();
+}
+
+TEST_CASE("debugapi: stop() drains in-flight handler before returning") {
+    debugapi::Config cfg;
+    cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+    debugapi::Server srv;
+    std::atomic<bool> release{false};
+    srv.setStateProvider([&] {
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return helloState();
+    });
+    REQUIRE(srv.start(cfg));
+    std::string resp;
+    std::thread client([&] { resp = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t")); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300)); // handler blocked in provider
+    std::atomic<bool> stopped{false};
+    std::thread stopper([&] { srv.stop(); stopped = true; });
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    CHECK_FALSE(stopped.load()); // drain: stop waits for the handler
+    release = true;
+    stopper.join();
+    client.join();
+    CHECK(stopped.load());
+    CHECK(statusOf(resp) == 200);
+    CHECK_FALSE(srv.running());
 }

@@ -2,7 +2,6 @@
 
 #include <chrono>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <httplib/httplib.h>
@@ -39,11 +38,6 @@ std::string readFileTrimmed(const std::string& path) {
     return trim(all);
 }
 
-bool envIs(const char* name, const char* value) {
-    const char* v = std::getenv(name);
-    return v && std::strcmp(v, value) == 0;
-}
-
 // Length check + XOR-accumulate compare: no early exit on the first
 // mismatching byte, so a LAN peer cannot byte-by-byte timing-oracle the
 // token. Not a cryptographic MAC — adequate for a debug gate whose token
@@ -68,21 +62,32 @@ std::string requestToken(const httplib::Request& req) {
 
 Config loadConfig(const std::string& flagPath, const std::string& tokenPath,
                   const std::string& lanFlagPath, uint16_t port) {
+    // Files only: no env substitution (inert by default).
     Config cfg;
     cfg.port = port;
     cfg.token = readFileTrimmed(tokenPath);
-    if (cfg.token.empty()) {
-        const char* e = std::getenv("SILO_DEBUG_TOKEN"); // device-test fallback
-        if (e) cfg.token = e;
-    }
-    cfg.lan = fileExists(lanFlagPath) || envIs("SILO_DEBUG_LAN", "1");
-    bool flag = fileExists(flagPath) || envIs("SILO_DEBUG", "1");
-    cfg.enabled = flag && !cfg.token.empty(); // fail closed without a token
+    cfg.lan = fileExists(lanFlagPath);
+    cfg.enabled = fileExists(flagPath) && !cfg.token.empty(); // fail closed without a token
     return cfg;
 }
 
 Server::Server() = default;
 Server::~Server() { stop(); }
+
+Server::InflightGuard::InflightGuard(Server* s) : self_(s) { self_->enterHandler(); }
+Server::InflightGuard::~InflightGuard() { self_->exitHandler(); }
+
+void Server::enterHandler() {
+    std::lock_guard<std::mutex> lk(inflightMutex_);
+    ++inflight_;
+}
+
+void Server::exitHandler() {
+    {
+        std::lock_guard<std::mutex> lk(inflightMutex_);
+        if (--inflight_ == 0) inflightCv_.notify_all();
+    }
+}
 
 void Server::logLine(std::string line) {
     std::lock_guard<std::mutex> lk(logMutex_);
@@ -116,10 +121,12 @@ bool Server::start(const Config& cfg) {
         });
 
     svr.Get("/state", [this](const httplib::Request&, httplib::Response& res) {
+        InflightGuard guard(this);
         res.set_content(stateJson(), "application/json");
     });
 
     svr.Get("/screenshot", [this](const httplib::Request&, httplib::Response& res) {
+        InflightGuard guard(this);
         std::string png;
         if (!captureViaFrameThread(png)) {
             res.status = 503;
@@ -130,6 +137,7 @@ bool Server::start(const Config& cfg) {
     });
 
     svr.Post("/input", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
         std::string key;
         try {
             key = nlohmann::json::parse(req.body).value("key", "");
@@ -169,22 +177,30 @@ void Server::stop() {
     if (!running_.exchange(false)) return;
     if (impl_) impl_->svr.stop();
     if (thread_.joinable()) thread_.join();
+    { // drain in-flight handlers before impl_ dies (screenshot waits <=2 s)
+        std::unique_lock<std::mutex> lk(inflightMutex_);
+        inflightCv_.wait(lk, [&] { return inflight_ == 0; });
+    }
     impl_.reset();
     logLine("debugapi stopped");
 }
 
 void Server::serviceScreenshot() {
+    uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
         if (!shotPending_ || shotReady_) return;
+        gen = shotPendingGen_;
     }
     if (!screenshotProvider_) return;
     std::string png;
     bool ok = screenshotProvider_(png); // frame thread: EGL-affine capture
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
+        if (!shotPending_ || shotPendingGen_ != gen) return; // superseded/timed out: discard
         shotPng_ = std::move(png);
         shotOk_ = ok;
+        shotReadyGen_ = gen;
         shotReady_ = true;
     }
     shotCv_.notify_all();
@@ -192,19 +208,26 @@ void Server::serviceScreenshot() {
 
 bool Server::captureViaFrameThread(std::string& pngOut) {
     if (!screenshotProvider_) return false;
+    uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
+        gen = ++shotGen_;
+        shotPendingGen_ = gen;
         shotPending_ = true;
         shotReady_ = false;
         shotOk_ = false;
         shotPng_.clear();
     }
     std::unique_lock<std::mutex> lk(shotMutex_);
-    bool ready = shotCv_.wait_for(lk, kShotDeadline, [&] { return shotReady_; });
-    bool ok = ready && shotOk_;
+    bool ready = shotCv_.wait_for(lk, kShotDeadline, [&] { return shotReady_ && shotReadyGen_ == gen; });
+    bool ok = ready && shotOk_ && shotReadyGen_ == gen;
     if (ok) pngOut = shotPng_;
-    shotPending_ = false;
-    shotReady_ = false;
+    if (shotPendingGen_ == gen) shotPending_ = false;
+    if (shotReadyGen_ == gen) {
+        shotReady_ = false;
+        shotOk_ = false;
+        shotPng_.clear();
+    }
     return ok;
 }
 

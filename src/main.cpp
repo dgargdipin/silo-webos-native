@@ -41,8 +41,7 @@ int main() {
     }
     // Debug API (Task 6): flag+token gated, loopback unless the LAN flag
     // is also set. Files live in the dev-mode app dir (override with
-    // SILO_DEBUG_DIR); env fallbacks (SILO_DEBUG/SILO_DEBUG_TOKEN/
-    // SILO_DEBUG_LAN) are documented in debug_server.hpp. Device port
+    // SILO_DEBUG_DIR); no env var substitutes for the files. Device port
     // 9999 (9998 is taken on the TV — Task 5), override SILO_DEBUG_PORT.
     debugapi::Server server;
     {

@@ -23,13 +23,11 @@
 //                        routes to the app key handler (M0: log + echo)
 //
 // Gating: the server starts only when enabled AND a token is set
-// (configFromFiles: flag file + token file; LAN bind additionally needs
-// the second flag file). Every request needs the token
+// (flag file + token file; LAN bind additionally needs the second flag
+// file). Inert by default: no env var substitutes for the files
+// (SILO_DEBUG_DIR/SILO_DEBUG_PORT in main.cpp only relocate the files /
+// port). Every request needs the token
 // (Authorization: Bearer <t> or X-Debug-Token: <t>) or it gets 401.
-// Device testing fallback (documented deviation): env SILO_DEBUG=1 /
-// SILO_DEBUG_TOKEN / SILO_DEBUG_LAN=1 substitute for the flag/token/lan
-// files when the app-private dir is not writable from the dev shell;
-// file-based logic is what the host tests prove.
 
 namespace debugapi {
 
@@ -43,7 +41,7 @@ struct Config {
 };
 
 // Read flag/token/lan files (missing file = absent; token file trimmed).
-// enabled = (flag present || SILO_DEBUG=1) && token non-empty (fail closed).
+// enabled = flag present && token non-empty (fail closed).
 Config loadConfig(const std::string& flagPath, const std::string& tokenPath,
                   const std::string& lanFlagPath, uint16_t port);
 
@@ -97,6 +95,19 @@ public:
 private:
     bool captureViaFrameThread(std::string& pngOut);
     std::string stateJson();
+    // RAII in-flight-handler count: stop() drains these before impl_
+    // is reset, so a handler blocked in captureViaFrameThread (<=2 s)
+    // can never touch a freed Impl.
+    struct InflightGuard {
+        explicit InflightGuard(Server* s);
+        ~InflightGuard();
+        Server* self_;
+    };
+    void enterHandler();
+    void exitHandler();
+    std::mutex inflightMutex_;
+    std::condition_variable inflightCv_;
+    int inflight_ = 0;
 
     struct Impl;
     std::unique_ptr<Impl> impl_; // httplib::Server (transport in .cpp only)
@@ -118,6 +129,13 @@ private:
     bool shotReady_ = false;
     bool shotOk_ = false;
     std::string shotPng_;
+    // Generation per /screenshot request: serviceScreenshot delivers
+    // only to shotPendingGen_, and a waiter accepts only shotReadyGen_
+    // == its own generation, so a superseded/timed-out request can
+    // never receive a stale PNG.
+    uint64_t shotGen_ = 0;
+    uint64_t shotPendingGen_ = 0;
+    uint64_t shotReadyGen_ = 0;
 };
 
 } // namespace debugapi
