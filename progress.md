@@ -222,3 +222,17 @@ vendoring manifest/README (final review)`):
   | DTS | MKV | PASS frameReady=11 fedAudio=188 | Kodi adds "DTS" to map ONLY when SupportsDTS() (edidType contains dts); this TV edidType=TrueHD+dts so passthrough legit here. Silo maps unconditionally — route-gating is Phase 3 transcode work. |
   | TrueHD | MKV | VIDEO PASS frameReady=27; audio NOT direct (no pipelineCodecName mapping, needAudio=false; fedAudio counter increments but pipeline has no TrueHD decoder selected) | No TRUEHD entry in Kodi ms_codecMap either — Phase 3 transcode (decode->EAC3/AC3) candidate. |
   | AC4, VP8 | — | NOT TESTED (no encoder in imageio ffmpeg: no ac4 encoder; vp8 encoder libvpx-vp8 present but untested this round) | In Kodi map. |
+- Phases 2b-5 (resume session 2026-12-12, commits a6556b3/72a0d48/a8408a8/8c351a1):
+  - VP9/AV1 (2b): fps fallback avg->r_frame_rate added; post-fix VP9 rerun
+    (/tmp/codec-vp9c.log) STILL frameReady=0 (loads=1 errors=0 fedVideo=30
+    fedAudio=88 presentationPts=-1). OPEN item: pipeline-side VP9/AV1 RAW
+    handling/profile esInfo or firmware support; needs Kodi-parity load capture.
+  - Transcode (3): PASS on-TV — spike.mode=transcode on spike-dts.mkv forced
+    AC3 in same Load, fed 62 transcoded AC3 packets, frameReady=10 errors=0
+    clean unload (/tmp/codec-transcode.log). Host chain test green.
+    build-ffmpeg.sh enables swresample + ac3/eac3 encoders + dca/truehd decoders.
+  - HDR10+/DV (4): stripHevcHdr10PlusSei + DV tag/DolbyHdrInfo host-tested
+    (synthetic); fixtures BLOCKED (libx265 hdr10plus=1 emits no SEI without
+    dynamic json; dovi_tool absent) — on-TV HELD.
+  - Kodi tests (5): TestStreamUtils/TestDVDDemuxUtils adapted; inventory +
+    GPL provenance in docs/kodi-reference.md §12.
