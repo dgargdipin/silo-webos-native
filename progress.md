@@ -283,3 +283,9 @@ vendoring manifest/README (final review)`):
   situ. Panel HDR10+ rendering remains deliberately unsent (Kodi
   parity: SetRemoveHdr10Plus). Dolby Vision on-TV still HELD (no RPU
   tooling in-box).
+- Phase 7 (resume session, Codex as Project Lead): first-feed sequence added
+  (setTimeToDecode + sendSegmentEvent after LOADCOMPLETED before the first
+  video packet, Kodi MediaPipelineWebOS :1171-1208) with /state
+  startSegmentOk. VP9 on-TV still frameReady=0 (startSegmentOk=1). Codex
+  (gpt-6.2-sol xhigh) produced the M1 media-matrix closeout plan
+  (docs/superpowers/plans/2026-12-12-m1-media-matrix-closeout.md).

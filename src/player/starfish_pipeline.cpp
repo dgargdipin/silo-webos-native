@@ -108,6 +108,11 @@ public:
             stats_.loads++;
             stats_.lastEvent = "load-sent";
         }
+        // Kodi parity (MediaPipelineWebOS.cpp :1171-1208): after
+        // LOADCOMPLETED the first video feed sends setTimeToDecode(pt) +
+        // segmentEvent before the packet. H264/HEVC tolerate its absence;
+        // VP9/AV1 produced zero frames without it.
+        pendingStart_ = true;
         return true;
     }
 
@@ -124,6 +129,16 @@ public:
             applySeekSequence(api, packet.feedPtsNs());
         } else if (packet.kind == StreamKind::Video && pendingSeg_) {
             retryPendingSegmentEvent(api);
+        } else if (packet.kind == StreamKind::Video && pendingStart_) {
+            bool loaded = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                loaded = stats_.loaded;
+            }
+            if (loaded) { // Kodi runs this from the LOADCOMPLETED state
+                pendingStart_ = false;
+                applyStartSequence(api, packet.feedPtsNs());
+            }
         }
         const std::string payload = buildFeedPayload(packet);
         std::string result;
@@ -350,12 +365,8 @@ private:
         return ok;
     }
 
-    // Kodi order (contract §3): setTimeToDecode(packetPts) -> <11
-    // fallback setContentInfo -> sendSegmentEvent, all before feeding
-    // the first post-flush video packet. If getPipeline() is null at
-    // seek time, the segment event is deferred and retried on the
-    // next video feed (see retryPendingSegmentEvent).
-    void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+    // setTimeToDecode(pt) -> <webOS 11 fallback setContentInfo.
+    bool applyTimeToDecode(StarfishMediaAPIs* api, int64_t ptsNs) {
         bool ttd = setTimeToDecode(ptsNs);
         if (!ttd) {
             bool fb = false;
@@ -375,6 +386,34 @@ private:
             }, "setContentInfoFallback");
             ttd = fb;
         }
+        return ttd;
+    }
+
+    // Kodi first-feed path (:1171): no flush, ttd + segment event.
+    void applyStartSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+        const bool ttd = applyTimeToDecode(api, ptsNs);
+        const SegResult seg = trySendSegmentEvent(api);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (seg == SegResult::Ok) {
+            stats_.startSegmentOk++;
+            stats_.lastEvent = "start-applied";
+        } else if (seg == SegResult::NullPipeline) {
+            pendingSeg_ = true;
+            pendingSegTtdOk_ = ttd;
+            pendingSegPts_ = ptsNs;
+            stats_.lastEvent = "start-deferred";
+        } else {
+            stats_.lastEvent = "start-segment-failed";
+        }
+    }
+
+    // Kodi order (contract §3): setTimeToDecode(packetPts) -> <11
+    // fallback setContentInfo -> sendSegmentEvent, all before feeding
+    // the first post-flush video packet. If getPipeline() is null at
+    // seek time, the segment event is deferred and retried on the
+    // next video feed (see retryPendingSegmentEvent).
+    void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+        const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
@@ -469,6 +508,7 @@ private:
     std::condition_variable cv_;
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
+    bool pendingStart_ = false; // main-thread only (feed path)
     bool pendingSeek_ = false; // main-thread only (feed path)
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
