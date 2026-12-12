@@ -6,10 +6,13 @@
 #include <deque>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "ui/input.hpp"
 
 // Minimal debug API server (M0 Task 6; reworks the Task 5 skeleton that
 // lived here — kept in src/platform/ rather than the brief's src/debugapi/
@@ -49,6 +52,7 @@ struct Element {
     std::string type, id, text;
     int x = 0, y = 0, w = 0, h = 0;
     bool visible = true;
+    std::optional<std::string> parentId; // nullopt for the root
 };
 
 // Snapshot the (future) UI fills; M0 fills the hello state. `player` is a
@@ -79,8 +83,11 @@ public:
     // thread on device, so EGL stays affine); the state/key providers are
     // invoked on the server thread.
     void setStateProvider(std::function<State()> fn) { stateProvider_ = std::move(fn); }
+    // Frame-owned value publication (preferred over the provider above).
+    void publishState(State state);
     void setScreenshotProvider(std::function<bool(std::string&)> fn) { screenshotProvider_ = std::move(fn); }
-    void setKeyHandler(std::function<void(const std::string&)> fn) { keyHandler_ = std::move(fn); }
+    // Returns true when the key was accepted (queued); false => /input 503.
+    void setKeyHandler(std::function<bool(ui::RemoteKey)> fn) { keyHandler_ = std::move(fn); }
 
     bool start(const Config& cfg);
     void stop();
@@ -117,8 +124,10 @@ private:
     std::thread thread_;
 
     std::function<State()> stateProvider_;
+    std::mutex stateMutex_;
+    State published_;
     std::function<bool(std::string&)> screenshotProvider_;
-    std::function<void(const std::string&)> keyHandler_;
+    std::function<bool(ui::RemoteKey)> keyHandler_;
 
     std::mutex logMutex_;
     std::deque<std::string> log_; // last 50 lines, server-side

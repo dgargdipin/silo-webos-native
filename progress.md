@@ -448,3 +448,25 @@ vendoring manifest/README (final review)`):
   effective visibility, excessive padding split evenly (commit 32a3139).
   Next: Task 3 (focus graph + frame clock + shell route), then debug API,
   renderer, headless goldens, OpenWiki init. Host + cross green.
+- M2 Task 3 complete (e2a7c74): focus controller (declared-order landing,
+  protection after any arrow, ordered fallback, menu invoker restore,
+  explicit-edge clamping), 120ms cubic-out focus animator continuous on
+  reversal, shell route with the specified tree/graph/key semantics.
+- M2 Task 4 (partial, host-tested): typed key routing replaces the string
+  handler (RemoteKey enum shared by HTTP /input and evdev), /input returns
+  400 malformed, 503 when no handler or the bounded queue is full, 200
+  {"ok":true,"key":...} when queued; debugapi::Element.parentId projects a
+  reconstructible preorder tree; Server::publishState is the mutex-
+  protected frame-owned value publication (provider retained for the
+  legacy spike); ShellRuntime owns the 64-slot FIFO, drains it per frame,
+  and builds the full player snapshot (subtitle inventory, servedPath,
+  cueCounts, cue rect/pts, trackStates + pipeline stats); RemoteInput
+  normalizes evdev (OK classified on release: <500ms Enter, >=500ms
+  LongPress, duplicate downs ignored, reset swallows a held release);
+  parseRemoteKey covers the wire spellings. Tests: complete shell-tree
+  projection, idle + nonempty player fields, hidden nodes, 50-line log
+  truncation, HTTP and physical keys producing identical focus/status,
+  OK timing boundaries, unknown codes, and queue-bound 503 + FIFO order.
+  Remaining Task 4 work: Wayland wl_seat/wl_keyboard listener, --headless
+  host entry point, moving the spike JSON onto the frame thread, and the
+  concurrent-publication test. Host + cross green.

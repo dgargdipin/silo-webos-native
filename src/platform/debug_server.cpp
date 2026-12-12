@@ -9,6 +9,8 @@
 #include <nlohmann/json.hpp>
 #include <utility>
 
+#include "platform/remote_input.hpp"
+
 namespace debugapi {
 
 struct Server::Impl {
@@ -144,16 +146,19 @@ bool Server::start(const Config& cfg) {
         } catch (const std::exception&) {
             key.clear();
         }
-        static const char* kKeys[] = {"up", "down", "left", "right", "enter", "back", "longpress"};
-        bool valid = false;
-        for (const char* cand : kKeys) valid = valid || key == cand;
-        if (!valid) {
+        const auto parsed = platform::parseRemoteKey(key);
+        if (!parsed) {
             res.status = 400;
             res.set_content("{\"error\":\"bad key\"}", "application/json");
             return;
         }
-        if (keyHandler_) keyHandler_(key);
-        logLine("input: " + key); // M0 hello handler: log + echo
+        // Acceptance means queued by the frame-owned handler.
+        if (!keyHandler_ || !keyHandler_(*parsed)) {
+            res.status = 503;
+            res.set_content("{\"error\":\"input not accepted\"}", "application/json");
+            return;
+        }
+        logLine("input: " + key);
         res.set_content(nlohmann::json{{"ok", true}, {"key", key}}.dump(), "application/json");
     });
 
@@ -231,8 +236,19 @@ bool Server::captureViaFrameThread(std::string& pngOut) {
     return ok;
 }
 
+void Server::publishState(State state) {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    published_ = std::move(state);
+}
+
 std::string Server::stateJson() {
-    State s = stateProvider_ ? stateProvider_() : State{};
+    State s;
+    if (stateProvider_) {
+        s = stateProvider_();
+    } else {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        s = published_;
+    }
     using nlohmann::json;
     json elements = json::array();
     for (const Element& e : s.elements) {
@@ -240,7 +256,8 @@ std::string Server::stateJson() {
                             {"id", e.id},
                             {"text", e.text},
                             {"rect", {{"x", e.x}, {"y", e.y}, {"w", e.w}, {"h", e.h}}},
-                            {"visible", e.visible}});
+                            {"visible", e.visible},
+                            {"parentId", e.parentId ? json(*e.parentId) : json(nullptr)}});
     }
     json player = json::object();
     if (!s.player.empty()) {

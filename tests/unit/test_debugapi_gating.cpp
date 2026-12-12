@@ -147,9 +147,10 @@ TEST_CASE("debugapi: flag+token -> /state 200 with focusedElement; wrong token -
     std::mutex lastKeyMutex;
     debugapi::Server srv;
     srv.setStateProvider(&helloState);
-    srv.setKeyHandler([&](const std::string& k) {
+    srv.setKeyHandler([&](ui::RemoteKey k) {
         std::lock_guard<std::mutex> lk(lastKeyMutex);
-        lastKey = k;
+        lastKey = std::to_string(static_cast<int>(k));
+        return true;
     });
     REQUIRE(srv.start(cfg));
     CHECK(srv.running());
@@ -179,7 +180,7 @@ TEST_CASE("debugapi: flag+token -> /state 200 with focusedElement; wrong token -
     std::string inResp = httpRequest(srv.port(), header(inReq, "sekrit"));
     CHECK(statusOf(inResp) == 200);
     CHECK(inResp.find("\"key\":\"enter\"") != std::string::npos);
-    { std::lock_guard<std::mutex> lk(lastKeyMutex); CHECK(lastKey == "enter"); }
+    { std::lock_guard<std::mutex> lk(lastKeyMutex); CHECK(lastKey == std::to_string(static_cast<int>(ui::RemoteKey::Enter))); }
 
     std::string after = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "sekrit"));
     CHECK(after.find("input: enter") != std::string::npos);

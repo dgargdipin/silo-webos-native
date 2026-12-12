@@ -11,8 +11,6 @@
 
 namespace ui {
 
-using FrameTime = std::chrono::steady_clock::time_point;
-
 struct Neighbors {
     std::string up, down, left, right;
 };

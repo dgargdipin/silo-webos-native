@@ -488,8 +488,11 @@ int main() {
             return s;
         });
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
-        server.setKeyHandler([](const std::string& key) {
-            std::cerr << "silo: input key " << key << std::endl;
+        server.setKeyHandler([](ui::RemoteKey key) {
+            // M0 hello handler: echo only; the shell runtime owns the keys
+            // on the shell route (M2 Task 4).
+            std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
+            return true;
         });
         if (!server.start(cfg))
             std::cout << "silo: debug server not started (no flag/token; frame loop continues)" << std::endl;
