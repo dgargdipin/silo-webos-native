@@ -16,6 +16,11 @@
 #   BUILD_ARGS="<cmake configure args>" tools/host-build.sh
 #   EXTRA_PACKAGES="<apt packages>"     tools/host-build.sh
 #   VALGRIND=1                          tools/host-build.sh
+#   DOCKER_ARGS="--security-opt seccomp=unconfined" tools/host-build.sh
+#
+# DOCKER_ARGS is word-split into `docker run`: TSan calls
+# personality(ADDR_NO_RANDOMIZE), which the default Docker seccomp profile
+# blocks, so a thread-sanitized build needs seccomp=unconfined.
 #
 # BUILD_ARGS is word-split (POSIX sh) and passed to
 # `cmake -S . -B build-host`; each arg must be a single token (no quoted
@@ -43,7 +48,7 @@ case "${BUILD_ARGS:-}" in
   *COMPILER_LAUNCHER*) LAUNCH_ARGS='' ;;
   *) LAUNCH_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache' ;;
 esac
-exec docker run --rm \
+exec docker run --rm ${DOCKER_ARGS:-} \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e HOME=/tmp \
   -e BUILD_ARGS="${BUILD_ARGS:-}" -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
   -e VALGRIND="${VALGRIND:-}" -e LAUNCH_ARGS="$LAUNCH_ARGS" \

@@ -354,3 +354,39 @@ TEST_CASE("debugapi: stop() drains in-flight handler before returning") {
     CHECK(statusOf(resp) == 200);
     CHECK_FALSE(srv.running());
 }
+
+TEST_CASE("debugapi: concurrent /state polls during publishState are race-free") {
+    // P0.2 host gate: the frame thread publishes immutable snapshots while
+    // several HTTP workers poll. Build with -DSILO_SANITIZE=thread to check it.
+    debugapi::Config cfg;
+    cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+    debugapi::Server srv;
+    REQUIRE(srv.start(cfg));
+    std::atomic<bool> stop{false};
+    std::thread publisher([&] {
+        uint64_t n = 0;
+        while (!stop.load()) {
+            debugapi::State s = helloState();
+            s.frames = ++n;
+            s.player = std::string("{\"frameReady\":") + std::to_string(n) + "}";
+            s.log = {"tick " + std::to_string(n)};
+            srv.publishState(std::move(s));
+        }
+    });
+    std::atomic<int> ok{0}, bad{0};
+    std::vector<std::thread> pollers;
+    for (int i = 0; i < 4; ++i)
+        pollers.emplace_back([&] {
+            for (int k = 0; k < 20; ++k) {
+                std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+                if (statusOf(r) == 200 && r.find("\"player\":{") != std::string::npos) ok++;
+                else bad++;
+            }
+        });
+    for (auto& t : pollers) t.join();
+    stop = true;
+    publisher.join();
+    CHECK(bad.load() == 0);
+    CHECK(ok.load() == 80);
+    srv.stop();
+}

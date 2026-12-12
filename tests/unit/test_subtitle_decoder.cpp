@@ -17,8 +17,8 @@
 
 namespace {
 std::string fixturePath(const std::string& name) {
-    for (const std::string& base :
-         {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"),
+                                   std::string("../tests/fixtures"), std::string("/src/tests/fixtures")}) {
         std::string cand = base + "/" + name;
         if (std::filesystem::exists(cand)) return cand;
     }
@@ -75,15 +75,14 @@ TEST_CASE("subtitle decoder: ASS stream packets -> text chunks with cue timing")
     CHECK(dec.packetsDecoded() >= 2);
 }
 
-TEST_CASE("subtitle decoder: bitmap fixture decodes to rects when present") {
-    // No bitmap fixture can be authored with the available ffmpeg (no
-    // pgssub encoder); test stays a no-op until one lands. See
-    // tools/make-subs-fixtures.sh header.
+// spike-pgs.mkv cannot be authored in-box (tools/make-subs-fixtures.sh
+// header: ffmpeg ships a pgssub decoder but no encoder). Report it as a
+// visible skip instead of returning early as a pass; `unit --no-skip` (or a
+// fixture authored elsewhere) runs it and then requires the fixture.
+TEST_CASE("subtitle decoder: bitmap fixture decodes to rects" *
+          doctest::skip(fixturePath("spike-pgs.mkv").empty())) {
     const std::string path = fixturePath("spike-pgs.mkv");
-    if (path.empty()) {
-        std::printf("bitmap fixture spike-pgs.mkv absent; bitmap test skipped\n");
-        return;
-    }
+    REQUIRE_MESSAGE(!path.empty(), "spike-pgs.mkv required: see tools/make-subs-fixtures.sh");
     player::Demuxer d;
     std::string err;
     REQUIRE(d.open(path, err));
@@ -216,12 +215,10 @@ TEST_CASE("subtitle decoder: SRT file packets -> libass chunks with cues") {
 }
 
 TEST_CASE("subtitle decoder: WebVTT/SSA stream packets -> libass chunks with cues") {
+    // Both fixtures are committed; a missing one is a broken checkout, not a pass.
     for (const char* fixture : {"spike-webvtt.mkv", "spike-ssa.mkv"}) {
         const std::string path = fixturePath(fixture);
-        if (path.empty()) {
-            std::printf("stream fixture %s absent; skipped (run tools/make-subs-fixtures.sh)\n", fixture);
-            continue;
-        }
+        REQUIRE_MESSAGE(!path.empty(), "missing fixture ", fixture, " (run tools/make-subs-fixtures.sh)");
         player::Demuxer d;
         std::string err;
         REQUIRE(d.open(path, err));

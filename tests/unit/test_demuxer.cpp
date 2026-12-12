@@ -246,9 +246,9 @@ TEST_CASE("demuxer: selectAudioStream filters other audio tracks") {
 #endif
 
 TEST_CASE("demuxer: codec-matrix fixtures inventory") {
-    // fixture -> expected (video codec, audio codec). Skip-if-absent so a
-    // checkout without regenerated fixtures stays green; on-TV smoke uses
-    // the same fixtures (tools/make-codec-fixtures.sh).
+    // fixture -> expected (video codec, audio codec). All are committed, so a
+    // missing one fails instead of silently passing; regenerate with
+    // tools/make-codec-fixtures.sh (on-TV smoke uses the same fixtures).
     const struct { const char* file; const char* video; const char* audio; } kMatrix[] = {
         {"spike-vp9.mkv", "vp9", "aac"},     {"spike-av1.mkv", "av1", "aac"},
         {"spike-ac3.mkv", "h264", "ac3"},    {"spike-eac3.mkv", "h264", "eac3"},
@@ -261,10 +261,8 @@ TEST_CASE("demuxer: codec-matrix fixtures inventory") {
             std::string cand = base + "/" + row.file;
             if (std::filesystem::exists(cand)) { path = cand; break; }
         }
-        if (path.empty()) {
-            std::printf("codec fixture %s absent; skipped\n", row.file);
-            continue;
-        }
+        REQUIRE_MESSAGE(!path.empty(), "missing codec fixture ", row.file,
+                        " (run tools/make-codec-fixtures.sh)");
         player::Demuxer d;
         std::string err;
         REQUIRE(d.open(path, err));
