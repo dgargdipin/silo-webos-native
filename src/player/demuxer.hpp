@@ -131,6 +131,13 @@ public:
     // time base via AVSEEK_FLAG_BACKWARD). Returns false on failure.
     bool seekToNs(int64_t targetNs);
 
+    // A backward seek re-reads video from a keyframe, so packets at or before
+    // the last one returned were already handed out. Arming makes readNext
+    // drop those (exact decode order: file position, dts fallback) until the
+    // first new packet, then disarms itself. Used by the audio switch, which
+    // keeps the queued video instead of clearing it.
+    void armVideoDedupe();
+
 private:
     bool finishOpen(std::string& error);
     struct Impl;
@@ -141,6 +148,15 @@ private:
     int64_t durationNs_ = 0;
     bool eof_ = false;
     std::string error_;
+    // Decode-order read cursor of the last returned video packet.
+    int64_t lastVideoPos_ = -1;
+    int64_t lastVideoDtsNs_ = 0;
+    bool hasLastVideoDts_ = false;
+    // Baseline captured by armVideoDedupe().
+    bool dedupeVideo_ = false;
+    int64_t dedupePos_ = -1;
+    int64_t dedupeDtsNs_ = 0;
+    bool dedupeHasDts_ = false;
 };
 
 } // namespace player

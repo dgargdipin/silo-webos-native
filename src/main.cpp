@@ -268,7 +268,7 @@ int main() {
         std::atomic<int> activeAudio{-1};
         int switchAttempts = 0;
         uint64_t switchAcceptedBase = 0; // audioQ accepted count at the switch
-        int64_t switchSkipVideoUntilNs = -1; // post-reprime demux re-reads fed video
+        player::SwitchReprimeWindow switchWindow; // target-audio acceptance window
         bool switchNoTargetLogged = false;
         std::atomic<bool> seek2Done{false};
         std::atomic<bool> seekDone{false};
@@ -282,7 +282,9 @@ int main() {
         int videoIndex = -1;         // only this video track is fed
         bool dvOff = false;          // spike.dvoff: explicit base-layer route
         std::deque<player::Packet> pendingTranscoded; // rejected transcode suffix
-        int eosAttempts = 0;
+        player::EosDrainPolicy eosPolicy;
+        bool eosBlocked = false;
+        std::chrono::steady_clock::time_point eosBlockedAt;
         int audioIndex = -1;        // only this audio track is read/fed
         player::AudioRoute audioRoute;
         int secondAudioIndex = -1;  // switch-mode target
@@ -881,8 +883,9 @@ int main() {
                 spike.videoLead = {};
                 spike.audioLead = {}; // old-segment minima are stale after a seek
                 spike.eosSent = false;
-                spike.eosAttempts = 0;
-                spike.switchSkipVideoUntilNs = -1; // old-position dedupe no longer applies
+                spike.eosPolicy = player::EosDrainPolicy{};
+                spike.eosBlocked = false;
+                spike.switchWindow.settle(); // old-position window no longer applies
                 spike.sched.setPrerollEscape(false); // watchdog.reset() below clears its escape too
                 surface.clearOverlay();
                 {
@@ -1258,9 +1261,11 @@ int main() {
                     if (ok) {
                         spike.audioQ.clear();
                         spike.pendingTranscoded.clear();
-                        // Retained packets belong to the old read position:
-                        // the demux is repositioned below and re-reads them.
-                        spike.hasPendingPkt = false;
+                        // A rejected VIDEO packet is still part of the retained
+                        // video continuity (the demux seek must not re-read it
+                        // as a duplicate); rejected audio is the old track.
+                        if (spike.hasPendingPkt && spike.pendingPkt.kind == player::StreamKind::Audio)
+                            spike.hasPendingPkt = false;
                         spike.demux.selectAudioStream(spike.secondAudioIndex);
                         spike.audioIndex = spike.secondAudioIndex;
                         spike.audioRoute = route;
@@ -1270,22 +1275,23 @@ int main() {
                         // track's packets around the current position were
                         // already consumed or filtered out, so without a seek
                         // the switch could only observe packets far ahead (or
-                        // none before EOF). Video re-read below the accepted
-                        // end is skipped as already fed.
+                        // none before EOF). Re-read video is deduplicated in
+                        // decode order, and target audio far before the
+                        // reprime point is skipped (SwitchReprimeWindow).
                         const int64_t reprimeNs =
                             freshPresentation
                                 ? std::max<int64_t>(0, st.presentationPtsNs)
                                 : (spike.sched.hasAccepted(player::StreamKind::Video)
                                        ? std::max<int64_t>(0, spike.sched.acceptedEndNs(player::StreamKind::Video))
                                        : 0);
-                        spike.switchSkipVideoUntilNs =
-                            spike.sched.hasAccepted(player::StreamKind::Video)
-                                ? spike.sched.acceptedEndNs(player::StreamKind::Video)
-                                : -1;
                         if (!spike.demux.seekToNs(reprimeNs)) {
                             fail("audio switch: demux reprime failed at " + std::to_string(reprimeNs));
                             ok = false;
                         } else {
+                            // The re-read video is deduplicated in decode order
+                            // by the demuxer (queued packets stay queued once).
+                            spike.demux.armVideoDedupe();
+                            spike.switchWindow.arm(reprimeNs);
                             // The old track's accepted-media state is invalid:
                             // the new one reprimes from the presentation point.
                             spike.sched.onStreamReprime(player::StreamKind::Audio, reprimeNs);
@@ -1350,12 +1356,6 @@ int main() {
                         pkt.streamIndex != spike.videoIndex) {
                         continue; // other video track (e.g. separate DV EL): not fed
                     }
-                    if (pkt.kind == player::StreamKind::Video && spike.switchSkipVideoUntilNs >= 0) {
-                        // The post-switch demux reprime re-reads video that was
-                        // already fed before the switch: skip it once.
-                        if (pkt.feedPtsNs() <= spike.switchSkipVideoUntilNs) continue;
-                        spike.switchSkipVideoUntilNs = -1;
-                    }
                     if (pkt.kind == player::StreamKind::Video && spike.converter.active()) {
                         player::Packet converted;
                         if (!spike.converter.convert(pkt, converted)) {
@@ -1394,6 +1394,13 @@ int main() {
                     if (pkt.kind != player::StreamKind::Video &&
                         pkt.kind != player::StreamKind::Audio)
                         continue;
+                    if (pkt.kind == player::StreamKind::Audio && spike.switchWindow.armed() &&
+                        spike.switchWindow.staleAudio(
+                            pkt.feedPtsNs() + std::max<int64_t>(0, pkt.durationNs))) {
+                        // Re-read from the backward keyframe: target audio well
+                        // before the reprime point cannot prove the switch.
+                        continue;
+                    }
                     if (pkt.kind == player::StreamKind::Video && spike.seekLogTargetNs >= 0) {
                         server.logLine("spike: post-seek first video pkt ptsNs=" + std::to_string(pkt.ptsNs) +
                                        " feedPtsNs=" + std::to_string(pkt.feedPtsNs()) +
@@ -1513,8 +1520,11 @@ int main() {
                 // Switch success needs an accepted TARGET packet, not just a
                 // successful changeAudioCodec() dispatch.
                 if (spike.switched.load() && !spike.switchOk.load()) {
-                    if (spike.audioQ.accepted() > spike.switchAcceptedBase) {
+                    if (spike.audioQ.accepted() > spike.switchAcceptedBase &&
+                        spike.switchWindow.acceptedNear(
+                            spike.sched.lastAcceptedPtsNs(player::StreamKind::Audio))) {
                         spike.switchOk.store(true);
+                        spike.switchWindow.settle();
                         server.logLine("spike: audio switch target accepted packets=" +
                                        std::to_string(spike.audioQ.accepted() - spike.switchAcceptedBase));
                     } else if (spike.demux.eof() && spike.audioQ.empty()) {
@@ -1604,25 +1614,45 @@ int main() {
                         fail("audio switch: no target packet accepted");
                     } else if (spike.videoQ.empty() && spike.audioQ.empty()) {
                         const player::PipelineStats fresh = spike.pipe->stats();
-                        if (fresh.eosRearmBlocked) {
-                            // A callback from the prior generation may still
-                            // arrive; arming now would let it settle this
-                            // request. Wait for proven quiescence instead of
-                            // burning the ABI retries.
-                            if (msSince(spike.stageAt) > 15000)
-                                fail(std::string("EOS rearm blocked (") +
-                                     (fresh.eosHardFenced
-                                          ? "settled callback may duplicate; only unload proves quiescence"
-                                          : "prior callback not quiesced") + ")");
-                        } else {
+                        bool blocked = fresh.eosRearmBlocked;
+                        if (!blocked) {
+                            const uint64_t abiBefore = fresh.eosAbiCalls;
                             const bool eosOk = spike.pipe->pushEos();
                             if (eosOk) {
                                 spike.eosSent = true;
                                 spike.eosRequestedAt = std::chrono::steady_clock::now();
-                            } else if (++spike.eosAttempts >= 3) {
-                                fail("pushEos failed");
+                            } else {
+                                // Classify by whether the firmware was called:
+                                // a fence refusal is not an ABI retry.
+                                const bool abiInvoked =
+                                    spike.pipe->stats().eosAbiCalls != abiBefore;
+                                blocked = !abiInvoked;
+                                if (spike.eosPolicy.onPushFailed(abiInvoked) ==
+                                    player::EosDrainPolicy::Action::Fail) {
+                                    fail("pushEos failed");
+                                }
                             }
                             server.logLine(std::string("spike: eos requested ok=") + (eosOk ? "1" : "0"));
+                        }
+                        if (blocked) {
+                            // A callback from the prior generation may still
+                            // arrive; arming now would let it settle this
+                            // request. This bounded wait is separate from the
+                            // ABI retry budget.
+                            if (!spike.eosBlocked) {
+                                spike.eosBlocked = true;
+                                spike.eosBlockedAt = std::chrono::steady_clock::now();
+                            }
+                            const int64_t blockedForNs = msSince(spike.eosBlockedAt) * 1000000LL;
+                            if (spike.eosPolicy.onTick(true, blockedForNs) ==
+                                player::EosDrainPolicy::Action::FailQuiescence) {
+                                fail(std::string("EOS rearm blocked (") +
+                                     (fresh.eosHardFenced
+                                          ? "settled callback may duplicate; only unload proves quiescence"
+                                          : "prior callback not quiesced") + ")");
+                            }
+                        } else {
+                            spike.eosBlocked = false;
                         }
                     } else if (msSince(spike.stageAt) > 15000) {
                         fail("media drain timeout");

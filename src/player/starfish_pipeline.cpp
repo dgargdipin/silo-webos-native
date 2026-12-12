@@ -317,6 +317,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             requestId = eos_.request();
+            // Count only real ABI dispatches: a fence refusal returns before
+            // the firmware call and must not consume the caller's retries.
+            if (requestId != 0) stats_.eosAbiCalls++;
             syncEosStats();
             if (requestId == 0) stats_.lastEvent = "eos-rearm-blocked";
         }

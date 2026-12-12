@@ -373,3 +373,56 @@ TEST_CASE("demuxer: classifyDovi accepts real tuples and rejects ambiguity") {
     CHECK(player::classifyDovi(rec(7, true, true, true, 0), "hevc", 1) == DoviRoute::None);
     CHECK(player::classifyDovi(rec(5, true, false, true, 1), "hevc", 1) == DoviRoute::None);
 }
+
+#ifdef SILO_HAVE_FFMPEG
+TEST_CASE("demuxer: video dedupe after a backward seek drops already-returned packets") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    std::vector<std::pair<int64_t, int64_t>> seen; // (pts, dts) of the first 20 video packets
+    const auto readPrefix = [&](player::Demuxer& d) {
+        seen.clear();
+        player::Packet p;
+        while (seen.size() < 20 && d.readNext(p))
+            if (p.kind == player::StreamKind::Video) seen.emplace_back(p.ptsNs, p.dtsNs);
+        REQUIRE(seen.size() == 20);
+    };
+    const auto isSeen = [&](const player::Packet& q) {
+        for (const auto& s : seen)
+            if (s.first == q.ptsNs && s.second == q.dtsNs) return true;
+        return false;
+    };
+    const auto firstVideoAfterSeek = [](player::Demuxer& d, player::Packet& out) {
+        bool found = false;
+        while (!found && d.readNext(out)) found = out.kind == player::StreamKind::Video;
+        return found;
+    };
+    {
+        // Contrast: without dedupe the backward seek re-reads an already
+        // returned packet (what the switch must not duplicate).
+        player::Demuxer d;
+        std::string err;
+        REQUIRE(d.open(fixturePath, err));
+        readPrefix(d);
+        REQUIRE(d.seekToNs(0));
+        player::Packet p;
+        REQUIRE(firstVideoAfterSeek(d, p));
+        CHECK(isSeen(p));
+    }
+    {
+        // Armed dedupe skips the already-returned prefix in decode order.
+        player::Demuxer d;
+        std::string err;
+        REQUIRE(d.open(fixturePath, err));
+        readPrefix(d);
+        REQUIRE(d.seekToNs(0));
+        d.armVideoDedupe();
+        player::Packet p;
+        REQUIRE(firstVideoAfterSeek(d, p));
+        CHECK_FALSE(isSeen(p));
+    }
+}
+#endif

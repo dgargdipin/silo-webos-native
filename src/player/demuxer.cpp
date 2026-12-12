@@ -57,6 +57,9 @@ void Demuxer::close() {
     chapters_.clear();
     durationNs_ = 0;
     eof_ = false;
+    lastVideoPos_ = -1;
+    hasLastVideoDts_ = false;
+    dedupeVideo_ = false;
 }
 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
@@ -395,6 +398,7 @@ bool Demuxer::readNext(Packet& out) {
         av_packet_free(&pkt);
         continue;
     }
+    const int64_t pktPos = pkt->pos;
     Packet p;
     const StreamInfo* info = nullptr;
     for (const auto& s : streams_)
@@ -407,6 +411,27 @@ bool Demuxer::readNext(Packet& out) {
     p.dtsNs = rescaleToNs(pkt->dts, st->time_base);
     p.durationNs = pkt->duration > 0 ? rescaleToNs(pkt->duration, st->time_base) : 0;
     p.keyFrame = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+    if (p.kind == StreamKind::Video) {
+        if (dedupeVideo_) {
+            // Already returned before the seek? File position is exact decode
+            // order; dts is the fallback when a demuxer reports none.
+            bool before;
+            if (pktPos >= 0 && dedupePos_ >= 0)
+                before = pktPos <= dedupePos_;
+            else if (p.hasDts && dedupeHasDts_)
+                before = p.dtsNs <= dedupeDtsNs_;
+            else
+                before = p.feedPtsNs() <= dedupeDtsNs_;
+            if (before) {
+                av_packet_free(&pkt);
+                continue;
+            }
+            dedupeVideo_ = false; // first packet past the old read position
+        }
+        lastVideoPos_ = pktPos;
+        lastVideoDtsNs_ = p.hasDts ? p.dtsNs : p.feedPtsNs();
+        hasLastVideoDts_ = p.hasDts || p.hasPts;
+    }
     auto bytes = std::make_unique<std::string>();
     if (pkt->size > 0 && pkt->data) bytes->assign((const char*)pkt->data, (size_t)pkt->size);
     p.data = std::shared_ptr<const std::string>(std::move(bytes));
@@ -414,6 +439,14 @@ bool Demuxer::readNext(Packet& out) {
     out = std::move(p);
     return true;
     } // while(true): skip non-selected audio packets
+}
+
+void Demuxer::armVideoDedupe() {
+    dedupePos_ = lastVideoPos_;
+    dedupeDtsNs_ = lastVideoDtsNs_;
+    dedupeHasDts_ = hasLastVideoDts_;
+    // Nothing was returned yet: there is nothing to deduplicate.
+    dedupeVideo_ = dedupePos_ >= 0 || dedupeHasDts_;
 }
 
 bool Demuxer::seekToNs(int64_t targetNs) {

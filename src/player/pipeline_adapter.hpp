@@ -71,6 +71,9 @@ struct PipelineStats {
     bool eosHardFenced = false;   // a settled callback may still duplicate: teardown only
     uint64_t eosRequested = 0;
     uint64_t eosCompleted = 0;
+    // pushEOS ABI invocations. A rearm refused by the EOS fence never reaches
+    // the firmware, so it is not counted here (and not retried as an ABI call).
+    uint64_t eosAbiCalls = 0;
     // Evidence is keyed by generation AND request id: a completion belongs to
     // the request that was reserved for it, in the generation that reserved it.
     uint64_t eosPending = 0;
@@ -273,6 +276,55 @@ public:
 private:
     enum class State { Idle, Waiting, Armed, Applying, Deferred, Confirmed, Failed };
     std::atomic<State> state_{State::Idle};
+};
+
+// Drain-stage EOS dispatch. A rearm refused by the EOS fence never reached
+// the firmware, so it waits for bounded quiescence instead of consuming the
+// ABI retry budget; only real pushEOS calls count as attempts.
+class EosDrainPolicy {
+public:
+    enum class Action { Send, WaitQuiescence, FailQuiescence, Retry, Fail };
+    static constexpr int64_t kQuiescenceTimeoutNs = 15000LL * 1000 * 1000;
+    static constexpr int kMaxAbiAttempts = 3;
+
+    // Per drain tick: blockedForNs < 0 means the rearm is not blocked.
+    Action onTick(bool rearmBlocked, int64_t blockedForNs) const {
+        if (!rearmBlocked) return Action::Send;
+        return blockedForNs >= kQuiescenceTimeoutNs ? Action::FailQuiescence
+                                                    : Action::WaitQuiescence;
+    }
+    // pushEos() returned false. abiInvoked: the firmware call was actually made.
+    Action onPushFailed(bool abiInvoked) {
+        if (!abiInvoked) return Action::WaitQuiescence;
+        return ++abiAttempts_ >= kMaxAbiAttempts ? Action::Fail : Action::Retry;
+    }
+    int abiAttempts() const { return abiAttempts_; }
+
+private:
+    int abiAttempts_ = 0;
+};
+
+// Audio-switch reprime window. The switch repositions the demuxer near
+// presentation, but a backward keyframe seek re-reads target audio from well
+// before it. Packets ending outside the window are stale (they belong to the
+// old read position), and an accepted target packet only proves the switch
+// when it is near the reprime point.
+class SwitchReprimeWindow {
+public:
+    static constexpr int64_t kNearWindowNs = 500LL * 1000 * 1000;
+
+    void arm(int64_t reprimeNs) {
+        reprimeNs_ = reprimeNs;
+        armed_ = true;
+    }
+    void settle() { armed_ = false; }
+    bool armed() const { return armed_; }
+    bool staleAudio(int64_t endNs) const { return armed_ && endNs < reprimeNs_ - kNearWindowNs; }
+    bool acceptedNear(int64_t ptsNs) const { return armed_ && ptsNs >= reprimeNs_ - kNearWindowNs; }
+
+private:
+    bool armed_ = false;
+    int64_t reprimeNs_ = 0;
 };
 
 enum class FeedResult { Ok, BufferFull, Error };

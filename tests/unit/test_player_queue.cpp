@@ -907,3 +907,41 @@ TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadloc
     sched.pump(0, videoQ, audioQ, pipe);
     CHECK(pipe.videoFed.size() == fed); // no progress, but no spin either
 }
+
+TEST_CASE("audio switch reprime window: stale target audio does not prove the switch") {
+    player::SwitchReprimeWindow w;
+    CHECK_FALSE(w.armed());
+    CHECK_FALSE(w.staleAudio(-1000000000LL)); // unarmed: nothing is stale
+    const int64_t s = 1000LL * 1000 * 1000;
+    w.arm(10 * s);
+    CHECK(w.armed());
+    CHECK(w.staleAudio(2 * s)); // re-read from an early keyframe
+    CHECK_FALSE(w.staleAudio(10 * s - player::SwitchReprimeWindow::kNearWindowNs));
+    CHECK_FALSE(w.acceptedNear(2 * s));
+    CHECK(w.acceptedNear(10 * s - player::SwitchReprimeWindow::kNearWindowNs));
+    w.settle();
+    CHECK_FALSE(w.armed());
+    CHECK_FALSE(w.staleAudio(0));
+}
+
+TEST_CASE("eos drain policy: fence-blocked rearm waits without consuming ABI retries") {
+    player::EosDrainPolicy policy;
+    CHECK(policy.onTick(true, 0) == player::EosDrainPolicy::Action::WaitQuiescence);
+    CHECK(policy.onTick(true, player::EosDrainPolicy::kQuiescenceTimeoutNs - 1) ==
+          player::EosDrainPolicy::Action::WaitQuiescence);
+    CHECK(policy.abiAttempts() == 0);
+    // pushEos refused by the fence never reached the firmware: no retry.
+    for (int i = 0; i < 10; ++i)
+        CHECK(policy.onPushFailed(false) == player::EosDrainPolicy::Action::WaitQuiescence);
+    CHECK(policy.abiAttempts() == 0);
+    // Quiescent again: send.
+    CHECK(policy.onTick(false, -1) == player::EosDrainPolicy::Action::Send);
+    // A real ABI failure consumes the bounded retry budget.
+    CHECK(policy.onPushFailed(true) == player::EosDrainPolicy::Action::Retry);
+    CHECK(policy.onPushFailed(true) == player::EosDrainPolicy::Action::Retry);
+    CHECK(policy.onPushFailed(true) == player::EosDrainPolicy::Action::Fail);
+    CHECK(policy.abiAttempts() == 3);
+    // Bounded quiescence has its own deadline.
+    CHECK(policy.onTick(true, player::EosDrainPolicy::kQuiescenceTimeoutNs) ==
+          player::EosDrainPolicy::Action::FailQuiescence);
+}
