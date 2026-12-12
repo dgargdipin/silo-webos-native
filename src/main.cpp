@@ -574,6 +574,8 @@ int main() {
                     spec.videoCodec = v ? player::pipelineCodecName(v->codecName) : "";
                     spec.width = v ? v->width : 0;
                     spec.height = v ? v->height : 0;
+                    spec.fpsRate = v ? v->fpsRate : 0;
+                    spec.fpsScale = v ? v->fpsScale : 0;
                     spec.audioCodec = a ? player::pipelineCodecName(a->codecName) : "";
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
                     if (spec.videoCodec.empty()) {

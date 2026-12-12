@@ -8,6 +8,7 @@
 
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
+#include "player/load_payload.hpp"
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -240,3 +241,43 @@ TEST_CASE("demuxer: selectAudioStream filters other audio tracks") {
     CHECK(d.eof());
 }
 #endif
+
+TEST_CASE("demuxer: codec-matrix fixtures inventory") {
+    // fixture -> expected (video codec, audio codec). Skip-if-absent so a
+    // checkout without regenerated fixtures stays green; on-TV smoke uses
+    // the same fixtures (tools/make-codec-fixtures.sh).
+    const struct { const char* file; const char* video; const char* audio; } kMatrix[] = {
+        {"spike-vp9.mkv", "vp9", "aac"},     {"spike-av1.mkv", "av1", "aac"},
+        {"spike-ac3.mkv", "h264", "ac3"},    {"spike-eac3.mkv", "h264", "eac3"},
+        {"spike-opus.mkv", "h264", "opus"},  {"spike-mp3.mkv", "h264", "mp3"},
+        {"spike-dts.mkv", "h264", "dts"},    {"spike-truehd.mkv", "h264", "truehd"},
+    };
+    for (const auto& row : kMatrix) {
+        std::string path;
+        for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+            std::string cand = base + "/" + row.file;
+            if (std::filesystem::exists(cand)) { path = cand; break; }
+        }
+        if (path.empty()) {
+            std::printf("codec fixture %s absent; skipped\n", row.file);
+            continue;
+        }
+        player::Demuxer d;
+        std::string err;
+        REQUIRE(d.open(path, err));
+        const auto* v = d.findStream(player::StreamKind::Video);
+        const auto* a = d.findStream(player::StreamKind::Audio);
+        REQUIRE(v != nullptr);
+        REQUIRE(a != nullptr);
+        CHECK(v->codecName == row.video);
+        CHECK(a->codecName == row.audio);
+        CHECK(player::pipelineCodecName(v->codecName) != "");
+        // truehd has no ms_codecMap entry in Kodi either (no direct
+        // Starfish passthrough name) -- demux-only until transcode path.
+        if (a->codecName != "truehd") CHECK(player::pipelineCodecName(a->codecName) != "");
+        int packets = 0;
+        player::Packet p;
+        while (d.readNext(p)) packets++;
+        CHECK(packets > 0);
+    }
+}

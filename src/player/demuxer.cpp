@@ -142,6 +142,8 @@ bool Demuxer::finishOpen(std::string& error) {
         info.codecName = name ? name : "";
         info.width = par->width;
         info.height = par->height;
+        info.fpsRate = st->avg_frame_rate.num;
+        info.fpsScale = st->avg_frame_rate.den;
         info.sampleRate = par->sample_rate;
         info.profile = par->profile;
         info.channels = par->ch_layout.nb_channels;

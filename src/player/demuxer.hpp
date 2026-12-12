@@ -15,6 +15,8 @@ struct StreamInfo {
     std::string codecName; // FFmpeg name, e.g. "h264", "aac", "ass", "subrip"
     int width = 0;
     int height = 0;
+    int fpsRate = 0;  // avg_frame_rate (videoFpsValue for load esInfo)
+    int fpsScale = 0; // avg_frame_rate denominator
     int sampleRate = 0;
     int profile = 0; // codecpar profile (e.g. AAC LC = 1)
     int channels = 0;
