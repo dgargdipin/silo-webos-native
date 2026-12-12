@@ -97,6 +97,30 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
     }
     return changed ? out : annexb;
 }
+std::string stripHevcDolbyVisionNals(const std::string& annexb) {
+    struct Nal { size_t begin, end; };
+    std::vector<Nal> nals;
+    for (size_t i = 0; i + 2 < annexb.size(); ++i) {
+        if ((unsigned char)annexb[i] == 0 && (unsigned char)annexb[i + 1] == 0 &&
+            (unsigned char)annexb[i + 2] == 1) {
+            if (!nals.empty()) nals.back().end =
+                (i > 0 && (unsigned char)annexb[i - 1] == 0 && nals.back().begin < i - 1) ? i - 1 : i;
+            nals.push_back({i + 3, annexb.size()});
+            i += 2;
+        }
+    }
+    std::string out;
+    bool changed = false;
+    for (const auto& nal : nals) {
+        const auto* d = (const unsigned char*)annexb.data() + nal.begin;
+        const size_t len = nal.end > nal.begin ? nal.end - nal.begin : 0;
+        const int type = len >= 2 ? ((d[0] >> 1) & 0x3F) : -1;
+        if (type == 62 || type == 63) { changed = true; continue; } // RPU / EL
+        out.append("\x00\x00\x00\x01", 4);
+        out.append((const char*)d, len);
+    }
+    return changed ? out : annexb;
+}
 } // namespace player
 
 #ifdef SILO_HAVE_FFMPEG
@@ -202,8 +226,10 @@ bool AnnexBConverter::convert(const Packet& in, Packet& out) {
     }
     av_packet_free(&opkt);
     if (!any) return false;
-    if (codec_ == "hevc") // webOS pipeline rejects HDR10+ SEI (Kodi parity)
+    if (codec_ == "hevc") { // webOS pipeline rejects HDR10+ SEI (Kodi parity)
         *joined = stripHevcHdr10PlusSei(*joined);
+        if (stripDv_) *joined = stripHevcDolbyVisionNals(*joined);
+    }
     out = in;
     out.data = std::shared_ptr<const std::string>(std::move(joined));
     return true;

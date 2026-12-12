@@ -171,6 +171,7 @@ int main() {
         player::Packet pendingPkt;   // queue-rejected packet, retried next loop
         bool hasPendingPkt = false;
         int videoIndex = -1;         // only this video track is fed
+        bool dvOff = false;          // spike.dvoff: explicit base-layer route
         std::deque<player::Packet> pendingTranscoded; // rejected transcode suffix
         int eosAttempts = 0;
         int secondAudioIndex = -1;
@@ -215,6 +216,13 @@ int main() {
                     if (v->width > 0) spike.videoW = v->width;
                     if (v->height > 0) spike.videoH = v->height;
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
+                    {
+                        std::error_code dec;
+                        spike.dvOff = std::filesystem::exists(appDir + "/spike.dvoff", dec);
+                        spike.converter.setStripDolbyVision(spike.dvOff);
+                        if (spike.dvOff)
+                            server.logLine("spike: DV off requested (base-layer route when compatible)");
+                    }
                     std::cout << "silo: annexb converter " << (conv ? "on" : "off") << " for " << v->codecName << std::endl;
                 }
                 // Subs mode: select first subtitle stream and open its
@@ -633,7 +641,18 @@ int main() {
                             if (st2.kind == player::StreamKind::Video) videoTracks++;
                         const player::DoviRoute route =
                             player::classifyDovi(dv, v->codecName, videoTracks);
-                        if (route != player::DoviRoute::None) {
+                        if (spike.dvOff) {
+                            if (route == player::DoviRoute::DvOnly) {
+                                fail("Dolby Vision required (profile " + std::to_string(dv.profile) +
+                                     " has no HDR10/HLG base layer)");
+                            } else if (route == player::DoviRoute::None) {
+                                fail("Dolby Vision metadata not usable and no verified base route");
+                            } else if (v->codecName == "av1") {
+                                fail("DV-off AV1 Dolby OBU strip not implemented");
+                            } else {
+                                server.logLine("spike: DV off - playing HDR10/HLG base layer, RPU/EL stripped");
+                            }
+                        } else if (route != player::DoviRoute::None) {
                             server.logLine("spike: DV native profile=" + std::to_string(dv.profile) +
                                            " el=" + (dv.elPresent ? "1" : "0") +
                                            " ccid=" + std::to_string(dv.blSignalCompatibilityId) +

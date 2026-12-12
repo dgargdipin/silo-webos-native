@@ -418,3 +418,10 @@ vendoring manifest/README (final review)`):
   order. Host green, cross green, on-TV control H264+AAC 11 frames
   unloadOk=1. Large downloaded samples are no longer tracked in git
   (gitignored; local copies remain).
+- Phase 17 (host-only; owner desktop offline => TV runs blocked): explicit
+  DV-off base-layer route wired behind a spike.dvoff file. For a compatible
+  Native route it omits DolbyHdrInfo and strips HEVC RPU (62) + EL (63) in
+  the converter (HDR10/HLG base kept); DvOnly profiles (P5, P10.0) and
+  unusable records fail explicitly; AV1 DV-off fails as not implemented
+  (no Dolby OBU strip yet). Unit-tested strip (keeps base NALs, idempotent
+  on plain HEVC). TV gate pending until the desktop jump host is back.

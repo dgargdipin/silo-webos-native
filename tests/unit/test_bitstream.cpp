@@ -61,3 +61,17 @@ TEST_CASE("stripHevcHdr10PlusSei: truncated SEI after HDR10+ is kept intact") {
     const std::string in = nal(sei);
     CHECK(player::stripHevcHdr10PlusSei(in) == in);
 }
+
+TEST_CASE("stripHevcDolbyVisionNals: drops RPU(62)/EL(63), keeps base") {
+    std::string in = nal({0x40, 0x01, 0xAA});       // VPS 32
+    in += nal({0x7C, 0x01, 0x11, 0x22});             // RPU 62
+    in += nal({0x7E, 0x01, 0x33});                   // EL 63
+    in += nal({0x02, 0x01, 0xCC});                   // slice 1
+    const std::string out = player::stripHevcDolbyVisionNals(in);
+    CHECK(out.find(std::string("\x11\x22", 2)) == std::string::npos);
+    CHECK(out.find(std::string("\x33", 1)) == std::string::npos);
+    CHECK(out.find("\xAA") != std::string::npos);
+    CHECK(out.find("\xCC") != std::string::npos);
+    const std::string plain = nal({0x40, 0x01, 0xAA});
+    CHECK(player::stripHevcDolbyVisionNals(plain) == plain);
+}

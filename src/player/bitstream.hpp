@@ -18,6 +18,11 @@ namespace player {
 // Pure (no FFmpeg): returns input unchanged when no HDR10+ SEI present.
 std::string stripHevcHdr10PlusSei(const std::string& annexb);
 
+// Removes Dolby Vision RPU (NAL 62) and EL (NAL 63) from an HEVC Annex-B
+// access unit. Only for an explicit DV-off/base-layer route: P5 and P10.0
+// have no compatible base layer and must not use this.
+std::string stripHevcDolbyVisionNals(const std::string& annexb);
+
 // AVCC -> Annex-B conversion for H.264/HEVC elementary packets via
 // FFmpeg's mp4toannexb bitstream filters (the Starfish RAW feed expects
 // Annex-B; Kodi does the same conversion in CBitstreamConverter).
@@ -33,6 +38,8 @@ public:
     // codecs (caller feeds packets unconverted).
     bool open(const std::string& codecName, const std::vector<uint8_t>& extradata);
     bool active() const { return bsf_ != nullptr; }
+    // Applied to HEVC output in convert() (DV-off fallback only).
+    void setStripDolbyVision(bool on) { stripDv_ = on; }
 
     // Converts one packet; output keeps input timestamps/flags, data is
     // the Annex-B bytes (all bsf output packets concatenated).
@@ -45,6 +52,7 @@ private:
     std::unique_ptr<Impl> impl_;
     void* bsf_ = nullptr; // AVBSFContext* (opaque here)
     std::string codec_;
+    bool stripDv_ = false;
     std::vector<uint8_t> extradata_;
 };
 
