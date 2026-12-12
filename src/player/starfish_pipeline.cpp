@@ -2,6 +2,11 @@
 // Kodi-proven feed contract from docs/kodi-reference.md §§1-5 without
 // copying Kodi code: Load a descriptor (never a URL), feed elementary
 // packets by hex pointer + PTS, pipeline owns the presentation clock.
+//
+// Locking discipline (learned on-device): mutex_ guards stats_ ONLY.
+// No Starfish ABI call is ever made while holding it — callbacks arrive
+// on pipeline threads and must never block behind a call that is itself
+// waiting for the pipeline (observed wedge: Unload under lock).
 #ifdef TARGET_WEBOS
 
 #include "player/pipeline_adapter.hpp"
@@ -28,152 +33,156 @@ public:
 
     // The TV libraries throw C++ exceptions across the ABI (observed:
     // std::out_of_range "No such node (args)" -> SIGABRT). Never let one
-    // escape into the app: convert to recorded errors.
+    // escape into the app: convert to recorded errors. Callable WITHOUT
+    // mutex_ held; records under lock on failure.
     template <typename F>
     bool guarded(F&& fn, const char* what) {
         try {
             return fn();
         } catch (const std::exception& e) {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
-            stats_.lastError = std::string(what) + " threw: " + e.what();
-            stats_.errors++;
+            recordError(std::string(what) + " threw: " + e.what());
             std::fprintf(stderr, "silo-player: %s threw: %s\n", what, e.what());
             return false;
         } catch (...) {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
-            stats_.lastError = std::string(what) + " threw unknown exception";
-            stats_.errors++;
+            recordError(std::string(what) + " threw unknown exception");
             std::fprintf(stderr, "silo-player: %s threw unknown exception\n", what);
             return false;
         }
     }
 
+    void recordError(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.lastError = msg;
+        stats_.errors++;
+    }
+
     bool load(const LoadSpec& spec, std::string& error) override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (api_) {
-            // Fresh adapter per Load (Kodi recreates the object on
-            // stream reopen paths); drop the previous one first.
-            api_.reset();
-        }
+        api_.reset();
         api_ = std::make_unique<StarfishMediaAPIs>();
+        StarfishMediaAPIs* api = api_.get();
         bool notifyOk = false;
-        guarded([&] { notifyOk = api_->notifyForeground(); return notifyOk; }, "notifyForeground");
-        if (!notifyOk) {
-            stats_.lastError = "notifyForeground failed";
-            std::fprintf(stderr, "silo-player: notifyForeground failed\n");
-        }
+        guarded([&] { notifyOk = api->notifyForeground(); return notifyOk; }, "notifyForeground");
+        if (!notifyOk) std::fprintf(stderr, "silo-player: notifyForeground failed\n");
         const std::string payload = buildLoadPayload(spec);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
             static_cast<StarfishPipeline*>(data)->onEvent(type, numValue, strValue);
         };
         bool loadOk = false;
-        guarded([&] { loadOk = api_->Load(payload.c_str(), trampoline, this); return loadOk; }, "Load");
+        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, this); return loadOk; }, "Load");
         if (!loadOk) {
             error = "Starfish Load failed (payload follows in log)";
-            stats_.lastError = error;
-            stats_.errors++;
+            recordError(error);
             std::fprintf(stderr, "silo-player: Load payload: %s\n", payload.c_str());
             api_.reset();
             return false;
         }
-        stats_.loads++;
-        stats_.lastEvent = "load-sent";
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.loads++;
+            stats_.lastEvent = "load-sent";
+        }
         return true;
     }
 
     FeedResult feed(const Packet& packet) override {
-        std::unique_ptr<StarfishMediaAPIs> api;
-        {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
-            if (!api_) {
-                stats_.feedErrors++;
-                stats_.lastError = "feed before load";
-                return FeedResult::Error;
-            }
-            // Hold a local copy of the pointer's pointee validity: the
-            // Packet's shared bytes outlive this call by contract.
-            const std::string payload = buildFeedPayload(packet);
-            std::string result;
-            guarded([&] { result = api_->Feed(payload.c_str()); return true; }, "Feed");
-            if (result.find("BufferFull") != std::string::npos) {
-                stats_.feedBufferFull++;
-                stats_.lastEvent = "feed-buffer-full";
-                return FeedResult::BufferFull;
-            }
-            if (result.find("Ok") != std::string::npos) {
-                stats_.feedOk++;
-                if (packet.kind == StreamKind::Video) stats_.fedVideoPackets++;
-                if (packet.kind == StreamKind::Audio) stats_.fedAudioPackets++;
-                return FeedResult::Ok;
-            }
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) {
+            recordError("feed before load");
+            std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedErrors++;
-            stats_.lastError = "feed result: " + result;
-            std::fprintf(stderr, "silo-player: Feed error result=%s kind=%d pts=%lld\n",
-                         result.c_str(), (int)packet.kind, (long long)packet.feedPtsNs());
             return FeedResult::Error;
         }
+        const std::string payload = buildFeedPayload(packet);
+        std::string result;
+        guarded([&] { result = api->Feed(payload.c_str()); return true; }, "Feed");
+        if (result.find("BufferFull") != std::string::npos) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.feedBufferFull++;
+            stats_.lastEvent = "feed-buffer-full";
+            return FeedResult::BufferFull;
+        }
+        if (result.find("Ok") != std::string::npos) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.feedOk++;
+            if (packet.kind == StreamKind::Video) stats_.fedVideoPackets++;
+            if (packet.kind == StreamKind::Audio) stats_.fedAudioPackets++;
+            return FeedResult::Ok;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.feedErrors++;
+            stats_.lastError = "feed result: " + result;
+        }
+        std::fprintf(stderr, "silo-player: Feed error result=%s kind=%d pts=%lld\n",
+                     result.c_str(), (int)packet.kind, (long long)packet.feedPtsNs());
+        return FeedResult::Error;
     }
 
     bool unload(int timeoutMs, std::string& error) override {
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return true;
         uint64_t before;
         {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
-            if (!api_) return true;
+            std::lock_guard<std::mutex> lock(mutex_);
             before = stats_.unloadCompleted;
-            bool unloadOk = false;
-            guarded([&] { unloadOk = api_->Unload(); return unloadOk; }, "Unload");
-            if (!unloadOk) {
-                error = "Starfish Unload failed";
-                stats_.lastError = error;
-                return false;
-            }
+        }
+        bool ok = false;
+        guarded([&] { ok = api->Unload(); return ok; }, "Unload");
+        if (!ok) {
+            error = "Starfish Unload failed";
+            recordError(error);
+            return false;
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             stats_.unloads++;
         }
-        std::unique_lock<std::recursive_mutex> lock(mutex_);
+        std::unique_lock<std::mutex> lock(mutex_);
         const bool done = cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
                                        [&] { return stats_.unloadCompleted > before; });
         if (!done) {
             error = "timeout waiting for UNLOADCOMPLETED";
+            // stats_ already locked by wait lock; set directly.
             stats_.lastError = error;
         }
         return done;
     }
 
     bool flush() override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (!api_) return false;
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
         bool ok = false;
-        guarded([&] { ok = api_->flush(); return ok; }, "flush");
-        if (!ok) stats_.lastError = "flush failed";
+        guarded([&] { ok = api->flush(); return ok; }, "flush");
+        if (!ok) recordError("flush failed");
         return ok;
     }
 
     bool play() override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (!api_) return false;
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
         bool ok = false;
-        guarded([&] { ok = api_->Play(); return ok; }, "Play");
+        guarded([&] { ok = api->Play(); return ok; }, "Play");
         return ok;
     }
 
     bool pause() override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (!api_) return false;
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
         bool ok = false;
-        guarded([&] { ok = api_->Pause(); return ok; }, "Pause");
+        guarded([&] { ok = api->Pause(); return ok; }, "Pause");
         return ok;
     }
 
     bool pushEos() override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
-        if (!api_) return false;
+        StarfishMediaAPIs* api = api_.get();
+        if (!api) return false;
         bool ok = false;
-        guarded([&] { ok = api_->pushEOS(); return ok; }, "pushEOS");
+        guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
         return ok;
     }
 
     PipelineStats stats() const override {
-        std::lock_guard<std::recursive_mutex> lock(mutex_);
+        std::lock_guard<std::mutex> lock(mutex_);
         return stats_;
     }
 
@@ -181,8 +190,10 @@ private:
     void onEvent(int type, int64_t numValue, const char* strValue) {
         const std::string str = strValue ? strValue : "";
         bool notify = false;
+        bool wantPlay = false;
+        StarfishMediaAPIs* api = api_.get();
         {
-            std::lock_guard<std::recursive_mutex> lock(mutex_);
+            std::lock_guard<std::mutex> lock(mutex_);
             switch (type) {
                 case PF_EVENT_TYPE_FRAMEREADY:
                     stats_.presentationPtsNs = numValue;
@@ -196,11 +207,7 @@ private:
                     stats_.playing = true;
                     stats_.lastEvent = "loadCompleted";
                     notify = true;
-                    // Kodi calls Play() from this callback (contract §2).
-                    if (api_ && !api_->Play()) {
-                        stats_.lastError = "Play from LOADCOMPLETED failed";
-                        stats_.errors++;
-                    }
+                    wantPlay = true; // Kodi calls Play() from this callback
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED:
                     stats_.unloadCompleted++;
@@ -240,11 +247,16 @@ private:
                     break;
             }
         }
+        if (wantPlay && api) {
+            bool ok = false;
+            guarded([&] { ok = api->Play(); return ok; }, "Play");
+            if (!ok) recordError("Play from LOADCOMPLETED failed");
+        }
         if (notify) cv_.notify_all();
     }
 
-    mutable std::recursive_mutex mutex_; // recursive: Feed may re-enter via callback on same thread
-    std::condition_variable_any cv_; // any-mutex: works with recursive_mutex
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
 };

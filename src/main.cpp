@@ -1,5 +1,7 @@
 #include <chrono>
 #include <filesystem>
+#include <cstring>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -85,6 +87,9 @@ int main() {
         std::unique_ptr<player::PipelineAdapter> pipe;
         std::string error;
         uint64_t subtitlePackets = 0;
+        std::string mode = "retain"; // spike.mode file: retain|overwrite|pressure
+        uint64_t bufferFullRetries = 0;
+        uint64_t overwritten = 0;
         int waitMs = 0;
         int drainMs = 0;
         bool eosSent = false;
@@ -96,6 +101,14 @@ int main() {
                              std::filesystem::exists(appDir + "/fixture.mkv", ec);
         if (enabled) {
             std::string err;
+            {
+                std::ifstream modeFile(appDir + "/spike.mode");
+                std::string m;
+                if (modeFile && std::getline(modeFile, m)) {
+                    while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
+                    if (m == "overwrite" || m == "pressure") spike.mode = m;
+                }
+            }
             if (spike.demux.open(appDir + "/fixture.mkv", err)) {
                 if (const auto* v = spike.demux.findStream(player::StreamKind::Video)) {
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
@@ -103,7 +116,7 @@ int main() {
                 }
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
-                std::cout << "silo: spike mode on, fixture opened" << std::endl;
+                std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
             } else {
                 std::cout << "silo: spike fixture open failed: " << err << std::endl;
             }
@@ -192,8 +205,10 @@ int main() {
                 }
             } else if (spike.stage == 1) { // feed
                 const auto st = spike.pipe->stats();
-                spike.videoQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
-                spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
+                if (spike.mode != "pressure") {
+                    spike.videoQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
+                    spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
+                }
                 // Fill queues from demux until full/EOF (bounded).
                 while (!spike.demux.eof()) {
                     player::Packet pkt;
@@ -218,17 +233,36 @@ int main() {
                     if (!head) return;
                     const auto r = spike.pipe->feed(*head);
                     if (r == player::FeedResult::Ok) {
+                        if (spike.mode == "overwrite" && head->data) {
+                            // Lifetime experiment: destroy the submitted
+                            // bytes right after Ok (simulates immediate
+                            // buffer reuse). Retained mode never does this.
+                            std::memset(const_cast<char*>(head->data->data()), 0xFF, head->data->size());
+                            spike.overwritten++;
+                        }
                         q.popAccepted();
+                    } else if (r == player::FeedResult::BufferFull) {
+                        spike.bufferFullRetries++;
                     } else if (r == player::FeedResult::Error) {
                         fail("feed error");
                     }
                     // BufferFull: retain head, retry next loop iteration.
                 };
-                if (spike.stage == 1) tryFeed(spike.videoQ);
-                if (spike.stage == 1) tryFeed(spike.audioQ);
+                if (spike.stage == 1 && spike.mode == "pressure") {
+                    // Drain as fast as the pipeline accepts; count refusals.
+                    for (int i = 0; i < 64 && spike.stage == 1 && (spike.videoQ.head() || spike.audioQ.head()); ++i) {
+                        const uint64_t before = spike.bufferFullRetries;
+                        tryFeed(spike.videoQ);
+                        if (spike.stage == 1) tryFeed(spike.audioQ);
+                        if (spike.bufferFullRetries > before) break;
+                    }
+                } else {
+                    if (spike.stage == 1) tryFeed(spike.videoQ);
+                    if (spike.stage == 1) tryFeed(spike.audioQ);
+                }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() && spike.audioQ.empty()) {
                     spike.stage = 2;
-                    server.logLine("spike: all packets accepted, draining");
+                    server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
                 spike.drainMs += 16;
