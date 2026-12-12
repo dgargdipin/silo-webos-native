@@ -11,19 +11,28 @@ if(CMAKE_SYSROOT)
 endif()
 
 # Version stamp: git describe (fallback for tarball/no-git trees).
+# Runs at configure time only; tools/host-build.sh reconfigures every run,
+# so the stamp stays fresh without a manual re-cmake.
 find_package(Git QUIET)
 if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
   execute_process(
     COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     OUTPUT_VARIABLE SILO_VERSION
+    RESULT_VARIABLE _silo_git_rc
     OUTPUT_STRIP_TRAILING_WHITESPACE
     ERROR_QUIET)
+  if(_silo_git_rc EQUAL 0 AND SILO_VERSION)
+    set(SILO_GIT_STAMPED ON)
+  endif()
 endif()
 if(NOT SILO_VERSION)
   set(SILO_VERSION "0.0.0-dev")
 endif()
 add_compile_definitions(SILO_VERSION="${SILO_VERSION}")
+if(SILO_GIT_STAMPED)
+  add_compile_definitions(SILO_GIT_STAMPED=1)
+endif()
 
 add_executable(silo src/main.cpp)
 target_include_directories(silo PRIVATE src)
