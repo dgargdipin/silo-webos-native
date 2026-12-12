@@ -3,6 +3,23 @@
 Date: 2026-12-12. Author: Project Lead (ground-truth pass; Codex consult in
 `docs/team-native-m0/lead-review-m0.md`).
 
+## SDK provenance (Task 1, 2026-12-12) — sysroot choice, probe exits, Simulator verdict
+
+Sysroot order per lead review R2/§5.4 (Kodi practice first; OSE/commercial fallback only — not used):
+
+| Item | Value |
+|---|---|
+| Primary sysroot (a) | `openlgtv/buildroot-nc4` release `2026.11-webos`, commit `bd3a26e446065cce2f67ba91951f20391c945839` (`2026.11.x`, 2026-12-05); asset `arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz` (366,248,009 B, host x86_64; sibling `-aarch64` host asset exists), URL `https://github.com/openlgtv/buildroot-nc4/releases/download/2026.11-webos/arm-webos-linux-gnueabi_sdk-buildroot-x86_64.tar.gz`; SHA-256 `6037927d651a0ee7721337af5ee23f015cde5cfac298cd457db9d5f3df6c56f6` = GitHub API asset digest (verified with `sha256sum` before unpack). Extracted to `~/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot/`, `relocate-sdk.sh` exit 0. Compiler: Buildroot 2026.11 GCC 16.2.0, `-dumpmachine` = `arm-webos-linux-gnueabi`, `-print-sysroot` = `…/arm-webos-linux-gnueabi/sysroot`. CMake entry: SDK's own `share/buildroot/toolchainfile.cmake`, wrapped by `cmake/webos-arm.toolchain.cmake`. |
+| (b) webos-userland stubs | `webos-userland-0.0.16.tar.gz` from `https://mirrors.kodi.tv/build-deps/sources/`, SHA-512 `a0f52109507d9081fd69959a920521f9…` = Kodi-pinned value (`tools/depends/target/webos-userland/WEBOS-USERLAND-VERSION` @ pin `eb23114…`). Downloaded/verified only — **not built or installed in Task 1**: the SDK already ships link-only EGL/GLES stubs (below). Userland remains link-only, never packaged (Kodi `Install.cmake:19-25`). |
+| (c) webos-wayland-extensions | `webos-wayland-extensions-45.tar.gz`, same mirror, SHA-512 `eca01641ddc9d4300e584da51…` = Kodi pin. SDK's `usr/share/wayland-webos/webos-shell.xml` is byte-identical to v45 (SHA-256 `1f862d806f80…`); SDK `webos-foreign.xml` differs from v45 (SDK SHA-256 `55a5c884122b…` vs v45 `b0384137ebe9…`) — record/revisit if protocol generation disagrees with TV firmware. |
+| Stub-vs-real (R2) | `libEGL.so.1` (8,588 B) and `libGLESv2.so.2`: **dummy stubs** — every dynsym at one address (e.g. libEGL @`0xd30`). Link-only; device supplies real lib at runtime (R10: link success ≠ runtime truth). `libplayerAPIs.so.1` (88,980 B, SONAME `libplayerAPIs.so.1`, NEEDED `libc.so.6`) and `libpf-1.0.so.1` (174,628 B) carry real symbols (`sendSegmentEvent` in libpf-1.0) but are maintainer SDK builds — TV firmware is runtime authority. `libwayland-client.so.0` real (NEEDED libffi/librt/libm/libpthread/libc). |
+| Probe (`tools/probe-sysroot.sh`, R11) | exit **1** vs empty sysroot (fail1=14); exit **2** vs graphics-only hardlink copy of the sysroot with media headers/libs removed (fail2=6: StarfishMediaAPIs/customplayer/custompipeline/libplayerAPIs/libpf-1.0/sendSegmentEvent); exit **0** vs real SDK (C++20 compile+link → `ELF 32-bit LSB executable, ARM, EABI5 … interpreter /lib/ld-linux.so.3`). |
+| TV model/firmware | Not probed — no device interaction in M0 (lead constraint). Pending M1 on-TV smoke under Silo app ID (R10). |
+| Chosen `SYSROOT` | `~/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot/arm-webos-linux-gnueabi/sysroot` (env/override: `WEBOS_SDK_ROOT`). |
+
+**webOS TV Simulator verdict (Task 1 Step 3; LG docs checked 2026-12-12): NOT a candidate harness for this port.**
+`simulator-introduction` (webostv.developer.lge.com/develop/tools/): "**Native apps are not supported (only web apps are supported)**"; video/audio specs differ from real TVs, no DRM/mediaOption, some Luna/webOSSystem APIs unsupported. `simulator-installation`: runs on Windows 7+ (64-bit), Linux Ubuntu (16.04+ incl. 24 for webOS TV 26 Simulator; 16.04–22.04 for 25; 16.04–20.04 for ≤24/6.0), macOS — so platform is not the blocker, native-IPK support is. `simulator-dev-guide` documents only GUI menu/RCU launching plus `ares-launch` for web apps; no headless automation/screenshot hooks documented. **Do not install on this Linux box or the Windows laptop for Silo purposes.** Mesa surfaceless remains the M2 harness (lead §6.8 default). Resource Monitor (`resource-monitor-introduction`): GUI real-time resource graphs — M5 manual baselines only; programmatic RSS stays primary via debug API. Beanviser deprecated (tools index).
+
 ## 0. Pin (verified, corrects plan assumptions)
 
 | Item | Value |
