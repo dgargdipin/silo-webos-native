@@ -437,3 +437,14 @@ vendoring manifest/README (final review)`):
   stage only resumes on success). P7 DV-off is refused outright until the
   stripped HDR10 base can be verified (native DV is the supported route).
   Host green, cross green. TV gate pending (desktop offline).
+- M2 started (2026-12-12, desktop/TV offline so M1 gates deferred): Codex
+  Lead wrote the M2 plan (docs/superpowers/plans/2026-12-12-native-cpp-m2-
+  shell.md, writing-plans format, 9 tasks). Task 1 done: retained
+  ui::Element tree + styles + preorder traversal with parent links and
+  unique nonempty IDs (commit 14aafa0). Task 2 done: deterministic
+  integer layout solver - Home fixture rects (88px safe-x, 516 hero,
+  260px posters, 360x200 landscapes, 24 gaps), remainder distribution to
+  earlier flexible children, overflow kept logically with clip-based
+  effective visibility, excessive padding split evenly (commit 32a3139).
+  Next: Task 3 (focus graph + frame clock + shell route), then debug API,
+  renderer, headless goldens, OpenWiki init. Host + cross green.
