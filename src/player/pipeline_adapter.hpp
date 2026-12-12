@@ -23,6 +23,8 @@ struct PipelineStats {
     uint64_t feedErrors = 0;
     uint64_t fedVideoPackets = 0;
     uint64_t fedAudioPackets = 0;
+    uint64_t seeksApplied = 0;
+    uint64_t seekOkCount = 0;
     int64_t presentationPtsNs = -1;
     std::string lastEvent;
     std::string lastError;
@@ -50,7 +52,10 @@ public:
     virtual bool pause() = 0;
     virtual bool pushEos() = 0;
     virtual bool setTimeToDecode(int64_t ptsNs) { (void)ptsNs; return false; }
+    // Arm the post-flush seek sequence (applied on first video feed).
+    virtual void armSeek() {}
     virtual bool sendSegmentEvent() { return false; }
+    virtual bool setHdrInfo(const std::string& payloadJson) { (void)payloadJson; return false; }
     // No-restart audio codec switch (webOS >= 6). Default: unsupported.
     virtual bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) {
         (void)codecName; (void)optInfoJson;

@@ -56,7 +56,17 @@ bool AnnexBConverter::open(const std::string& codecName, const std::vector<uint8
     }
     bsf_ = ctx;
     codec_ = codecName;
+    extradata_ = extradata;
     return true;
+}
+
+bool AnnexBConverter::reset() {
+    if (bsf_) {
+        av_bsf_free((AVBSFContext**)&bsf_);
+        bsf_ = nullptr;
+    }
+    if (codec_.empty()) return false;
+    return open(codec_, extradata_);
 }
 
 bool AnnexBConverter::convert(const Packet& in, Packet& out) {

@@ -121,7 +121,7 @@ DEPS_PREFIX="$REPO/third_party/deps$SUFFIX"
 JOBS=$(nproc 2>/dev/null || echo 4)
 FFMPEG_VER=8.1.2
 LIBASS_VER=0.17.3
-SUB_DECODERS=ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
+SUB_DECODERS=hevc,h264,aac,ac3,eac3,mp3,opus,ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
 FFMPEG_COMMON="--prefix=$FFMPEG_PREFIX --enable-static --disable-shared --enable-pic
   --extra-version=silo-m0 --target-os=linux --enable-pthreads --disable-autodetect
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter

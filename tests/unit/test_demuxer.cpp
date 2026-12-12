@@ -187,3 +187,56 @@ TEST_CASE("libass probe: parse spike.ass + render cue frames") {
     ass_library_done(lib);
 }
 #endif
+
+#ifdef SILO_HAVE_FFMPEG
+TEST_CASE("demuxer: HDR10 fixture colour + mastering metadata") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-hdr10.mp4";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    player::Demuxer d;
+    std::string err;
+    REQUIRE(d.open(fixturePath, err));
+    const auto* v = d.findStream(player::StreamKind::Video);
+    REQUIRE(v != nullptr);
+    std::printf("hdr probe: codec=%s prim=%d trc=%d space=%d range=%d hasPrim=%d hasLum=%d hasCL=%d maxCLL=%d\n",
+                v->codecName.c_str(), v->colorPrimaries, v->colorTransfer, v->colorSpace, v->colorRange,
+                (int)v->hasMasteringPrimaries, (int)v->hasMasteringLuminance, (int)v->hasContentLight, v->maxCLL);
+    CHECK(v->codecName == "hevc");
+    CHECK(v->colorTransfer == 16); // smpte2084 PQ
+    CHECK(v->colorPrimaries == 9); CHECK(v->hasContentLight);
+}
+#endif
+
+#ifdef SILO_HAVE_FFMPEG
+TEST_CASE("demuxer: selectAudioStream filters other audio tracks") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    player::Demuxer d;
+    std::string err;
+    REQUIRE(d.open(fixturePath, err));
+    std::vector<int> audioIdx;
+    for (const auto& s : d.streams())
+        if (s.kind == player::StreamKind::Audio) audioIdx.push_back(s.index);
+    REQUIRE(audioIdx.size() >= 2);
+    d.selectAudioStream(audioIdx[1]);
+    player::Packet p;
+    int audio = 0, video = 0;
+    while (d.readNext(p)) {
+        if (p.kind == player::StreamKind::Audio) {
+            audio++;
+            CHECK(p.streamIndex == audioIdx[1]);
+        }
+        if (p.kind == player::StreamKind::Video) video++;
+    }
+    CHECK(audio > 0);
+    CHECK(video > 0);
+    CHECK(d.eof());
+}
+#endif

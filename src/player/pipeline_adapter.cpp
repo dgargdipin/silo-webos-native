@@ -20,6 +20,8 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["feedErrors"] = s.feedErrors;
     j["fedVideoPackets"] = s.fedVideoPackets;
     j["fedAudioPackets"] = s.fedAudioPackets;
+    j["seeksApplied"] = s.seeksApplied;
+    j["seekOkCount"] = s.seekOkCount;
     j["presentationPtsNs"] = s.presentationPtsNs;
     j["lastEvent"] = s.lastEvent;
     j["lastError"] = s.lastError;

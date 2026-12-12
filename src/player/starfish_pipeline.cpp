@@ -97,6 +97,10 @@ public:
             stats_.feedErrors++;
             return FeedResult::Error;
         }
+        if (packet.kind == StreamKind::Video && pendingSeek_) {
+            pendingSeek_ = false;
+            applySeekSequence(api, packet.feedPtsNs());
+        }
         const std::string payload = buildFeedPayload(packet);
         std::string result;
         guarded([&] { result = api->Feed(payload.c_str()); return true; }, "Feed");
@@ -215,8 +219,6 @@ public:
         return ok;
     }
 
-    // Kodi seek sequence after flush: setTimeToDecode on first new video
-    // packet, then segment event on the pipeline (contract §3).
     bool sendSegmentEvent() override {
         StarfishMediaAPIs* api = api_.get();
         if (!api || !api->player) return false;
@@ -228,9 +230,11 @@ public:
             pipeline->sendSegmentEvent();
             return true;
         }, "sendSegmentEvent");
-        (void)ok;
-        return true;
+        if (!ok) recordError("sendSegmentEvent failed");
+        return ok;
     }
+
+    void armSeek() override { pendingSeek_ = true; }
 
     PipelineStats stats() const override {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -238,6 +242,32 @@ public:
     }
 
 private:
+    // Kodi order (contract §3): setTimeToDecode(packetPts) -> <11
+    // fallback setContentInfo -> sendSegmentEvent, all before feeding
+    // the first post-flush video packet.
+    void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+        bool ttd = setTimeToDecode(ptsNs);
+        if (!ttd) {
+            bool fb = false;
+            fb = guarded([&] {
+                auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+                auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(player->getPipeline().get());
+                if (!pipeline) return false;
+                MEDIA_CUSTOM_CONTENT_INFO_T info{};
+                pipeline->loadSpi_getInfo(&info);
+                info.ptsToDecode = ptsNs;
+                pipeline->setContentInfo(MEDIA_CUSTOM_SRC_TYPE_ES, &info);
+                return true;
+            }, "setContentInfoFallback");
+            ttd = fb;
+        }
+        const bool seg = sendSegmentEvent();
+        std::lock_guard<std::mutex> lock(mutex_);
+        stats_.seeksApplied++;
+        if (ttd && seg) stats_.seekOkCount++;
+        stats_.lastEvent = "seek-applied";
+    }
+
     void onEvent(int type, int64_t numValue, const char* strValue) {
         const std::string str = strValue ? strValue : "";
         bool notify = false;
@@ -310,6 +340,7 @@ private:
     std::condition_variable cv_;
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
+    bool pendingSeek_ = false; // main-thread only (feed path)
 };
 
 } // namespace

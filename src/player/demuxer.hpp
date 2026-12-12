@@ -20,6 +20,22 @@ struct StreamInfo {
     int channels = 0;
     int64_t durationNs = 0;
     std::vector<uint8_t> extradata; // codecpar extradata (for Annex-B bsf)
+    // Colour description (BT601/BT709/BT2020..., SMPTE2084=16 PQ, ARIB_STD_B67=18 HLG)
+    int colorPrimaries = 2;  // AVCOL_PRI_UNSPECIFIED
+    int colorTransfer = 2;   // AVCOL_TRC_UNSPECIFIED
+    int colorSpace = 2;      // AVCOL_SPC_UNSPECIFIED
+    int colorRange = 0;      // AVCOL_RANGE_UNSPECIFIED (1 = JPEG/full)
+    // Mastering display (CTA-861.3), pre-scaled like Kodi's sei payload:
+    // primaries x50000 in gbr order [0]=G [1]=B [2]=R as stored by FFmpeg;
+    // luminance x10000.
+    bool hasMasteringPrimaries = false;
+    bool hasMasteringLuminance = false;
+    int primX[3] = {0, 0, 0};
+    int primY[3] = {0, 0, 0};
+    int whiteX = 0, whiteY = 0;
+    int minLuminanceX10000 = 0, maxLuminanceX10000 = 0;
+    bool hasContentLight = false;
+    int maxCLL = 0, maxFALL = 0;
 };
 
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;

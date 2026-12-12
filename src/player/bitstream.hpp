@@ -28,12 +28,15 @@ public:
     // Converts one packet; output keeps input timestamps/flags, data is
     // the Annex-B bytes (all bsf output packets concatenated).
     bool convert(const Packet& in, Packet& out);
+    // Drop bsf state (call on seek/flush); reopens with stored params.
+    bool reset();
 
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     void* bsf_ = nullptr; // AVBSFContext* (opaque here)
     std::string codec_;
+    std::vector<uint8_t> extradata_;
 };
 
 } // namespace player

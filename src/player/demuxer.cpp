@@ -6,9 +6,13 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
+
+#include <libavutil/display.h>
+#include <libavutil/mastering_display_metadata.h>
 #include <libavutil/mem.h>
 }
 
+#include <cmath>
 #include <utility>
 
 namespace player {
@@ -91,9 +95,104 @@ bool Demuxer::open(const std::string& path, std::string& error) {
         info.profile = par->profile;
         info.channels = par->ch_layout.nb_channels;
         info.durationNs = rescaleToNs(st->duration, st->time_base);
+        info.colorPrimaries = par->color_primaries;
+        info.colorTransfer = par->color_trc;
+        info.colorSpace = par->color_space;
+        info.colorRange = par->color_range;
+        const AVMasteringDisplayMetadata* md = nullptr;
+        const AVContentLightMetadata* cl = nullptr;
+        for (int sd = 0; sd < par->nb_coded_side_data; ++sd) {
+            const AVPacketSideData* d = &par->coded_side_data[sd];
+            if (d->type == AV_PKT_DATA_MASTERING_DISPLAY_METADATA)
+                md = (const AVMasteringDisplayMetadata*)d->data;
+            else if (d->type == AV_PKT_DATA_CONTENT_LIGHT_LEVEL)
+                cl = (const AVContentLightMetadata*)d->data;
+        }
+        if (md) {
+            info.hasMasteringPrimaries = md->has_primaries != 0;
+            info.hasMasteringLuminance = md->has_luminance != 0;
+            if (md->has_primaries) {
+                for (int c = 0; c < 3; ++c) {
+                    info.primX[c] = (int)lround(av_q2d(md->display_primaries[c][0]) * 50000.0);
+                    info.primY[c] = (int)lround(av_q2d(md->display_primaries[c][1]) * 50000.0);
+                }
+                info.whiteX = (int)lround(av_q2d(md->white_point[0]) * 50000.0);
+                info.whiteY = (int)lround(av_q2d(md->white_point[1]) * 50000.0);
+            }
+            if (md->has_luminance) {
+                info.minLuminanceX10000 = (int)lround(av_q2d(md->min_luminance) * 10000.0);
+                info.maxLuminanceX10000 = (int)lround(av_q2d(md->max_luminance) * 10000.0);
+            }
+        }
+        if (cl) {
+            info.hasContentLight = true;
+            info.maxCLL = (int)cl->MaxCLL;
+            info.maxFALL = (int)cl->MaxFALL;
+        }
         if (par->extradata && par->extradata_size > 0)
             info.extradata.assign(par->extradata, par->extradata + par->extradata_size);
         streams_.push_back(std::move(info));
+    }
+    // Frame-based extraction: codecpar often carries no colour/mastering
+    // data in FFmpeg 8; the first decoded frame's side data does.
+    for (auto& info : streams_) {
+        if (info.kind != StreamKind::Video) continue;
+        const AVCodec* dec = avcodec_find_decoder_by_name(info.codecName.c_str());
+        if (!dec) break;
+        AVCodecContext* cctx = avcodec_alloc_context3(dec);
+        if (!cctx) break;
+        const AVCodecParameters* par = fmt->streams[info.index]->codecpar;
+        if (avcodec_parameters_to_context(cctx, par) < 0) { avcodec_free_context(&cctx); break; }
+        if (avcodec_open2(cctx, dec, nullptr) < 0) { avcodec_free_context(&cctx); break; }
+        AVFrame* frame = av_frame_alloc();
+        bool got = false;
+        for (int i = 0; i < 60 && !got; ++i) {
+            AVPacket* pk = av_packet_alloc();
+            if (!pk) break;
+            // av_read_frame into fmt indexed packet: use local packet copy via fmt read
+            int rc = av_read_frame(fmt, pk);
+            if (rc < 0) { av_packet_free(&pk); break; }
+            if (pk->stream_index == info.index) {
+                if (avcodec_send_packet(cctx, pk) == 0) {
+                    if (avcodec_receive_frame(cctx, frame) == 0) got = true;
+                }
+            }
+            av_packet_free(&pk);
+        }
+        if (got) {
+            if (info.colorPrimaries == 2) info.colorPrimaries = frame->color_primaries;
+            if (info.colorTransfer == 2) info.colorTransfer = frame->color_trc;
+            if (info.colorSpace == 2) info.colorSpace = frame->colorspace;
+            if (!info.hasMasteringPrimaries || !info.hasMasteringLuminance) {
+                if (const AVMasteringDisplayMetadata* md = (const AVMasteringDisplayMetadata*)av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)) {
+                    if (md->has_primaries) {
+                        info.hasMasteringPrimaries = true;
+                        for (int c = 0; c < 3; ++c) {
+                            info.primX[c] = (int)lround(av_q2d(md->display_primaries[c][0]) * 50000.0);
+                            info.primY[c] = (int)lround(av_q2d(md->display_primaries[c][1]) * 50000.0);
+                        }
+                        info.whiteX = (int)lround(av_q2d(md->white_point[0]) * 50000.0);
+                        info.whiteY = (int)lround(av_q2d(md->white_point[1]) * 50000.0);
+                    }
+                    if (md->has_luminance) {
+                        info.hasMasteringLuminance = true;
+                        info.minLuminanceX10000 = (int)lround(av_q2d(md->min_luminance) * 10000.0);
+                        info.maxLuminanceX10000 = (int)lround(av_q2d(md->max_luminance) * 10000.0);
+                    }
+                }
+            }
+            if (!info.hasContentLight) {
+                if (const AVContentLightMetadata* cl = (const AVContentLightMetadata*)av_frame_get_side_data(frame, AV_FRAME_DATA_CONTENT_LIGHT_LEVEL)) {
+                    info.hasContentLight = true;
+                    info.maxCLL = (int)cl->MaxCLL;
+                    info.maxFALL = (int)cl->MaxFALL;
+                }
+            }
+        }
+        if (frame) av_frame_free(&frame);
+        avcodec_free_context(&cctx);
+        av_seek_frame(fmt, info.index, 0, AVSEEK_FLAG_BACKWARD);
+        break;
     }
     return true;
 }

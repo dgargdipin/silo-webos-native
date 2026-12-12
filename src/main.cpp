@@ -3,6 +3,7 @@
 #include <cstring>
 #include <fstream>
 #include <algorithm>
+#include <memory>
 #include <mutex>
 #include <iostream>
 #include <string>
@@ -86,6 +87,12 @@ int main() {
     // absent in normal hello runs). Single-threaded feeder in the
     // frame loop: demux -> bounded queues -> Starfish Feed, retaining
     // the head packet on BufferFull (contract §1/Codex ruling).
+    struct ConfigState {
+        std::atomic<int> platformCode{-1};
+        std::atomic<bool> supportHDR{false};
+        std::mutex m;
+        std::string edidType;
+    };
     struct Spike {
         bool active = false;
         int stage = 0; // 0 wait-export, 1 feed, 2 drain, 3 done, 4 failed
@@ -109,11 +116,12 @@ int main() {
         bool cueVisible = false;
         int cueX = 0, cueY = 0, cueW = 0, cueH = 0;
         int64_t lastCuePtsNs = -1;
-        // Spike 4: Luna config capture + audio switch state.
-        std::atomic<int> platformCode{-1};
-        std::atomic<bool> supportHDR{false};
-        std::string edidType; // guarded by cueMutex
+        // Spike 4: Luna config capture (shared with detached thread) + switch state.
+        std::shared_ptr<ConfigState> cfgState = std::make_shared<ConfigState>();
         std::atomic<bool> switched{false};
+        std::atomic<int> activeAudio{-1};
+        int switchAttempts = 0;
+        std::atomic<bool> seek2Done{false};
         std::atomic<bool> seekDone{false};
         std::atomic<bool> seekOk{false};
         uint64_t framesAtSeek = 0;
@@ -121,6 +129,8 @@ int main() {
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
+        std::atomic<bool> hdrApplied{false};
+        int videoTransfer = -1;
     } spike;
 #ifdef SILO_HAVE_FFMPEG
     {
@@ -134,11 +144,12 @@ int main() {
                 std::string m;
                 if (modeFile && std::getline(modeFile, m)) {
                     while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                    if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek") spike.mode = m;
+                    if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr") spike.mode = m;
                 }
             }
             if (spike.demux.open(appDir + "/fixture.mkv", err)) {
                 if (const auto* v = spike.demux.findStream(player::StreamKind::Video)) {
+                    spike.videoTransfer = v->colorTransfer;
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
                     std::cout << "silo: annexb converter " << (conv ? "on" : "off") << " for " << v->codecName << std::endl;
                 }
@@ -177,6 +188,7 @@ int main() {
                     for (const auto& st : spike.demux.streams()) {
                         if (st.kind != player::StreamKind::Audio) continue;
                         if (first) {
+                            spike.activeAudio.store(st.index);
                             first = false;
                         } else {
                             spike.secondAudioIndex = st.index;
@@ -188,11 +200,14 @@ int main() {
                     }
                     std::cout << "silo: switch mode, target audio stream=" << spike.secondAudioIndex << std::endl;
                 }
-                // Luna config capture (detached; LSCallOneReply pumps internally).
-                std::thread([](Spike* sp) {
+                // Luna config capture (detached thread; shared state outlives Spike).
+                std::thread([](std::shared_ptr<ConfigState> cfg) {
                     LSError lserr{};
                     LSHandle* sh = nullptr;
-                    if (!LSRegister(nullptr, &sh, &lserr) || !sh) return;
+                    if (!LSRegister(nullptr, &sh, &lserr) || !sh) {
+                        std::fprintf(stderr, "silo: LSRegister failed: %s\n", lserr.message ? lserr.message : "?");
+                        return;
+                    }
                     std::string* out = new std::string();
                     auto cb = [](LSHandle*, LSMessage* msg, void* ctx) -> bool {
                         const char* payload = msg ? LSMessageGetPayload(msg) : nullptr;
@@ -200,26 +215,36 @@ int main() {
                         return false;
                     };
                     LSError err2{};
-                    LSCallOneReply(sh, "luna://com.webos.service.config/getConfigs",
+                    const bool called = LSCallOneReply(sh, "luna://com.webos.service.config/getConfigs",
                                    "{\"configNames\":[\"tv.model.*\",\"tv.nyx.*\"]}",
                                    cb, out, nullptr, &err2);
+                    std::fprintf(stderr, "silo: LSCallOneReply=%d err=%s payload=%zu bytes\n",
+                                 (int)called, err2.message ? err2.message : "(none)", out->size());
                     try {
                         auto j = nlohmann::json::parse(*out);
-                        auto cfg = j.value("configs", nlohmann::json::object());
-                        if (cfg.contains("tv.nyx.platformCode") && cfg["tv.nyx.platformCode"].is_number())
-                            sp->platformCode.store(cfg["tv.nyx.platformCode"].get<int>());
-                        if (cfg.contains("tv.model.supportHDR") && cfg["tv.model.supportHDR"].is_boolean())
-                            sp->supportHDR.store(cfg["tv.model.supportHDR"].get<bool>());
-                        std::lock_guard<std::mutex> lk(sp->cueMutex);
-                        if (cfg.contains("tv.model.edidType") && cfg["tv.model.edidType"].is_string())
-                            sp->edidType = cfg["tv.model.edidType"].get<std::string>();
+                        auto configs = j.value("configs", nlohmann::json::object());
+                        if (configs.contains("tv.nyx.platformCode") && configs["tv.nyx.platformCode"].is_number())
+                            cfg->platformCode.store(configs["tv.nyx.platformCode"].get<int>());
+                        if (configs.contains("tv.model.supportHDR") && configs["tv.model.supportHDR"].is_boolean())
+                            cfg->supportHDR.store(configs["tv.model.supportHDR"].get<bool>());
+                        std::string edid;
+                        if (configs.contains("tv.model.edidType") && configs["tv.model.edidType"].is_string())
+                            edid = configs["tv.model.edidType"].get<std::string>();
+                        {
+                            std::lock_guard<std::mutex> lk(cfg->m);
+                            cfg->edidType = edid;
+                        }
                     } catch (...) {
+                        std::fprintf(stderr, "silo: luna config parse failed\n");
                     }
-                    std::fprintf(stderr, "silo: luna config platformCode=%d edid=%s hdr=%d\n",
-                                 sp->platformCode.load(), sp->edidType.c_str(), (int)sp->supportHDR.load());
+                    {
+                        std::lock_guard<std::mutex> lk(cfg->m);
+                        std::fprintf(stderr, "silo: luna config platformCode=%d edid=%s hdr=%d\n",
+                                     cfg->platformCode.load(), cfg->edidType.c_str(), (int)cfg->supportHDR.load());
+                    }
                     { LSError e3{}; LSUnregister(sh, &e3); }
                     delete out;
-                }, &spike).detach();
+                }, spike.cfgState).detach();
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
                 std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
@@ -260,14 +285,21 @@ int main() {
                                  {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
                     pj["spikeMode"] = spike.mode;
                     pj["spikeStage"] = spike.stage;
-                    pj["platformCode"] = spike.platformCode.load();
-                    pj["supportHDR"] = spike.supportHDR.load();
-                    pj["edidType"] = spike.edidType;
+                    pj["platformCode"] = spike.cfgState->platformCode.load();
+                    pj["supportHDR"] = spike.cfgState->supportHDR.load();
+                    {
+                        std::lock_guard<std::mutex> lk(spike.cfgState->m);
+                        pj["edidType"] = spike.cfgState->edidType;
+                    }
+                    pj["activeAudioStream"] = spike.activeAudio.load();
+                    pj["seek2Done"] = spike.seek2Done.load();
                     pj["audioSwitched"] = spike.switched.load();
                     pj["audioSwitchOk"] = spike.switchOk.load();
                     pj["seekDone"] = spike.seekDone.load();
                     pj["seekOk"] = spike.seekOk.load();
                     pj["framesAtSeek"] = spike.framesAtSeek;
+                    pj["hdrApplied"] = spike.hdrApplied.load();
+                    pj["hdrType"] = spike.videoTransfer == 16 ? "HDR10" : (spike.videoTransfer == 18 ? "HLG" : "none");
                     s.player = pj.dump();
                 } catch (...) {
                 }
@@ -322,6 +354,41 @@ int main() {
                         if (spike.pipe->load(spec, err)) {
                             spike.stage = 1;
                             server.logLine("spike: load sent window=" + spec.windowId);
+                            if (spike.mode == "hdr" && v) {
+                                nlohmann::json hdr;
+                                hdr["hdrType"] = v->colorTransfer == 16 ? "HDR10" : (v->colorTransfer == 18 ? "HLG" : "none");
+                                nlohmann::json sei;
+                                if (v->hasMasteringPrimaries) {
+                                    sei["displayPrimariesX0"] = v->primX[1];
+                                    sei["displayPrimariesY0"] = v->primY[1];
+                                    sei["displayPrimariesX1"] = v->primX[2];
+                                    sei["displayPrimariesY1"] = v->primY[2];
+                                    sei["displayPrimariesX2"] = v->primX[0];
+                                    sei["displayPrimariesY2"] = v->primY[0];
+                                    sei["whitePointX"] = v->whiteX;
+                                    sei["whitePointY"] = v->whiteY;
+                                }
+                                if (v->hasMasteringLuminance) {
+                                    sei["minDisplayMasteringLuminance"] = v->minLuminanceX10000;
+                                    sei["maxDisplayMasteringLuminance"] = v->maxLuminanceX10000;
+                                }
+                                if (v->hasContentLight) {
+                                    sei["maxContentLightLevel"] = v->maxCLL;
+                                    sei["maxPicAverageLightLevel"] = v->maxFALL;
+                                }
+                                if (sei.empty()) {
+                                    server.logLine("spike: hdr no SEI metadata, TV self-detect (Kodi behavior)");
+                                } else {
+                                    hdr["sei"] = sei;
+                                    hdr["vui"] = {{"transferCharacteristics", v->colorTransfer},
+                                                  {"colorPrimaries", v->colorPrimaries},
+                                                  {"matrixCoeffs", v->colorSpace},
+                                                  {"videoFullRangeFlag", v->colorRange == 1}};
+                                    const bool ok = spike.pipe->setHdrInfo(hdr.dump());
+                                    spike.hdrApplied.store(ok);
+                                    server.logLine(std::string("spike: setHdrInfo=") + (ok ? "ok" : "FAILED"));
+                                }
+                            }
                         } else {
                             fail("load: " + err);
                         }
@@ -385,40 +452,63 @@ int main() {
                 }
 #endif
                 if (spike.mode == "switch" && !spike.switched.load() &&
-                    spike.secondAudioIndex >= 0 && st.frameReady >= 3) {
-                    spike.switched.store(true);
-                    spike.demux.selectAudioStream(spike.secondAudioIndex);
+                    spike.secondAudioIndex >= 0 && st.frameReady >= 3 && spike.switchAttempts < 3) {
+                    spike.switchAttempts++;
                     nlohmann::json opt;
                     opt["aacInfo"] = {{"channels", spike.secondChannels},
                                       {"profile", spike.secondProfile + 1},
                                       {"format", spike.secondRaw ? "raw" : "adts"},
                                       {"frequency", spike.secondRate / 1000.0}};
+                    // Call FIRST; only on success flush queued old-track
+                    // audio and flip demuxer selection (no false switch).
                     const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
-                    spike.switchOk.store(ok);
-                    server.logLine(std::string("spike: audio switch changeAudioCodec=") + (ok ? "ok" : "FAILED"));
+                    if (ok) {
+                        spike.audioQ.clear();
+                        spike.demux.selectAudioStream(spike.secondAudioIndex);
+                        spike.activeAudio.store(spike.secondAudioIndex);
+                        spike.switched.store(true);
+                        spike.switchOk.store(true);
+                        server.logLine("spike: audio switch ok (queue flushed, selection flipped)");
+                    } else {
+                        server.logLine("spike: audio switch FAILED (selection unchanged, retrying)");
+                    }
                     std::cout << "silo-spike: audio switch -> " << ok << std::endl;
                 }
+                auto doSeek = [&](int64_t targetNs) {
+                    spike.videoQ.clear();
+                    spike.audioQ.clear();
+                    surface.clearOverlay();
+                    {
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = false;
+                    }
+                    spike.converter.reset();
+                    const bool flushed = spike.pipe->flush();
+                    const bool seeked = spike.demux.seekToNs(targetNs);
+                    if (seeked) spike.pipe->armSeek();
+                    spike.seekOk.store(flushed && seeked);
+                    server.logLine(std::string("spike: seek->") + std::to_string(targetNs) +
+                                   " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
+                    std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
+                              << " seeked=" << seeked << std::endl;
+                };
                 if (spike.mode == "seek" && !spike.seekDone.load() && st.frameReady >= 3) {
                     spike.seekDone.store(true);
                     spike.framesAtSeek = st.frameReady;
-                    spike.videoQ.clear();
-                    spike.audioQ.clear();
-                    const bool flushed = spike.pipe->flush();
-                    const bool seeked = spike.demux.seekToNs(1200000000LL);
-                    bool ttd = false;
-                    if (seeked) ttd = spike.pipe->setTimeToDecode(1200000000LL);
-                    const bool seg = seeked && ttd && spike.pipe->sendSegmentEvent();
-                    spike.seekOk.store(flushed && seeked && ttd && seg);
-                    server.logLine(std::string("spike: seek flush=") + (flushed ? "ok" : "FAIL") +
-                                   " seek=" + (seeked ? "ok" : "FAIL") + " ttd=" + (ttd ? "ok" : "FAIL") +
-                                   " seg=" + (seg ? "ok" : "FAIL"));
-                    std::cout << "silo-spike: seek flushed=" << flushed << " seeked=" << seeked
-                              << " ttd=" << ttd << " seg=" << seg << std::endl;
+                    doSeek(1200000000LL);
+                } else if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
+                           st.frameReady >= spike.framesAtSeek + 3) {
+                    spike.seek2Done.store(true);
+                    doSeek(300000000LL);
                 }
                 // Fill queues from demux until full/EOF (bounded).
                 while (!spike.demux.eof()) {
                     player::Packet pkt;
-                    if (!spike.demux.readNext(pkt)) break;
+                    if (!spike.demux.readNext(pkt)) {
+                        if (!spike.demux.eof() && !spike.demux.error().empty())
+                            fail("demux: " + spike.demux.error());
+                        break;
+                    }
                     if (pkt.kind == player::StreamKind::Video && spike.converter.active()) {
                         player::Packet converted;
                         if (!spike.converter.convert(pkt, converted)) {
