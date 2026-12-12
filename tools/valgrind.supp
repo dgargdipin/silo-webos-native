@@ -1,0 +1,3 @@
+# Valgrind suppressions for the host leak gate (tools/run-leak-gate.sh).
+# Starts empty. Every suppression entry requires a Lead-note comment
+# (plan) explaining why the finding is not ours to fix.

@@ -10,6 +10,9 @@ if(CMAKE_SYSROOT)
   add_compile_definitions(TARGET_WEBOS)
 endif()
 
+# Optional host sanitizers + planted-leak hook (cmake/sanitizers.cmake).
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sanitizers.cmake)
+
 # Version stamp: git describe (fallback for tarball/no-git trees).
 # Runs at configure time only; tools/host-build.sh reconfigures every run,
 # so the stamp stays fresh without a manual re-cmake.

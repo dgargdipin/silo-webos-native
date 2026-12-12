@@ -66,14 +66,16 @@ exec docker run --rm \
       command -v ccache >/dev/null && ccache --show-stats | grep -E "Hits:|Misses:" || true
     '\'' sh
     if [ -n "$VALGRIND" ] && ! command -v valgrind >/dev/null 2>&1; then
-      apt-get install -y -qq --no-install-recommends valgrind >/dev/null
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends valgrind >/dev/null
     fi
     exec setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups sh -c '\''
       set -eu
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
       if [ -n "$VALGRIND" ]; then
-        exec valgrind --leak-check=full --error-exitcode=99 ./build-host/unit "$@"
+        SUPP=''
+        [ -f tools/valgrind.supp ] && SUPP='--suppressions=./tools/valgrind.supp'
+        exec valgrind --leak-check=full --error-exitcode=99 $SUPP ./build-host/unit "$@"
       fi
       ctest --test-dir build-host --output-on-failure "$@"
     '\'' sh "$@"
