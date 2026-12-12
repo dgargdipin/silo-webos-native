@@ -788,8 +788,14 @@ int main() {
             } else if (spike.stage == 1) { // feed
                 const auto st = spike.pipe->stats();
                 if (spike.mode != "pressure") {
-                    spike.videoQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
-                    spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
+                    // Gate from the very first packet: before any frame the
+                    // playhead is 0, so the 1.6s feed-ahead window applies
+                    // instead of dumping the whole file into the pipeline
+                    // (Kodi's m_started gate has the same intent, but its
+                    // Feed backpressure bounds it; ours accepted everything).
+                    const int64_t clock = st.presentationPtsNs >= 0 ? st.presentationPtsNs : 0;
+                    spike.videoQ.setPresentationPtsNs(clock, true);
+                    spike.audioQ.setPresentationPtsNs(clock, true);
                 }
                 renderCueOverlay(st.presentationPtsNs);
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
@@ -1009,8 +1015,19 @@ int main() {
                         if (spike.bufferFullRetries > before) break;
                     }
                 } else {
-                    if (spike.stage == 1) tryFeed(spike.videoQ);
-                    if (spike.stage == 1) tryFeed(spike.audioQ);
+                    // Feed in PTS order, not video-first: a starved audio
+                    // stream falls behind the playhead and the pipeline
+                    // discards it (observed: ~1s of audio then silence).
+                    const player::Packet* vh = spike.videoQ.head();
+                    const player::Packet* ah = spike.audioQ.head();
+                    const bool audioFirst = ah && (!vh || ah->feedPtsNs() <= vh->feedPtsNs());
+                    if (spike.stage == 1) {
+                        if (audioFirst) {
+                            tryFeed(spike.audioQ);
+                        } else {
+                            tryFeed(spike.videoQ);
+                        }
+                    }
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
                     (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {

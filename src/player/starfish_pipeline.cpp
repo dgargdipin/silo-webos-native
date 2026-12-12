@@ -489,6 +489,24 @@ private:
         StarfishMediaAPIs* api = api_.get();
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            {
+                // Raw callback trail: names where known, numbers always.
+                const char* name = type == PF_EVENT_TYPE_FRAMEREADY ? "FRAMEREADY"
+                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED ? "LOADCOMPLETED"
+                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED ? "UNLOADCOMPLETED"
+                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING ? "PLAYING"
+                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED ? "PAUSED"
+                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM ? "ENDOFSTREAM"
+                    : type == PF_EVENT_TYPE_STR_BUFFERFULL ? "BUFFERFULL"
+                    : type == PF_EVENT_TYPE_DROPPED_FRAME ? "DROPPED_FRAME"
+                    : type == PF_EVENT_TYPE_INT_ERROR ? "INT_ERROR"
+                    : type == PF_EVENT_TYPE_STR_ERROR ? "STR_ERROR" : "OTHER";
+                std::string ev = std::string(name) + "(" + std::to_string(type) + ") num=" +
+                                 std::to_string((long long)numValue);
+                if (!str.empty()) ev += " str=" + str.substr(0, 160);
+                stats_.recentEvents.push_back(std::move(ev));
+                while (stats_.recentEvents.size() > 40) stats_.recentEvents.pop_front();
+            }
             switch (type) {
                 case PF_EVENT_TYPE_FRAMEREADY:
                     stats_.presentationPtsNs = numValue;

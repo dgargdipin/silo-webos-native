@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <deque>
 #include <string>
 
 #include "player/load_payload.hpp"
@@ -41,6 +42,8 @@ struct PipelineStats {
     bool loaded = false;
     bool startupFailed = false; // Play() was rejected for this Load
     bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
+    // Last raw Starfish callbacks (bounded), for on-TV debugging.
+    std::deque<std::string> recentEvents;
     bool playing = false;
 };
 
