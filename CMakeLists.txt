@@ -37,6 +37,17 @@ endif()
 add_executable(silo src/main.cpp)
 target_include_directories(silo PRIVATE src)
 
+# Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
+# Cross-only: sysroot EGL/GLES are link-only stubs (device provides
+# real libs at runtime, R10); host builds keep the version-print demo.
+if(CMAKE_SYSROOT)
+  target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp)
+  target_link_libraries(silo PRIVATE EGL GLESv2 wayland-client wayland-egl wayland-webos-client)
+  # TV firmware libstdc++ is older than the SDK's (GLIBCXX_3.4.32 missing
+  # on device, measured Task 5); Kodi likewise ships no libstdc++ NEEDED.
+  target_link_options(silo PRIVATE -static-libstdc++)
+endif()
+
 # FFmpeg/libass static libs from tools/build-ffmpeg.sh (third_party/, not
 # committed). Optional: absent libs warn (Find modules) and the demo just
 # prints the version line, so plain host unit-test builds still work.
@@ -60,4 +71,3 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_test(NAME unit COMMAND unit)
 endif()
 
-# TODO(Task 5+): hello Wayland/EGL surface target.

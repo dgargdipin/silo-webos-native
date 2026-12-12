@@ -1,0 +1,8 @@
+{
+  "name": "dev.ether.silowebos.native",
+  "version": "0.1.0",
+  "description": "Silo native webOS client (M0 hello frame)",
+  "main": "silo",
+  "license": "UNLICENSED",
+  "private": true
+}

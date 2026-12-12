@@ -1,0 +1,15 @@
+{
+  "id": "dev.ether.silowebos.native",
+  "version": "0.1.0",
+  "vendor": "Ether",
+  "type": "native",
+  "main": "silo",
+  "title": "Silo",
+  "icon": "icon.png",
+  "largeIcon": "largeIcon.png",
+  "iconColor": "#FFFFFF",
+  "spinnerOnLaunch": false,
+  "handlesRelaunch": true,
+  "nativeLifeCycleInterfaceVersion": 2,
+  "requiredMemory": 500
+}

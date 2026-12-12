@@ -1,0 +1,55 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace platform {
+
+// Known clear color (Task 5 frame assert). Duplicated in
+// tools/tv_assert_frame.py — keep the two in sync.
+inline constexpr uint8_t kClearR = 0x12;
+inline constexpr uint8_t kClearG = 0x34;
+inline constexpr uint8_t kClearB = 0x56;
+
+inline constexpr const char* kAppId = "dev.ether.silowebos.native";
+
+// Wayland surface + EGL/GLES2 context (hello frame, M0 Task 5).
+// Cross-compile only (TARGET_WEBOS): host builds skip the .cpp, this
+// header stays EGL-free so host code can include it.
+class Surface {
+public:
+    bool init(const std::string& versionText);
+    void drawFrame(); // clear + version text quad + swap
+    // Render (no swap) and read back the frame as an in-memory PNG.
+    // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
+    bool captureFramePNG(std::string& pngOut);
+    void dispatchEvents(int timeoutMs); // pump Wayland events up to timeout
+
+    int width() const { return width_; }
+    int height() const { return height_; }
+    uint64_t frames() const { return frames_; }
+
+private:
+    bool render(); // clear + text quad, no swap
+
+    int width_ = 1920;
+    int height_ = 1080;
+    uint64_t frames_ = 0;
+
+    // Opaque impl handles (wl_display* etc.) kept as void* so the
+    // header needs no Wayland/EGL headers.
+    void* display_ = nullptr;
+    void* eglDisplay_ = nullptr;
+    void* eglSurface_ = nullptr;
+    void* eglContext_ = nullptr;
+    void* eglWindow_ = nullptr;
+    void* wlSurface_ = nullptr;
+    unsigned int textTexture_ = 0;
+    unsigned int program_ = 0;
+    int textW_ = 0;
+    int textH_ = 0;
+    std::vector<uint8_t> textPixels_;
+};
+
+} // namespace platform
