@@ -1,4 +1,5 @@
 #include <doctest.h>
+#include <nlohmann/json.hpp>
 
 #include <arpa/inet.h>
 #include <atomic>
@@ -384,6 +385,25 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
         }
     });
     std::atomic<int> ok{0}, bad{0};
+    // A substring match is not a state: the body must parse as JSON and carry
+    // the fields the publisher wrote, so a malformed body containing
+    // "player":{ cannot pass as a good poll.
+    auto validState = [](const std::string& resp) {
+        if (statusOf(resp) != 200) return false;
+        size_t body = resp.find("\r\n\r\n");
+        if (body == std::string::npos) return false;
+        try {
+            auto j = nlohmann::json::parse(resp.substr(body + 4));
+            return j.is_object() && j.value("route", "") == "hello"
+                   && j.contains("player") && j["player"].is_object()
+                   && j["player"].contains("frameReady");
+        } catch (const nlohmann::json::exception&) {
+            return false;
+        }
+    };
+    CHECK_FALSE(validState("HTTP/1.1 200 OK\r\n\r\n{\"player\":{"));
+    CHECK_FALSE(validState("HTTP/1.1 200 OK\r\n\r\n{\"route\":\"hello\",\"player\":{}}"));
+    CHECK(validState("HTTP/1.1 200 OK\r\n\r\n{\"route\":\"hello\",\"player\":{\"frameReady\":1}}"));
     std::vector<std::thread> pollers;
     for (int i = 0; i < 4; ++i)
         pollers.emplace_back([&] {
@@ -398,7 +418,7 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
                     bool timedOut = false;
                     std::string r = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"), &timedOut);
                     if (timedOut) continue;
-                    good = statusOf(r) == 200 && r.find("\"player\":{") != std::string::npos;
+                    good = validState(r);
                     break;
                 }
                 if (good) ok++;

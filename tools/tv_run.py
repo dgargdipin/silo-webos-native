@@ -118,26 +118,49 @@ def terminal_flags(session, log):
 def eos_completion(session, counters):
     """EOS evidence for the snapshot's current generation.
 
-    Returns (settled, requestId): settled is True when every reserved request
-    has settled, False when the app explicitly reports an unsettled or still
-    pending request, and None when it publishes no EOS fact. requestId is the
-    last completed request number (None when unknown), so saved evidence can
-    be matched against the current request instead of being one boolean.
+    Returns (settled, settledGeneration, settledRequest): settled is True
+    only when the request reserved in the current generation has settled,
+    False when the app explicitly reports a pending or unsettled request, and
+    None when it publishes no EOS fact. The generation/request pair is the
+    exact identity of the completion (None when unknown), so saved evidence
+    is validated against the current request instead of being one boolean.
 
-    One firmware callback settles exactly one reserved request, so
-    completed=1/requested=2 (one request still pending, possibly reserved
-    before a generation change) is not a completion. An explicitly unsettled
-    flag also vetoes stale counters inherited across a flush. The flat settled
-    flag is a legacy fallback only when the app publishes no typed counters.
+    The app's exact fields are authoritative. eosRequested/eosCompleted are
+    cumulative across generations, so completed=1/requested=1 from generation
+    1 must not look settled in generation 2: eosSettledGeneration decides.
+    One firmware callback settles exactly one reserved request, so a pending
+    request is never settled and completed=1/requested=2 is not a completion.
+    An explicitly unsettled flag vetoes stale counters inherited across a
+    flush. The flat settled flag is a legacy fallback only when the app
+    publishes no typed counters.
     """
+    gen = as_int(session.get("generation"))
     req = as_int(session.get("eosRequested"))
     comp = as_int(session.get("eosCompleted"))
+    pending = as_int(session.get("eosPending"))
+    settled_req = as_int(session.get("eosSettledRequest"))
+    settled_gen = as_int(session.get("eosSettledGeneration"))
     flat = counters.get("eosSettled")
-    if req is None or comp is None:
-        return flat, None
+
+    # A reserved request is pending until its callback settles it: neither a
+    # stale flat flag nor an inherited completion may satisfy it.
+    if pending:
+        return False, settled_gen, settled_req
     if flat is False:
-        return False, comp
-    return req > 0 and comp >= req, comp
+        return False, settled_gen, settled_req
+    if settled_req is not None:
+        # Exact identity published: zero means nothing has settled yet, and a
+        # completion from another generation belongs to that generation.
+        if settled_req <= 0:
+            return False, settled_gen, settled_req
+        if settled_gen is not None and settled_gen != gen:
+            return False, settled_gen, settled_req
+        if req is not None and req > settled_req:
+            return False, settled_gen, settled_req
+        return True, settled_gen, settled_req
+    if req is None or comp is None:
+        return flat, None, None
+    return req > 0 and comp >= req, gen, comp
 
 
 # ------------------------------------------------------- state normalization
@@ -256,6 +279,13 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "demuxEof": session_g.get("demuxEof"),
             "eosRequested": session_g.get("eosRequested"),
             "eosCompleted": session_g.get("eosCompleted"),
+            # Exact identity of the completion (generation and request id).
+            # Cumulative counters alone cannot tell generation 2 that
+            # generation 1 settled.
+            "eosPending": as_int(session_g.get("eosPending")),
+            "eosPendingGeneration": as_int(session_g.get("eosPendingGeneration")),
+            "eosSettledRequest": as_int(session_g.get("eosSettledRequest")),
+            "eosSettledGeneration": as_int(session_g.get("eosSettledGeneration")),
             "unloadCompleted": session_g.get("unloadCompleted"),
             "firstFailure": first_failure,
             "outcome": session_g.get("outcome"),
@@ -503,7 +533,7 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
     # settled fact alive, but the completion of request 1 must not satisfy a
     # later pending request 2 in the same generation. An explicit unsettled
     # report is respected over saved evidence.
-    eos_state, _ = eos_completion(session, c)
+    eos_state, _, _ = eos_completion(session, c)
     eos_settled = eos_state is True
     if eos_state is not False and eos_settled_generations:
         stored = eos_settled_generations.get(generation)
@@ -904,10 +934,17 @@ def self_test():
     eos_args = _selftest_args(expect_eos=True)
 
     def eos_case(generation, requested, completed, generations=None,
-                 flat_settled=True):
-        state = typed(run={"id": "run-1"},
-                      session={"generation": generation, "stage": "done",
-                               "eosRequested": requested, "eosCompleted": completed},
+                 flat_settled=True, pending=None, settled_generation=None,
+                 settled_request=None):
+        session = {"generation": generation, "stage": "done",
+                   "eosRequested": requested, "eosCompleted": completed}
+        if pending is not None:
+            session.update(eosPending=pending, eosPendingGeneration=generation)
+        if settled_generation is not None:
+            session["eosSettledGeneration"] = settled_generation
+        if settled_request is not None:
+            session["eosSettledRequest"] = settled_request
+        state = typed(run={"id": "run-1"}, session=session,
                       clock={"presentationPtsNs": 0})
         # An explicit flat flag is authoritative: True does not overrule the
         # typed request/completion counters, False vetoes even saved evidence.
@@ -930,6 +967,20 @@ def self_test():
         failures.append("saved request 1 evidence must not block a real request 2 completion")
     if eos_case(1, 2, 2, {1: 2}, flat_settled=False)[0] != "rejected-criteria":
         failures.append("explicit unsettled must not be overridden by saved evidence")
+    # Previous EOS blocker: cumulative counters from generation 1 must not look
+    # settled in generation 2 -- the exact settled generation decides.
+    if eos_case(2, 1, 1, {1: 1}, settled_generation=1, settled_request=1)[0] != "rejected-criteria":
+        failures.append("generation 2 must not inherit generation 1's settled counters")
+    if eos_case(2, 2, 2, settled_generation=2, settled_request=2)[0] != "ok":
+        failures.append("a request settled in the current generation must satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_generation=2, settled_request=1)[0] != "rejected-criteria":
+        failures.append("a settled request must cover the current request")
+    # An explicitly pending request is never settled, even beside a stale flag
+    # or a matching completion count.
+    if eos_case(2, 2, 1, {2: 1}, pending=2)[0] != "rejected-criteria":
+        failures.append("an explicitly pending request must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, pending=2, settled_generation=2, settled_request=2)[0] != "rejected-criteria":
+        failures.append("pending must veto even matching settled counters")
 
     # NEW-IMP-3 / #8: flat "playing" is Play()'s return and aggregate
     # BufferFull is pipeline-level, not per-stream facts. Capability caps and
@@ -1186,16 +1237,18 @@ def run_locked(args, token, fixture_present, binary_present):
                 # generation and request id so --expect-eos is not lost across
                 # the terminal stage and request 1's completion cannot satisfy
                 # a newer request 2.
-                eos_state, eos_completed_id = eos_completion(
+                eos_state, eos_gen, eos_request_id = eos_completion(
                     snap["session"], snap["counters"])
                 if eos_state is True:
-                    gen = snap["session"].get("generation")
+                    # Key by the generation the completion belongs to, which
+                    # eos_completion has already matched to the current one.
+                    gen = eos_gen if eos_gen is not None else snap["session"].get("generation")
                     prior = eos_settled_generations.get(gen)
-                    if eos_completed_id is None:
+                    if eos_request_id is None:
                         if prior is None:
                             eos_settled_generations[gen] = True
                     elif prior is not True:
-                        eos_settled_generations[gen] = max(prior or 0, eos_completed_id)
+                        eos_settled_generations[gen] = max(prior or 0, eos_request_id)
                 # The zero-frame grace starts at the first Feed, not at startup.
                 if first_feed is None and snap["counters"]["fedVideoPackets"]:
                     first_feed = now
