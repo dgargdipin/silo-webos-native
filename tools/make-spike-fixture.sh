@@ -2,6 +2,8 @@
 # Regenerate tests/fixtures/spike-clear.mkv (clear H.264/AACx2 + SRT).
 # Fixture: 320x180@15 test pattern, 440Hz + 880Hz tones, two subtitle
 # cues (second is an uppercase {\an8} top cue in source SRT text).
+# Forced keyframes every 15 frames (-g 15 = 1s at 15fps) so demux seeks
+# land on a nearby keyframe (spike 5 seek landing).
 set -eu
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 FFMPEG_BIN=${FFMPEG_BIN:-}
@@ -27,7 +29,7 @@ SRT
   -f lavfi -i sine=frequency=880:duration=2:sample_rate=44100 \
   -i "$REPO/tests/fixtures/spike.srt" \
   -map 0:v -map 1:a -map 2:a -map 3:s \
-  -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p \
+  -c:v libx264 -preset ultrafast -crf 28 -pix_fmt yuv420p -g 15 \
   -c:a aac -b:a 64k -ac 1 -c:s srt \
   -metadata:s:v:0 handler_name=spike-video \
   "$REPO/tests/fixtures/spike-clear.mkv" >/dev/null 2>&1

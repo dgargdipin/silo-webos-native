@@ -130,6 +130,7 @@ int main() {
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
         std::atomic<bool> hdrApplied{false};
+        int64_t seekLogTargetNs = -1; // main-thread: log first post-seek video pkt
         int videoTransfer = -1;
     } spike;
 #ifdef SILO_HAVE_FFMPEG
@@ -201,30 +202,78 @@ int main() {
                     std::cout << "silo: switch mode, target audio stream=" << spike.secondAudioIndex << std::endl;
                 }
                 // Luna config capture (detached thread; shared state outlives Spike).
+                // Async pattern (LSCallOneReply blocked >8s on-TV with no log):
+                // own GMainContext/GMainLoop, LSCall callback quits the loop,
+                // 5s timeout via g_timeout_add quits it too.
                 std::thread([](std::shared_ptr<ConfigState> cfg) {
+                    struct LunaCtx {
+                        GMainLoop* loop = nullptr;
+                        std::string payload;
+                    };
+                    GMainContext* ctx = g_main_context_new();
+                    GMainLoop* loop = g_main_loop_new(ctx, FALSE);
+                    LunaCtx lctx;
+                    lctx.loop = loop;
+                    g_main_context_push_thread_default(ctx);
+                    g_timeout_add(5000,
+                                  [](gpointer data) -> gboolean {
+                                      auto* c = (LunaCtx*)data;
+                                      std::fprintf(stderr, "silo: luna getConfigs timeout\n");
+                                      if (c->loop) g_main_loop_quit(c->loop);
+                                      return FALSE;
+                                  },
+                                  &lctx);
+                    g_main_context_pop_thread_default(ctx);
                     LSError lserr{};
+                    LSErrorInit(&lserr);
                     LSHandle* sh = nullptr;
                     if (!LSRegister(nullptr, &sh, &lserr) || !sh) {
                         std::fprintf(stderr, "silo: LSRegister failed: %s\n", lserr.message ? lserr.message : "?");
+                        LSErrorFree(&lserr);
+                        g_main_loop_unref(loop);
+                        g_main_context_unref(ctx);
                         return;
                     }
-                    std::string* out = new std::string();
-                    auto cb = [](LSHandle*, LSMessage* msg, void* ctx) -> bool {
+                    {
+                        LSError eAttach{};
+                        LSErrorInit(&eAttach);
+                        if (!LSGmainContextAttach(sh, ctx, &eAttach)) {
+                            std::fprintf(stderr, "silo: LSGmainContextAttach failed: %s\n",
+                                         eAttach.message ? eAttach.message : "?");
+                        }
+                        LSErrorFree(&eAttach);
+                    }
+                    auto cb = [](LSHandle*, LSMessage* msg, void* c) -> bool {
+                        auto* l = (LunaCtx*)c;
                         const char* payload = msg ? LSMessageGetPayload(msg) : nullptr;
-                        if (payload) *(std::string*)ctx = payload;
+                        if (payload) l->payload = payload;
+                        std::fprintf(stderr, "silo: luna getConfigs reply %zu bytes\n", l->payload.size());
+                        if (l->loop) g_main_loop_quit(l->loop);
                         return false;
                     };
                     LSError err2{};
-                    const bool called = LSCallOneReply(sh, "luna://com.webos.service.config/getConfigs",
+                    LSErrorInit(&err2);
+                    const bool called = LSCall(sh, "luna://com.webos.service.config/getConfigs",
                                    "{\"configNames\":[\"tv.model.*\",\"tv.nyx.*\"]}",
-                                   cb, out, nullptr, &err2);
-                    std::fprintf(stderr, "silo: LSCallOneReply=%d err=%s payload=%zu bytes\n",
-                                 (int)called, err2.message ? err2.message : "(none)", out->size());
+                                   cb, &lctx, nullptr, &err2);
+                    std::fprintf(stderr, "silo: LSCall=%d err=%s\n",
+                                 (int)called, err2.message ? err2.message : "(none)");
+                    LSErrorFree(&err2);
+                    if (called) g_main_loop_run(loop);
+                    if (lctx.payload.empty())
+                        std::fprintf(stderr, "silo: luna getConfigs no payload (timeout or failure)\n");
                     try {
-                        auto j = nlohmann::json::parse(*out);
+                        auto j = nlohmann::json::parse(lctx.payload);
                         auto configs = j.value("configs", nlohmann::json::object());
-                        if (configs.contains("tv.nyx.platformCode") && configs["tv.nyx.platformCode"].is_number())
-                            cfg->platformCode.store(configs["tv.nyx.platformCode"].get<int>());
+                        // platformCode arrives as a STRING ("10") on webOS 10.3.1.
+                        if (configs.contains("tv.nyx.platformCode")) {
+                            const auto& pc = configs["tv.nyx.platformCode"];
+                            if (pc.is_number())
+                                cfg->platformCode.store(pc.get<int>());
+                            else if (pc.is_string()) {
+                                try { cfg->platformCode.store(std::stoi(pc.get<std::string>())); } catch (...) {}
+                            }
+                        }
                         if (configs.contains("tv.model.supportHDR") && configs["tv.model.supportHDR"].is_boolean())
                             cfg->supportHDR.store(configs["tv.model.supportHDR"].get<bool>());
                         std::string edid;
@@ -242,8 +291,10 @@ int main() {
                         std::fprintf(stderr, "silo: luna config platformCode=%d edid=%s hdr=%d\n",
                                      cfg->platformCode.load(), cfg->edidType.c_str(), (int)cfg->supportHDR.load());
                     }
-                    { LSError e3{}; LSUnregister(sh, &e3); }
-                    delete out;
+                    // shortcut: leak handle/loop/context on purpose. On-TV:
+                    // LSUnregister after LSGmainDetach crashed the process
+                    // (core dumps at every launch) right after a good reply.
+                    // One-shot capture; process lifetime bounds the leak.
                 }, spike.cfgState).detach();
                 spike.active = true;
                 spike.pipe = player::makeStarfishPipeline();
@@ -298,7 +349,9 @@ int main() {
                     pj["seekDone"] = spike.seekDone.load();
                     pj["seekOk"] = spike.seekOk.load();
                     pj["framesAtSeek"] = spike.framesAtSeek;
-                    pj["hdrApplied"] = spike.hdrApplied.load();
+                    // hdrApplied reflects eventual wire success (stats hdrInfoOk),
+                    // not the synchronous setHdrInfo() return (may be deferred).
+                    pj["hdrApplied"] = pj.value("hdrInfoOk", uint64_t{0}) > 0;
                     pj["hdrType"] = spike.videoTransfer == 16 ? "HDR10" : (spike.videoTransfer == 18 ? "HLG" : "none");
                     s.player = pj.dump();
                 } catch (...) {
@@ -335,6 +388,25 @@ int main() {
                 std::cerr << "silo-spike: FAILED stage=" << spike.stage << " " << why << std::endl;
                 server.logLine("spike-failed: " + why);
             };
+            auto doSeek = [&](int64_t targetNs) {
+                spike.videoQ.clear();
+                spike.audioQ.clear();
+                surface.clearOverlay();
+                {
+                    std::lock_guard<std::mutex> clock(spike.cueMutex);
+                    spike.cueVisible = false;
+                }
+                spike.converter.reset();
+                spike.seekLogTargetNs = targetNs;
+                const bool flushed = spike.pipe->flush();
+                const bool seeked = spike.demux.seekToNs(targetNs);
+                if (seeked) spike.pipe->armSeek();
+                spike.seekOk.store(flushed && seeked);
+                server.logLine(std::string("spike: seek->") + std::to_string(targetNs) +
+                               " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
+                std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
+                          << " seeked=" << seeked << std::endl;
+            };
             if (spike.stage == 0) { // wait for exported window id
                 spike.waitMs += 16;
                 if (surface.exportedReady()) {
@@ -351,7 +423,9 @@ int main() {
                         fail("unsupported/no video codec");
                     } else {
                         std::string err;
-                        if (spike.pipe->load(spec, err)) {
+                        const bool loadOk = spike.pipe->load(spec, err);
+                        std::fprintf(stderr, "silo-spike: load returned ok=%d err=%s\n", (int)loadOk, err.c_str());
+                        if (loadOk) {
                             spike.stage = 1;
                             server.logLine("spike: load sent window=" + spec.windowId);
                             if (spike.mode == "hdr" && v) {
@@ -386,7 +460,11 @@ int main() {
                                                   {"videoFullRangeFlag", v->colorRange == 1}};
                                     const bool ok = spike.pipe->setHdrInfo(hdr.dump());
                                     spike.hdrApplied.store(ok);
-                                    server.logLine(std::string("spike: setHdrInfo=") + (ok ? "ok" : "FAILED"));
+                                    const auto hst = spike.pipe->stats();
+                                    server.logLine(std::string("spike: setHdrInfo=") +
+                                                   (hst.hdrInfoOk > 0 ? "ok" : (ok ? "deferred" : "FAILED")) +
+                                                   " hdrInfoSent=" + std::to_string(hst.hdrInfoSent) +
+                                                   " hdrInfoOk=" + std::to_string(hst.hdrInfoOk));
                                 }
                             }
                         } else {
@@ -474,24 +552,6 @@ int main() {
                     }
                     std::cout << "silo-spike: audio switch -> " << ok << std::endl;
                 }
-                auto doSeek = [&](int64_t targetNs) {
-                    spike.videoQ.clear();
-                    spike.audioQ.clear();
-                    surface.clearOverlay();
-                    {
-                        std::lock_guard<std::mutex> clock(spike.cueMutex);
-                        spike.cueVisible = false;
-                    }
-                    spike.converter.reset();
-                    const bool flushed = spike.pipe->flush();
-                    const bool seeked = spike.demux.seekToNs(targetNs);
-                    if (seeked) spike.pipe->armSeek();
-                    spike.seekOk.store(flushed && seeked);
-                    server.logLine(std::string("spike: seek->") + std::to_string(targetNs) +
-                                   " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
-                    std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
-                              << " seeked=" << seeked << std::endl;
-                };
                 if (spike.mode == "seek" && !spike.seekDone.load() && st.frameReady >= 3) {
                     spike.seekDone.store(true);
                     spike.framesAtSeek = st.frameReady;
@@ -520,6 +580,12 @@ int main() {
                     if (pkt.kind == player::StreamKind::Subtitle) {
                         spike.subtitlePackets++;
                         continue;
+                    }
+                    if (pkt.kind == player::StreamKind::Video && spike.seekLogTargetNs >= 0) {
+                        server.logLine("spike: post-seek first video pkt ptsNs=" + std::to_string(pkt.ptsNs) +
+                                       " feedPtsNs=" + std::to_string(pkt.feedPtsNs()) +
+                                       " targetNs=" + std::to_string(spike.seekLogTargetNs));
+                        spike.seekLogTargetNs = -1;
                     }
                     player::PacketQueue& q = pkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
                     if (q.push(std::move(pkt)) != player::PushResult::Ok) break;
@@ -563,12 +629,26 @@ int main() {
             } else if (spike.stage == 2) { // drain then EOS/unload
                 spike.drainMs += 16;
                 const auto st = spike.pipe->stats();
-                if (!spike.eosSent && st.frameReady > 0 && spike.drainMs > 1000) {
+                // Seek-mode sequencing: post-seek frames trickle in only
+                // during drain (all packets were feed-ahead accepted before
+                // seek 1, stage 1 exits at once). Once the seek-1 landing
+                // PTS is observed, fire seek 2 from here and re-enter feed.
+                if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
+                    st.presentationPtsNs >= 1000000000LL) {
+                    spike.seek2Done.store(true);
+                    server.logLine("spike: seek2 from drain stage");
+                    doSeek(300000000LL);
+                    spike.stage = 1;
+                    spike.eosSent = false;
+                    spike.drainMs = 0;
+                } else if (!spike.eosSent && st.frameReady > 0 &&
+                           spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
                     spike.pipe->pushEos();
                     spike.eosSent = true;
                     server.logLine("spike: eos sent");
                 }
-                if (spike.eosSent && spike.drainMs > 2500) {
+                if (spike.stage == 2 && spike.eosSent &&
+                    spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
                     std::string err;
                     spike.pipe->unload(1500, err);
                     spike.stage = 3;

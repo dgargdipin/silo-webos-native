@@ -62,6 +62,10 @@ public:
     }
 
     bool load(const LoadSpec& spec, std::string& error) override {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pendingHdr_.clear();
+        }
         api_.reset();
         api_ = std::make_unique<StarfishMediaAPIs>();
         StarfishMediaAPIs* api = api_.get();
@@ -100,6 +104,8 @@ public:
         if (packet.kind == StreamKind::Video && pendingSeek_) {
             pendingSeek_ = false;
             applySeekSequence(api, packet.feedPtsNs());
+        } else if (packet.kind == StreamKind::Video && pendingSeg_) {
+            retryPendingSegmentEvent(api);
         }
         const std::string payload = buildFeedPayload(packet);
         std::string result;
@@ -220,18 +226,26 @@ public:
     }
 
     bool sendSegmentEvent() override {
-        StarfishMediaAPIs* api = api_.get();
-        if (!api || !api->player) return false;
-        bool ok = false;
-        guarded([&] {
-            auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
-            auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(player->getPipeline().get());
-            if (!pipeline) return false;
-            pipeline->sendSegmentEvent();
+        return trySendSegmentEvent(api_.get()) == SegResult::Ok;
+    }
+
+    // True when accepted: sent immediately (already loaded) or stored
+    // as pending and fired from the LOADCOMPLETED callback.
+    bool setHdrInfo(const std::string& payloadJson) override {
+        bool loaded = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loaded = stats_.loaded;
+            if (!loaded) {
+                pendingHdr_ = payloadJson;
+                stats_.lastEvent = "hdrInfo-deferred";
+            }
+        }
+        if (!loaded) {
+            std::fprintf(stderr, "silo-player: setHdrInfo deferred until LOADCOMPLETED\n");
             return true;
-        }, "sendSegmentEvent");
-        if (!ok) recordError("sendSegmentEvent failed");
-        return ok;
+        }
+        return fireHdrPayload(api_.get(), payloadJson);
     }
 
     void armSeek() override { pendingSeek_ = true; }
@@ -242,17 +256,99 @@ public:
     }
 
 private:
+    enum class SegResult { Ok, NullPipeline, Failed };
+
+    // Distinct failure reasons (null api/player/pipeline vs exception)
+    // to stderr + stats. NullPipeline is deferrable (retry on next
+    // video feed once LOADCOMPLETED was seen); other failures are final.
+    SegResult trySendSegmentEvent(StarfishMediaAPIs* api) {
+        auto finish = [&](SegResult r, const std::string& reason) {
+            if (r == SegResult::Ok) return r;
+            const std::string msg = "sendSegmentEvent failed: " + reason;
+            std::fprintf(stderr, "silo-player: %s\n", msg.c_str());
+            if (r == SegResult::NullPipeline) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_.lastError = msg + " (deferred)";
+            } else {
+                recordError(msg);
+            }
+            return r;
+        };
+        if (!api) return finish(SegResult::NullPipeline, "api null");
+        if (!api->player) return finish(SegResult::NullPipeline, "player null (api->player null)");
+        try {
+            auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+            auto pipelinePtr = player->getPipeline();
+            if (!pipelinePtr) return finish(SegResult::NullPipeline, "getPipeline() null");
+            auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(pipelinePtr.get());
+            pipeline->sendSegmentEvent();
+            return SegResult::Ok;
+        } catch (const std::exception& e) {
+            return finish(SegResult::Failed, std::string("threw: ") + e.what());
+        } catch (...) {
+            return finish(SegResult::Failed, "threw unknown exception");
+        }
+    }
+
+    void retryPendingSegmentEvent(StarfishMediaAPIs* api) {
+        bool loaded = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            loaded = stats_.loaded;
+        }
+        if (!loaded) return; // still waiting for LOADCOMPLETED
+        const SegResult r = trySendSegmentEvent(api);
+        if (r == SegResult::NullPipeline) return; // stay deferred, retry next video feed
+        pendingSeg_ = false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (r == SegResult::Ok) {
+            if (pendingSegTtdOk_) stats_.seekOkCount++;
+            stats_.lastEvent = "seek-applied";
+            std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld\n",
+                         (long long)pendingSegPts_);
+        }
+    }
+
+    bool fireHdrPayload(StarfishMediaAPIs* api, const std::string& payload) {
+        if (!api) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pendingHdr_ = payload;
+            stats_.lastError = "setHdrInfo failed: api null (deferred)";
+            return false;
+        }
+        bool ok = false;
+        guarded([&] { ok = api->setHdrInfo(payload.c_str()); return ok; }, "setHdrInfo");
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.hdrInfoSent++;
+            if (ok) {
+                stats_.hdrInfoOk++;
+                stats_.lastEvent = "hdrInfo-ok";
+            } else {
+                stats_.lastError = "setHdrInfo failed";
+            }
+        }
+        std::fprintf(stderr, "silo-player: setHdrInfo sent ok=%d\n", (int)ok);
+        return ok;
+    }
+
     // Kodi order (contract §3): setTimeToDecode(packetPts) -> <11
     // fallback setContentInfo -> sendSegmentEvent, all before feeding
-    // the first post-flush video packet.
+    // the first post-flush video packet. If getPipeline() is null at
+    // seek time, the segment event is deferred and retried on the
+    // next video feed (see retryPendingSegmentEvent).
     void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
         bool ttd = setTimeToDecode(ptsNs);
         if (!ttd) {
             bool fb = false;
             fb = guarded([&] {
                 auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
-                auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(player->getPipeline().get());
-                if (!pipeline) return false;
+                auto pipelinePtr = player->getPipeline();
+                if (!pipelinePtr) {
+                    std::fprintf(stderr, "silo-player: setContentInfoFallback getPipeline() null\n");
+                    return false;
+                }
+                auto* pipeline = static_cast<mediapipeline::CustomPipeline*>(pipelinePtr.get());
                 MEDIA_CUSTOM_CONTENT_INFO_T info{};
                 pipeline->loadSpi_getInfo(&info);
                 info.ptsToDecode = ptsNs;
@@ -261,17 +357,27 @@ private:
             }, "setContentInfoFallback");
             ttd = fb;
         }
-        const bool seg = sendSegmentEvent();
+        const SegResult seg = trySendSegmentEvent(api);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
-        if (ttd && seg) stats_.seekOkCount++;
-        stats_.lastEvent = "seek-applied";
+        if (seg == SegResult::Ok) {
+            if (ttd) stats_.seekOkCount++;
+            stats_.lastEvent = "seek-applied";
+        } else if (seg == SegResult::NullPipeline) {
+            pendingSeg_ = true;
+            pendingSegTtdOk_ = ttd;
+            pendingSegPts_ = ptsNs;
+            stats_.lastEvent = "seek-deferred";
+        } else {
+            stats_.lastEvent = "seek-applied";
+        }
     }
 
     void onEvent(int type, int64_t numValue, const char* strValue) {
         const std::string str = strValue ? strValue : "";
         bool notify = false;
         bool wantPlay = false;
+        std::string wantHdr;
         StarfishMediaAPIs* api = api_.get();
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -289,6 +395,10 @@ private:
                     stats_.lastEvent = "loadCompleted";
                     notify = true;
                     wantPlay = true; // Kodi calls Play() from this callback
+                    if (!pendingHdr_.empty()) {
+                        wantHdr = pendingHdr_;
+                        pendingHdr_.clear();
+                    }
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED:
                     stats_.unloadCompleted++;
@@ -328,6 +438,7 @@ private:
                     break;
             }
         }
+        if (!wantHdr.empty() && api) fireHdrPayload(api, wantHdr);
         if (wantPlay && api) {
             bool ok = false;
             guarded([&] { ok = api->Play(); return ok; }, "Play");
@@ -341,6 +452,10 @@ private:
     PipelineStats stats_;
     std::unique_ptr<StarfishMediaAPIs> api_;
     bool pendingSeek_ = false; // main-thread only (feed path)
+    bool pendingSeg_ = false; // main-thread only (feed path)
+    bool pendingSegTtdOk_ = false;
+    int64_t pendingSegPts_ = 0;
+    std::string pendingHdr_; // guarded by mutex_
 };
 
 } // namespace
