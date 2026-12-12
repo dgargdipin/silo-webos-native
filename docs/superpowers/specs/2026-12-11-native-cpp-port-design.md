@@ -123,6 +123,10 @@ builder's brief, correctable at approval.
   pipeline (decode via stb_image-class decoder bundled; cache on disk with
   size caps), capability evidence store, progress reporter — same contracts
   as the web app (`playback-api.md`, `subtitles-api.md`, catalog APIs).
+- *Text entry*: custom on-screen keyboard widget in the M2/M3 widget set
+  (Kodi-proven; no dependency on a webOS IME service). Platform lifecycle
+  duties (launch params, suspend/resume, packaging type for a native
+  Wayland app) are catalogued in the M0 spike.
 - *Persistence*: app-private dir; server record + session + evidence store
   formats mirrored from web localStorage schemas (migration not required —
   users re-pair once at cutover; noted as cutover UX).
