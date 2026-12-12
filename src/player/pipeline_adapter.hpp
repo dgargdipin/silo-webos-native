@@ -130,9 +130,12 @@ inline std::string sanitizeUtf8(const std::string& text, size_t maxBytes) {
 //    duplicate, and is rejected (never re-settles);
 //  - reset() fences the next callback when the old generation had any EOS
 //    activity. An unsettled in-flight request is consumed by that fence;
+//  - while a request from the fenced generation is still owed, no frame or
+//    segment event can prove it is gone: only its callback (or teardown) can;
 //  - a SETTLED callback can duplicate after the fact, and no callback can
 //    prove it will not, so a post-settlement reset is hard-fenced: only
-//    pipeline teardown (unload) proves quiescence.
+//    pipeline teardown (unload) proves quiescence. Teardown proof survives
+//    the reset, so the next load can rearm.
 //
 // Residual limit, no request id in the event: a duplicate that arrives after
 // quiescence was proven is indistinguishable from the genuine callback.
@@ -156,8 +159,11 @@ public:
     // carries no request id, so this is the only attribution available).
     bool onCallback() {
         ++callbacks_;
+        // A callback after teardown disproves its quiescence proof.
+        teardownProven_ = false;
         if (fenced_) {
             fenced_ = false;
+            callbackOwed_ = false;
             ++staleRejected_;
             return false;
         }
@@ -182,11 +188,16 @@ public:
     void reset(uint64_t generation) {
         if (settled_) {
             // The settled callback may still duplicate and nothing but
-            // teardown can prove otherwise.
-            hardFenced_ = true;
-        } else if (pending_ != 0 || generationCallbacks_ > 0) {
-            // Quiescence before rearming: one in-flight or duplicated
-            // callback belongs to the old generation and must be consumed.
+            // teardown can prove otherwise. Teardown proof is per generation:
+            // after UNLOADCOMPLETED the next load must be able to rearm.
+            if (!teardownProven_) hardFenced_ = true;
+        } else if (pending_ != 0) {
+            // Exactly one callback is still owed for the in-flight request.
+            // A frame from the new segment does NOT prove it already arrived.
+            fenced_ = true;
+            callbackOwed_ = true;
+        } else if (generationCallbacks_ > 0) {
+            // A duplicate of an already rejected callback may still arrive.
             fenced_ = true;
         }
         pending_ = 0;
@@ -194,14 +205,24 @@ public:
         generationRequests_ = 0;
         generationCallbacks_ = 0;
         generation_ = generation;
+        teardownProven_ = false;
     }
     // Positive ordering evidence from the new segment (its first accepted
-    // FRAMEREADY): no callback from the fenced generation is expected after
-    // it. Never clears a post-settlement fence -- a duplicate of a settled
-    // callback has no ordering guarantee.
-    void quiesceSegment() { fenced_ = false; }
-    // Pipeline teardown (UNLOADCOMPLETED): no callback can remain.
-    void quiesceTeardown() { fenced_ = false; hardFenced_ = false; }
+    // FRAMEREADY): a callback already queued before those frames would have
+    // been delivered. Not proof while a request from the fenced generation is
+    // still owed -- the firmware delivered that one late. Never clears a
+    // post-settlement fence: a duplicate has no ordering guarantee.
+    void quiesceSegment() {
+        if (!callbackOwed_) fenced_ = false;
+    }
+    // Pipeline teardown (UNLOADCOMPLETED): no callback can remain. Proof is
+    // kept for the next reset so a settled run does not hard-fence the next load.
+    void quiesceTeardown() {
+        fenced_ = false;
+        hardFenced_ = false;
+        callbackOwed_ = false;
+        teardownProven_ = true;
+    }
 
     uint64_t requested() const { return requested_; }
     uint64_t completed() const { return completed_; }
@@ -228,8 +249,10 @@ private:
     uint64_t generationRequests_ = 0;
     uint64_t generationCallbacks_ = 0;
     bool settled_ = false;
-    bool fenced_ = false;     // a callback from before the last reset may still arrive
-    bool hardFenced_ = false; // a settled callback may duplicate: teardown only
+    bool fenced_ = false;      // a callback from before the last reset may still arrive
+    bool callbackOwed_ = false; // reset over an in-flight request: exactly one is due
+    bool hardFenced_ = false;  // a settled callback may duplicate: teardown only
+    bool teardownProven_ = false; // UNLOADCOMPLETED proved no callback remains
 };
 
 // Post-flush seek setup fence. flush() closes it and it opens only once the
@@ -255,15 +278,21 @@ public:
         if (state_.load() == State::Deferred) return Action::RetrySegment;
         return Action::None;
     }
-    void onSequenceResult(bool applied, bool deferred) {
+    void onSequenceResult(bool ttdOk, bool segmentOk, bool deferred) {
         State expected = State::Applying;
+        // Both decode-time operations must succeed: a segment event alone does
+        // not make the seek land.
+        const bool applied = ttdOk && segmentOk;
         state_.compare_exchange_strong(expected,
                                        applied ? State::Confirmed
                                                : (deferred ? State::Deferred : State::Failed));
     }
-    void onRetryResult(bool applied) {
+    // The deferred retry repeats whichever operation failed, so it reports
+    // both outcomes again -- never just the segment event.
+    void onRetryResult(bool ttdOk, bool segmentOk) {
         State expected = State::Deferred;
-        state_.compare_exchange_strong(expected, applied ? State::Confirmed : State::Failed);
+        state_.compare_exchange_strong(expected,
+                                       (ttdOk && segmentOk) ? State::Confirmed : State::Failed);
     }
     bool fenced() const {
         const State s = state_.load();
@@ -302,6 +331,50 @@ public:
 
 private:
     int abiAttempts_ = 0;
+};
+
+// The production stage transition: the feed-stage watchdog owns stage 1 and
+// the drain-stage EOS policy owns stage 2. main.cpp drives this one object so
+// the host suite exercises the same handoff, including a callback that is
+// still in flight from the generation the drain started in.
+class DrainHandoff {
+public:
+    // Load/seek: back to the feed stage with fresh watchdog and EOS budgets.
+    void reset(int64_t nowNs, uint64_t frameReady = 0, uint64_t acceptedPackets = 0) {
+        draining_ = false;
+        watchdog_.reset(nowNs, frameReady, acceptedPackets);
+        eos_ = EosDrainPolicy{};
+    }
+    // Stage 1: one feed tick. Only the watchdog can ask for a preroll escape
+    // or a failure here.
+    WatchdogAction feedTick(int64_t nowNs, bool loaded, uint64_t frameReady,
+                            uint64_t acceptedPackets) {
+        return draining_ ? WatchdogAction::None
+                         : watchdog_.tick(nowNs, loaded, frameReady, acceptedPackets);
+    }
+    bool prerollEscape() const { return watchdog_.prerollEscape(); }
+    // All packets accepted: the watchdog releases the run and the EOS policy
+    // takes over. Idempotent -- a delayed callback cannot re-enter stage 1.
+    void enterDrain() {
+        if (draining_) return;
+        draining_ = true;
+        watchdog_.disarm();
+    }
+    bool draining() const { return draining_; }
+    // Stage 2: one drain tick with the EOS fence state as the adapter
+    // publishes it (rearmBlocked = !quiescent || settled).
+    EosDrainPolicy::Action drainTick(bool rearmBlocked, int64_t blockedForNs) {
+        return eos_.onTick(rearmBlocked, blockedForNs);
+    }
+    // pushEos() returned false. abiInvoked distinguishes a fence refusal
+    // (never reached the firmware) from a real ABI retry.
+    EosDrainPolicy::Action onPushFailed(bool abiInvoked) { return eos_.onPushFailed(abiInvoked); }
+    int abiAttempts() const { return eos_.abiAttempts(); }
+
+private:
+    ProgressWatchdog watchdog_;
+    EosDrainPolicy eos_;
+    bool draining_ = false;
 };
 
 // Audio-switch reprime window. The switch repositions the demuxer near

@@ -24,6 +24,20 @@ TEST_CASE("artifact hash: SHA-256 known vectors") {
           "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
 }
 
+TEST_CASE("artifact identity: match, mismatch and unavailable snapshots") {
+    using player::ArtifactIdentity;
+    const std::string observed(64, 'a');
+    const std::string staged(64, 'a');
+    const std::string other(64, 'b');
+    // The snapshot publishes true/false/null for these three cases.
+    CHECK(player::compareArtifactIdentity(observed, staged) == ArtifactIdentity::Match);
+    CHECK(player::compareArtifactIdentity(observed, other) == ArtifactIdentity::Mismatch);
+    // Unavailable is not a match: a missing side stays null.
+    CHECK(player::compareArtifactIdentity("", staged) == ArtifactIdentity::Unavailable);
+    CHECK(player::compareArtifactIdentity(observed, "") == ArtifactIdentity::Unavailable);
+    CHECK(player::compareArtifactIdentity("", "") == ArtifactIdentity::Unavailable);
+}
+
 TEST_CASE("load payload: Kodi BUFFERSTREAM shape") {
     player::LoadSpec spec;
     spec.windowId = "win-1";

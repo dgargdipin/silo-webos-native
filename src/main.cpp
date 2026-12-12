@@ -123,11 +123,9 @@ std::string hashFile(const std::string& path) {
 }
 
 // The RUNNING executable, not whatever the runner believes it staged.
-std::string hashRunningExecutable() {
-    std::error_code ec;
-    const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe", ec);
-    return ec ? std::string() : hashFile(exe.string());
-}
+// /proc/self/exe is opened directly: resolving the symlink first races a
+// replacement and cannot read a deleted (still running) image.
+std::string hashRunningExecutable() { return hashFile("/proc/self/exe"); }
 } // namespace
 #endif
 
@@ -219,10 +217,12 @@ int main() {
         std::chrono::steady_clock::time_point eosRequestedAt;
         int nextWaitMs = 16;    // scheduler wake deadline for the UI dispatch
         player::FeedScheduler sched;
-        // Progress watchdog (stage 1): absolute first-frame deadline, a
-        // time-bounded preroll escape and a no-progress failure, so a
-        // zero-frame stream cannot hang and accepted packets cannot defer it.
-        player::ProgressWatchdog watchdog;
+        // Progress watchdog (stage 1) -> drain/EOS policy (stage 2): the
+        // handoff is one production unit so the host suite drives the same
+        // transition. Stage 1 has an absolute first-frame deadline, a
+        // time-bounded preroll escape and a no-progress failure; the drain
+        // stage releases the watchdog and owns the EOS timeout.
+        player::DrainHandoff handoff;
         // Schema support: run/clock/timing facts sampled on the frame thread.
         std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point loopStartedAt = std::chrono::steady_clock::now();
@@ -282,7 +282,6 @@ int main() {
         int videoIndex = -1;         // only this video track is fed
         bool dvOff = false;          // spike.dvoff: explicit base-layer route
         std::deque<player::Packet> pendingTranscoded; // rejected transcode suffix
-        player::EosDrainPolicy eosPolicy;
         bool eosBlocked = false;
         std::chrono::steady_clock::time_point eosBlockedAt;
         int audioIndex = -1;        // only this audio track is read/fed
@@ -324,22 +323,24 @@ int main() {
                 }
             }
         }
+        const std::string fixturePath = appDir + "/fixture.mkv";
         const bool enabled = std::filesystem::exists(appDir + "/spike.enabled", ec) &&
-                             (std::filesystem::exists(appDir + "/fixture.mkv", ec) ||
+                             (std::filesystem::exists(fixturePath, ec) ||
                               (spike.mode == "range" && !rangeUrl.empty()));
         if (enabled) {
             std::string err;
             const bool opened = spike.mode == "range"
                                     ? spike.demux.openUrl(rangeUrl, err)
-                                    : spike.demux.open(appDir + "/fixture.mkv", err);
+                                    : spike.demux.open(fixturePath, err);
             if (opened) {
                 // Independent identity: hash what actually runs and what was
-                // actually opened on the device, then compare with the staged
-                // expectations. Range mode opens a URL, so its fixture bytes
-                // are not observable here and stay null.
+                // actually opened on the device (the exact path handed to the
+                // demuxer), then compare with the staged expectations. Range
+                // mode opens a URL, so its fixture bytes are not observable
+                // here and stay null.
                 spike.observedBinarySha256 = hashRunningExecutable();
                 if (spike.mode != "range")
-                    spike.observedFixtureSha256 = hashFile(appDir + "/fixture.mkv");
+                    spike.observedFixtureSha256 = hashFile(fixturePath);
                 // One initial audio track: filter every other audio stream
                 // at the demuxer so a mixed-track file cannot contaminate
                 // the single audio queue (an explicit switch flips it).
@@ -650,8 +651,12 @@ int main() {
                     // is unavailable (never a guessed match).
                     const auto artifactMatch = [](const std::string& observed,
                                                   const std::string& staged) -> json {
-                        return (!observed.empty() && !staged.empty()) ? json(observed == staged)
-                                                                      : json(nullptr);
+                        switch (player::compareArtifactIdentity(observed, staged)) {
+                            case player::ArtifactIdentity::Match: return true;
+                            case player::ArtifactIdentity::Mismatch: return false;
+                            case player::ArtifactIdentity::Unavailable: break;
+                        }
+                        return nullptr;
                     };
 
                     pj["schemaVersion"] = 1;
@@ -883,10 +888,9 @@ int main() {
                 spike.videoLead = {};
                 spike.audioLead = {}; // old-segment minima are stale after a seek
                 spike.eosSent = false;
-                spike.eosPolicy = player::EosDrainPolicy{};
                 spike.eosBlocked = false;
                 spike.switchWindow.settle(); // old-position window no longer applies
-                spike.sched.setPrerollEscape(false); // watchdog.reset() below clears its escape too
+                spike.sched.setPrerollEscape(false); // handoff.reset() below clears its escape too
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -902,10 +906,11 @@ int main() {
                 // the next FRAMEREADY, so only a sample past this frame count
                 // is fresh (a backward seek would otherwise keep the old clock).
                 spike.seekFrameBase = spike.pipe->stats().frameReady;
-                // Post-seek watchdog baselines: the cumulative counters from
-                // the old segment are not fresh progress.
-                spike.watchdog.reset(monoNs(), spike.seekFrameBase,
-                                     spike.videoQ.accepted() + spike.audioQ.accepted());
+                // Post-seek baselines: the cumulative counters from the old
+                // segment are not fresh progress, and the drain/EOS budget
+                // restarts with the new position.
+                spike.handoff.reset(monoNs(), spike.seekFrameBase,
+                                    spike.videoQ.accepted() + spike.audioQ.accepted());
                 const bool seeked = spike.demux.seekToNs(targetNs);
                 if (seeked) spike.pipe->armSeek();
                 spike.seekOk.store(flushed && seeked);
@@ -1161,7 +1166,7 @@ int main() {
                         if (loadOk) {
                             spike.stage = 1;
                             spike.stageAt = std::chrono::steady_clock::now();
-                            spike.watchdog.reset(monoNs());
+                            spike.handoff.reset(monoNs());
                             server.logLine("spike: load sent window=" + spec.windowId);
                             if (spike.mode == "hdr" && v) {
                                 nlohmann::json hdr;
@@ -1507,7 +1512,7 @@ int main() {
                 if (spike.stage == 1) {
                     const uint64_t accepted = spike.videoQ.accepted() + spike.audioQ.accepted();
                     const player::WatchdogAction action =
-                        spike.watchdog.tick(monoNs(), st.loaded, st.frameReady, accepted);
+                        spike.handoff.feedTick(monoNs(), st.loaded, st.frameReady, accepted);
                     if (action == player::WatchdogAction::PrerollEscape)
                         server.logLine("spike: no first frame by deadline; controlled preroll escape");
                     else if (action == player::WatchdogAction::Fail)
@@ -1515,7 +1520,7 @@ int main() {
                     // Mirror the watchdog's actual escape state instead of
                     // clearing on a cumulative frame count: pre-seek frames
                     // would otherwise cancel the escape after one pump.
-                    spike.sched.setPrerollEscape(spike.watchdog.prerollEscape());
+                    spike.sched.setPrerollEscape(spike.handoff.prerollEscape());
                 }
                 // Switch success needs an accepted TARGET packet, not just a
                 // successful changeAudioCodec() dispatch.
@@ -1542,7 +1547,7 @@ int main() {
                     (spike.mode != "switch" || spike.switchOk.load())) {
                     spike.stage = 2;
                     spike.stageAt = std::chrono::steady_clock::now();
-                    spike.watchdog.disarm(); // drain/EOS timeout owns the run now
+                    spike.handoff.enterDrain(); // drain/EOS timeout owns the run now
                     spike.sched.setPrerollEscape(false); // the watchdog no longer owns it
                     server.logLine("spike: all packets accepted, draining mode=" + spike.mode + " overwritten=" + std::to_string(spike.overwritten) + " bufferFullRetries=" + std::to_string(spike.bufferFullRetries));
                 } else if (spike.stage == 1 && spike.mode == "switch" && !spike.switchOk.load() &&
@@ -1627,7 +1632,7 @@ int main() {
                                 const bool abiInvoked =
                                     spike.pipe->stats().eosAbiCalls != abiBefore;
                                 blocked = !abiInvoked;
-                                if (spike.eosPolicy.onPushFailed(abiInvoked) ==
+                                if (spike.handoff.onPushFailed(abiInvoked) ==
                                     player::EosDrainPolicy::Action::Fail) {
                                     fail("pushEos failed");
                                 }
@@ -1644,7 +1649,7 @@ int main() {
                                 spike.eosBlockedAt = std::chrono::steady_clock::now();
                             }
                             const int64_t blockedForNs = msSince(spike.eosBlockedAt) * 1000000LL;
-                            if (spike.eosPolicy.onTick(true, blockedForNs) ==
+                            if (spike.handoff.drainTick(true, blockedForNs) ==
                                 player::EosDrainPolicy::Action::FailQuiescence) {
                                 fail(std::string("EOS rearm blocked (") +
                                      (fresh.eosHardFenced

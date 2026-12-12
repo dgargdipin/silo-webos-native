@@ -112,4 +112,14 @@ inline std::string sha256Hex(const void* data, size_t size) {
     return Sha256::hex(h.finish());
 }
 
+// Run-identity comparison between an artifact hashed on the device and the
+// hash the runner staged. Unavailable when either side has no hash: the
+// snapshot publishes null rather than a guessed match.
+enum class ArtifactIdentity { Unavailable, Match, Mismatch };
+inline ArtifactIdentity compareArtifactIdentity(const std::string& observed,
+                                               const std::string& staged) {
+    if (observed.empty() || staged.empty()) return ArtifactIdentity::Unavailable;
+    return observed == staged ? ArtifactIdentity::Match : ArtifactIdentity::Mismatch;
+}
+
 } // namespace player

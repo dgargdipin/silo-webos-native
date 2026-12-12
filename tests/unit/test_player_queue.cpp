@@ -540,55 +540,46 @@ TEST_CASE("progress watchdog: pre-seek cumulative frames do not cancel the escap
     CHECK_FALSE(wd.prerollEscape());
 }
 
-TEST_CASE("progress watchdog -> drain -> EOS: production handoff, evidence keyed by generation and request") {
-    // Drives the production handoff on a fake clock: the watchdog is ticked
-    // until its bounded preroll escape fires, then disarmed for the drain
-    // stage (main.cpp's stage 1 -> 2 transition). No local stage machine.
+TEST_CASE("watchdog -> drain handoff: production transition with a delayed old EOS callback") {
+    // Drives the production DrainHandoff on a fake clock: the watchdog is
+    // ticked until its bounded preroll escape fires, then the stage 1 -> 2
+    // handoff releases it. No local stage machine and no manual disarm.
     const int64_t ms = 1000000;
-    player::ProgressWatchdog wd;
+    player::DrainHandoff handoff;
     player::EosTracker eos;
-    wd.reset(0, 0, 0);
+    handoff.reset(0);
     uint64_t accepted = 0;
     int64_t t = 0;
-    while (!wd.prerollEscape()) {
-        REQUIRE(wd.tick(t * ms, true, 0, ++accepted) != player::WatchdogAction::Fail);
+    while (!handoff.prerollEscape()) {
+        REQUIRE(handoff.feedTick(t * ms, true, 0, ++accepted) != player::WatchdogAction::Fail);
         t += 100;
         REQUIRE(t <= 20000);
     }
-    wd.disarm(); // stage 1 -> drain: the EOS timeout owns the run now
-    CHECK(wd.tick(60000 * ms, true, 0, accepted) == player::WatchdogAction::None);
+    handoff.enterDrain();
+    CHECK(handoff.draining());
+    // The watchdog no longer owns the run: long past its deadline the drain
+    // stage cannot be failed by it.
+    CHECK(handoff.feedTick(60000 * ms, true, 0, accepted) == player::WatchdogAction::None);
 
-    eos.reset(1); // first segment generation (the session publishes the same number)
+    // A request from the old generation is still in flight when drain starts.
+    eos.reset(1);
     REQUIRE(eos.request() == 1);
-    CHECK(eos.pendingGeneration() == 1);
-    REQUIRE(eos.onCallback());
-    CHECK(eos.completed() == 1);
-    CHECK(eos.completedGeneration() == 1);
-    CHECK(eos.settled());
-
-    // Generation change (seek/load) after a SETTLED request: the callback can
-    // duplicate and no callback can prove it will not, so rearming stays
-    // hard-fenced until teardown.
-    eos.reset(2);
-    CHECK(eos.generation() == 2);
-    CHECK(eos.hardFenced());
-    CHECK_FALSE(eos.quiescent());
+    eos.reset(2); // flush/load boundary before the next request
+    CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::WaitQuiescence);
+    // A new-segment frame is not proof that the old callback is gone.
+    eos.quiesceSegment();
+    CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::WaitQuiescence);
     CHECK(eos.request() == 0);
-    // The old duplicate arrives: rejected, and it cannot clear the fence.
+    // The delayed callback is consumed: only now can the drain arm.
     CHECK_FALSE(eos.onCallback());
-    CHECK(eos.staleRejected() == 1);
-    CHECK_FALSE(eos.quiescent());
-    CHECK(eos.request() == 0);
-    // Pipeline teardown (UNLOADCOMPLETED) is the only proof of quiescence.
-    eos.quiesceTeardown();
-    CHECK(eos.quiescent());
+    CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::Send);
+    // A pushEos refused by the fence never reached the firmware: no retry.
+    CHECK(handoff.onPushFailed(false) == player::EosDrainPolicy::Action::WaitQuiescence);
+    CHECK(handoff.abiAttempts() == 0);
     REQUIRE(eos.request() == 2);
-    CHECK(eos.pendingGeneration() == 2);
     CHECK(eos.onCallback());
     CHECK(eos.completed() == 2);
     CHECK(eos.completedGeneration() == 2);
-    CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle request 2
-    CHECK(eos.completed() == 2);
 }
 
 TEST_CASE("seek setup fence: closed through the demux seek, open only on confirmed setup") {
@@ -600,14 +591,40 @@ TEST_CASE("seek setup fence: closed through the demux seek, open only on confirm
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
     seek.arm(); // demux repositioned
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
-    seek.onSequenceResult(false, true); // segment event deferred: still fenced
+    seek.onSequenceResult(true, false, true); // segment event deferred: still fenced
     CHECK(seek.fenced());
     CHECK(seek.deferred());
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::RetrySegment);
-    seek.onRetryResult(true); // confirmed
+    seek.onRetryResult(true, true); // confirmed
     CHECK_FALSE(seek.fenced());
     CHECK(seek.confirmed());
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
+}
+
+TEST_CASE("seek setup fence: segment success alone never opens the fence") {
+    player::SeekSetup seek;
+    seek.onFlush();
+    seek.arm();
+    CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
+    // setTimeToDecode failed while the segment event succeeded: not a landing.
+    seek.onSequenceResult(false, true, false);
+    CHECK(seek.fenced());
+    CHECK(seek.failed());
+    CHECK_FALSE(seek.confirmed());
+}
+
+TEST_CASE("seek setup fence: deferred retry requires both operations") {
+    player::SeekSetup seek;
+    seek.onFlush();
+    seek.arm();
+    seek.onVideoFeed();
+    seek.onSequenceResult(false, false, true); // both deferred/failed: retry
+    CHECK(seek.deferred());
+    CHECK(seek.fenced());
+    seek.onRetryResult(false, true); // segment retried, decode setup still failed
+    CHECK(seek.fenced());
+    CHECK(seek.failed());
+    CHECK_FALSE(seek.confirmed());
 }
 
 TEST_CASE("seek setup fence: a failed segment event never opens the fence") {
@@ -615,7 +632,7 @@ TEST_CASE("seek setup fence: a failed segment event never opens the fence") {
     seek.onFlush();
     seek.arm();
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
-    seek.onSequenceResult(false, false);
+    seek.onSequenceResult(true, false, false);
     CHECK(seek.fenced());
     CHECK(seek.failed());
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::None);
@@ -623,7 +640,7 @@ TEST_CASE("seek setup fence: a failed segment event never opens the fence") {
     seek.onFlush();
     seek.arm();
     CHECK(seek.onVideoFeed() == player::SeekSetup::Action::ApplySequence);
-    seek.onSequenceResult(true, false);
+    seek.onSequenceResult(true, true, false);
     CHECK_FALSE(seek.fenced());
 }
 
@@ -632,7 +649,7 @@ TEST_CASE("seek setup fence: a Load clears a stale seek state") {
     seek.onFlush();
     seek.arm();
     seek.onVideoFeed();
-    seek.onSequenceResult(false, false);
+    seek.onSequenceResult(true, false, false);
     CHECK(seek.fenced());
     seek.onLoad(); // new pipeline instance: no seek is in progress
     CHECK_FALSE(seek.fenced());
@@ -716,6 +733,55 @@ TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed requ
     CHECK(eos.completed() == 2);
     CHECK(eos.completedGeneration() == 2);
     CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
+}
+
+TEST_CASE("eos tracker: a new-segment frame is not proof the old callback is gone") {
+    // Reproduced: pending request 1 -> reset -> frame -> request 2 -> late EOS
+    // settled request 2. A frame is ordering evidence, not isolation.
+    player::EosTracker eos;
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    eos.reset(2); // flush/load while request 1 was in flight
+    eos.quiesceSegment(); // first accepted FRAMEREADY of the new segment
+    CHECK_FALSE(eos.quiescent());
+    CHECK(eos.request() == 0); // no request 2 before the owed callback
+    CHECK_FALSE(eos.onCallback()); // the late EOS from request 1
+    CHECK(eos.completed() == 0);   // it settles nothing
+    CHECK(eos.quiescent());
+    REQUIRE(eos.request() == 2);
+    CHECK(eos.onCallback());
+    CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
+}
+
+TEST_CASE("eos tracker: unload preserves settled evidence and the next load can rearm") {
+    player::EosTracker eos;
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    REQUIRE(eos.onCallback());
+    CHECK(eos.settled());
+    eos.quiesceTeardown(); // UNLOADCOMPLETED: no callback can remain
+    CHECK(eos.settled());  // evidence kept for the runner
+    CHECK(eos.quiescent());
+    eos.reset(2); // next load: teardown already proved isolation
+    CHECK_FALSE(eos.hardFenced());
+    CHECK(eos.quiescent());
+    REQUIRE(eos.request() == 2);
+    CHECK(eos.onCallback());
+    CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
+}
+
+TEST_CASE("eos tracker: a duplicate after unload invalidates the teardown proof") {
+    player::EosTracker eos;
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    REQUIRE(eos.onCallback());
+    eos.quiesceTeardown();
+    CHECK_FALSE(eos.onCallback()); // contract says impossible, but it arrived
+    eos.reset(2);
+    CHECK(eos.hardFenced()); // cannot prove it will not happen again
+    CHECK(eos.request() == 0);
 }
 
 TEST_CASE("eos tracker: reset without EOS activity in the generation does not fence") {

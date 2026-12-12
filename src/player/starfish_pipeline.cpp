@@ -451,10 +451,14 @@ private:
             loaded = stats_.loaded;
         }
         if (!loaded) return; // still waiting for LOADCOMPLETED
+        // Retry the decode-time setup too when it failed: the deferred
+        // sequence is only applied when BOTH operations succeed.
+        if (!pendingSegTtdOk_) pendingSegTtdOk_ = applyTimeToDecode(api, pendingSegPts_);
         const SegResult r = trySendSegmentEvent(api);
         if (r == SegResult::NullPipeline) return; // stay deferred, retry next video feed
         pendingSeg_ = false;
-        if (!pendingSegIsStart_) seek_.onRetryResult(r == SegResult::Ok);
+        if (!pendingSegIsStart_)
+            seek_.onRetryResult(pendingSegTtdOk_, r == SegResult::Ok);
         std::lock_guard<std::mutex> lock(mutex_);
         if (r == SegResult::Ok) {
             // A deferred STARTUP segment is not a seek: keep the counters
@@ -462,9 +466,13 @@ private:
             if (pendingSegIsStart_) {
                 stats_.startSegmentAccepted++;
                 stats_.lastEvent = "start-applied";
-            } else {
-                if (pendingSegTtdOk_) stats_.seekOkCount++;
+            } else if (pendingSegTtdOk_) {
+                stats_.seekOkCount++;
                 stats_.lastEvent = "seek-applied";
+            } else {
+                stats_.lastError = "setTimeToDecode failed on seek retry";
+                if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+                stats_.lastEvent = "seek-decode-failed";
             }
             std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld start=%d\n",
                          (long long)pendingSegPts_, (int)pendingSegIsStart_);
@@ -550,12 +558,19 @@ private:
     void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
         const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
-        seek_.onSequenceResult(seg == SegResult::Ok, seg == SegResult::NullPipeline);
+        seek_.onSequenceResult(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
         if (seg == SegResult::Ok) {
-            if (ttd) stats_.seekOkCount++;
-            stats_.lastEvent = "seek-applied";
+            if (ttd) {
+                stats_.seekOkCount++;
+                stats_.lastEvent = "seek-applied";
+            } else {
+                // The fence stays closed: the decode-time setup did not land.
+                stats_.lastError = "setTimeToDecode failed during seek";
+                if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+                stats_.lastEvent = "seek-decode-failed";
+            }
         } else if (seg == SegResult::NullPipeline) {
             pendingSeg_ = true;
             pendingSegTtdOk_ = ttd;
