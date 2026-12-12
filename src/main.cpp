@@ -221,7 +221,7 @@ int main() {
                         spike.dvOff = std::filesystem::exists(appDir + "/spike.dvoff", dec);
                         spike.converter.setStripDolbyVision(spike.dvOff);
                         if (spike.dvOff)
-                            server.logLine("spike: DV off requested (base-layer route when compatible)");
+                            std::cout << "silo: DV off requested (base-layer route when compatible)" << std::endl;
                     }
                     std::cout << "silo: annexb converter " << (conv ? "on" : "off") << " for " << v->codecName << std::endl;
                 }
