@@ -2,8 +2,8 @@
 """Assert the hello frame on TV: center pixel == known clear color.
 
 Fetches PNG from the app's debug server via the laptop tunnel
-(ssh -L 1996:<tv>:9998 ... -> http://127.0.0.1:1996/screenshot) and
-checks pixel (960, 540). Clear color duplicated from
+(ssh -L 1997:<tv>:9999 ... -> http://127.0.0.1:1997/screenshot) and
+asserts PNG dims == (1920, 1080) and pixel (960, 540). Clear color duplicated from
 src/platform/surface.hpp (kClearR/G/B) — keep in sync.
 Also prints GET /state JSON when available.
 Exit 0 = PASS, 1 = FAIL.
@@ -70,7 +70,7 @@ def get(url, timeout=10):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:1996")
+    ap.add_argument("--base", default="http://127.0.0.1:1997")
     args = ap.parse_args()
     try:
         state = get(args.base + "/state").decode(errors="replace")
@@ -92,8 +92,11 @@ def main():
     def pix(x, y):
         i = (y * w + x) * 4
         return tuple(px[i:i + 3])
-    center = pix(w // 2, h // 2)
-    print(f"center pixel ({w // 2},{h // 2}): RGB{center} expected {CLEAR}")
+    if (w, h) != (W, H):
+        print(f"FAIL: PNG dims {(w, h)} != {(W, H)}")
+        return 1
+    center = pix(960, 540)
+    print(f"center pixel (960,540): RGB{center} expected {CLEAR}")
     print(f"corner pixels: (0,0)={pix(0, 0)} ({w-1},{h-1})={pix(w-1, h-1)}")
     if center == CLEAR:
         print("PASS")

@@ -244,8 +244,7 @@ bool Surface::init(const std::string& versionText) {
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_GUIDE", "true");
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
         wl_webos_shell_surface_set_state(ws, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
-    }
-    if (globals.shell) {
+    } else if (globals.shell) {
         wl_shell_surface* sh = wl_shell_get_shell_surface(globals.shell, surf);
         wl_shell_surface_set_class(sh, kAppId);
         wl_shell_surface_set_title(sh, "Silo");
@@ -308,12 +307,13 @@ bool Surface::render() {
     glClear(GL_COLOR_BUFFER_BIT);
     if (!program_ || !textTexture_ || textW_ <= 0) return true;
     glDisable(GL_DEPTH_TEST);
-    glDisable(GL_BLEND);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, textTexture_);
-    // Quad at bottom-left (40px margin), clear of the center pixel.
-    float x0 = -1.0f + 80.0f / width_, x1 = x0 + 2.0f * (float)textW_ / width_;
+    // Quad at bottom-left (left margin 88px = safe-x, clear of center).
+    float x0 = -1.0f + 176.0f / width_, x1 = x0 + 2.0f * (float)textW_ / width_;
     float y0 = -1.0f + 80.0f / height_, y1 = y0 + 2.0f * (float)textH_ / height_;
     const float verts[] = {x0, y0, x1, y0, x0, y1, x1, y1};
     const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0}; // texture row 0 is top
@@ -322,6 +322,7 @@ bool Surface::render() {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisable(GL_BLEND);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     return true;
@@ -329,8 +330,12 @@ bool Surface::render() {
 
 void Surface::drawFrame() {
     render();
-    eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_);
-    ++frames_;
+    if (eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_)) {
+        ++frames_;
+    } else {
+        ++presentErrors_;
+        if (presentErrors_ == 1) logEgl("eglSwapBuffers failed");
+    }
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {

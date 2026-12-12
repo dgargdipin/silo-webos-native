@@ -20,7 +20,7 @@ set(CMAKE_CXX_COMPILER "${WEBOS_SDK_ROOT}/bin/arm-webos-linux-gnueabi-g++")
 set(CMAKE_FIND_ROOT_PATH "${CMAKE_SYSROOT}")
 # Optional ccache (Task 5 Step 0): SILO_CCACHE=1 + ccache on PATH wires
 # compiler launchers for cross builds; cache dir via CCACHE_DIR env.
-if(DEFINED ENV{SILO_CCACHE})
+if(DEFINED ENV{SILO_CCACHE} AND "$ENV{SILO_CCACHE}" STREQUAL "1")
   find_program(SILO_CCACHE_EXE ccache)
   if(SILO_CCACHE_EXE)
     set(CMAKE_C_COMPILER_LAUNCHER "${SILO_CCACHE_EXE}")

@@ -29,6 +29,7 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
     uint64_t frames() const { return frames_; }
+    uint64_t presentErrors() const { return presentErrors_; }
 
 private:
     bool render(); // clear + text quad, no swap
@@ -36,6 +37,7 @@ private:
     int width_ = 1920;
     int height_ = 1080;
     uint64_t frames_ = 0;
+    uint64_t presentErrors_ = 0;
 
     // Opaque impl handles (wl_display* etc.) kept as void* so the
     // header needs no Wayland/EGL headers.

@@ -1,8 +1,9 @@
 #!/bin/sh
 # Host build+test in Docker (this box has no host cmake/gcc).
 # Prefer derived image silo-tools:m0 (tools/Dockerfile.silo-tools:
-# digest-pinned gcc:bookworm + cmake/meson/ninja/valgrind/ccache/file/
-# pkg-config preinstalled, one apt run at image build). Fallback when
+# digest-pinned gcc:bookworm + cmake/meson/ninja/ccache/file/
+# pkg-config preinstalled, one apt run at image build; valgrind is
+# NOT preinstalled — see Dockerfile header). Fallback when
 # absent: pinned gcc:bookworm (g++ 15.2.0, Debian 12) + per-run apt.
 # ccache: host-persisted ~/.cache/silo-ccache (override SILO_CCACHE_DIR)
 # bind-mounted at /ccache; wired via CMAKE_*_COMPILER_LAUNCHER unless

@@ -69,8 +69,9 @@ void DebugServer::poll(Surface& surface) {
     } else if (req.rfind("GET /state", 0) == 0) {
         char body[512];
         int m = std::snprintf(body, sizeof(body),
-            "{\"state\":\"hello\",\"width\":%d,\"height\":%d,\"frames\":%llu}",
-            surface.width(), surface.height(), (unsigned long long)surface.frames());
+            "{\"state\":\"hello\",\"width\":%d,\"height\":%d,\"frames\":%llu,\"presentErrors\":%llu}",
+            surface.width(), surface.height(), (unsigned long long)surface.frames(),
+            (unsigned long long)surface.presentErrors());
         respond(fd, 200, "application/json", std::string(body, (size_t)m));
     } else {
         respond(fd, 404, "text/plain", "not found: try /screenshot or /state\n");

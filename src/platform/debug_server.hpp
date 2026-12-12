@@ -6,7 +6,7 @@ namespace platform {
 
 // Minimal HTTP debug server (Task 5 skeleton; full gating in Task 6).
 //   GET /screenshot -> PNG of the current frame (captureFramePNG)
-//   GET /state      -> JSON {state, version, width, height, frames, ffmpeg}
+//   GET /state      -> JSON {state, width, height, frames, presentErrors}
 // Single-threaded: poll() accepts/handles one request per frame-loop
 // iteration. Default port 9999 (9998 is taken on the TV by a Cast
 // shell service); override with SILO_DEBUG_PORT.
