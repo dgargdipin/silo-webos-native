@@ -1,4 +1,5 @@
 #include "player/demuxer.hpp"
+#include "player/range_avio.hpp"
 
 #ifdef SILO_HAVE_FFMPEG
 
@@ -28,6 +29,7 @@ int64_t rescaleToNs(int64_t value, AVRational timeBase) {
 
 struct Demuxer::Impl {
     AVFormatContext* fmt = nullptr;
+    std::unique_ptr<RangeAvio> avio; // owns AVIOContext while fmt->pb points at it
 };
 
 Demuxer::Demuxer() : impl_(std::make_unique<Impl>()) {}
@@ -43,8 +45,10 @@ const StreamInfo* Demuxer::findStream(StreamKind kind) const {
 
 void Demuxer::close() {
     if (impl_ && impl_->fmt) {
+        if (impl_->avio) impl_->fmt->pb = nullptr; // we free AVIOContext via RangeAvio below
         avformat_close_input(&impl_->fmt);
     }
+    if (impl_) impl_->avio.reset();
     streams_.clear();
     durationNs_ = 0;
     eof_ = false;
@@ -63,7 +67,54 @@ bool Demuxer::open(const std::string& path, std::string& error) {
         return false;
     }
     impl_->fmt = fmt;
-    rc = avformat_find_stream_info(fmt, nullptr);
+    return finishOpen(error);
+}
+
+bool Demuxer::openUrl(const std::string& url, std::string& error) {
+    close();
+    error_.clear();
+#ifdef SILO_HAVE_LIBCURL
+    impl_->avio = std::make_unique<RangeAvio>();
+    std::string aerr;
+    if (!impl_->avio->open(url, aerr)) {
+        error = "avformat_open_input failed (range-avio): " + aerr;
+        error_ = error;
+        impl_->avio.reset();
+        return false;
+    }
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (!fmt) {
+        error = "avformat_alloc_context failed (range-avio)";
+        error_ = error;
+        impl_->avio.reset();
+        return false;
+    }
+    fmt->pb = impl_->avio->context();
+    int rc = avformat_open_input(&fmt, url.c_str(), nullptr, nullptr);
+    if (rc < 0 || !fmt) {
+        char buf[256];
+        av_strerror(rc, buf, sizeof(buf));
+        error = "avformat_open_input failed (HTTP " + std::to_string(impl_->avio->httpCode()) +
+                "): " + std::string(buf) + " range-avio: " + impl_->avio->lastError();
+        error_ = error;
+        if (fmt) { if (impl_->avio) fmt->pb = nullptr; avformat_free_context(fmt); }
+        // avformat_open_input may have freed pb on failure; don't double-free.
+        if (impl_->avio) impl_->avio->releaseContext();
+        impl_->avio.reset();
+        return false;
+    }
+    impl_->fmt = fmt;
+    return finishOpen(error);
+#else
+    error = "openUrl: libcurl not linked (SILO_HAVE_LIBCURL)";
+    error_ = error;
+    return false;
+#endif
+}
+
+bool Demuxer::finishOpen(std::string& error) {
+    AVFormatContext* fmt = impl_->fmt;
+    int rc = avformat_find_stream_info(fmt, nullptr);
     if (rc < 0) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));

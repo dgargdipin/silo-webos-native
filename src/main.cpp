@@ -136,19 +136,33 @@ int main() {
 #ifdef SILO_HAVE_FFMPEG
     {
         std::error_code ec;
-        const bool enabled = std::filesystem::exists(appDir + "/spike.enabled", ec) &&
-                             std::filesystem::exists(appDir + "/fixture.mkv", ec);
-        if (enabled) {
-            std::string err;
-            {
-                std::ifstream modeFile(appDir + "/spike.mode");
-                std::string m;
-                if (modeFile && std::getline(modeFile, m)) {
-                    while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                    if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr") spike.mode = m;
+        // Range mode (M1 task 12): spike.mode=range + spike.url ->
+        // openUrl (libcurl range AVIO) instead of fixture.mkv; the
+        // fixture file need not exist in that mode.
+        std::string rangeUrl;
+        {
+            std::ifstream modeFile(appDir + "/spike.mode");
+            std::string m;
+            if (modeFile && std::getline(modeFile, m)) {
+                while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
+                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range") spike.mode = m;
+            }
+            if (spike.mode == "range") {
+                std::ifstream urlFile(appDir + "/spike.url");
+                if (urlFile && std::getline(urlFile, rangeUrl)) {
+                    while (!rangeUrl.empty() && (rangeUrl.back() == '\r' || rangeUrl.back() == '\n' || rangeUrl.back() == ' ')) rangeUrl.pop_back();
                 }
             }
-            if (spike.demux.open(appDir + "/fixture.mkv", err)) {
+        }
+        const bool enabled = std::filesystem::exists(appDir + "/spike.enabled", ec) &&
+                             (std::filesystem::exists(appDir + "/fixture.mkv", ec) ||
+                              (spike.mode == "range" && !rangeUrl.empty()));
+        if (enabled) {
+            std::string err;
+            const bool opened = spike.mode == "range"
+                                    ? spike.demux.openUrl(rangeUrl, err)
+                                    : spike.demux.open(appDir + "/fixture.mkv", err);
+            if (opened) {
                 if (const auto* v = spike.demux.findStream(player::StreamKind::Video)) {
                     spike.videoTransfer = v->colorTransfer;
                     const bool conv = spike.converter.open(v->codecName, v->extradata);

@@ -53,9 +53,9 @@ exec docker run --rm \
   sh -c '
     set -eu
     if [ -z "${SILO_TOOLS_IMAGE:-}" ]; then
-      apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ccache $EXTRA_PACKAGES >/dev/null
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends cmake ccache libcurl4-openssl-dev $EXTRA_PACKAGES >/dev/null
     elif [ -n "${EXTRA_PACKAGES:-}" ]; then
-      apt-get update -qq && apt-get install -y -qq --no-install-recommends $EXTRA_PACKAGES >/dev/null
+      apt-get update -qq && apt-get install -y -qq --no-install-recommends libcurl4-openssl-dev $EXTRA_PACKAGES >/dev/null
     fi
     setpriv --reuid="$HOST_UID" --regid="$HOST_GID" --clear-groups sh -c '\''
       set -eu

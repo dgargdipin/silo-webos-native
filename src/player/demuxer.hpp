@@ -49,6 +49,7 @@ public:
     Demuxer& operator=(const Demuxer&) = delete;
 
     bool open(const std::string& path, std::string& error);
+    bool openUrl(const std::string& url, std::string& error); // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl
     void close();
     bool isOpen() const;
 
@@ -70,6 +71,7 @@ public:
     bool seekToNs(int64_t targetNs);
 
 private:
+    bool finishOpen(std::string& error);
     struct Impl;
     std::unique_ptr<Impl> impl_;
     std::vector<StreamInfo> streams_;
