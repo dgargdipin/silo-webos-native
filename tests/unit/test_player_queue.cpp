@@ -45,15 +45,20 @@ player::Packet nextPacket(MediaStream& s) {
 
 // Fake Starfish feed: accepts by default, can refuse a stream N times.
 struct FakePipe {
-    int64_t costNs = 50000; // 50 us per Feed
+    // Variable Feed cost (10 us .. 220 us), not a fixed 50 us assumption:
+    // the pump must honour its elapsed-work bound with real call variance.
+    std::vector<int64_t> costsNs{10000, 50000, 220000, 12000, 150000};
+    size_t costIndex = 0;
     int videoRefusalsLeft = 0;
     int audioRefusalsLeft = 0;
     std::vector<uint64_t> videoFed;
     std::vector<uint64_t> audioFed;
 
+    int64_t nextCostNs() { return costsNs[costIndex++ % costsNs.size()]; }
+
     player::FeedOutcome operator()(player::FeedChoice choice, const player::Packet& p) {
         player::FeedOutcome out;
-        out.elapsedNs = costNs;
+        out.elapsedNs = nextCostNs();
         int& refusals =
             choice == player::FeedChoice::Video ? videoRefusalsLeft : audioRefusalsLeft;
         if (refusals > 0) {
@@ -77,7 +82,9 @@ struct TraceResult {
 };
 
 // Replays a UI-driven trace: demux reads ahead independently of
-// presentation, the scheduler pumps at each irregular UI tick.
+// presentation, the scheduler pumps at each irregular UI tick. Lead is
+// sampled both before and after the pump so starvation between wakes is not
+// hidden by the work the pump just did.
 TraceResult runTrace(int64_t uiIntervalNs, int64_t durationNs, int64_t audioIntervalNs,
                      int64_t videoIntervalNs) {
     player::PacketQueue videoQ, audioQ;
@@ -95,15 +102,18 @@ TraceResult runTrace(int64_t uiIntervalNs, int64_t durationNs, int64_t audioInte
                audioQ.push(nextPacket(audio)) == player::PushResult::Ok) {
         }
         sched.onPresentation(nowNs);
-        sched.pump(nowNs, videoQ, audioQ, pipe);
-        if (nowNs > 500LL * 1000 * 1000) { // after startup
+        auto sampleLead = [&] {
+            if (nowNs <= 500LL * 1000 * 1000) return; // after startup
             if (sched.hasAccepted(player::StreamKind::Video))
                 result.minVideoLeadNs = std::min(result.minVideoLeadNs,
                                                 sched.acceptedEndNs(player::StreamKind::Video) - nowNs);
             if (sched.hasAccepted(player::StreamKind::Audio))
                 result.minAudioLeadNs = std::min(result.minAudioLeadNs,
                                                 sched.acceptedEndNs(player::StreamKind::Audio) - nowNs);
-        }
+        };
+        sampleLead(); // what the previous wake left for this tick
+        sched.pump(nowNs, videoQ, audioQ, pipe);
+        sampleLead(); // after this wake
         result.maxVideoQueue = std::max(result.maxVideoQueue, videoQ.size());
         result.maxAudioQueue = std::max(result.maxAudioQueue, audioQ.size());
     }
@@ -339,4 +349,60 @@ TEST_CASE("feed scheduler: drain has nothing to submit and keeps accepted end") 
     CHECK(sched.choose(1000000000LL, videoQ, audioQ) == player::FeedChoice::None);
     CHECK(sched.nextWakeDelayNs(1000000000LL, videoQ, audioQ) == 16000000LL);
     CHECK(sched.acceptedEndNs(player::StreamKind::Video) == endNs);
+}
+
+TEST_CASE("feed scheduler: demux EOF drains the retained queue as presentation advances") {
+    // Integrated EOF: demux reads ahead while the feed is busy, the producer
+    // then stops, playback keeps advancing and every retained packet must
+    // still be accepted -- no stall, no dropped head.
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched;
+    FakePipe pipe; // variable Feed costs
+    MediaStream video{player::StreamKind::Video, 1000000000LL / 24};
+    MediaStream audio{player::StreamKind::Audio, 1000000000LL * 32 / 1500};
+    const int64_t lookAheadNs = 1600LL * 1000 * 1000;
+    int64_t nowNs = 0;
+    const int64_t eofNs = 2LL * 1000 * 1000 * 1000;
+    for (; nowNs < eofNs; nowNs += 16000000) {
+        while (video.nextPtsNs <= nowNs + lookAheadNs &&
+               videoQ.push(nextPacket(video)) == player::PushResult::Ok) {
+        }
+        while (audio.nextPtsNs <= nowNs + lookAheadNs &&
+               audioQ.push(nextPacket(audio)) == player::PushResult::Ok) {
+        }
+    }
+    REQUIRE(!videoQ.empty()); // EOF with a real backlog still retained
+    sched.onPresentation(0);
+    int guard = 0;
+    while ((videoQ.head() || audioQ.head()) && guard++ < 10000) {
+        nowNs += 16000000;
+        sched.onPresentation(nowNs);
+        sched.pump(nowNs, videoQ, audioQ, pipe);
+    }
+    CHECK(guard < 10000); // bounded: no infinite drain loop
+    CHECK(videoQ.empty());
+    CHECK(audioQ.empty());
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) > 0);
+}
+
+TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadlocks") {
+    // The pipeline may never deliver a clock callback: the first accepted
+    // segment timestamp is the clock, the horizon bounds the feed and the
+    // wake delay waits for presentation instead of spinning.
+    player::PacketQueue videoQ, audioQ;
+    player::FeedScheduler sched; // onPresentation() deliberately never called
+    FakePipe pipe;               // variable Feed costs
+    for (uint64_t i = 0; i < 100; ++i) {
+        player::Packet p = makePacket(player::StreamKind::Video, (int64_t)i * 40000000, "v", i + 1);
+        p.durationNs = 40000000;
+        REQUIRE(videoQ.push(std::move(p)) == player::PushResult::Ok);
+    }
+    for (int wake = 0; wake < 100; ++wake) sched.pump(0, videoQ, audioQ, pipe);
+    REQUIRE(sched.hasAccepted(player::StreamKind::Video));
+    CHECK(sched.acceptedEndNs(player::StreamKind::Video) <= 1600000000LL + 40000000LL);
+    CHECK(!videoQ.empty()); // beyond the horizon: retained, not dropped
+    CHECK(sched.nextWakeDelayNs(0, videoQ, audioQ) == 16000000LL); // wait for presentation
+    const size_t fed = pipe.videoFed.size();
+    sched.pump(0, videoQ, audioQ, pipe);
+    CHECK(pipe.videoFed.size() == fed); // no progress, but no spin either
 }

@@ -65,25 +65,57 @@ def as_int(value):
 
 
 def normalize_state(state, run_meta, seq, elapsed_ms):
-    """Map the current /state into the audit 4.2 minimum groups.
+    """Map /state into the player.schemaVersion=1 groups.
 
-    Every value the app does not publish is null; nothing is inferred from a
-    different stream (see audio.presentedPtsNs).
+    Typed groups are read from ``player``: the app never publishes root-level
+    run/session/video groups. Without schemaVersion=1 the flat compatibility
+    fields are used only where they mean the same fact. Everything the app
+    does not publish stays null -- a resolution cap is not a stream dimension,
+    a segment dispatch is not a Play acceptance, and the video clock is not
+    audio presentation.
     """
     p = player_of(state)
-    raw_run = state.get("run") if isinstance(state.get("run"), dict) else {}
-    session_raw = state.get("session") if isinstance(state.get("session"), dict) else {}
-    video_raw = state.get("video") if isinstance(state.get("video"), dict) else {}
-    pres = as_int(p.get("presentationPtsNs"))
-    if pres is not None and pres < 0:
-        pres = None
-    last_video = as_int(p.get("lastFedVideoPtsNs"))
-    last_audio = as_int(p.get("lastFedAudioPtsNs"))
+    schema = as_int(p.get("schemaVersion"))
+    typed = schema == 1
 
-    def lead(last):
-        if pres is None or last is None or last < 0:
+    def group(name):
+        g = p.get(name) if typed else None
+        return g if isinstance(g, dict) else {}
+
+    run_g = group("run")
+    session_g = group("session")
+    clock_g = group("clock")
+    video_g = group("video")
+    audio_g = group("audio")
+    pipeline_g = group("pipeline")
+    timing_g = group("timing")
+
+    # Flat compatibility fields (existing app). -1 is the app's unknown
+    # sentinel; other negative media timestamps are preserved.
+    def flat(key, sentinel=-1):
+        n = as_int(p.get(key))
+        return None if n is None or n == sentinel else n
+
+    def num(g, key, flat_key=None):
+        if typed and key in g:
+            return as_int(g.get(key))
+        return flat(flat_key) if flat_key else None
+
+    pres = num(clock_g, "presentationPtsNs", "presentationPtsNs")
+    last_video = num(video_g, "lastFedPtsNs", "lastFedVideoPtsNs")
+    last_audio = num(audio_g, "lastFedPtsNs", "lastFedAudioPtsNs")
+    max_video_end = num(video_g, "maxFedEndNs")
+    max_audio_end = num(audio_g, "maxFedEndNs")
+
+    def lead(accepted_end, last_pts):
+        # player.schemaVersion=1: leadMs = (maxFedEndNs - presentationPtsNs)/1e6.
+        # Positive means fed ahead of the clock; negative is starvation. With
+        # no published end, last accepted PTS is a conservative lower bound
+        # on the same signed quantity.
+        anchor = accepted_end if accepted_end is not None else last_pts
+        if pres is None or anchor is None:
             return None
-        return round((pres - last) / 1e6, 3)
+        return round((anchor - pres) / 1e6, 3)
 
     first_failure = None
     if p.get("startupFailed"):
@@ -91,54 +123,119 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
     elif p.get("lastError"):
         first_failure = str(p["lastError"])
 
+    stage_names = {1: "feeding", 2: "draining", 3: "done", 4: "failed"}
+    stage = session_g.get("stage")
+    if stage is None:
+        stage = stage_names.get(as_int(p.get("spikeStage")))
+
+    def flat_bool(key):
+        return bool(p[key]) if key in p else None
+
+    def timing(name):
+        v = timing_g.get(name)
+        if not isinstance(v, dict) and name in ("renderMs", "swapMs"):
+            v = p.get(name)  # same measurement, flat compatibility field
+        if not isinstance(v, dict):
+            return None
+        return {"n": as_int(v.get("n")), "avg": v.get("avg"),
+                "p95": v.get("p95"), "max": v.get("max")}
+
     return {
+        "schemaVersion": schema,
         "run": {
-            "id": raw_run.get("id", run_meta.get("id")),
-            "idSource": "app" if raw_run.get("id") else run_meta.get("idSource"),
-            "gitSha": raw_run.get("gitSha"),
-            "binarySha256": run_meta.get("binarySha256"),
-            "fixtureSha256": run_meta.get("fixtureSha256"),
-            "firmware": raw_run.get("firmware"),
-            "platformCode": as_int(p.get("platformCode")),
+            # Only the app's own id counts as run identity; the host id is
+            # recorded as expectedId so an existing process cannot pass.
+            "id": run_g.get("id"),
+            "idSource": "app" if run_g.get("id") is not None else "unavailable",
+            "expectedId": run_meta.get("id"),
+            "gitSha": run_g.get("gitSha"),
+            "binarySha256": run_g.get("binarySha256"),
+            "fixtureSha256": run_g.get("fixtureSha256"),
+            "mode": run_g.get("mode"),
+            "firmware": run_g.get("firmware"),
+            "platformCode": flat("platformCode"),
             "elapsedMs": round(elapsed_ms, 1),
             "snapshotSeq": seq,
         },
         "session": {
-            "generation": session_raw.get("generation"),
-            "segment": session_raw.get("segment"),
-            "stage": session_raw.get("stage") or ("playing" if p.get("playing") else None),
-            "playAccepted": bool(p.get("startSegmentAccepted")) if "startSegmentAccepted" in p else None,
-            "playingObserved": bool(p.get("playing")) if "playing" in p else None,
+            "generation": session_g.get("generation"),
+            "segmentId": session_g.get("segmentId"),
+            "stage": stage,
+            "loaded": session_g.get("loaded") if "loaded" in session_g else flat_bool("loaded"),
+            # startSegmentAccepted is only a segment dispatch, not Play().
+            "playAccepted": session_g.get("playAccepted"),
+            "playingObserved": (session_g.get("playingObserved")
+                                if "playingObserved" in session_g else flat_bool("playing")),
+            "demuxEof": session_g.get("demuxEof"),
+            "eosRequested": session_g.get("eosRequested"),
+            "eosCompleted": session_g.get("eosCompleted"),
+            "unloadCompleted": session_g.get("unloadCompleted"),
             "firstFailure": first_failure,
-            "outcome": session_raw.get("outcome"),
+            "outcome": session_g.get("outcome"),
+        },
+        "clock": {
+            "presentationPtsNs": pres,
+            "presentationAgeMs": as_int(clock_g.get("presentationAgeMs")),
+            "frameReadyCount": num(clock_g, "frameReadyCount", "frameReady"),
+            "playbackRate": clock_g.get("playbackRate"),
+            "maxCallbackGapMs": as_int(clock_g.get("maxCallbackGapMs")),
+            "droppedFrames": num(clock_g, "droppedFrames", "droppedFrames"),
         },
         "video": {
-            "streamIndex": None,
-            "codec": video_raw.get("codec"),
-            "width": as_int(p.get("maxResWidth")),
-            "height": as_int(p.get("maxResHeight")),
+            "streamIndex": as_int(video_g.get("streamIndex")),
+            "codec": video_g.get("sourceCodec"),
+            "sourceCodec": video_g.get("sourceCodec"),
+            "wireCodec": video_g.get("wireCodec"),
+            # Actual stream geometry only; maxResWidth/Height are firmware caps.
+            "width": as_int(video_g.get("width")),
+            "height": as_int(video_g.get("height")),
+            "fpsRate": as_int(video_g.get("fpsRate")),
+            "fpsScale": as_int(video_g.get("fpsScale")),
+            "hdrType": video_g.get("hdrType"),
+            "dvProfile": as_int(video_g.get("dvProfile")),
+            "dvCompatibilityId": as_int(video_g.get("dvCompatibilityId")),
+            "elPresent": video_g.get("elPresent"),
+            "rpuPresent": video_g.get("rpuPresent"),
+            "exportedReady": video_g.get("exportedReady"),
             "lastAcceptedPtsNs": last_video,
-            "maxAcceptedEndNs": None,
+            "maxAcceptedEndNs": max_video_end,
             "presentationPtsNs": pres,
-            "queuePackets": None,
-            "feedFull": as_int(p.get("bufferFullEvents")),
-            "acceptedLeadMs": lead(last_video),
+            "queuePackets": as_int(video_g.get("queuePackets")),
+            "queueBytes": as_int(video_g.get("queueBytes")),
+            "fedPackets": num(video_g, "fedPackets", "fedVideoPackets"),
+            "fedBytes": as_int(video_g.get("fedBytes")),
+            "feedFull": num(video_g, "feedFullCount", "bufferFullEvents"),
+            "minLeadMs": as_int(video_g.get("minLeadMs")),
+            "maxFeedGapMs": as_int(video_g.get("maxFeedGapMs")),
+            "acceptedLeadMs": lead(max_video_end, last_video),
         },
         "audio": {
-            "streamIndex": None,
-            "sourceCodec": None,
-            "wireCodec": None,
-            "profile": None,
-            "channels": None,
-            "sampleRate": None,
+            "streamIndex": as_int(audio_g.get("streamIndex")),
+            "sourceCodec": audio_g.get("sourceCodec"),
+            "wireCodec": audio_g.get("wireCodec"),
+            "profile": audio_g.get("profile"),
+            "channels": as_int(audio_g.get("channels")),
+            "sampleRateHz": as_int(audio_g.get("sampleRateHz", audio_g.get("sampleRate"))),
+            "layout": audio_g.get("layout"),
+            "framing": audio_g.get("framing"),
+            "route": audio_g.get("route"),
             "lastAcceptedPtsNs": last_audio,
-            "acceptedLeadMs": lead(last_audio),
-            # The shared pipeline clock is not proof of audio output; keep it
-            # separate and never copy the video PTS into it (audit 4.4).
-            "presentedPtsNs": None,
-            "bufferUsedBytes": None,
-            "bufferTotalBytes": None,
-            "trackSelected": as_int(p.get("activeAudioStream")),
+            "maxAcceptedEndNs": max_audio_end,
+            "fedPackets": num(audio_g, "fedPackets", "fedAudioPackets"),
+            "fedBytes": as_int(audio_g.get("fedBytes")),
+            "queuePackets": as_int(audio_g.get("queuePackets")),
+            "queueBytes": as_int(audio_g.get("queueBytes")),
+            "feedFull": num(audio_g, "feedFullCount", "bufferFullEvents"),
+            "minLeadMs": as_int(audio_g.get("minLeadMs")),
+            "maxFeedGapMs": as_int(audio_g.get("maxFeedGapMs")),
+            "acceptedLeadMs": lead(max_audio_end, last_audio),
+            # Independent audio presentation stays null: the shared pipeline
+            # clock is not proof of audio output and the video PTS is never
+            # copied into it (audit 4.4).
+            "presentedPtsNs": as_int(audio_g.get("presentedPtsNs")),
+            "bufferUsedBytes": as_int(audio_g.get("bufferUsedBytes")),
+            "bufferTotalBytes": as_int(audio_g.get("bufferTotalBytes")),
+            "trackSelected": num(audio_g, "trackSelected", "activeAudioStream"),
         },
         "output": {
             "windowExported": str(state.get("route", "")).endswith(":exported"),
@@ -146,20 +243,31 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "videoVisibleVerified": None,
             "audioAudibleVerified": None,
         },
+        "pipeline": {
+            "bufferLowCount": as_int(pipeline_g.get("bufferLowCount")),
+            "bufferFullCount": num(pipeline_g, "bufferFullCount", "bufferFullEvents"),
+            "feedErrors": num(pipeline_g, "feedErrors", "feedErrors"),
+            "errors": num(pipeline_g, "errors", "errors"),
+            "firstError": pipeline_g.get("firstError"),
+            "lastError": pipeline_g.get("lastError") if typed else p.get("lastError"),
+            "recentEvents": pipeline_g.get("recentEvents") if typed else p.get("recentEvents"),
+        },
+        "timing": {name: timing(name) for name in
+                   ("loopMs", "renderMs", "swapMs", "demuxMs", "feedMs")},
         "counters": {
-            "loads": as_int(p.get("loads")),
-            "loadCompleted": as_int(p.get("loadCompleted")),
-            "unloads": as_int(p.get("unloads")),
-            "unloadCompleted": as_int(p.get("unloadCompleted")),
-            "frameReady": as_int(p.get("frameReady")),
-            "errors": as_int(p.get("errors")),
-            "feedOk": as_int(p.get("feedOk")),
-            "feedErrors": as_int(p.get("feedErrors")),
-            "fedVideoPackets": as_int(p.get("fedVideoPackets")),
-            "fedAudioPackets": as_int(p.get("fedAudioPackets")),
-            "endOfStream": as_int(p.get("endOfStream")),
-            "eosSettled": bool(p.get("eosSettled")) if "eosSettled" in p else None,
-            "droppedFrames": as_int(p.get("droppedFrames")),
+            "loads": flat("loads"),
+            "loadCompleted": flat("loadCompleted"),
+            "unloads": flat("unloads"),
+            "unloadCompleted": flat("unloadCompleted"),
+            "frameReady": flat("frameReady"),
+            "errors": flat("errors"),
+            "feedOk": flat("feedOk"),
+            "feedErrors": flat("feedErrors"),
+            "fedVideoPackets": flat("fedVideoPackets"),
+            "fedAudioPackets": flat("fedAudioPackets"),
+            "endOfStream": flat("endOfStream"),
+            "eosSettled": flat_bool("eosSettled"),
+            "droppedFrames": flat("droppedFrames"),
             "lastEvent": p.get("lastEvent"),
             "lastError": p.get("lastError"),
         },
@@ -204,15 +312,17 @@ class EventHistory:
 
 
 def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
-             consecutive_http_failures, fixture_present, binary_present, run_id_changed):
+             consecutive_http_failures, fixture_present, binary_present, run_id_changed,
+             expected_run_id=None, artifact_mismatch=None):
     """Return (outcome, detail) or (None, None).
 
     Rule order is deliberate: identity and input evidence come before playback
-    criteria, and "ok" is only returned for a terminal state.
+    criteria, and "ok" is only returned for a terminal state with positive
+    frame progression, a successful terminal stage and a completed unload.
     """
     c = snap["counters"]
     p = player_of(raw)
-    log = " ".join(raw.get("log") or []) if isinstance(raw.get("log"), list) else ""
+    log = " ".join(str(x) for x in raw.get("log") or []) if isinstance(raw.get("log"), list) else ""
     elapsed = now_ms - first_seen_ms
     if not fixture_present:
         return "missing-file", "fixture not found: " + str(args.fixture)
@@ -224,6 +334,8 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
         return "http-error", "state endpoint never answered"
     if run_id_changed:
         return "run-id-changed", run_id_changed
+    if artifact_mismatch:
+        return "artifact-mismatch", artifact_mismatch
     if args.expect_codec:
         codec = snap["video"]["codec"]
         if codec is None:
@@ -239,12 +351,30 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
     if frames == 0 and fed_video >= args.zero_frame_packets and elapsed > args.zero_frame_after_ms:
         return "zero-frame-timeout", "fedVideoPackets=%d frameReady=0 after %dms" % (
             fed_video, args.zero_frame_after_ms)
-    terminal = (any(m in log for m in TERMINAL_LOG_MARKERS)
-                or bool(c["unloadCompleted"]) or c["eosSettled"] is True)
-    identity_ok = args.allow_host_run_id or snap["run"]["idSource"] == "app"
+
+    unloads = c["unloads"] or 0
+    unload_done = c["unloadCompleted"] or 0
+    unload_pending = unloads > unload_done
+    failed_stage = "spike-failed" in log
+    successful_stage = "spike: done" in log or unload_done > 0
+    terminal = (failed_stage or successful_stage or c["eosSettled"] is True
+                or any(m in log for m in TERMINAL_LOG_MARKERS))
+    identity_ok = (snap["run"]["idSource"] == "app"
+                   and (expected_run_id is None or snap["run"]["id"] == expected_run_id)
+                   and not run_id_changed)
     if terminal:
-        if args.expect_unload and not c["unloadCompleted"]:
+        if failed_stage:
+            return "rejected-criteria", "app reported spike-failed"
+        # A requested unload still in flight is not a terminal result yet:
+        # keep observing instead of accepting or rejecting early.
+        if unload_pending:
+            return None, None
+        if args.expect_unload and not unload_done:
             return "rejected-criteria", "terminal without unloadCompleted"
+        if not successful_stage:
+            return "rejected-criteria", "terminal without successful stage/unload"
+        if frames <= 0:
+            return "rejected-criteria", "terminal with frameReady=0 (no frame progression)"
         if args.expect_eos and not c["eosSettled"]:
             return "rejected-criteria", "terminal without eosSettled"
         if args.expect_min_frames and frames < args.expect_min_frames:
@@ -254,16 +384,14 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
                                                                      args.expect_video_packets)
         if c["errors"] is not None and c["errors"] > args.max_errors:
             return "rejected-criteria", "errors=%d > %d" % (c["errors"], args.max_errors)
-        if "spike-failed" in log:
-            return "rejected-criteria", "app reported spike-failed"
         if not identity_ok:
-            return "run-id-unavailable", "app /state has no run.id (host identity only)"
+            return "run-id-unavailable", "app /state has no matching run.id"
         return "ok", "terminal reached"
     if elapsed > args.deadline_ms:
         if fed_video and frames == 0:
             return "zero-frame-timeout", "no frame in %dms" % args.deadline_ms
         if not identity_ok:
-            return "run-id-unavailable", "app /state has no run.id (host identity only)"
+            return "run-id-unavailable", "app /state has no matching run.id"
         return "timeout", "no terminal state in %dms" % args.deadline_ms
     return None, None
 
@@ -315,7 +443,7 @@ def _selftest_args(**over):
                 allow_feed_errors=False, zero_frame_packets=30,
                 zero_frame_after_ms=2000, deadline_ms=5000, expect_unload=True,
                 expect_eos=True, expect_min_frames=10, expect_video_packets=0,
-                max_errors=0, allow_host_run_id=False)
+                max_errors=0)
     base.update(over)
     return argparse.Namespace(**base)
 
@@ -327,51 +455,95 @@ def self_test():
     def raw(**player):
         return {"route": "spike", "player": player, "log": []}
 
+    def typed(**groups):
+        player = {"schemaVersion": 1}
+        player.update(groups)
+        return {"route": "spike", "player": player, "log": []}
+
     def snap(r):
-        return normalize_state(r, {"id": "run-1", "idSource": "app"}, 1, 100.0)
+        return normalize_state(r, {"id": "run-1"}, 1, 100.0)
 
     t = 10000.0
-    good = raw(frameReady=12, unloadCompleted=1, eosSettled=True, presentationPtsNs=10,
-               lastFedVideoPtsNs=9, fedVideoPackets=20, errors=0)
+    # A complete terminal run: frames progressed, successful stage, unload
+    # completed and the app's own run.id matches the generated id.
+    good = typed(run={"id": "run-1"}, session={"stage": "done", "playAccepted": True},
+                 clock={"presentationPtsNs": 0},
+                 video={"lastFedPtsNs": 9, "maxFedEndNs": 10},
+                 audio={"lastFedPtsNs": 9, "maxFedEndNs": 10})
+    good["player"].update(frameReady=12, unloads=1, unloadCompleted=1, eosSettled=True,
+                         fedVideoPackets=20, errors=0)
     cases = [
         ("ok", good, a, True, True, 0, None),
-        ("codec-mismatch", {"route": "spike", "video": {"codec": "AV1"}, "player": {"frameReady": 1},
-                            "log": []}, _selftest_args(expect_codec="H265"), True, True, 0, None),
+        ("codec-mismatch", {"route": "spike", "player": {"schemaVersion": 1, "frameReady": 1,
+                                                   "video": {"sourceCodec": "AV1"}},
+                             "log": []}, _selftest_args(expect_codec="H265"), True, True, 0, None),
         ("missing-file", good, a, False, True, 0, None),
         ("zero-frame-timeout", raw(frameReady=0, fedVideoPackets=40), a, True, True, 0, None),
         ("rejected-feed", raw(frameReady=0, feedErrors=2), a, True, True, 0, None),
-        ("timeout", raw(frameReady=0, fedVideoPackets=0), a, True, True, 0, None),
+        ("timeout", typed(run={"id": "run-1"}, frameReady=0, fedVideoPackets=0),
+         a, True, True, 0, None),
         ("crash", raw(frameReady=1), a, True, True, 3, None),
-        ("run-id-changed", good, a, True, True, 0, "run.id changed"),
+        ("run-id-changed", good, a, True, True, 0, "expected run-1 got run-9"),
+        # A terminal state with no frame progression is never ok.
+        ("rejected-criteria", raw(frameReady=0, unloads=1, unloadCompleted=1, eosSettled=True),
+         a, True, True, 0, None),
+        # EOS before unload: rejected when no unload is pending, waited when one is.
+        ("rejected-criteria", raw(frameReady=12, unloads=0, unloadCompleted=0, eosSettled=True),
+         a, True, True, 0, None),
     ]
     seen = {}
     failures = []
     for want, state, case_args, fixture, binary, http_fails, rid_changed in cases:
         got, detail = classify(snap(state), state, case_args, t, t + 6000, True,
-                               http_fails, fixture, binary, rid_changed)
+                               http_fails, fixture, binary, rid_changed, "run-1")
         seen[want] = got
         if got != want:
             failures.append("%s -> %s (%s)" % (want, got, detail))
-    # No app run.id: distinct identity outcome unless explicitly allowed.
-    got, _ = classify(snap(good), good, _selftest_args(), t, t + 6000, True, 0, True, True, None)
-    host = normalize_state(good, {"id": "host-1", "idSource": "host"}, 1, 1.0)
-    got_host, _ = classify(host, good, _selftest_args(), t, t, True, 0, True, True, None)
+
+    # Pending unload is not terminal yet: keep waiting, do not accept or reject.
+    pending = raw(frameReady=12, unloads=1, unloadCompleted=0, eosSettled=True)
+    got_pending, _ = classify(snap(pending), pending, a, t, t + 1000, True, 0, True, True, None, "run-1")
+    if got_pending is not None:
+        failures.append("pending unload -> " + str(got_pending))
+
+    # No app run.id: distinct identity outcome; the host id is never identity.
+    host = raw(frameReady=12, unloads=1, unloadCompleted=1, eosSettled=True,
+               fedVideoPackets=20, errors=0)
+    got_host, _ = classify(snap(host), host, a, t, t + 1000, True, 0, True, True, None, "run-1")
     if got_host != "run-id-unavailable":
         failures.append("run-id-unavailable -> " + str(got_host))
-    if got != "ok":
-        failures.append("app identity ok -> " + str(got))
-    # Honesty: unknown audio presentation stays null, leads are separate.
-    n = snap(raw(presentationPtsNs=5000000000, lastFedAudioPtsNs=4000000000,
-                 lastFedVideoPtsNs=4500000000))
+    got_mismatch, _ = classify(snap(good), good, a, t, t + 1000, True, 0, True, True, None, "run-2")
+    if got_mismatch != "run-id-unavailable":
+        failures.append("run.id mismatch -> " + str(got_mismatch))
+
+    # Honesty: unknown audio presentation stays null, leads are signed
+    # accepted-end minus presentation (negative = starvation).
+    n = snap(typed(clock={"presentationPtsNs": 5000000000},
+                   audio={"lastFedPtsNs": 4000000000},
+                   video={"lastFedPtsNs": 4500000000}))
     if n["audio"]["presentedPtsNs"] is not None:
         failures.append("audio.presentedPtsNs must stay null")
-    if n["audio"]["acceptedLeadMs"] != 1000.0 or n["video"]["acceptedLeadMs"] != 500.0:
+    if n["audio"]["acceptedLeadMs"] != -1000.0 or n["video"]["acceptedLeadMs"] != -500.0:
         failures.append("stream leads wrong: %r %r" % (n["audio"]["acceptedLeadMs"],
-                                                      n["video"]["acceptedLeadMs"]))
-    if n["audio"]["bufferUsedBytes"] is not None or n["run"]["firmware"] is not None:
+                                                       n["video"]["acceptedLeadMs"]))
+    n_end = snap(typed(clock={"presentationPtsNs": 5000000000},
+                       audio={"lastFedPtsNs": 4000000000, "maxFedEndNs": 4100000000}))
+    if n_end["audio"]["acceptedLeadMs"] != -900.0:
+        failures.append("maxFedEndNs must be the lead anchor: %r" %
+                        n_end["audio"]["acceptedLeadMs"])
+
+    # Capability caps and segment dispatch are not stream dimensions or
+    # Play acceptance; unavailable facts stay null.
+    flat = snap(raw(maxResWidth=3840, maxResHeight=2160, startSegmentAccepted=3))
+    if flat["video"]["width"] is not None or flat["video"]["height"] is not None:
+        failures.append("resolution caps must not become stream dimensions")
+    if flat["session"]["playAccepted"] is not None:
+        failures.append("segment acceptance must not become playAccepted")
+    if flat["audio"]["bufferUsedBytes"] is not None or flat["run"]["firmware"] is not None:
         failures.append("unknown fields must be null")
-    if n["output"]["videoVisibleVerified"] is not None:
+    if flat["output"]["videoVisibleVerified"] is not None:
         failures.append("output verification must not be claimed")
+
     # Event chronology: overlap appended once, wrap counted as a discontinuity.
     h = EventHistory()
     h.update(["a", "b", "c"])
@@ -402,6 +574,17 @@ def write_json(path, value):
         json.dump(value, f, indent=2)
 
 
+def early_failure(final_path, outcome, detail, run_meta):
+    """Record a pre-launch command failure as its own machine-readable outcome."""
+    final = {"outcome": outcome, "detail": detail, "firstFailure": detail,
+             "runId": run_meta["id"], "runIdSource": run_meta["idSource"],
+             "runIdChanged": None, "terminalSnapshotSeq": 0, "elapsedMs": 0.0,
+             "finalSnapshot": None, "events": {"lines": [], "discontinuities": 0}}
+    write_json(final_path, final)
+    print("OUTCOME %s: %s" % (outcome, detail), flush=True)
+    return 1
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--state-url", default="http://127.0.0.1:1997/state")
@@ -419,7 +602,7 @@ def main():
                     help="independent app flag staged for the run (recorded)")
     ap.add_argument("--run-id", default="", help="required app run id (strict identity)")
     ap.add_argument("--allow-host-run-id", action="store_true",
-                    help="when /state has no run.id, use a host id and say so")
+                    help="record the host run id when /state publishes none; never sufficient for ok")
     ap.add_argument("--timeout", type=float, default=180.0)
     ap.add_argument("--poll-interval", type=float, default=0.25)
     ap.add_argument("--settle-seconds", type=float, default=2.0,
@@ -472,8 +655,12 @@ def run_locked(args, token, fixture_present, binary_present):
     final_path = os.path.join(args.out, "final.json")
 
     run_meta = {
-        "id": args.run_id or ("host-" + stamp),
-        "idSource": "expected" if args.run_id else "host",
+        # Always generated: an existing process can only pass by echoing this
+        # exact id in /state.run.id.
+        "id": args.run_id or ("run-" + stamp),
+        # Only an app-published run.id can verify identity. --allow-host-run-id
+        # just labels the artifact source; classify() never accepts it for ok.
+        "idSource": "host" if args.allow_host_run_id else "unavailable",
         "binarySha256": sha256_file(args.binary) if args.binary and binary_present else None,
         "fixtureSha256": sha256_file(args.fixture) if args.fixture and fixture_present else None,
     }
@@ -503,14 +690,21 @@ def run_locked(args, token, fixture_present, binary_present):
         return 1
 
     # Previous instance closed, then stage exact artifacts + flags, then launch.
-    run_cmd(args.pre_cmd, label="pre")
+    # A nonzero exit is a named failure: staging or launch errors must never be
+    # papered over by a still-running (or just-running) app's /state.
     stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture,
                  "SILO_RUN_ID": run_meta["id"]}
     for flag in args.flag:
         k, _, v = flag.partition("=")
         stage_env["SILO_FLAG_" + k.replace("-", "_").upper()] = v
-    run_cmd(args.stage_cmd, env=stage_env, label="stage")
-    run_cmd(args.launch_cmd, env={"SILO_RUN_ID": run_meta["id"]}, label="launch")
+    commands = (("pre", args.pre_cmd, None, "preflight-failed"),
+                ("stage", args.stage_cmd, stage_env, "stage-failed"),
+                ("launch", args.launch_cmd, {"SILO_RUN_ID": run_meta["id"]}, "launch-failed"))
+    for label, cmd, env, outcome in commands:
+        code = run_cmd(cmd, env=env, label=label)
+        if code != 0:
+            return early_failure(final_path, outcome, "%s command exited %d" % (label, code),
+                                 run_meta)
 
     history = EventHistory()
     start = mono_ms()
@@ -520,6 +714,7 @@ def run_locked(args, token, fixture_present, binary_present):
     first_failure = None
     observed_run_id = None
     run_id_changed = None
+    artifact_mismatch = None
     final = None
     settle_until = None
     last_snap = None
@@ -543,19 +738,26 @@ def run_locked(args, token, fixture_present, binary_present):
                 first_failure = first_failure or "%s: %s" % (type(e).__name__, e)
 
             if raw is not None:
-                raw_run = raw.get("run") if isinstance(raw.get("run"), dict) else {}
-                rid = raw_run.get("id")
-                if rid:
-                    if observed_run_id is None:
-                        observed_run_id = rid
-                        run_meta["id"], run_meta["idSource"] = rid, "app"
-                        if args.run_id and rid != args.run_id:
-                            run_id_changed = "expected %s got %s" % (args.run_id, rid)
-                    elif rid != observed_run_id:
-                        run_id_changed = "run.id changed %s -> %s" % (observed_run_id, rid)
                 log = raw.get("log") if isinstance(raw.get("log"), list) else []
                 history.update([str(x) for x in log])
                 snap = normalize_state(raw, run_meta, seq, now - start)
+                rid = snap["run"]["id"]
+                if rid is not None:
+                    run_meta["idSource"] = "app" if rid == run_meta["id"] else "mismatch"
+                    if observed_run_id is None:
+                        if rid != run_meta["id"]:
+                            run_id_changed = "expected %s got %s" % (run_meta["id"], rid)
+                    elif rid != observed_run_id:
+                        run_id_changed = "run.id changed %s -> %s" % (observed_run_id, rid)
+                    observed_run_id = rid
+                # Device-published artifact identity, when available, must
+                # match exactly what this run staged.
+                for key in ("binarySha256", "fixtureSha256"):
+                    published = snap["run"][key]
+                    local = run_meta[key]
+                    if (artifact_mismatch is None and published is not None
+                            and local is not None and published != local):
+                        artifact_mismatch = "%s: device %s != staged %s" % (key, published, local)
                 if snap["session"]["firstFailure"]:
                     first_failure = first_failure or snap["session"]["firstFailure"]
                 last_snap, last_raw = snap, raw
@@ -568,7 +770,8 @@ def run_locked(args, token, fixture_present, binary_present):
             if final is None and last_snap is not None:
                 outcome, detail = classify(last_snap, last_raw, args, first_seen, now,
                                            ever_reachable, consecutive_failures, fixture_present,
-                                           binary_present, run_id_changed)
+                                           binary_present, run_id_changed, run_meta["id"],
+                                           artifact_mismatch)
                 if outcome:
                     final = {"outcome": outcome, "detail": detail,
                              "firstFailure": first_failure,
@@ -581,21 +784,34 @@ def run_locked(args, token, fixture_present, binary_present):
                     write_json(final_path, final)
                     if outcome == "ok":
                         settle_until = now + args.settle_seconds * 1000.0
-            elif final is not None and settle_until is not None and raw is not None:
+            elif final is not None and settle_until is not None:
                 # Frozen statistics: the terminal snapshot is never updated; a
-                # later failure only downgrades the outcome.
-                frozen = final["finalSnapshot"]["counters"]
-                later = last_snap["counters"]
-                log = raw.get("log") if isinstance(raw.get("log"), list) else []
-                worsened = (
-                    (later["feedErrors"] or 0) > (frozen["feedErrors"] or 0)
-                    or (later["errors"] or 0) > (frozen["errors"] or 0)
-                    or (later["unloads"] or 0) != (frozen["unloads"] or 0)
-                    or "spike-failed" in " ".join(str(x) for x in log))
-                if worsened:
+                # later failure only downgrades the outcome. Endpoint loss and
+                # identity change are failures, not a preserved ok.
+                downgrade = None
+                fresh_run_id = last_snap["run"]["id"] if (raw is not None and last_snap) else None
+                if raw is None:
+                    downgrade = "state endpoint stopped answering during settling"
+                elif run_id_changed and run_id_changed != final.get("runIdChanged"):
+                    downgrade = "run identity changed during settling: " + run_id_changed
+                elif fresh_run_id != run_meta["id"]:
+                    downgrade = "run identity unavailable during settling: %r" % (fresh_run_id,)
+                elif artifact_mismatch and artifact_mismatch != final.get("artifactMismatch"):
+                    downgrade = artifact_mismatch
+                else:
+                    frozen = final["finalSnapshot"]["counters"]
+                    later = last_snap["counters"]
+                    log = raw.get("log") if isinstance(raw.get("log"), list) else []
+                    if ((later["feedErrors"] or 0) > (frozen["feedErrors"] or 0)
+                            or (later["errors"] or 0) > (frozen["errors"] or 0)
+                            or (later["unloads"] or 0) != (frozen["unloads"] or 0)
+                            or "spike-failed" in " ".join(str(x) for x in log)):
+                        downgrade = "failure observed after terminal state"
+                if downgrade:
                     final["outcome"] = "post-terminal-failure"
-                    final["detail"] = "failure observed after terminal state"
-                    final["postTerminalSnapshot"] = last_snap
+                    final["detail"] = downgrade
+                    if raw is not None:
+                        final["postTerminalSnapshot"] = last_snap
                     write_json(final_path, final)
 
             if final is not None and (settle_until is None or now >= settle_until):

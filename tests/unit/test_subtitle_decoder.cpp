@@ -75,14 +75,16 @@ TEST_CASE("subtitle decoder: ASS stream packets -> text chunks with cue timing")
     CHECK(dec.packetsDecoded() >= 2);
 }
 
-// spike-pgs.mkv cannot be authored in-box (tools/make-subs-fixtures.sh
-// header: ffmpeg ships a pgssub decoder but no encoder). Report it as a
-// visible skip instead of returning early as a pass; `unit --no-skip` (or a
-// fixture authored elsewhere) runs it and then requires the fixture.
-TEST_CASE("subtitle decoder: bitmap fixture decodes to rects" *
+// PGS stays explicitly UNQUALIFIED: spike-pgs.mkv cannot be authored in-box
+// (tools/make-subs-fixtures.sh header: ffmpeg ships a pgssub decoder but no
+// encoder), so the bitmap rect -> RGBA path has no required fixture. This is
+// a visible skip, never coverage; `unit --no-skip` turns the missing fixture
+// into a failure. Do not claim bitmap/PGS support until the fixture lands.
+TEST_CASE("subtitle decoder: PGS bitmap path is unqualified (requires spike-pgs.mkv)" *
           doctest::skip(fixturePath("spike-pgs.mkv").empty())) {
     const std::string path = fixturePath("spike-pgs.mkv");
     REQUIRE_MESSAGE(!path.empty(), "spike-pgs.mkv required: see tools/make-subs-fixtures.sh");
+    MESSAGE("PGS bitmap path unqualified until a required fixture exists");
     player::Demuxer d;
     std::string err;
     REQUIRE(d.open(path, err));
