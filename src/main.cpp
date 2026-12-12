@@ -516,7 +516,7 @@ int main() {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
                     spike.cueVisible = false;
                 }
-                spike.converter.reset();
+                if (spike.dvOff && !spike.converter.reset()) fail("DV-off converter reset failed");
                 spike.seekLogTargetNs = targetNs;
                 const bool flushed = spike.pipe->flush();
                 const bool seeked = spike.demux.seekToNs(targetNs);
@@ -631,6 +631,7 @@ int main() {
                         spec.audioCodec.clear();
                     }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
+                    bool dvBlocked = false;
                     if (v && v->hasDovi) {
                         // Kodi parity: signal the DV profile the demuxer saw,
                         // but only when the record describes the stream we
@@ -643,12 +644,21 @@ int main() {
                             player::classifyDovi(dv, v->codecName, videoTracks);
                         if (spike.dvOff) {
                             if (route == player::DoviRoute::DvOnly) {
+                                dvBlocked = true;
                                 fail("Dolby Vision required (profile " + std::to_string(dv.profile) +
                                      " has no HDR10/HLG base layer)");
                             } else if (route == player::DoviRoute::None) {
+                                dvBlocked = true;
                                 fail("Dolby Vision metadata not usable and no verified base route");
                             } else if (v->codecName == "av1") {
+                                dvBlocked = true;
                                 fail("DV-off AV1 Dolby OBU strip not implemented");
+                            } else if (!spike.converter.active()) {
+                                dvBlocked = true;
+                                fail("DV-off requires the Annex-B converter");
+                            } else if (dv.profile == 7 && v->colorTransfer != 16) {
+                                dvBlocked = true;
+                                fail("P7 DV-off requires a verified HDR10 base layer");
                             } else {
                                 server.logLine("spike: DV off - playing HDR10/HLG base layer, RPU/EL stripped");
                             }
@@ -663,6 +673,7 @@ int main() {
                             // single track we feed (separate EL track is not).
                             spec.dolbyDualTrack = dv.elPresent;
                         } else {
+                            dvBlocked = true;
                             fail("Dolby Vision metadata not usable (codec=" + v->codecName +
                                  " profile=" + std::to_string(dv.profile) +
                                  " ccid=" + std::to_string(dv.blSignalCompatibilityId) + ")");
@@ -674,9 +685,13 @@ int main() {
                                            " videoTracks=" + std::to_string(videoTracks) + ")");
                         }
                     } else if (v && player::hasDolbyVisionTag(v->codecTag)) {
+                        dvBlocked = true;
                         fail("Dolby Vision tag " + v->codecTag + " without DOVI metadata");
                     }
-                    if (spec.videoCodec.empty()) {
+                    if (dvBlocked) {
+                        // fail() already recorded the reason; never Load an
+                        // unverified DV/base route.
+                    } else if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
                     } else {
                         std::string err;

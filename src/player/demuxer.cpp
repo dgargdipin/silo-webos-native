@@ -110,8 +110,10 @@ DoviRoute classifyDovi(const DoviConfig& dv, const std::string& codecName, int v
             return DoviRoute::DvOnly;
         case 7: // dual-layer BL+EL+RPU HEVC
             if (!hevc) return DoviRoute::None;
-            // A separate EL track is not fed by us: ambiguous, do not signal.
-            if (dv.elPresent && videoTracks > 1) return DoviRoute::None;
+            // Dual-layer claim requires the EL and the UHD-BD compatibility id;
+            // a separate EL track is not fed by us (ambiguous).
+            if (!dv.elPresent || dv.blSignalCompatibilityId != 6) return DoviRoute::None;
+            if (videoTracks > 1) return DoviRoute::None;
             return DoviRoute::Native;
         case 8: // single-layer with HDR10 (1) or HLG (4) base
             if (!hevc || dv.elPresent) return DoviRoute::None;

@@ -425,3 +425,10 @@ vendoring manifest/README (final review)`):
   unusable records fail explicitly; AV1 DV-off fails as not implemented
   (no Dolby OBU strip yet). Unit-tested strip (keeps base NALs, idempotent
   on plain HEVC). TV gate pending until the desktop jump host is back.
+- Phase 18 (Codex review batch 6 fixes, host-only): a rejected DV route now
+  never reaches Load (explicit dvBlocked, fail reason kept); DV-off requires
+  the Annex-B converter to be active and a successful converter reset on
+  seek (a failed reset fails the run instead of feeding unstripped data);
+  P7 classification requires EL present, ccid 6 and one fed video track,
+  and P7 DV-off additionally requires a PQ (HDR10) base. Host green,
+  cross green. TV gate pending (desktop offline).

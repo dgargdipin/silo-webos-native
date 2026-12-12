@@ -371,5 +371,7 @@ TEST_CASE("demuxer: classifyDovi accepts real tuples and rejects ambiguity") {
     CHECK(player::classifyDovi(rec(8, true, true, true, 1), "hevc", 1) == DoviRoute::None);
     CHECK(player::classifyDovi(rec(8, true, false, true, 6), "hevc", 1) == DoviRoute::None);
     CHECK(player::classifyDovi(rec(7, true, true, true, 6), "hevc", 2) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(7, true, false, true, 6), "hevc", 1) == DoviRoute::None);
+    CHECK(player::classifyDovi(rec(7, true, true, true, 0), "hevc", 1) == DoviRoute::None);
     CHECK(player::classifyDovi(rec(5, true, false, true, 1), "hevc", 1) == DoviRoute::None);
 }
