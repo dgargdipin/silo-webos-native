@@ -89,6 +89,23 @@ bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet) {
     return route.attached() && packet.streamIndex == route.streamIndex;
 }
 
+std::string audioOptInfoJson(const std::string& wireCodec, int channels,
+                             int sampleRate, int aacProfile, bool hasExtradata) {
+    using nlohmann::json;
+    json opt;
+    if (wireCodec == "AAC") {
+        opt["aacInfo"] = {{"channels", channels},
+                          {"profile", aacProfile + 1},
+                          {"format", hasExtradata ? "raw" : "adts"},
+                          {"frequency", sampleRate / 1000.0}};
+    } else if (wireCodec == "AC3" || wireCodec == "AC3 PLUS") {
+        opt["ac3PlusInfo"] = {{"channels", channels}, {"frequency", sampleRate / 1000.0}};
+    } else if (wireCodec == "DTS" || wireCodec == "DTSX" || wireCodec == "DTSE") {
+        opt["dtsInfo"] = {{"channels", channels}, {"frequency", sampleRate / 1000.0}};
+    }
+    return opt.empty() ? std::string() : opt.dump();
+}
+
 std::string buildLoadPayload(const LoadSpec& spec) {
     using nlohmann::json;
     json contents;

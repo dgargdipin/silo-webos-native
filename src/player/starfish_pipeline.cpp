@@ -75,6 +75,10 @@ public:
             playOk_ = false;
             playFailed_ = false;
             stats_.startupFailed = false;
+            // New load generation: no pending or settled EOS may survive.
+            eosRequested_ = 0;
+            eosPending_ = 0;
+            stats_.eosSettled = false;
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
         StarfishMediaAPIs* api = api_.get();
@@ -227,11 +231,16 @@ public:
         bool ok = false;
         guarded([&] { ok = api->flush(); return ok; }, "flush");
         if (!ok) recordError("flush failed");
-        // A flush invalidates any deferred startup/seek dispatch; the seek
-        // path re-arms explicitly after this call.
+        // A flush invalidates any deferred startup/seek dispatch and any
+        // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
         pendingSeek_ = false;
         pendingSeg_ = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            eosPending_ = 0;
+            stats_.eosSettled = false;
+        }
         return ok;
     }
 
@@ -254,13 +263,32 @@ public:
     bool pushEos() override {
         StarfishMediaAPIs* api = api_.get();
         if (!api) return false;
+        // Reserve the request BEFORE entering the ABI: the firmware may call
+        // back synchronously from inside pushEOS(), and that completion must
+        // settle this request, not a later one.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            eosPending_ = ++eosRequested_;
+            stats_.eosSettled = false;
+        }
         bool ok = false;
         guarded([&] { ok = api->pushEOS(); return ok; }, "pushEOS");
-        if (ok) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            eosRequested_++; // a completion is only fresh if it settles this id
+        if (!ok) {
+            bool settledInline = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                // A synchronous completion during the call wins over a false
+                // return: the pipeline demonstrably saw the EOS.
+                if (eosPending_ == eosRequested_) {
+                    eosPending_ = 0;
+                    stats_.lastError = "pushEOS failed";
+                } else {
+                    settledInline = true;
+                }
+            }
+            return settledInline;
         }
-        return ok;
+        return true;
     }
 
     bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) override {
@@ -532,13 +560,22 @@ private:
                     stats_.unloadCompleted++;
                     stats_.loaded = false;
                     stats_.playing = false;
+                    eosPending_ = 0;
+                    stats_.eosSettled = false;
                     stats_.lastEvent = "unloadCompleted";
                     notify = true;
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
                     stats_.endOfStream++;
-                    eosCompleted_ = eosRequested_;
-                    stats_.eosSettled = eosRequested_ > 0 && eosCompleted_ >= eosRequested_;
+                    // The firmware event carries no request id: a completion
+                    // can only settle the request that was already reserved
+                    // before the ABI call. Duplicates find no pending request
+                    // and cannot re-settle it; flush/load/unload fence the
+                    // rest (no perfect attribution of a late duplicate).
+                    if (eosPending_ != 0) {
+                        eosPending_ = 0;
+                        stats_.eosSettled = true;
+                    }
                     stats_.lastEvent = "endOfStream";
                     notify = true;
                     break;
@@ -602,8 +639,8 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
-    uint64_t eosRequested_ = 0;  // guarded by mutex_
-    uint64_t eosCompleted_ = 0;  // guarded by mutex_
+    uint64_t eosRequested_ = 0;  // guarded by mutex_: last reserved request
+    uint64_t eosPending_ = 0;    // guarded by mutex_: request awaiting a callback
     bool playOk_ = false;     // guarded by mutex_
     bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;

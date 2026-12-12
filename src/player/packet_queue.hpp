@@ -123,8 +123,19 @@ public:
     // beyond the feed-ahead horizon.
     void onPresentation(int64_t ptsNs);
     // Flush/seek: drop accepted state and rebase on the first packet after
-    // the seek. The presentation sample is kept (see clockNs()).
+    // the seek. The presentation sample is invalidated too: after a
+    // backward seek it is far ahead of the new segment and would make every
+    // stream look starved (negative lead defeats the feed-ahead horizon).
     void onSeek();
+    // One stream restarts (audio switch): forget its accepted-media state
+    // so the new stream is reprimed from the first accepted packet. The
+    // shared clock base/presentation stay valid (same timeline).
+    void onStreamReset(StreamKind kind);
+    // Controlled preroll escape (main-loop watchdog): before the first frame
+    // a stream may be unable to reach drain under the normal horizon. When
+    // set, eligibility ignores the horizon (queue caps and backoff still
+    // bound the feed).
+    void setPrerollEscape(bool on) { prerollEscape_ = on; }
     void onAccepted(StreamKind kind, const Packet& pkt);
     void onBufferFull(StreamKind kind, int64_t nowNs);
 
@@ -198,6 +209,7 @@ private:
     Stream audio_;
     bool presentationKnown_ = false;
     int64_t presentationPtsNs_ = 0;
+    bool prerollEscape_ = false;
     bool baseKnown_ = false;
     int64_t basePtsNs_ = 0;
 };

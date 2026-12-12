@@ -47,7 +47,14 @@ void FeedScheduler::onSeek() {
     audio_ = Stream{};
     baseKnown_ = false;
     basePtsNs_ = 0;
+    // Wait for a post-seek presentation callback: the pre-seek sample is
+    // stale in both directions (after a backward seek it is ahead of the
+    // new segment, which would disable the feed-ahead horizon).
+    presentationKnown_ = false;
+    presentationPtsNs_ = 0;
 }
+
+void FeedScheduler::onStreamReset(StreamKind kind) { streamFor(kind) = Stream{}; }
 
 void FeedScheduler::onAccepted(StreamKind kind, const Packet& pkt) {
     const int64_t pts = pkt.feedPtsNs();
@@ -99,6 +106,7 @@ bool FeedScheduler::eligible(const Stream& s, int64_t nowNs) const {
     // segment timestamp defines the clock, so a large initial offset cannot
     // deadlock before the pipeline reports presentation.
     if (!s.hasAccepted) return true;
+    if (prerollEscape_) return true;
     return leadNs(s) < cfg_.maxFeedAheadNs;
 }
 
@@ -129,7 +137,7 @@ int64_t FeedScheduler::nextWakeDelayNs(int64_t nowNs, const PacketQueue& videoQ,
         if (nowNs < s.backoffUntilNs) {
             const int64_t wait = s.backoffUntilNs - nowNs;
             if (wait < delayNs) delayNs = wait;
-        } else if (!s.hasAccepted || leadNs(s) < cfg_.maxFeedAheadNs) {
+        } else if (prerollEscape_ || !s.hasAccepted || leadNs(s) < cfg_.maxFeedAheadNs) {
             return 0; // eligible now
         }
         // Horizon-blocked: wait for presentation to advance (UI tick).

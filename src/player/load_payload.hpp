@@ -36,6 +36,13 @@ struct LoadSpec {
 std::string buildLoadPayload(const LoadSpec& spec);
 std::string buildFeedPayload(const Packet& packet);
 std::string buildSetTimeToDecodePayload(int64_t ptsNs);
+// Kodi SetupAudio codec-specific options for the EFFECTIVE wire codec (not
+// the source): a software AC3 output must not retain AAC/DTS source options,
+// and DTS profile variants (DTSX/DTSE) keep dtsInfo. Empty when the wire
+// codec needs no options. aacProfile is FFmpeg's profile (Kodi sends +1) and
+// hasExtradata selects raw over ADTS AAC framing.
+std::string audioOptInfoJson(const std::string& wireCodec, int channels,
+                             int sampleRate, int aacProfile, bool hasExtradata);
 // Pipeline codec name for an FFmpeg codec name ("h264" -> "H264", ...).
 // Returns "" for unsupported codecs.
 std::string pipelineCodecName(const std::string& ffmpegCodecName);

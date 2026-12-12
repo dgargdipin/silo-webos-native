@@ -50,21 +50,33 @@ extern "C" {
 
 #ifdef TARGET_WEBOS
 namespace {
-// Kodi SetupAudio (:850-947) codec-specific options for one stream.
-std::string audioOptInfo(const player::StreamInfo& a) {
-    using nlohmann::json;
-    json opt;
-    if (a.codecName == "aac") {
-        opt["aacInfo"] = {{"channels", a.channels},
-                          {"profile", a.profile + 1},
-                          {"format", a.extradata.empty() ? "adts" : "raw"},
-                          {"frequency", a.sampleRate / 1000.0}};
-    } else if (a.codecName == "eac3" || a.codecName == "ac3") {
-        opt["ac3PlusInfo"] = {{"channels", a.channels}, {"frequency", a.sampleRate / 1000.0}};
-    } else if (a.codecName == "dts") {
-        opt["dtsInfo"] = {{"channels", a.channels}, {"frequency", a.sampleRate / 1000.0}};
+// Kodi SetupAudio (:850-947) codec-specific options for the EFFECTIVE wire
+// codec of one stream (see player::audioOptInfoJson).
+std::string audioOptInfo(const player::StreamInfo& a, const std::string& wireCodec) {
+    return player::audioOptInfoJson(wireCodec, a.channels, a.sampleRate, a.profile,
+                                    !a.extradata.empty());
+}
+
+// One effective audio route: DTS profile variants are kept for native DTS,
+// software output forces AC3, and the options describe the resulting wire
+// codec (never the source). Load, late attach and switch all use this.
+player::AudioRoute effectiveAudioRoute(const player::StreamInfo& a,
+                                       const std::string& softwareWireCodec = {}) {
+    std::string wire = softwareWireCodec.empty() ? player::pipelineCodecName(a.codecName)
+                                                 : softwareWireCodec;
+    if (softwareWireCodec.empty() && wire == "DTS") { // Kodi :900-916 variants
+#ifdef AV_PROFILE_DTS_HD_MA_X
+        if (a.profile == AV_PROFILE_DTS_HD_MA_X || a.profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
+            wire = "DTSX";
+#endif
+#ifdef AV_PROFILE_DTS_ES
+        if (a.profile == AV_PROFILE_DTS_ES) wire = "DTSE";
+#endif
     }
-    return opt.empty() ? std::string() : opt.dump();
+    player::AudioRoute route =
+        player::makeAudioRoute(a.index, a.codecName, audioOptInfo(a, wire), softwareWireCodec);
+    route.wireCodec = wire; // makeAudioRoute knows the source, not the profile variant
+    return route;
 }
 
 // The single active audio track: codecs we can name first, then Kodi's
@@ -91,7 +103,7 @@ const player::StreamInfo* audioStreamAt(const player::Demuxer& demux, int index)
 
 // Route for a stream that is (re)attached to a running pipeline.
 player::AudioRoute attachAudioRoute(const player::StreamInfo& a) {
-    return player::makeAudioRoute(a.index, a.codecName, audioOptInfo(a));
+    return effectiveAudioRoute(a);
 }
 } // namespace
 #endif
@@ -174,9 +186,17 @@ int main() {
         // Monotonic stage/drain deadlines (no synthetic +=16 timers).
         std::chrono::steady_clock::time_point stageAt = std::chrono::steady_clock::now();
         std::chrono::steady_clock::time_point eosRequestedAt;
-        uint64_t eosBefore = 0; // ENDOFSTREAM count when EOS was requested
         int nextWaitMs = 16;    // scheduler wake deadline for the UI dispatch
         player::FeedScheduler sched;
+        // Progress watchdog (stage 1): bounded first-frame preroll escape and
+        // a no-progress failure so a zero-frame stream cannot hang.
+        std::chrono::steady_clock::time_point lastProgressAt = std::chrono::steady_clock::now();
+        uint64_t progressFrameReady = 0;
+        uint64_t progressAccepted = 0;
+        bool prerollEscape = false;
+        // A presentation sample is only fresh once a frame arrives after the
+        // seek: the pipeline keeps the pre-seek PTS until the next FRAMEREADY.
+        uint64_t seekFrameBase = 0;
         // libass cue state (spike 3; guarded by cueMutex for /state reads)
         void* assLib = nullptr;
         void* assRen = nullptr;
@@ -190,6 +210,8 @@ int main() {
         std::atomic<bool> switched{false};
         std::atomic<int> activeAudio{-1};
         int switchAttempts = 0;
+        uint64_t switchAcceptedBase = 0; // audioQ accepted count at the switch
+        bool switchNoTargetLogged = false;
         std::atomic<bool> seek2Done{false};
         std::atomic<bool> seekDone{false};
         std::atomic<bool> seekOk{false};
@@ -335,7 +357,6 @@ int main() {
                     // The selected track plays first; the switch target is
                     // the first other audio stream (the demuxer now filters
                     // to one track, so the target is flipped explicitly).
-                    spike.activeAudio.store(spike.audioIndex);
                     for (const auto& st : spike.demux.streams()) {
                         if (st.kind != player::StreamKind::Audio || st.index == spike.audioIndex) continue;
                         spike.secondAudioIndex = st.index;
@@ -455,13 +476,9 @@ int main() {
     // SILO_DEBUG_DIR); no env var substitutes for the files. Device port
     // 9999 (9998 is taken on the TV — Task 5), override SILO_DEBUG_PORT.
     debugapi::Server server;
-    {
-        const char* portEnv = std::getenv("SILO_DEBUG_PORT");
-        uint16_t port = portEnv && *portEnv ? (uint16_t)std::atoi(portEnv) : 9999;
-        debugapi::Config cfg = debugapi::loadConfig(appDir + "/debugapi.enabled",
-                                                    appDir + "/debugapi.token",
-                                                    appDir + "/debugapi.lan", port);
-        server.setStateProvider([&surface, &spike] {
+    // Frame-thread snapshot: every field is read on the owning thread and
+    // published immutably; HTTP workers never touch live playback state.
+    auto buildState = [&surface, &spike]() -> debugapi::State {
             debugapi::State s;
             s.route = spike.active ? "spike" : "hello";
             s.focusedElement = "hello";
@@ -518,7 +535,13 @@ int main() {
             }
 #endif
             return s;
-        });
+    };
+    {
+        const char* portEnv = std::getenv("SILO_DEBUG_PORT");
+        uint16_t port = portEnv && *portEnv ? (uint16_t)std::atoi(portEnv) : 9999;
+        debugapi::Config cfg = debugapi::loadConfig(appDir + "/debugapi.enabled",
+                                                    appDir + "/debugapi.token",
+                                                    appDir + "/debugapi.lan", port);
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
         server.setKeyHandler([](ui::RemoteKey key) {
             // M0 hello handler: echo only; the shell runtime owns the keys
@@ -561,7 +584,9 @@ int main() {
                 spike.sched.onSeek();
                 spike.eosSent = false;
                 spike.eosAttempts = 0;
-                spike.eosBefore = 0;
+                spike.prerollEscape = false;
+                spike.sched.setPrerollEscape(false);
+                spike.lastProgressAt = std::chrono::steady_clock::now();
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -573,6 +598,10 @@ int main() {
                 }
                 spike.seekLogTargetNs = targetNs;
                 const bool flushed = spike.pipe->flush();
+                // After the flush: the pipeline keeps the pre-seek PTS until
+                // the next FRAMEREADY, so only a sample past this frame count
+                // is fresh (a backward seek would otherwise keep the old clock).
+                spike.seekFrameBase = spike.pipe->stats().frameReady;
                 const bool seeked = spike.demux.seekToNs(targetNs);
                 if (seeked) spike.pipe->armSeek();
                 spike.seekOk.store(flushed && seeked);
@@ -662,6 +691,52 @@ int main() {
                 }
 #endif
             };
+            // One validated Feed shared by every submission path (mode
+            // tryFeed, the bounded pump and the late-audio drain): route
+            // invariant first, then the ABI call, overwrite experiment and
+            // counters. Queue/scheduler bookkeeping stays with the caller.
+            auto feedValidated = [&](const player::Packet& p) {
+                player::FeedOutcome out;
+                const int64_t startedNs = monoNs();
+                if (p.kind == player::StreamKind::Audio &&
+                    !player::packetBelongsToAudioRoute(spike.audioRoute, p)) {
+                    fail("audio route invariant: fed stream " + std::to_string(p.streamIndex) +
+                         " != active " + std::to_string(spike.audioRoute.streamIndex));
+                    out.attempt = player::FeedAttempt::Failed;
+                } else {
+                    const auto r = spike.pipe->feed(p);
+                    if (r == player::FeedResult::Ok) {
+                        if (spike.mode == "overwrite" && p.data) {
+                            // Lifetime experiment: destroy the submitted
+                            // bytes right after Ok (simulates immediate
+                            // buffer reuse). Retained mode never does this.
+                            std::memset(const_cast<char*>(p.data->data()), 0xFF, p.data->size());
+                            spike.overwritten++;
+                        }
+                        out.attempt = player::FeedAttempt::Accepted;
+                    } else if (r == player::FeedResult::BufferFull) {
+                        spike.bufferFullRetries++;
+                        out.attempt = player::FeedAttempt::Refused;
+                    } else {
+                        fail("feed error");
+                        out.attempt = player::FeedAttempt::Failed;
+                    }
+                }
+                out.elapsedNs = monoNs() - startedNs;
+                return out;
+            };
+            auto tryFeed = [&](player::PacketQueue& q) {
+                const player::Packet* head = q.head();
+                if (!head) return;
+                const player::FeedOutcome out = feedValidated(*head);
+                if (out.attempt == player::FeedAttempt::Accepted) {
+                    spike.sched.onAccepted(head->kind, *head);
+                    q.popAccepted();
+                } else if (out.attempt == player::FeedAttempt::Refused) {
+                    spike.sched.onBufferFull(head->kind, monoNs());
+                }
+                // Refused: retain head, retry next loop. Failed: fail() recorded.
+            };
             if (spike.stage == 0) { // wait for exported window id
                 if (surface.exportedReady()) {
                     const auto* v = spike.demux.findStream(player::StreamKind::Video);
@@ -675,27 +750,27 @@ int main() {
                     spec.fpsRate = v ? v->fpsRate : 0;
                     spec.fpsScale = v ? v->fpsScale : 0;
                     std::string softwareWire;
+                    bool routeBlocked = false;
                     if (spike.mode == "transcode" && a) { // Kodi parity: declare AC3, feed transcoded
                         const bool tc = spike.transcoder.open(a->codecName, a->sampleRate, a->channels);
                         if (tc) softwareWire = "AC3";
-                        server.logLine(std::string("spike: transcode open=") + (tc ? "ok" : "FAILED") + " src=" + a->codecName);
+                        server.logLine(std::string("spike: transcode open=") + (tc ? "ok" : "FAILED") +
+                                       " src=" + a->codecName);
+                        if (!tc) { // fail fast: a declared AC3 route with no encoder is unusable
+                            fail("audio transcoder init failed for " + a->codecName);
+                            routeBlocked = true;
+                        }
                     }
-                    spike.audioRoute = player::makeAudioRoute(
-                        a ? a->index : -1, a ? a->codecName : "", a ? audioOptInfo(*a) : "", softwareWire);
+                    // One effective route (wire codec + options describing it)
+                    // for Load, late attach and switch.
+                    spike.audioRoute = a ? effectiveAudioRoute(*a, softwareWire)
+                                         : player::makeAudioRoute(-1, "", "", softwareWire);
                     if ((spike.mode == "noaudio" || spike.mode == "lateaudio") && a) {
                         // experiment: audio present in file, undeclared at Load
                         spike.audioRoute.wireCodec.clear();
                     }
-                    if (a && spike.audioRoute.wireCodec == "DTS") { // Kodi :900-916 variants
-#ifdef AV_PROFILE_DTS_HD_MA_X
-                        if (a->profile == AV_PROFILE_DTS_HD_MA_X ||
-                            a->profile == AV_PROFILE_DTS_HD_MA_X_IMAX)
-                            spike.audioRoute.wireCodec = "DTSX";
-#endif
-#ifdef AV_PROFILE_DTS_ES
-                        if (a->profile == AV_PROFILE_DTS_ES) spike.audioRoute.wireCodec = "DTSE";
-#endif
-                    }
+                    // Publish the active track for every attached route.
+                    spike.activeAudio.store(spike.audioRoute.attached() ? spike.audioRoute.streamIndex : -1);
                     spec.audioCodec = spike.audioRoute.wireCodec;
                     spec.needAudio = !spec.audioCodec.empty();
                     spec.audioOptJson = spike.audioRoute.optInfoJson;
@@ -767,6 +842,8 @@ int main() {
                     if (dvBlocked) {
                         // fail() already recorded the reason; never Load an
                         // unverified DV/base route.
+                    } else if (routeBlocked) {
+                        // fail() already recorded the transcoder init failure.
                     } else if (!routeError.empty()) {
                         fail("audio route: " + routeError);
                     } else if (spec.videoCodec.empty()) {
@@ -778,6 +855,7 @@ int main() {
                         if (loadOk) {
                             spike.stage = 1;
                             spike.stageAt = std::chrono::steady_clock::now();
+                            spike.lastProgressAt = spike.stageAt;
                             server.logLine("spike: load sent window=" + spec.windowId);
                             if (spike.mode == "hdr" && v) {
                                 nlohmann::json hdr;
@@ -827,10 +905,14 @@ int main() {
                 }
             } else if (spike.stage == 1) { // feed
                 const auto st = spike.pipe->stats();
-                // Only valid presentation samples reach the scheduler; an
-                // unknown clock must never be treated as zero.
-                if (st.presentationPtsNs >= 0) spike.sched.onPresentation(st.presentationPtsNs);
-                renderCueOverlay(st.presentationPtsNs);
+                // Only a valid sample from AFTER the last seek reaches the
+                // scheduler: the pipeline keeps the pre-seek PTS until the
+                // next FRAMEREADY, and a stale sample would defeat the
+                // feed-ahead horizon after a backward seek.
+                const bool freshPresentation = st.frameReady > spike.seekFrameBase;
+                if (freshPresentation && st.presentationPtsNs >= 0)
+                    spike.sched.onPresentation(st.presentationPtsNs);
+                renderCueOverlay(freshPresentation ? st.presentationPtsNs : -1);
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 3 &&
                     spike.lateAudioAttempts < 3) {
                     spike.lateAudioAttempts++;
@@ -874,10 +956,15 @@ int main() {
                         spike.audioIndex = spike.secondAudioIndex;
                         spike.audioRoute = route;
                         spike.activeAudio.store(spike.secondAudioIndex);
+                        // Success is only proven once a TARGET packet is
+                        // accepted; the old track's accepted-media state is
+                        // invalid and the new one reprimes from its first
+                        // packet at the current presentation time.
+                        spike.sched.onStreamReset(player::StreamKind::Audio);
+                        spike.switchAcceptedBase = spike.audioQ.accepted();
                         spike.switched.store(true);
-                        spike.switchOk.store(true);
-                        server.logLine("spike: audio switch ok source=" + route.sourceCodec +
-                                       " wire=" + route.wireCodec + " (queue flushed, selection flipped)");
+                        server.logLine("spike: audio switch dispatched source=" + route.sourceCodec +
+                                       " wire=" + route.wireCodec + " (queue flushed, selection flipped; awaiting target packets)");
                     } else {
                         server.logLine("spike: audio switch FAILED (selection unchanged, retrying)");
                     }
@@ -895,7 +982,7 @@ int main() {
                 // Fill queues from demux until full/EOF (bounded). A packet
                 // rejected by the queue is retained and retried; memory is
                 // bounded here, feed-ahead pacing lives in the scheduler.
-                while (!spike.demux.eof()) {
+                while (!spike.demux.eof() && spike.stage == 1) {
                     if (!spike.pendingTranscoded.empty()) {
                         if (spike.audioQ.push(std::move(spike.pendingTranscoded.front())) ==
                             player::PushResult::Ok)
@@ -956,13 +1043,18 @@ int main() {
                         }
                         continue;
                     }
+                    // The ABI only understands video/audio: unknown and data
+                    // packets must never reach it as esData=0 in audioQ.
+                    if (pkt.kind != player::StreamKind::Video &&
+                        pkt.kind != player::StreamKind::Audio)
+                        continue;
                     if (pkt.kind == player::StreamKind::Video && spike.seekLogTargetNs >= 0) {
                         server.logLine("spike: post-seek first video pkt ptsNs=" + std::to_string(pkt.ptsNs) +
                                        " feedPtsNs=" + std::to_string(pkt.feedPtsNs()) +
                                        " targetNs=" + std::to_string(spike.seekLogTargetNs));
                         spike.seekLogTargetNs = -1;
                     }
-                    if (spike.mode == "transcode" && pkt.kind == player::StreamKind::Audio) {
+                    if (spike.audioRoute.softwareOutput && pkt.kind == player::StreamKind::Audio) {
                         std::vector<player::Packet> outs;
                         if (!spike.transcoder.transcode(pkt, outs)) { fail("audio transcode failed"); break; }
                         bool full = false;
@@ -1009,36 +1101,6 @@ int main() {
                         break;
                     }
                 }
-                auto tryFeed = [&](player::PacketQueue& q) {
-                    const player::Packet* head = q.head();
-                    if (!head) return;
-                    // Host-testable route invariant: never hand the pipeline an
-                    // audio packet from a stream other than the active route.
-                    if (head->kind == player::StreamKind::Audio &&
-                        !player::packetBelongsToAudioRoute(spike.audioRoute, *head)) {
-                        fail("audio route invariant: fed stream " + std::to_string(head->streamIndex) +
-                             " != active " + std::to_string(spike.audioRoute.streamIndex));
-                        return;
-                    }
-                    const auto r = spike.pipe->feed(*head);
-                    if (r == player::FeedResult::Ok) {
-                        if (spike.mode == "overwrite" && head->data) {
-                            // Lifetime experiment: destroy the submitted
-                            // bytes right after Ok (simulates immediate
-                            // buffer reuse). Retained mode never does this.
-                            std::memset(const_cast<char*>(head->data->data()), 0xFF, head->data->size());
-                            spike.overwritten++;
-                        }
-                        spike.sched.onAccepted(head->kind, *head);
-                        q.popAccepted();
-                    } else if (r == player::FeedResult::BufferFull) {
-                        spike.bufferFullRetries++;
-                        spike.sched.onBufferFull(head->kind, monoNs());
-                    } else if (r == player::FeedResult::Error) {
-                        fail("feed error");
-                    }
-                    // BufferFull: retain head, retry next loop iteration.
-                };
                 if (spike.stage == 1 && st.startupFailed) fail("Play rejected by pipeline");
                 if (spike.stage == 1 && !st.loaded) {
                     if (msSince(spike.stageAt) > 15000) fail("LOADCOMPLETED timeout");
@@ -1053,9 +1115,13 @@ int main() {
                     for (int i = 0; i < 64 && spike.stage == 1 && spike.videoQ.head(); ++i)
                         tryFeed(spike.videoQ);
                     if (spike.stage == 1 && !spike.videoQ.head()) tryFeed(spike.audioQ);
-                } else if (spike.stage == 1 && spike.mode == "lateaudio") {
-                    tryFeed(spike.videoQ);
-                    if (spike.lateAudioOk.load()) tryFeed(spike.audioQ);
+                } else if (spike.stage == 1 && spike.mode == "lateaudio" && !spike.lateAudioOk.load()) {
+                    // Pre-attach audio is not feedable: bounded pump over video only.
+                    player::PacketQueue noAudio;
+                    spike.sched.pump(monoNs(), spike.videoQ, noAudio,
+                                     [&](player::FeedChoice, const player::Packet& p) {
+                                         return feedValidated(p);
+                                     });
                 } else if (spike.stage == 1 && (spike.mode == "noaudio" || spike.mode == "declonly")) {
                     tryFeed(spike.videoQ); // audio packets stay queued, never fed
                 } else if (spike.stage == 1 && spike.mode == "pressure") {
@@ -1066,36 +1132,59 @@ int main() {
                         if (spike.stage == 1) tryFeed(spike.audioQ);
                         if (spike.bufferFullRetries > before) break;
                     }
-                } else {
+                } else if (spike.stage == 1) {
                     // Bounded multi-packet pump: per-stream lead targets,
                     // video setup before dependent audio, decode order per
                     // stream, per-stream backoff on BufferFull. Work per wake
-                    // is capped by attempts and elapsed time.
-                    const player::FeedPumpResult pump = spike.sched.pump(
-                        monoNs(), spike.videoQ, spike.audioQ,
-                        [&](player::FeedChoice, const player::Packet& p) {
-                            player::FeedOutcome out;
-                            const int64_t startedNs = monoNs();
-                            const auto r = spike.pipe->feed(p);
-                            out.elapsedNs = monoNs() - startedNs;
-                            if (r == player::FeedResult::Ok) {
-                                if (spike.mode == "overwrite" && p.data) {
-                                    std::memset(const_cast<char*>(p.data->data()), 0xFF, p.data->size());
-                                    spike.overwritten++;
-                                }
-                                out.attempt = player::FeedAttempt::Accepted;
-                            } else if (r == player::FeedResult::BufferFull) {
-                                spike.bufferFullRetries++;
-                                out.attempt = player::FeedAttempt::Refused;
-                            } else {
-                                out.attempt = player::FeedAttempt::Failed;
-                            }
-                            return out;
-                        });
-                    if (pump.failed) fail("feed error");
+                    // is capped by attempts and elapsed time. Attached late
+                    // audio takes this same path (no one-packet-per-UI drain).
+                    spike.sched.pump(monoNs(), spike.videoQ, spike.audioQ,
+                                     [&](player::FeedChoice, const player::Packet& p) {
+                                         return feedValidated(p);
+                                     });
                     const int64_t waitNs =
                         spike.sched.nextWakeDelayNs(monoNs(), spike.videoQ, spike.audioQ);
                     spike.nextWaitMs = (int)std::min<int64_t>((waitNs + 999999) / 1000000, 16);
+                }
+                // Bounded progress watchdog. Before the first frame the
+                // feed-ahead horizon can stop feeding before drain; escape it
+                // once, then fail if neither a frame nor an accepted packet
+                // moves. Runs once loaded (a loaded pipeline that never
+                // starts playing is the same no-progress case), so a
+                // zero-frame stream cannot hang.
+                if (!st.loaded) {
+                    spike.lastProgressAt = std::chrono::steady_clock::now();
+                } else if (spike.stage == 1) {
+                    const uint64_t accepted = spike.videoQ.accepted() + spike.audioQ.accepted();
+                    if (st.frameReady != spike.progressFrameReady ||
+                        accepted != spike.progressAccepted) {
+                        spike.progressFrameReady = st.frameReady;
+                        spike.progressAccepted = accepted;
+                        spike.lastProgressAt = std::chrono::steady_clock::now();
+                    }
+                    const int64_t idleMs = msSince(spike.lastProgressAt);
+                    if (st.frameReady > 0 && spike.prerollEscape) {
+                        spike.prerollEscape = false;
+                        spike.sched.setPrerollEscape(false);
+                    } else if (st.frameReady == 0 && !spike.prerollEscape && idleMs > 5000) {
+                        spike.prerollEscape = true;
+                        spike.sched.setPrerollEscape(true);
+                        server.logLine("spike: no first frame after 5s; controlled preroll escape");
+                    }
+                    if (idleMs > 15000) fail("no playback progress (no frame or accepted packet)");
+                }
+                // Switch success needs an accepted TARGET packet, not just a
+                // successful changeAudioCodec() dispatch.
+                if (spike.switched.load() && !spike.switchOk.load()) {
+                    if (spike.audioQ.accepted() > spike.switchAcceptedBase) {
+                        spike.switchOk.store(true);
+                        server.logLine("spike: audio switch target accepted packets=" +
+                                       std::to_string(spike.audioQ.accepted() - spike.switchAcceptedBase));
+                    } else if (!spike.switchNoTargetLogged && spike.demux.eof() &&
+                               spike.audioQ.empty()) {
+                        spike.switchNoTargetLogged = true;
+                        server.logLine("spike: audio switch no target packets accepted");
+                    }
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&
                     (spike.mode == "noaudio" || spike.mode == "declonly" || (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) || spike.audioQ.empty())) {
@@ -1105,6 +1194,9 @@ int main() {
                 }
             } else if (spike.stage == 2) { // drain then EOS/unload
                 const auto st = spike.pipe->stats();
+                // Same freshness rule as stage 1: only post-seek samples.
+                if (st.frameReady > spike.seekFrameBase && st.presentationPtsNs >= 0)
+                    spike.sched.onPresentation(st.presentationPtsNs);
                 // lateaudio: frames only appear during drain on this
                 // firmware, so attach audio here (before EOS) and feed it.
                 if (spike.mode == "lateaudio" && !spike.lateAudioOk.load() && st.frameReady >= 1 &&
@@ -1126,13 +1218,13 @@ int main() {
                     }
                 }
                 if (spike.mode == "lateaudio" && spike.lateAudioOk.load()) {
-                    while (const player::Packet* head = spike.audioQ.head()) {
-                        if (spike.pipe->feed(*head) != player::FeedResult::Ok) break;
-                        spike.sched.onAccepted(head->kind, *head);
-                        spike.audioQ.popAccepted();
-                    }
+                    // Same bounded pump as the normal path: no unbounded burst.
+                    spike.sched.pump(monoNs(), spike.videoQ, spike.audioQ,
+                                     [&](player::FeedChoice, const player::Packet& p) {
+                                         return feedValidated(p);
+                                     });
                 }
-                renderCueOverlay(st.presentationPtsNs);
+                renderCueOverlay(st.frameReady > spike.seekFrameBase ? st.presentationPtsNs : -1);
                 // Seek-mode sequencing: post-seek frames trickle in only
                 // during drain (all packets were feed-ahead accepted before
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
@@ -1146,11 +1238,10 @@ int main() {
                         spike.stageAt = std::chrono::steady_clock::now();
                     }
                 } else if (!spike.eosSent) {
-                    // Request-before-call bookkeeping: snapshot the
-                    // ENDOFSTREAM count so a completion from an earlier
-                    // segment can never satisfy this request.
+                    // Request-before-call bookkeeping lives in the adapter
+                    // (pushEos reserves the request before the ABI call), so
+                    // a stale ENDOFSTREAM can never satisfy this request.
                     if (spike.videoQ.empty() && spike.audioQ.empty()) {
-                        spike.eosBefore = st.endOfStream;
                         const bool eosOk = spike.pipe->pushEos();
                         if (eosOk) {
                             spike.eosSent = true;
@@ -1162,7 +1253,7 @@ int main() {
                     } else if (msSince(spike.stageAt) > 15000) {
                         fail("media drain timeout");
                     }
-                } else if (st.endOfStream > spike.eosBefore) {
+                } else if (st.eosSettled) {
                     // Fresh completion for this request: unload with the
                     // bounded watchdog. No synthetic post-EOS sleep.
                     server.logLine(
@@ -1188,6 +1279,7 @@ int main() {
             }
         }
 #endif
+        server.publishState(buildState());
     }
 #endif
     return 0;
