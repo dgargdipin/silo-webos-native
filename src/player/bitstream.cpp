@@ -76,7 +76,11 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
             }
             off += payloadSize;
         }
-        if (!dropped) { emit((const char*)d, len); continue; }
+        // A malformed/truncated SEI must never be partially rewritten:
+        // only rewrite when parsing reached the RBSP trailing bits.
+        const bool complete = off >= rbsp.size() ||
+                              ((unsigned char)rbsp[off] == 0x80 && off + 1 == rbsp.size());
+        if (!dropped || !complete) { emit((const char*)d, len); continue; }
         changed = true;
         if (!keptRbsp.empty()) {
             keptRbsp += (char)0x80;

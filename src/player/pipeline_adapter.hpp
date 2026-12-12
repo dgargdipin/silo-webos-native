@@ -14,6 +14,7 @@ struct PipelineStats {
     uint64_t unloads = 0;
     uint64_t loadCompleted = 0;
     uint64_t unloadCompleted = 0;
+    uint64_t endOfStream = 0;
     uint64_t frameReady = 0;
     uint64_t bufferFullEvents = 0;
     uint64_t droppedFrames = 0;

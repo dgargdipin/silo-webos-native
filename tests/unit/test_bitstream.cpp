@@ -51,3 +51,13 @@ TEST_CASE("stripHevcHdr10PlusSei: RBSP unescape/escape (mixed SEI survives)") {
     for (unsigned char c : escape(keep + '\x80')) expect.push_back(c);
     CHECK(out == nal(expect)); // kept payload re-escaped exactly, no damage
 }
+
+TEST_CASE("stripHevcHdr10PlusSei: truncated SEI after HDR10+ is kept intact") {
+    // HDR10+ payload followed by a payload whose declared size runs past
+    // the NAL: a partial rewrite would corrupt the stream, so keep it.
+    std::vector<unsigned char> sei = {0x4E, 0x01,
+                                     4, 7, 0xB5, 0x00, 0x3C, 0x00, 0x01, 0xAA, 0xBB,
+                                     5, 9, 'x', 'y'}; // size 9, only 2 bytes present
+    const std::string in = nal(sei);
+    CHECK(player::stripHevcHdr10PlusSei(in) == in);
+}

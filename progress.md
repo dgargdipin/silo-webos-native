@@ -375,3 +375,16 @@ vendoring manifest/README (final review)`):
   bits only at the end of the RBSP (payload type 128 no longer truncates).
   Host suite green, cross green, on-TV controls: H264+AAC 11 frames clean
   unload; AV1 video-only 10 frames; lateaudio 11 frames + 88 audio.
+- Phase 13 (Codex review batch 3): Play readiness is latched per Load
+  (reset before Load so an inline LOADCOMPLETED cannot be erased; a
+  PLAYING callback cannot open the Feed gate before Play returns; a
+  rejected Play makes Feed fail rather than hang forever). Packets larger
+  than the queue byte cap fail before enqueue (including transcoded
+  output), lateaudio preroll keeps existing audio on TooFarAhead and
+  evicts only on capacity pressure. flush() invalidates deferred startup/
+  seek dispatch. Only the selected video track is fed (separate DV EL
+  track is never mixed in). EOS waits for both queues to drain and the
+  done state requires ENDOFSTREAM (new /state counter) plus unloadOk.
+  A truncated SEI after HDR10+ keeps the original NAL (no partial
+  rewrite). Host suite green; cross green; on-TV control H264+AAC
+  12 frames, endOfStream=1, unloadOk=1.

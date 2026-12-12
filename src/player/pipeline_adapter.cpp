@@ -11,6 +11,7 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["unloads"] = s.unloads;
     j["loadCompleted"] = s.loadCompleted;
     j["unloadCompleted"] = s.unloadCompleted;
+j["endOfStream"] = s.endOfStream;
     j["frameReady"] = s.frameReady;
     j["bufferFullEvents"] = s.bufferFullEvents;
     j["droppedFrames"] = s.droppedFrames;

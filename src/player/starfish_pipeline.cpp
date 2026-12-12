@@ -67,6 +67,14 @@ public:
             pendingHdr_.clear();
         }
         api_.reset();
+        {
+            // Reset BEFORE Load: a synchronous LOADCOMPLETED callback may
+            // set readiness during the call; resetting after would erase it.
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.playing = false;
+            playOk_ = false;
+            playFailed_ = false;
+        }
         api_ = std::make_unique<StarfishMediaAPIs>();
         StarfishMediaAPIs* api = api_.get();
         bool notifyOk = false;
@@ -106,7 +114,6 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.loads++;
-            stats_.playing = false;
             stats_.lastEvent = "load-sent";
         }
         // Kodi parity (MediaPipelineWebOS.cpp :1171-1208): after
@@ -129,9 +136,11 @@ public:
         }
         {
             // Kodi feeds only once the pipeline is playing. Retain the
-            // packet (BufferFull semantics) until Play() succeeded.
+            // packet (BufferFull semantics) until Play() succeeded; a
+            // rejected Play is terminal for this Load.
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!stats_.playing) return FeedResult::BufferFull;
+            if (playFailed_) return FeedResult::Error;
+            if (!(playOk_ && stats_.playing)) return FeedResult::BufferFull;
         }
         if (packet.kind == StreamKind::Video && pendingSeek_) {
             pendingSeek_ = false;
@@ -211,6 +220,11 @@ public:
         bool ok = false;
         guarded([&] { ok = api->flush(); return ok; }, "flush");
         if (!ok) recordError("flush failed");
+        // A flush invalidates any deferred startup/seek dispatch; the seek
+        // path re-arms explicitly after this call.
+        pendingStart_ = false;
+        pendingSeek_ = false;
+        pendingSeg_ = false;
         return ok;
     }
 
@@ -474,10 +488,12 @@ private:
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED:
                     stats_.loadCompleted++;
                     stats_.loaded = true;
-                    stats_.playing = false; // only a successful Play() flips this
+                    if (!playOk_) { // a duplicate callback must not unlatch Play
+                        stats_.playing = false;
+                        wantPlay = true;
+                    }
                     stats_.lastEvent = "loadCompleted";
                     notify = true;
-                    wantPlay = true; // Kodi calls Play() from this callback
                     if (!pendingHdr_.empty()) {
                         wantHdr = pendingHdr_;
                         pendingHdr_.clear();
@@ -490,9 +506,18 @@ private:
                     stats_.lastEvent = "unloadCompleted";
                     notify = true;
                     break;
+                case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
+                    stats_.endOfStream++;
+                    stats_.lastEvent = "endOfStream";
+                    notify = true;
+                    break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING:
-                    stats_.playing = true;
-                    stats_.lastEvent = "playing";
+                    // The TV can report PLAYING before Play() returns; the
+                    // Feed gate stays closed until the call itself succeeds.
+                    if (playOk_) {
+                        stats_.playing = true;
+                        stats_.lastEvent = "playing";
+                    }
                     break;
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED:
                     stats_.playing = false;
@@ -525,12 +550,12 @@ private:
         if (wantPlay && api) {
             bool ok = false;
             guarded([&] { ok = api->Play(); return ok; }, "Play");
+            std::lock_guard<std::mutex> lock(mutex_);
+            playOk_ = ok;
+            playFailed_ = !ok;
             if (ok) {
-                std::lock_guard<std::mutex> lock(mutex_);
                 stats_.playing = true;
                 stats_.lastEvent = "playing";
-            } else {
-                recordError("Play from LOADCOMPLETED failed");
             }
         }
         if (notify) cv_.notify_all();
@@ -545,6 +570,8 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
+    bool playOk_ = false;     // guarded by mutex_
+    bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
 };

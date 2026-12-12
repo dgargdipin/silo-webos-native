@@ -169,6 +169,7 @@ int main() {
         int lateAudioAttempts = 0;
         player::Packet pendingPkt;   // queue-rejected packet, retried next loop
         bool hasPendingPkt = false;
+        int videoIndex = -1;         // only this video track is fed
         int secondAudioIndex = -1;
         int secondProfile = 0, secondChannels = 0, secondRate = 0;
         bool secondRaw = true;
@@ -498,6 +499,7 @@ int main() {
             auto doSeek = [&](int64_t targetNs) {
                 spike.videoQ.clear();
                 spike.audioQ.clear();
+                spike.hasPendingPkt = false; // retained packet belongs to the old position
                 surface.clearOverlay();
                 {
                     std::lock_guard<std::mutex> clock(spike.cueMutex);
@@ -599,6 +601,7 @@ int main() {
                 if (surface.exportedReady()) {
                     const auto* v = spike.demux.findStream(player::StreamKind::Video);
                     const auto* a = spike.demux.findStream(player::StreamKind::Audio);
+                    if (v) spike.videoIndex = v->index;
                     player::LoadSpec spec;
                     spec.windowId = surface.exportedWindowId();
                     spec.videoCodec = v ? player::pipelineCodecName(v->codecName) : "";
@@ -739,6 +742,7 @@ int main() {
                     const bool ok = spike.pipe->changeAudioCodec("AAC", opt.dump());
                     if (ok) {
                         spike.audioQ.clear();
+                        spike.hasPendingPkt = false;
                         spike.demux.selectAudioStream(spike.secondAudioIndex);
                         spike.activeAudio.store(spike.secondAudioIndex);
                         spike.switched.store(true);
@@ -785,6 +789,10 @@ int main() {
                         }
                         pkt = std::move(converted);
                     }
+                    if (pkt.kind == player::StreamKind::Video && spike.videoIndex >= 0 &&
+                        pkt.streamIndex != spike.videoIndex) {
+                        continue; // other video track (e.g. separate DV EL): not fed
+                    }
                     if (pkt.kind == player::StreamKind::Subtitle) {
                         spike.subtitlePackets++;
                         if (spike.mode == "subs" && spike.subDec.isOpen() &&
@@ -821,6 +829,7 @@ int main() {
                         if (!spike.transcoder.transcode(pkt, outs)) { fail("audio transcode failed"); break; }
                         bool full = false;
                         for (auto& o : outs) {
+                            if (o.size() > spike.audioQ.limits().maxBytes) { fail("transcoded packet larger than queue byte cap"); break; }
                             if (spike.audioQ.push(std::move(o)) != player::PushResult::Ok) {
                                 spike.pendingPkt = std::move(o);
                                 spike.hasPendingPkt = true;
@@ -838,13 +847,22 @@ int main() {
                         if (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) {
                             // Bounded preroll: keep the newest audio, drop the
                             // oldest on pressure (pre-attach audio is not fed).
-                            while (spike.audioQ.push(std::move(pkt)) != player::PushResult::Ok) {
+                            while (true) {
+                                const auto r = spike.audioQ.push(std::move(pkt));
+                                if (r == player::PushResult::Ok) break;
+                                // Keep the existing preroll for a packet that
+                                // is merely ahead of the clock; evict only
+                                // under real capacity pressure.
+                                if (r == player::PushResult::TooFarAhead) break;
                                 if (!spike.audioQ.discardOldest()) break;
                             }
                             continue;
                         }
                     }
                     player::PacketQueue& q = pkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
+                    // A packet bigger than the byte cap can never be accepted:
+                    // fail now instead of retrying it forever behind a full queue.
+                    if (pkt.size() > q.limits().maxBytes) fail("packet larger than queue byte cap");
                     const player::PushResult pr = q.push(std::move(pkt));
                     if (pr != player::PushResult::Ok) {
                         if (pr == player::PushResult::FullBytes && q.empty())
@@ -944,12 +962,13 @@ int main() {
                     spike.eosSent = false;
                     spike.drainMs = 0;
                 } else if (!spike.eosSent && st.frameReady > 0 &&
+                           spike.videoQ.empty() && spike.audioQ.empty() &&
                            spike.drainMs > (spike.mode == "seek" ? 2000 : 1000)) {
                     const bool eosOk = spike.pipe->pushEos();
                     spike.eosSent = true;
                     server.logLine(std::string("spike: eos sent ok=") + (eosOk ? "1" : "0"));
                 }
-                if (spike.stage == 2 && spike.eosSent &&
+                if (spike.stage == 2 && spike.eosSent && st.endOfStream > 0 &&
                     spike.drainMs > (spike.mode == "seek" ? 6000 : 2500)) {
                     std::string err;
                     const bool unloaded = spike.pipe->unload(1500, err);
