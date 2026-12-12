@@ -41,6 +41,7 @@ extern "C" {
 #include "player/load_payload.hpp"
 #include "player/packet_queue.hpp"
 #include "player/pipeline_adapter.hpp"
+#include "player/subtitle_decoder.hpp"
 #endif
 #endif
 
@@ -102,6 +103,18 @@ int main() {
         std::unique_ptr<player::PipelineAdapter> pipe;
         std::string error;
         uint64_t subtitlePackets = 0;
+        // Subs mode: first subtitle stream -> SubtitleDecoder -> libass
+        // track (text) or bitmapCues -> overlay (bitmap codecs).
+        player::SubtitleDecoder subDec;
+        int subStreamIndex = -1;
+        bool subIsBitmap = false;
+        int videoW = 1920, videoH = 1080;
+        struct BitmapCue {
+            std::vector<uint8_t> rgba;
+            int x = 0, y = 0, w = 0, h = 0;
+            int64_t startMs = 0, endMs = 0;
+        };
+        std::vector<BitmapCue> bitmapCues;
         std::string mode = "retain"; // spike.mode file: retain|overwrite|pressure
         uint64_t bufferFullRetries = 0;
         uint64_t overwritten = 0;
@@ -145,7 +158,7 @@ int main() {
             std::string m;
             if (modeFile && std::getline(modeFile, m)) {
                 while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range") spike.mode = m;
+                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs") spike.mode = m;
             }
             if (spike.mode == "range") {
                 std::ifstream urlFile(appDir + "/spike.url");
@@ -165,11 +178,58 @@ int main() {
             if (opened) {
                 if (const auto* v = spike.demux.findStream(player::StreamKind::Video)) {
                     spike.videoTransfer = v->colorTransfer;
+                    if (v->width > 0) spike.videoW = v->width;
+                    if (v->height > 0) spike.videoH = v->height;
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
                     std::cout << "silo: annexb converter " << (conv ? "on" : "off") << " for " << v->codecName << std::endl;
                 }
+                // Subs mode: select first subtitle stream and open its
+                // decoder. Text codecs feed a libass track created below;
+                // bitmap codecs feed bitmapCues -> overlay. The spike.ass
+                // file-track fallback runs only when no subtitle stream
+                // was selected/opened.
+                const player::StreamInfo* subStreamPtr = nullptr;
+                bool subsStream = false;
+                if (spike.mode == "subs") {
+                    subStreamPtr = spike.demux.findStream(player::StreamKind::Subtitle);
+                    if (subStreamPtr) {
+                        spike.subStreamIndex = subStreamPtr->index;
+                        std::string derr;
+                        subsStream = spike.subDec.open(*subStreamPtr, derr);
+                        spike.subIsBitmap = subsStream && spike.subDec.isBitmapCodec();
+                        std::cout << "silo: subs stream idx=" << subStreamPtr->index
+                                  << " codec=" << subStreamPtr->codecName
+                                  << " decoder=" << subsStream << " bitmap=" << spike.subIsBitmap
+                                  << (subsStream ? "" : (" err=" + derr)) << std::endl;
+                    } else {
+                        std::cout << "silo: subs mode but no subtitle stream; file-track fallback" << std::endl;
+                    }
+                }
 #ifdef SILO_HAVE_LIBASS
-                {
+                if (subsStream && !spike.subIsBitmap) {
+                    auto* lib = ass_library_init();
+                    if (lib) {
+                        auto* ren = ass_renderer_init(lib);
+                        if (ren) {
+                            {
+                                std::ifstream fontFile(appDir + "/DejaVuSans.ttf", std::ios::binary);
+                                std::string fontData((std::istreambuf_iterator<char>(fontFile)), std::istreambuf_iterator<char>());
+                                if (!fontData.empty())
+                                    ass_add_font(lib, "DejaVu Sans", fontData.data(), (int)fontData.size());
+                            }
+                            ass_set_frame_size(ren, 1920, 1080);
+                            ass_set_fonts(ren, nullptr, "sans-serif", 0, nullptr, 0);
+                            auto* track = ass_new_track(lib);
+                            if (track && subStreamPtr && !subStreamPtr->extradata.empty())
+                                ass_process_codec_private(track, (const char*)subStreamPtr->extradata.data(),
+                                                          (int)subStreamPtr->extradata.size());
+                            spike.assLib = lib;
+                            spike.assRen = ren;
+                            spike.assTrack = track;
+                            std::cout << "silo: subs libass track " << (track ? "created" : "FAILED") << std::endl;
+                        }
+                    }
+                } else if (!subsStream) {
                     std::ifstream assFile(appDir + "/spike.ass");
                     if (assFile) {
                         std::string assData((std::istreambuf_iterator<char>(assFile)), std::istreambuf_iterator<char>());
@@ -349,6 +409,9 @@ int main() {
                     pj["cue"] = {{"visible", spike.cueVisible}, {"x", spike.cueX}, {"y", spike.cueY},
                                  {"w", spike.cueW}, {"h", spike.cueH}, {"ptsNs", spike.lastCuePtsNs}};
                     pj["spikeMode"] = spike.mode;
+                    pj["subtitlePackets"] = spike.subtitlePackets;
+                    pj["bitmapCues"] = spike.bitmapCues.size();
+                    pj["subDecoded"] = spike.subDec.packetsDecoded();
                     pj["spikeStage"] = spike.stage;
                     pj["platformCode"] = spike.cfgState->platformCode.load();
                     pj["supportHDR"] = spike.cfgState->supportHDR.load();
@@ -420,6 +483,86 @@ int main() {
                                " flush=" + (flushed ? "ok" : "FAIL") + " demuxseek=" + (seeked ? "ok" : "FAIL"));
                 std::cout << "silo-spike: seek target=" << targetNs << " flushed=" << flushed
                           << " seeked=" << seeked << std::endl;
+            };
+            // Shared by stage 1 (feed) and stage 2 (drain): presentation
+            // keeps advancing after the feed stage exits, so cues must
+            // render in both stages or late cues are missed.
+            auto renderCueOverlay = [&](int64_t ptsNs) {
+                // Bitmap cues take precedence over the libass overlay
+                // while their time window is active (native bitmap size,
+                // position scaled video->1920x1080). Cue fields mirror
+                // the libass path so /state asserts work for both.
+                bool bitmapActive = false;
+                if (!spike.bitmapCues.empty() && ptsNs >= 0) {
+                    const int64_t nowMs = ptsNs / 1000000;
+                    for (const auto& cue : spike.bitmapCues) {
+                        if (nowMs >= cue.startMs && nowMs < cue.endMs) {
+                            const int sx = (int)((int64_t)cue.x * 1920 / std::max(1, spike.videoW));
+                            const int sy = (int)((int64_t)cue.y * 1080 / std::max(1, spike.videoH));
+                            surface.setOverlay(cue.rgba, cue.w, cue.h, sx, sy);
+                            std::lock_guard<std::mutex> clock(spike.cueMutex);
+                            spike.cueVisible = true;
+                            spike.cueX = sx; spike.cueY = sy;
+                            spike.cueW = cue.w; spike.cueH = cue.h;
+                            bitmapActive = true;
+                            break;
+                        }
+                    }
+                    if (!bitmapActive) {
+                        surface.clearOverlay();
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = false;
+                    }
+                }
+#ifdef SILO_HAVE_LIBASS
+                if (!bitmapActive && spike.assRen && spike.assTrack && ptsNs >= 0 &&
+                    ptsNs != spike.lastCuePtsNs) {
+                    spike.lastCuePtsNs = ptsNs;
+                    int changed = 0;
+                    ASS_Image* img = ass_render_frame((ASS_Renderer*)spike.assRen, (ASS_Track*)spike.assTrack,
+                                                      ptsNs / 1000000, &changed);
+                    bool anyImg = false;
+                    int ux0 = 1920, uy0 = 1080, ux1 = 0, uy1 = 0;
+                    std::vector<uint8_t> canvas;
+                    if (img) {
+                        canvas.assign(1920u * 1080u * 4u, 0);
+                        for (ASS_Image* im = img; im; im = im->next) {
+                            if (!im->bitmap || im->w <= 0 || im->h <= 0) continue;
+                            anyImg = true;
+                            ux0 = std::min(ux0, im->dst_x);
+                            uy0 = std::min(uy0, im->dst_y);
+                            ux1 = std::max(ux1, im->dst_x + im->w);
+                            uy1 = std::max(uy1, im->dst_y + im->h);
+                            for (int yy = 0; yy < im->h; ++yy) {
+                                const int dy = im->dst_y + yy;
+                                if (dy < 0 || dy >= 1080) continue;
+                                for (int xx = 0; xx < im->w; ++xx) {
+                                    const int dx = im->dst_x + xx;
+                                    if (dx < 0 || dx >= 1920) continue;
+                                    const uint8_t a = im->bitmap[(size_t)yy * im->stride + xx];
+                                    if (!a) continue;
+                                    uint8_t* px4 = &canvas[((size_t)dy * 1920 + dx) * 4];
+                                    px4[0] = 255; px4[1] = 255; px4[2] = 255;
+                                    if (a > px4[3]) px4[3] = a;
+                                }
+                            }
+                        }
+                    }
+                    if (anyImg) {
+                        surface.setOverlay(canvas, 1920, 1080, 0, 0);
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = true;
+                        spike.cueX = ux0;
+                        spike.cueY = uy0;
+                        spike.cueW = ux1 - ux0;
+                        spike.cueH = uy1 - uy0;
+                    } else {
+                        surface.clearOverlay();
+                        std::lock_guard<std::mutex> clock(spike.cueMutex);
+                        spike.cueVisible = false;
+                    }
+                }
+#endif
             };
             if (spike.stage == 0) { // wait for exported window id
                 spike.waitMs += 16;
@@ -494,55 +637,7 @@ int main() {
                     spike.videoQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
                     spike.audioQ.setPresentationPtsNs(st.presentationPtsNs, st.frameReady > 0);
                 }
-#ifdef SILO_HAVE_LIBASS
-                if (spike.assRen && spike.assTrack && st.presentationPtsNs >= 0 &&
-                    st.presentationPtsNs != spike.lastCuePtsNs) {
-                    spike.lastCuePtsNs = st.presentationPtsNs;
-                    int changed = 0;
-                    ASS_Image* img = ass_render_frame((ASS_Renderer*)spike.assRen, (ASS_Track*)spike.assTrack,
-                                                      st.presentationPtsNs / 1000000, &changed);
-                    bool anyImg = false;
-                    int ux0 = 1920, uy0 = 1080, ux1 = 0, uy1 = 0;
-                    std::vector<uint8_t> canvas;
-                    if (img) {
-                        canvas.assign(1920u * 1080u * 4u, 0);
-                        for (ASS_Image* im = img; im; im = im->next) {
-                            if (!im->bitmap || im->w <= 0 || im->h <= 0) continue;
-                            anyImg = true;
-                            ux0 = std::min(ux0, im->dst_x);
-                            uy0 = std::min(uy0, im->dst_y);
-                            ux1 = std::max(ux1, im->dst_x + im->w);
-                            uy1 = std::max(uy1, im->dst_y + im->h);
-                            for (int yy = 0; yy < im->h; ++yy) {
-                                const int dy = im->dst_y + yy;
-                                if (dy < 0 || dy >= 1080) continue;
-                                for (int xx = 0; xx < im->w; ++xx) {
-                                    const int dx = im->dst_x + xx;
-                                    if (dx < 0 || dx >= 1920) continue;
-                                    const uint8_t a = im->bitmap[(size_t)yy * im->stride + xx];
-                                    if (!a) continue;
-                                    uint8_t* px4 = &canvas[((size_t)dy * 1920 + dx) * 4];
-                                    px4[0] = 255; px4[1] = 255; px4[2] = 255;
-                                    if (a > px4[3]) px4[3] = a;
-                                }
-                            }
-                        }
-                    }
-                    if (anyImg) {
-                        surface.setOverlay(canvas, 1920, 1080, 0, 0);
-                        std::lock_guard<std::mutex> clock(spike.cueMutex);
-                        spike.cueVisible = true;
-                        spike.cueX = ux0;
-                        spike.cueY = uy0;
-                        spike.cueW = ux1 - ux0;
-                        spike.cueH = uy1 - uy0;
-                    } else {
-                        surface.clearOverlay();
-                        std::lock_guard<std::mutex> clock(spike.cueMutex);
-                        spike.cueVisible = false;
-                    }
-                }
-#endif
+                renderCueOverlay(st.presentationPtsNs);
                 if (spike.mode == "switch" && !spike.switched.load() &&
                     spike.secondAudioIndex >= 0 && st.frameReady >= 3 && spike.switchAttempts < 3) {
                     spike.switchAttempts++;
@@ -593,6 +688,27 @@ int main() {
                     }
                     if (pkt.kind == player::StreamKind::Subtitle) {
                         spike.subtitlePackets++;
+                        if (spike.mode == "subs" && spike.subDec.isOpen() &&
+                            pkt.streamIndex == spike.subStreamIndex) {
+                            player::DecodedSubtitle out;
+                            if (spike.subDec.decode(pkt, out)) {
+                                for (const auto& c : out.text) {
+#ifdef SILO_HAVE_LIBASS
+                                    if (spike.assTrack)
+                                        ass_process_chunk((ASS_Track*)spike.assTrack, c.ass.data(),
+                                                          (int)c.ass.size(), c.startMs, c.durationMs);
+#endif
+                                }
+                                for (const auto& b : out.bitmaps) {
+                                    Spike::BitmapCue cue;
+                                    cue.rgba = b.rgba;
+                                    cue.x = b.x; cue.y = b.y; cue.w = b.w; cue.h = b.h;
+                                    cue.startMs = b.startMs;
+                                    cue.endMs = b.startMs + b.durationMs;
+                                    spike.bitmapCues.push_back(std::move(cue));
+                                }
+                            }
+                        }
                         continue;
                     }
                     if (pkt.kind == player::StreamKind::Video && spike.seekLogTargetNs >= 0) {
@@ -643,6 +759,7 @@ int main() {
             } else if (spike.stage == 2) { // drain then EOS/unload
                 spike.drainMs += 16;
                 const auto st = spike.pipe->stats();
+                renderCueOverlay(st.presentationPtsNs);
                 // Seek-mode sequencing: post-seek frames trickle in only
                 // during drain (all packets were feed-ahead accepted before
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
