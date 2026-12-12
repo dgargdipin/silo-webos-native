@@ -14,3 +14,4 @@ tests/fixtures/av1-jellyfin.mkv
 tests/fixtures/av1-jellyfin.mp4
 tests/fixtures/dv-p81.mp4
 tests/fixtures/vp9-real.webm
+.pi/subagents/
