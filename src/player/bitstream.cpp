@@ -51,7 +51,8 @@ std::string stripHevcHdr10PlusSei(const std::string& annexb) {
         std::string keptRbsp;
         size_t off = 0;
         bool dropped = false;
-        while (off < rbsp.size() && (unsigned char)rbsp[off] != 0x80) {
+        while (off < rbsp.size() &&
+               !((unsigned char)rbsp[off] == 0x80 && off + 1 == rbsp.size())) { // rbsp_trailing_bits
             size_t payloadType = 0;
             while (off < rbsp.size() && (unsigned char)rbsp[off] == 0xFF) { payloadType += 255; ++off; }
             if (off >= rbsp.size()) break;

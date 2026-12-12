@@ -148,8 +148,8 @@ bool Demuxer::openUrl(const std::string& url, std::string& error) {
                 "): " + std::string(buf) + " range-avio: " + impl_->avio->lastError();
         error_ = error;
         if (fmt) { if (impl_->avio) fmt->pb = nullptr; avformat_free_context(fmt); }
-        // avformat_open_input may have freed pb on failure; don't double-free.
-        if (impl_->avio) impl_->avio->releaseContext();
+        // FFmpeg may replace the buffer but the AVIOContext stays caller
+        // owned: RangeAvio::close() frees the current buffer and context.
         impl_->avio.reset();
         return false;
     }

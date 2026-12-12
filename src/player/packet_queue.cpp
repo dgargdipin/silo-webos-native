@@ -32,6 +32,13 @@ bool PacketQueue::popAccepted() {
     return true;
 }
 
+bool PacketQueue::discardOldest() {
+    if (queue_.empty()) return false;
+    bytes_ -= queue_.front().size();
+    queue_.pop_front();
+    return true;
+}
+
 void PacketQueue::clear() {
     queue_.clear();
     bytes_ = 0;

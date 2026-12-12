@@ -354,3 +354,24 @@ vendoring manifest/README (final review)`):
   segment no longer increments the seek counter. Host suite + cross build
   green; on-TV controls after the batch: AV1 video-only 10 frames,
   lateaudio 11 frames + 88 audio packets + clean unload.
+- Phase 11 (owner-supplied media, fast loop): DV8_TEST.mp4 (P8.1,
+  dv_profile=8 el=0 ccid=1, no audio) 550 frames / 110s presentation /
+  0 errors / unloadOk=1. awaken-girl.4K.HDR.DV.mkv (P7, el=1, ccid=6,
+  DTS audio) 64 frames / 264 video + 1033 audio packets / 0 errors /
+  bufferFullRetries=24 / unloadOk=1 - native P7 dual-layer (EL in the fed
+  track) decodes on this TV. HDR10Plus_PA_DTSX.mkv (HDR10+ Profile A +
+  DTS:X) 327 frames / 1197 video + 4680 audio packets / 0 errors /
+  unloadOk=1; the owner reports ~1s of audible audio - DTS:X reaches the
+  audio path, but sustained playback/sync is not yet qualified (spike
+  feeds ahead then closes).
+- Phase 12 (Codex Lead review batch 2 fixes): Feed is gated inside the
+  adapter until a successful Play (LOADCOMPLETED no longer sets playing;
+  Play success does); muted modes (noaudio/declonly) skip audio before
+  enqueue so unsendable audio can never stall video demux, lateaudio keeps
+  a bounded newest-audio preroll by discarding the oldest on pressure,
+  and a packet larger than the queue byte cap fails explicitly; the
+  failed-HTTP-probe path no longer detaches the AVIO context (RangeAvio
+  frees the current buffer + context); SEI 0x80 is treated as trailing
+  bits only at the end of the RBSP (payload type 128 no longer truncates).
+  Host suite green, cross green, on-TV controls: H264+AAC 11 frames clean
+  unload; AV1 video-only 10 frames; lateaudio 11 frames + 88 audio.

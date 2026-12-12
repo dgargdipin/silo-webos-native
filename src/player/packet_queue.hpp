@@ -52,6 +52,7 @@ public:
     PushResult push(Packet&& pkt);
     const Packet* head() const { return queue_.empty() ? nullptr : &queue_.front(); }
     bool popAccepted(); // remove head after pipeline Ok
+    bool discardOldest(); // drop head without an accept (bounded preroll)
     void clear();
 
     bool empty() const { return queue_.empty(); }

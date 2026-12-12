@@ -106,6 +106,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.loads++;
+            stats_.playing = false;
             stats_.lastEvent = "load-sent";
         }
         // Kodi parity (MediaPipelineWebOS.cpp :1171-1208): after
@@ -125,6 +126,12 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedErrors++;
             return FeedResult::Error;
+        }
+        {
+            // Kodi feeds only once the pipeline is playing. Retain the
+            // packet (BufferFull semantics) until Play() succeeded.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!stats_.playing) return FeedResult::BufferFull;
         }
         if (packet.kind == StreamKind::Video && pendingSeek_) {
             pendingSeek_ = false;
@@ -467,7 +474,7 @@ private:
                 case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED:
                     stats_.loadCompleted++;
                     stats_.loaded = true;
-                    stats_.playing = true;
+                    stats_.playing = false; // only a successful Play() flips this
                     stats_.lastEvent = "loadCompleted";
                     notify = true;
                     wantPlay = true; // Kodi calls Play() from this callback
@@ -518,7 +525,13 @@ private:
         if (wantPlay && api) {
             bool ok = false;
             guarded([&] { ok = api->Play(); return ok; }, "Play");
-            if (!ok) recordError("Play from LOADCOMPLETED failed");
+            if (ok) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_.playing = true;
+                stats_.lastEvent = "playing";
+            } else {
+                recordError("Play from LOADCOMPLETED failed");
+            }
         }
         if (notify) cv_.notify_all();
     }

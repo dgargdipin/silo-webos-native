@@ -630,6 +630,10 @@ int main() {
                             if (st2.kind == player::StreamKind::Video) videoTracks++;
                         if (dvCodec && knownProfile && dv.rpuPresent && dv.blPresent &&
                             !(dv.elPresent && videoTracks > 1)) {
+                            server.logLine("spike: DV native profile=" + std::to_string(dv.profile) +
+                                           " el=" + (dv.elPresent ? "1" : "0") +
+                                           " ccid=" + std::to_string(dv.blSignalCompatibilityId) +
+                                           " audio=" + (a ? a->codecName : "none"));
                             spec.dolbyProfile = dv.profile;
                             // EL is only signalled as dual when it is in the
                             // single track we feed (separate EL track is not).
@@ -827,8 +831,24 @@ int main() {
                         if (full) break;
                         continue;
                     }
+                    if (pkt.kind == player::StreamKind::Audio) {
+                        // Muted modes: never let unsendable audio fill the
+                        // queue and stall video demux.
+                        if (spike.mode == "noaudio" || spike.mode == "declonly") continue;
+                        if (spike.mode == "lateaudio" && !spike.lateAudioOk.load()) {
+                            // Bounded preroll: keep the newest audio, drop the
+                            // oldest on pressure (pre-attach audio is not fed).
+                            while (spike.audioQ.push(std::move(pkt)) != player::PushResult::Ok) {
+                                if (!spike.audioQ.discardOldest()) break;
+                            }
+                            continue;
+                        }
+                    }
                     player::PacketQueue& q = pkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
-                    if (q.push(std::move(pkt)) != player::PushResult::Ok) {
+                    const player::PushResult pr = q.push(std::move(pkt));
+                    if (pr != player::PushResult::Ok) {
+                        if (pr == player::PushResult::FullBytes && q.empty())
+                            fail("packet larger than queue byte cap");
                         spike.pendingPkt = std::move(pkt);
                         spike.hasPendingPkt = true;
                         break;
