@@ -121,12 +121,17 @@ DEPS_PREFIX="$REPO/third_party/deps$SUFFIX"
 JOBS=$(nproc 2>/dev/null || echo 4)
 FFMPEG_VER=8.1.2
 LIBASS_VER=0.17.3
-SUB_DECODERS=hevc,h264,aac,ac3,eac3,mp3,opus,ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
+SUB_DECODERS=hevc,h264,aac,ac3,eac3,mp3,opus,dca,truehd,ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
+# Phase 3 transcode fallback: AC3 encode + swr resample (Kodi transcodes
+# unsupported audio to AC3 within the same Load). Native encoders only
+# (ac3/eac3 are LGPL, no GPL components pulled in).
+TRANSCODE_ENCODERS=ac3,eac3
 FFMPEG_COMMON="--prefix=$FFMPEG_PREFIX --enable-static --disable-shared --enable-pic
   --extra-version=silo-m0 --target-os=linux --enable-pthreads --disable-autodetect
   --disable-programs --disable-doc --disable-avdevice --disable-avfilter
-  --disable-swscale --disable-swresample
-  --disable-encoders --disable-muxers --disable-network
+  --disable-swscale --enable-swresample
+  --disable-encoders --enable-encoder=$TRANSCODE_ENCODERS
+  --disable-muxers --disable-network
   --disable-decoders --enable-decoder=$SUB_DECODERS"
 
 # Stamp-skip: fingerprint covers this script (all configure lines + pins),
@@ -134,8 +139,8 @@ FFMPEG_COMMON="--prefix=$FFMPEG_PREFIX --enable-static --disable-shared --enable
 STAMP_FILE="$BUILDROOT/.silo-stamp-$MODE"
 stamp_fingerprint() {
   { sha256sum "$0" | cut -d' ' -f1
-    printf 'MODE=%s TRIPLE=%s\nFFMPEG=%s LIBASS=%s\nSUB_DECODERS=%s\nFFMPEG_COMMON=%s\nPREFIXES=%s %s %s SDK=%s\n' \
-      "$MODE" "$TRIPLE" "$FFMPEG_VER" "$LIBASS_VER" "$SUB_DECODERS" "$FFMPEG_COMMON" \
+    printf 'MODE=%s TRIPLE=%s\nFFMPEG=%s LIBASS=%s\nSUB_DECODERS=%s TRANSCODE_ENCODERS=%s\nFFMPEG_COMMON=%s\nPREFIXES=%s %s %s SDK=%s\n' \
+      "$MODE" "$TRIPLE" "$FFMPEG_VER" "$LIBASS_VER" "$SUB_DECODERS" "$TRANSCODE_ENCODERS" "$FFMPEG_COMMON" \
       "$FFMPEG_PREFIX" "$LIBASS_PREFIX" "$DEPS_PREFIX" "${SDK_ROOT:-}"
   } | sha256sum | cut -d' ' -f1
 }

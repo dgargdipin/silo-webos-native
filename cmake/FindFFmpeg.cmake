@@ -18,9 +18,18 @@ find_library(FFmpeg_avcodec_LIBRARY NAMES avcodec
   PATHS "${_siloffmpeg_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 find_library(FFmpeg_avutil_LIBRARY NAMES avutil
   PATHS "${_siloffmpeg_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+find_library(FFmpeg_swresample_LIBRARY NAMES swresample
+  PATHS "${_siloffmpeg_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
 
 if(FFmpeg_INCLUDE_DIR AND FFmpeg_avformat_LIBRARY AND FFmpeg_avcodec_LIBRARY AND FFmpeg_avutil_LIBRARY)
   set(FFmpeg_FOUND TRUE)
+  if(FFmpeg_swresample_LIBRARY AND NOT TARGET FFmpeg::swresample)
+    add_library(FFmpeg::swresample STATIC IMPORTED)
+    set_target_properties(FFmpeg::swresample PROPERTIES
+      IMPORTED_LOCATION "${FFmpeg_swresample_LIBRARY}"
+      INTERFACE_INCLUDE_DIRECTORIES "${FFmpeg_INCLUDE_DIR}")
+    set(FFmpeg_HAVE_SWRESAMPLE TRUE)
+  endif()
   find_package(Threads QUIET)
   if(NOT TARGET FFmpeg::avutil)
     add_library(FFmpeg::avutil STATIC IMPORTED)

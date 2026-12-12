@@ -39,6 +39,7 @@ extern "C" {
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/load_payload.hpp"
+#include "player/audio_transcode.hpp"
 #include "player/packet_queue.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "player/subtitle_decoder.hpp"
@@ -99,6 +100,7 @@ int main() {
         int stage = 0; // 0 wait-export, 1 feed, 2 drain, 3 done, 4 failed
         player::Demuxer demux;
         player::AnnexBConverter converter;
+        player::AudioTranscoder transcoder;
         player::PacketQueue videoQ, audioQ;
         std::unique_ptr<player::PipelineAdapter> pipe;
         std::string error;
@@ -158,7 +160,7 @@ int main() {
             std::string m;
             if (modeFile && std::getline(modeFile, m)) {
                 while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs") spike.mode = m;
+                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs" || m == "transcode") spike.mode = m;
             }
             if (spike.mode == "range") {
                 std::ifstream urlFile(appDir + "/spike.url");
@@ -577,6 +579,11 @@ int main() {
                     spec.fpsRate = v ? v->fpsRate : 0;
                     spec.fpsScale = v ? v->fpsScale : 0;
                     spec.audioCodec = a ? player::pipelineCodecName(a->codecName) : "";
+                    if (spike.mode == "transcode" && a) { // Kodi parity: declare AC3, feed transcoded
+                        const bool tc = spike.transcoder.open(a->codecName, a->sampleRate, a->channels);
+                        spec.audioCodec = tc ? "AC3" : "";
+                        server.logLine(std::string("spike: transcode open=") + (tc ? "ok" : "FAILED") + " src=" + a->codecName);
+                    }
                     spec.needAudio = a != nullptr && !spec.audioCodec.empty();
                     if (spec.videoCodec.empty()) {
                         fail("unsupported/no video codec");
@@ -718,6 +725,14 @@ int main() {
                                        " feedPtsNs=" + std::to_string(pkt.feedPtsNs()) +
                                        " targetNs=" + std::to_string(spike.seekLogTargetNs));
                         spike.seekLogTargetNs = -1;
+                    }
+                    if (spike.mode == "transcode" && pkt.kind == player::StreamKind::Audio) {
+                        std::vector<player::Packet> outs;
+                        if (!spike.transcoder.transcode(pkt, outs)) { fail("audio transcode failed"); break; }
+                        bool full = false;
+                        for (auto& o : outs) if (spike.audioQ.push(std::move(o)) != player::PushResult::Ok) { full = true; break; }
+                        if (full) break;
+                        continue;
                     }
                     player::PacketQueue& q = pkt.kind == player::StreamKind::Video ? spike.videoQ : spike.audioQ;
                     if (q.push(std::move(pkt)) != player::PushResult::Ok) break;
