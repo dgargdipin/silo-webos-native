@@ -264,3 +264,12 @@ vendoring manifest/README (final review)`):
   already captured in-app via async LSCall (/state, spike 4 fix round).
   Waiver (ii) CLOSED. Waivers (i) owner panel eyeball and (iii) lifecycle
   inventory remain owner/carry items.
+- Lifecycle inventory (waiver iii, partial close): packaging is devmode
+  IPK `dev.ether.silowebos.native` 0.1.0 (tools/package-ipk.sh). Verified
+  this session on the installed build: launch (loads=1, loaded=true,
+  frames advancing) -> `ares-launch --close` (debugapi down = process
+  exited, plane/feed released) -> relaunch (fresh process, loads=1
+  again, new window id) -> close clean. Same cycle implicitly passed in
+  every spike run this milestone. Suspend/resume NOT exercised: no
+  devmode CLI path (luna-send from novacom is permission-denied, as
+  recorded at M0); remains carried. Waiver (iii) PARTIAL.
