@@ -14,9 +14,12 @@ REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$REPO"
 
 PLANT_ARG=''
-if [ -n "${PLANTED_LEAK:-}" ]; then
+if [ "${PLANTED_LEAK:-}" = "1" ]; then
   PLANT_ARG='-DSILO_PLANTED_LEAK=ON'
 fi
+# A planted run caches SILO_PLANTED_LEAK=ON in build-host/ (option());
+# never leave it behind for the next default build to reuse.
+trap '[ -z "$PLANT_ARG" ] || rm -rf build-host' EXIT
 
 echo '== leak gate phase 1/2: ASan/UBSan/LSan build + ctest =='
 rm -rf build-host
