@@ -63,13 +63,14 @@ designed so regressions are caught by machines, not by watching TV.
   M0 must establish: cross-compiler + sysroot (webOS OSE SDK or equivalent),
   bundled FFmpeg/libass cross-builds, and a hello-frame binary installed
   on-TV via dev mode. Kodi's webOS build recipes are the reference prior art.
-  Two unknowns are explicit M0/M1 go/no-go spikes, not assumptions: (a) which
-  SDK (OSE vs LG commercial) is obtainable for this model and whether its
-  sysroot contains the proprietary pipeline libraries; (b) the exact LG
-  pipeline contract — elementary-packet feed vs URL, clock ownership,
-  seek/flush/track-switch semantics, video plane vs EGL texture, HDR/DV
-  metadata passing — sourced from Kodi's webOS implementation (revision
-  pinned in M0) and proven by spike before M1 commences.
+  Owner-confirmed 2026-12-11: Kodi webOS runs perfectly on this TV, and an
+  LG developer account is held (commercial SDK obtainable). Kodi's webOS
+  implementation is the reference prior art throughout — consulted
+  repeatedly, and reusable modular utility code may be taken from it
+  (Kodi is GPL; any copied code carries GPL obligations for this repo).
+  Remaining unknowns are still explicit M0/M1 spikes (sysroot contents,
+  exact pipeline contract details), but both are de-risked by Kodi's
+  proven operation on this hardware.
 - LG media pipeline (`libplayerAPIs` family) is the only hardware decode path;
   demux is ours. Pipeline quirks are the top technical risk (§10).
 - Development is agent-driven with owner gates: no milestone merges without
@@ -115,9 +116,11 @@ builder's brief, correctable at approval.
   through the same plan flow. Subtitle scope = all inventory sources
   (embedded, server-side, sidecar) with today's forced/default rules;
   libass overlay is clocked by demux PTS (M1 spike verifies compositing
-  against the pipeline video plane). Mandatory media matrix baseline =
-  everything the web app plays today (containers/codecs/HDR formats as
-  evidenced on this TV); out-of-matrix streams get the web app's error
+  against the pipeline video plane). Mandatory media matrix = whatever
+  Kodi webOS plays on this TV (containers, video/audio codecs incl.
+  passthrough, HDR10/HLG/Dolby Vision profiles, and the full subtitle
+  set incl. image subs) — Kodi's webOS code is the reference for every
+  capability question. Out-of-matrix streams get the web app's error
   card plus a server-remux request where the server offers one.
 - *App services*: Ether `apiv2` client (libcurl + nlohmann/json), artwork
   pipeline (decode via stb_image-class decoder bundled; cache on disk with
@@ -133,24 +136,23 @@ builder's brief, correctable at approval.
 
 ### 5.1 Debug API (CDP equivalent) — first-class, not a hack
 
-Local HTTP + WebSocket server bound to loopback (and a tunnel-only LAN mode),
-present in all builds but inert unless enabled by env/flag file:
+Deliberately minimal (owner, 2026-12-11): we need to see what elements and
+text are on screen and where, plus a screenshot. No CDP parity beyond that.
+Local HTTP server, present in all builds but inert unless enabled by a
+flag file + per-boot token (loopback default; LAN bind only when the flag
+is set — shipped in the production IPK inert-by-flag, owner-approved):
 
-- `GET /state` — element tree JSON: type, id, rect, properties (text,
-  visibility), focused element id, route/screen, player state snapshot
-  (the `__siloSubTrace` equivalent: subtitle inventory, served path, cue
-  counts, current cue, track states).
+- `GET /state` — element tree JSON: type, id, rect, text, visibility,
+  focused element id, route/screen, plus player state snapshot (the
+  `__siloSubTrace` equivalent: subtitle inventory, served path, cue
+  counts, current cue, track states) and recent log lines.
 - `GET /screenshot` — PNG readback of the current frame (headless or on-TV).
-- `POST /input` — inject remote keys (up/down/left/right/enter/back/long-press),
-  mirroring today's CDP `press_key` drives.
-- `POST /call` — invoke named app commands (seekTo, selectSubtitle, …) for
-  test drivers; read-only queries for diagnostics/log tail.
-- Auth: per-boot token file in app dir; loopback default. This is a dev tool
-  shipped in the binary, documented in OpenWiki, and covered by tests —
-  same status CDP had for the web app. (Whether LAN-mode ships in the
-  production IPK inert-by-flag or only in a debug flavor is an owner
-  decision at approval; transport reachability through the laptop tunnel
-  is an M0/M2 spike either way.)
+
+No input-injection or command endpoints: headless integration tests drive
+key handling in-process through the same functions the remote handler
+calls; on-TV verification is state/screenshot assertion after human
+remote steps. Transport reachability through the laptop tunnel is an
+M0/M2 spike.
 
 ### 5.2 Layout/focus engine (the part that must feel native)
 
@@ -183,20 +185,22 @@ Layers, cheapest first; all run locally in the port repo, CI-ready:
 4. **Integration**: mock Ether server (recorded responses, scripted failures:
    422/503, changed-identity, transport-refused) driving full screen flows
    through the debug API (`/input` + `/state` assertions) headlessly.
-5. **On-TV automated QA**: scripted debug-API routines replicating today's
-   manual Customer passes (cold boot, CW play, subtitle select at t≈3:17
-   top-cue check, deep-resume switch, HUD traversal table, episode-rail
-   traversal, Versions pick flow). Runs against the tunnel exactly like CDP
-   drives today; screenshots via `/screenshot`.
+5. **On-TV QA**: human-driven remote passes (today's Customer routines)
+   verified by debug-API `/state` + `/screenshot` assertions pulled over
+   the tunnel — e.g. subtitle select at t≈3:17 asserts current-cue text
+   and placement fields in state, HUD traversal asserted via focused
+   element id in state after each press. Automation of the presses
+   themselves lives in layer 4 (headless, in-process).
 6. **Media matrix**: generated fixtures (SRT/ASS/WebVTT/SSA/PGS, uppercase
    tags, top placement, colors, italics) + real-file spot checks (Mentalist
    E11 top cue, LOTR HEVC, Dune DV8) asserting cue placement/readback via
    debug state, replacing today's blob-forensics.
 
-Performance budgets (proposed, owner-adjustable at approval; asserted in
-tests, §9 M5): cold start to interactive ≤2s on-TV; seek ≤300ms to first
-frame; audio/subtitle track switch ≤500ms with no restart; focus-animation
-frame time p95 ≤16.7ms; 4h soak RSS growth <50MB. Leak gate scope: host
+Performance: numeric budgets deferred (owner, 2026-12-11) — measured and
+reported at M5, thresholds set from that baseline. The hard requirement
+until then is smoothness: animations (focus motion, hero crossfade,
+scroll) must hold frame pace on the panel with no visible jank; anything
+that feels slow is a defect regardless of numbers. Leak gate scope: host
 build behind a pipeline shim (ASan/UBSan/LSan + valgrind `--leak-check=full`,
 zero findings, documented suppressions) plus on-TV leak checks where the
 toolchain permits excluding LG/EGL vendor libs.
@@ -249,9 +253,11 @@ account restore rules.
 
 ## 10. Risks & mitigations
 
-- **Pipeline API quirks** (highest): mitigated by M1-first sequencing and
-  Kodi binary evidence; fallback: software-decode ceiling documented (4K
-  HEVC software decode is not viable — pipeline path is mandatory).
+- **Pipeline API quirks**: substantially de-risked — Kodi webOS operates
+  the same pipeline successfully on this exact TV (owner-confirmed), and
+  its source is the reference implementation. M0/M1 spikes verify our
+  build reproduces that path; fallback noted: software-decode ceiling
+  (4K HEVC software decode is not viable — pipeline path is mandatory).
 - **Toolchain/sysroot availability**: M0 spike exists precisely to fail
   early; fallback sources: webOS OSE SDK download, Kodi's published build
   recipes, buildroot-based sysroot.
