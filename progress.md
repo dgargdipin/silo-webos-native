@@ -497,3 +497,12 @@ vendoring manifest/README (final review)`):
   test we wrote (a JSON reference held across reassignment in
   test_load_payload.cpp) - fixed; ASan+UBSan suite now passes. The audit's
   prioritized recovery plan (P0.1-P2) is the working backlog.
+- Overnight decisions (Astra memo, docs/superpowers/audits/2026-12-12-
+  overnight-decisions.md): merge gates -> audio -> scheduler on an
+  integration branch with a per-lane re-verification gate; continue M2 in
+  parallel (snapshot ownership first, then Task 4+); DV native-first with
+  every layer preserved and libdovi deferred until a reproducible native
+  incompatibility; freeze player.schemaVersion=1 with typed run/session/
+  clock/video/audio/pipeline/timing groups; do not promote host simulations
+  to TV passes; stop only at an irreversible fidelity/product/acceptance
+  decision for the owner.
