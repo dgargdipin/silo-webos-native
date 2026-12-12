@@ -28,6 +28,9 @@
 # Host deps: system freetype/fontconfig/fribidi/harfbuzz via pkg-config
 # (`--host` on a box without a C compiler re-execs in the pinned
 # gcc:bookworm Docker image, same pattern as tools/host-build.sh).
+# Prerequisites: meson/ninja/pkg-config (+make/tar/sha512sum/curl-or-wget)
+# on PATH; cross needs WEBOS_SDK_ROOT sysroot (default ~/webos-sdk/…);
+# compiler-less boxes: run cross in pinned gcc:bookworm Docker (see report).
 #
 # FFmpeg component set: demux + subtitle decode only.
 #   --disable-avdevice/--disable-avfilter/--disable-swscale/--disable-swresample
@@ -174,6 +177,7 @@ cpu_family = 'arm'
 cpu = 'armv7'
 endian = 'little'
 EOF
+  rm -rf "$BUILDROOT/harfbuzz-build"
   meson setup --cross-file "$BUILDROOT/harfbuzz-cross.txt" \
     --prefix="$DEPS_PREFIX" --buildtype=release -Ddefault_library=static \
     -Dglib=disabled -Dgobject=disabled -Dcairo=disabled -Dchafa=disabled \
@@ -226,19 +230,20 @@ else
 fi
 
 # Arch assertion (brief Step 3): `file` on a .a prints only "current ar
-# archive", so assert on the first object member instead.
-for lib in "$FFMPEG_PREFIX/lib/libavformat.a" "$LIBASS_PREFIX/lib/libass.a"; do
-  [ -f "$lib" ] || { echo "build-ffmpeg: missing $lib" >&2; exit 3; }
-done
+# archive", so assert on the first object member of each library instead.
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
-FIRST_OBJ=$(ar t "$FFMPEG_PREFIX/lib/libavformat.a" | head -n 1)
-( cd "$TMPD" && ar x "$FFMPEG_PREFIX/lib/libavformat.a" "$FIRST_OBJ" )
-if [ "$MODE" = cross ]; then
-  file "$TMPD/$FIRST_OBJ" | grep -q "ARM" || { echo "build-ffmpeg: arch assert FAILED (expected ARM):" >&2; file "$TMPD/$FIRST_OBJ" >&2; exit 3; }
-else
-  file "$TMPD/$FIRST_OBJ" | grep -q "x86-64" || { echo "build-ffmpeg: arch assert FAILED (expected x86-64):" >&2; file "$TMPD/$FIRST_OBJ" >&2; exit 3; }
-fi
-echo "build-ffmpeg: arch assertion PASS ($MODE)"
-file "$TMPD/$FIRST_OBJ"
+for lib in "$FFMPEG_PREFIX/lib/libavformat.a" "$LIBASS_PREFIX/lib/libass.a"; do
+  [ -f "$lib" ] || { echo "build-ffmpeg: missing $lib" >&2; exit 3; }
+  FIRST_OBJ=$(ar t "$lib" | head -n 1)
+  rm -f "$TMPD"/*.o
+  ( cd "$TMPD" && ar x "$lib" "$FIRST_OBJ" )
+  if [ "$MODE" = cross ]; then
+    file "$TMPD/$FIRST_OBJ" | grep -q "ARM" || { echo "build-ffmpeg: arch assert FAILED (expected ARM): $lib" >&2; file "$TMPD/$FIRST_OBJ" >&2; exit 3; }
+  else
+    file "$TMPD/$FIRST_OBJ" | grep -q "x86-64" || { echo "build-ffmpeg: arch assert FAILED (expected x86-64): $lib" >&2; file "$TMPD/$FIRST_OBJ" >&2; exit 3; }
+  fi
+  echo "build-ffmpeg: arch assertion PASS ($MODE): $lib"
+  file "$TMPD/$FIRST_OBJ"
+done
 echo "build-ffmpeg: done ($MODE) -> $FFMPEG_PREFIX, $LIBASS_PREFIX"
