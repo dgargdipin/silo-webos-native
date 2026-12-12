@@ -156,7 +156,48 @@ Kodi practice, in order:
 via `DVDOverlayContainer` → `ProcessOverlays` (above). Image subs (PGS/VobSub) go through the same overlay
 container as bitmap overlays. Single clock: pipeline PTS (§2).
 
-## 10. Verification commands (re-runnable by reviewer)
+## 10. M0 final status + M1 follow-ups (Task 8 gate, 2026-12-12)
+
+Status at `9189c04`: all 7 contract answers above stand as `proven` (source-level).
+Fresh Task 8 reruns: probe exit 0 vs real SDK (exit 1 vs empty re-run; exit 2 per
+Task 1), FFmpeg/libass full `FORCE_REBUILD=1` cross rebuild 163 s with arch asserts
+PASS in both archives, leak gate PASS, hello-frame `tv_assert_frame.py` PASS on-TV
+with the HEAD IPK. Target TV firmware: **webOS TV 10.3.1** (`/etc/os-release` via
+novacom); model + `tv.nyx.platformCode` not yet captured (`luna-send` denied in
+novacom shell) — M1 R10 carry. EGL/GLES/Wayland runtime on-TV is now proven for the
+hello frame (clears the stub-runtime risk for those entry points only; player libs
+under Silo's app ID remain the unproven R10 surface). Freetype/fontconfig shared
+runtime still unproven on firmware (M1-before-libass-cue-test carry).
+
+Codex Lead consult (CONDITIONAL-GO; raw in `docs/team-native-m0/codex-m1-consult-raw.md`)
+— binding M1 follow-ups folded in here:
+
+- **Feed design locked:** FFmpeg demux → elementary packets → Starfish `BUFFERSTREAM`
+  (§1 shape). No pipeline-managed URL/file path without a fresh Lead ruling + owner
+  decision. First adapter must include packet ownership rules: final bytes (incl.
+  bitstream-converted) immutable + address-stable; on `BufferFull` retain the
+  identical packet/PTS/stream at queue head and retry without advancing or spinning;
+  bounded queue bytes/feed-ahead propagated to demux; buffer release only at a
+  validated consumption boundary (retain through teardown for the first fixture;
+  retain-until-unload in production fails the bounded-memory requirement).
+- **Spike order (one change from lead-review §6):** route/capability probes move
+  ahead of the audio-switch spike they qualify. Order: (1) R10 ABI smoke under Silo
+  app ID (windowId → Load clear H.264/AAC → Feed → advancing fresh FRAMEREADY PTS →
+  visible → clean unload, asserted via `/state`); (2) packet lifetime + `BufferFull`;
+  (3) clock + plane z-order (video < subs < HUD; `/screenshot` sees GLES only);
+  (4) route capability (`tv.nyx.platformCode`, DTS/E-AC3/HDR on the active route)
+  then no-restart audio switch incl. surfaced `changeAudioCodec` failure;
+  (5) seek/flush with fresh post-reset callback (seeded PTS does not count);
+  (6) HDR/DV P7→P8.1 + HDR10+ strip (owner acceptance) + dynamic-metadata check.
+- **Carries:** TV model/`platformCode` capture at R10 kickoff; player-lib SONAME/
+  symbol-version + webOS-11 signature audit (`-static-libstdc++` stays for the app,
+  player libs audited independently); freetype/fontconfig on-device exercise before
+  the first libass cue (bundle static or package shared libs if firmware lacks them);
+  Luna lifecycle (launch/relaunch/suspend/resume/teardown incl. buffer/callback/plane
+  release) exercised in M1 playback. Owner panel eyeball of the M0 hello frame is an
+  owner gate item, not yet recorded.
+
+## 11. Verification commands (re-runnable by reviewer)
 
 ```bash
 git clone --filter=blob:none --sparse https://github.com/sundermann/xbmc /tmp/kodi-src && cd /tmp/kodi-src && git checkout eb2311443987a91a762cb7b5eea17b3bb64fc7d0 && git sparse-checkout set xbmc/platform xbmc/cores/VideoPlayer xbmc/windowing cmake tools/depends tools/webOS

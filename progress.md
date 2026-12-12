@@ -38,3 +38,65 @@
   Mesa surfaceless stands. Resource Monitor noted for M5 manual baselines only.
 - webos-userland 0.0.16 + webos-wayland-extensions v45 tarballs SHA-512-verified vs
   Kodi pin, recorded link-only/not-installed (SDK already ships equivalents).
+
+### 2026-12-12 — M0 exit record (Task 8 gate, base 9189c04)
+
+Fresh re-runs this session (no silent carry-over; every line below re-evidenced):
+
+- **Sysroot chosen + version** — `openlgtv/buildroot-nc4` `2026.11-webos`
+  (`bd3a26e446065cce2f67ba91951f20391c945839`), x86_64 asset, SHA-256
+  `6037927d…f6` = GitHub API digest, GCC 16.2.0, triple `arm-webos-linux-gnueabi`
+  (ELF32 ARM EABI5, not aarch64). Full provenance: `docs/kodi-reference.md` SDK section.
+- **Probe exit codes** — fresh: exit **0** vs real SDK (`RESULT exit=0 fail1=0 fail2=0`,
+  C++20 compile+link → ELF32 ARM `/lib/ld-linux.so.3`); exit **1** vs empty dir
+  (`fail1=14`) re-run fresh. Exit **2** (graphics-only copy, `fail2=6`) evidenced at
+  Task 1; not re-demonstrated (demo artifact only).
+- **Pipeline contract — 7 answers** — all recorded `proven` with file:line in
+  `docs/kodi-reference.md` §§1–7 (feed, clock, seek/flush, audio switch iff webOS≥6,
+  exported plane, passthrough/transcode, HDR/DV). Runtime residue is named M1 spikes
+  (packet lifetime, z-order, flush completeness, DV visuals), not M0 unknowns.
+- **FFmpeg/libass reproducible** — fresh: stamp-skip hit in **<1 s** (0 s elapsed);
+  then `FORCE_REBUILD=1` **full clean cross rebuild in 163 s** (ccache warm; all four
+  pinned tarballs SHA-512-verified, arch assertion PASS on `libavformat.a` +
+  `libass.a` members = ELF32 ARM EABI5, stamp rewritten). Cross `silo` rebuild green
+  from the rebuilt libs (ELF32 ARM, no libstdc++ NEEDED).
+- **Hello frame screenshot path** — fresh on-TV with current HEAD (`9189c04`) IPK
+  (507,164 B, SHA-256 `66a76a65…63`): scp → laptop `ares-install -d tv` Success →
+  flag+token+lan files via novacom → `ares-launch` → tunnel 1997→TV:9999 → plain
+  `SILO_DEBUG_TOKEN=t6token python3 tools/tv_assert_frame.py` **PASS**
+  (`/state` frames advancing, 1920×1080, center (960,540) RGB(18,52,86), 8,296,178 B
+  PNG). App closed, flag files removed after.
+- **Debug gating tests green** — host suite: doctest **10 cases / 64 assertions**
+  (incl. env-negative, LAN-socket, screenshot-generation, stop-drain), ctest 1/1 PASS;
+  binary prints `silo 9189c04` + `8.1.2-silo-m0`.
+- **Leak gate green** — fresh `tools/run-leak-gate.sh` exit **0**: ASan/UBSan/LSan
+  ctest PASS + Valgrind `All heap blocks were freed`, `ERROR SUMMARY: 0 errors` →
+  `LEAK GATE PASS` (planted-leak negative proven at Task 7, exits 8/99).
+- **TV webOS version** — **webOS TV 10.3.1** (`/etc/os-release` via novacom on the
+  target at 192.168.1.13; kernel `LGwebOSTV 5.4.268-329.ptl4tv.5`). Model and
+  `tv.nyx.platformCode` NOT obtained (`luna-send` permission-denied in novacom shell)
+  — carried to M1 R10 kickoff, needs explicit owner waiver to close M0 without them
+  (Codex carry item).
+- **OpenWiki** — M2 deliverable (spec §9), carried by design, not an M0 miss.
+- **Parity checklist** — all §8 product items remain unchecked (M0 proves infra only);
+  M0-infra items evidenced above but left unchecked pending owner gate decision
+  (PM framing §2). Zero §8 items earned at M0.
+
+- **Lead consult (Codex, read-only, 2026-12-12)** —
+  `codex exec --dangerously-bypass-approvals-and-sandbox -m gpt-6.2-sol -c model_reasoning_effort='"xhigh"'`:
+  **CONDITIONAL-GO — M0 stays open pending gate evidence or an explicit owner waiver**
+  (fresh Task 8 reruns above supply most of the named evidence; owner panel eyeball of
+  the hello frame and the model/platformCode capture remain owner-side items).
+  Raw: `docs/team-native-m0/codex-m1-consult-raw.md`. Binding M1 rulings: FFmpeg
+  demux → elementary-packet Feed into Starfish `BUFFERSTREAM` (no URL path without a
+  fresh Lead ruling + owner decision); packet ownership/backpressure required in the
+  first adapter (immutable address-stable bytes, identical-packet retry on
+  `BufferFull`, bounded queues); spike order R10 ABI smoke → packet lifetime →
+  clock/z-order → route-capability-then-audio-switch → seek/flush → HDR/DV, each gated
+  via `/state` cue/track/PTS asserts. Folded into `docs/kodi-reference.md` §10.
+
+**M0 verdict recommendation:** every executable Task 8 rerun PASSes; recommend owner
+close M0 with an explicit waiver/note for (i) owner panel eyeball of the hello frame,
+(ii) TV model + `tv.nyx.platformCode` capture at M1 R10 kickoff, and (iii) lifecycle
+suspend/resume inventory exercised in M1 playback — or keep M0 open until those land.
+No silent carry-over: if the owner does not waive, M0 remains open per Codex/pm-framing.

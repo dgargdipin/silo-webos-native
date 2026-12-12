@@ -76,3 +76,9 @@ checks a product item. Checked-off requires the evidence named in the item's mil
 ## Update Log
 
 - 2026-12-12 — Seeded from spec §8 by PM for M0. All §8 items unchecked; M0-relevant infra flagged, unchecked pending Task 8 gate evidence. See `pm-framing.md` §1–§2.
+- 2026-12-12 — Task 8 (M0 gate): every M0-infra item above now has fresh gate evidence
+  in `progress.md` "M0 exit record" (probe 0/1 fresh + 2 at T1, contract §§1–7,
+  host 10/64, FFmpeg/libass timed full rebuild 163 s, hello-frame on-TV PASS at HEAD,
+  gating tests green, leak gate PASS). Per PM framing §2 + Task 8 instruction the
+  infra boxes stay **unchecked** pending the owner gate decision to flip them, and
+  all §8 product items stay unchecked — M0 proves infra only, zero parity earned.
