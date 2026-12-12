@@ -478,3 +478,12 @@ vendoring manifest/README (final review)`):
   AAC), not to all audio: an AV1 stream with E-AC3 decodes fine.
   dv-p84.mp4 (DV P8.4, HLG base, no audio) PASS - 151 frames, 29.9s
   presentation, 0 errors, unloadOk=1.
+- Phase 21 (audio root cause): the callback trail showed repeated
+  BUFFERLOW (event 46) during playback. The spike fed at most one video +
+  one audio packet per 16ms loop iteration, which cannot sustain 90Mbps 4K
+  video or 1.5Mbps DTS audio: the pipeline starved, audio underran and
+  video stuttered near the end. The default feed branch now feeds in PTS
+  order in bursts (up to 32) until the pipeline refuses (BufferFull = its
+  own backpressure), mirroring Kodi's dedicated feed threads. Owner
+  confirms audio now works on-TV (HDR10+/DTS:X). Earlier codec-specific
+  theories (EOS timing, DTS options, AAC) were not the cause.

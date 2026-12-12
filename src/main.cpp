@@ -1015,18 +1015,23 @@ int main() {
                         if (spike.bufferFullRetries > before) break;
                     }
                 } else {
-                    // Feed in PTS order, not video-first: a starved audio
-                    // stream falls behind the playhead and the pipeline
-                    // discards it (observed: ~1s of audio then silence).
-                    const player::Packet* vh = spike.videoQ.head();
-                    const player::Packet* ah = spike.audioQ.head();
-                    const bool audioFirst = ah && (!vh || ah->feedPtsNs() <= vh->feedPtsNs());
-                    if (spike.stage == 1) {
+                    // Feed in PTS order and in bursts: one packet per 16ms
+                    // loop cannot sustain high-bitrate streams (observed
+                    // BUFFERLOW events, audio underrun, end stutter). Stop
+                    // the burst as soon as the pipeline refuses (BufferFull),
+                    // which is its own backpressure.
+                    for (int i = 0; i < 32 && spike.stage == 1; ++i) {
+                        const player::Packet* vh = spike.videoQ.head();
+                        const player::Packet* ah = spike.audioQ.head();
+                        if (!vh && !ah) break;
+                        const bool audioFirst = ah && (!vh || ah->feedPtsNs() <= vh->feedPtsNs());
+                        const uint64_t before = spike.bufferFullRetries;
                         if (audioFirst) {
                             tryFeed(spike.audioQ);
                         } else {
                             tryFeed(spike.videoQ);
                         }
+                        if (spike.bufferFullRetries > before) break;
                     }
                 }
                 if (spike.stage == 1 && spike.demux.eof() && spike.videoQ.empty() &&

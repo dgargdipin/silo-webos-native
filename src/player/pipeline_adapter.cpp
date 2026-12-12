@@ -38,7 +38,9 @@ j["endOfStream"] = s.endOfStream;
     j["loaded"] = s.loaded;
     j["startupFailed"] = s.startupFailed;
     j["eosSettled"] = s.eosSettled;
-    j["recentEvents"] = s.recentEvents;
+    json events = json::array();
+    for (const std::string& e : s.recentEvents) events.push_back(e);
+    j["recentEvents"] = std::move(events);
     j["playing"] = s.playing;
     return j.dump();
 }
