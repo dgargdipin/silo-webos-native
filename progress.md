@@ -470,3 +470,11 @@ vendoring manifest/README (final review)`):
   Remaining Task 4 work: Wayland wl_seat/wl_keyboard listener, --headless
   host entry point, moving the spike JSON onto the frame thread, and the
   concurrent-publication test. Host + cross green.
+- Phase 20 (TV back, owner media): DVprofile10.mkv (AV1, DV profile 10,
+  ccid=1 HDR10-compatible base, EAC3 audio) PASS - 511 frames, 2450 video
+  + 3194 audio packets, hdrInfo ok, 0 errors, unloadOk=1. This is the
+  first AV1+audio success, so the earlier audio-declaration failure is
+  now scoped to the AAC path (the noaudio/declonly/vfirst evidence used
+  AAC), not to all audio: an AV1 stream with E-AC3 decodes fine.
+  dv-p84.mp4 (DV P8.4, HLG base, no audio) PASS - 151 frames, 29.9s
+  presentation, 0 errors, unloadOk=1.
