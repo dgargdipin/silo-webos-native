@@ -744,3 +744,8 @@ vendoring manifest/README (final review)`):
   coalesce-admits Back so navigation cannot wedge. HTTP workers never
   touch the UI, session or store. Host-tested ordering, admission,
   rejection reasons, cancellation and expiry.
+- M3 remediation Wave D (platform): QA staging is no longer world-writable
+  just because the app dir is root-owned. The QA gate file stays in the
+  root-owned app dir; the /tmp staging dir is chmod 0777 only when that
+  gate exists, and 0755 otherwise. Production playback cannot be
+  influenced by another uid dropping fixtures into the staging dir.

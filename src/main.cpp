@@ -189,21 +189,26 @@ int main(int argc, char** argv) {
                                    ? dirEnv
                                    : "/media/developer/apps/usr/palm/applications/dev.ether.silowebos.native";
 
-    // Spike/media staging dir: the installed app dir can be root-owned and
-    // not writable by the app user, so fall back to /tmp/silo for spike
-    // files and fixtures (debug API files stay in appDir).
+    // QA staging dir: the installed app dir can be root-owned, so QA fixtures
+    // and files land in a per-uid /tmp dir instead. The QA gate itself stays
+    // in appDir (root-owned), so only a deliberate QA install can turn the
+    // spike harness on. Production keeps its staging dir private (0700).
+    const bool qaGate = std::filesystem::exists(appDir + "/spike.enabled");
     std::string spikeDir = appDir;
     {
         std::error_code ec;
         if (access(appDir.c_str(), W_OK) != 0) {
-            // Per-uid: /tmp itself is writable but shared dirs may belong to
-            // another account (observed /tmp/silo owned by a different uid).
             spikeDir = "/tmp/silo-" + std::to_string(getuid());
             std::filesystem::create_directories(spikeDir, ec);
-            // The dev-mode shell runs as a different uid: allow it to stage
-            // media here (dir is ours, mode is the only gate).
-            std::filesystem::permissions(spikeDir, std::filesystem::perms::all,
-                                         std::filesystem::perm_options::replace, ec);
+            // QA only: the dev-mode shell runs as a different uid and must be
+            // able to stage media. Never widen permissions in production.
+            std::filesystem::permissions(
+                spikeDir,
+                qaGate ? std::filesystem::perms::all
+                       : (std::filesystem::perms::owner_all |
+                          std::filesystem::perms::group_read |
+                          std::filesystem::perms::others_read),
+                std::filesystem::perm_options::replace, ec);
         }
     }
 
