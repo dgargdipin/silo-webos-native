@@ -396,12 +396,27 @@ bool Surface::init(const std::string& versionText) {
     return true;
 }
 
-bool Surface::render() {
+bool Surface::render() { return renderInternal(true); }
+
+bool Surface::renderInternal(bool drawVersionText) {
     hasLastPaint_ = false;
     // Transparent clear: the exported video plane is composited BELOW this
     // EGL surface, so an opaque clear hides the picture entirely.
     glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
+    if (!drawVersionText) {
+        // Playback: the exported video plane shows through; only the
+        // subtitle/OSD overlay may draw on top.
+        if (program_) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(program_);
+            glActiveTexture(GL_TEXTURE0);
+            drawOverlayQuad();
+            glDisable(GL_BLEND);
+        }
+        return true;
+    }
     if (!program_ || !textTexture_ || textW_ <= 0) return true;
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -469,6 +484,14 @@ bool Surface::renderFrame() {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     const bool ok = render();
+    renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    return ok;
+}
+
+bool Surface::renderFramePlayback() {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    const bool ok = renderInternal(false);
     renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     return ok;
 }

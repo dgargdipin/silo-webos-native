@@ -625,10 +625,22 @@ int main(int argc, char** argv) {
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;
     player::Demuxer sessionDemux;
-    bool sessionPlaying = false;
+    // Read by the HTTP workers: atomic, never a plain bool.
+    std::atomic<bool> sessionPlaying{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> pauseRequested{false};
     std::string sessionUri;
+    // Bounded wait for the exported video plane before Load; without it the
+    // pipeline would submit successfully with no picture.
+    std::string pendingOpenUri;
+    std::chrono::steady_clock::time_point pendingOpenAt{};
+    constexpr int kWindowReadyTimeoutMs = 5000;
+    // Last frame-thread state published to /state (frame thread only reads
+    // and writes it; the server keeps its own immutable copy).
+    std::string sessionPlayerJson = "{}";
+    bool sessionActive = false;
+    int64_t lastProgressPersistNs = 0;
+
     const std::string libraryPath = spikeDir + "/library.json";
     media::LibraryStore library;
     {
@@ -636,28 +648,45 @@ int main(int argc, char** argv) {
         if (!library.load(libraryPath, libError))
             std::cout << "silo: " << libError << std::endl;
     }
-    auto persistProgress = [&]() {
+    // Progress is only ever written from an observed presentation time.
+    auto persistProgress = [&](bool naturalEnd) {
         if (!session || sessionUri.empty()) return;
-        const auto& snap = session->snapshot();
+        const media::SessionSnapshot snap = session->snapshot();
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-        library.recordProgress(sessionUri, "", sessionUri, snap.positionNs, snap.durationNs, nowMs);
+        if (snap.hasPosition) {
+            library.recordProgress(sessionUri, "", sessionUri, snap.positionNs, snap.durationNs,
+                                   nowMs);
+        }
+        if (naturalEnd) library.markWatched(sessionUri, nowMs);
         std::string saveError;
         if (!library.save(libraryPath, saveError))
             std::cout << "silo: " << saveError << std::endl;
     };
-    auto endSession = [&](const std::string& status) {
+    // The ONLY session teardown path: captures the outcome, unloads once,
+    // then destroys the attempt. Callers must not touch `session` after this.
+    auto endSession = [&](const char* outcome, const std::string& status) {
         if (!session) return;
-        persistProgress();
+        const bool naturalEnd = std::string(outcome) == "naturalEnd";
+        persistProgress(naturalEnd);
         std::string stopError;
-        session->stop(stopError);
+        const bool stopped = session->stop(stopError);
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
         session.reset();
         sessionDemux.close();
-        sessionPlaying = false;
+        sessionPlaying.store(false);
+        sessionActive = false;
         sessionUri.clear();
-        if (shellRuntime && !status.empty()) shellRuntime->setSourceStatus(status);
+        sessionPlayerJson = "{}";
+        if (shellRuntime) {
+            if (!stopped)
+                shellRuntime->setSourceStatus("Stop failed: " + stopError);
+            else if (!status.empty())
+                shellRuntime->setSourceStatus(status);
+            else
+                shellRuntime->setSourceStatus("");
+        }
     };
 #endif
 
@@ -668,9 +697,17 @@ int main(int argc, char** argv) {
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
-    auto buildState = [&surface, &spike, &shellRuntime]() -> debugapi::State {
+    auto buildState = [&surface, &spike, &shellRuntime, &sessionPlayerJson,
+                       &sessionActive]() -> debugapi::State {
             if (shellRuntime) {
                 debugapi::State st = shellRuntime->snapshot(surface.frames(), surface.presentErrors());
+                if (sessionActive) {
+                    // The route is the player while a session owns the screen.
+                    st.route = "player";
+                    st.state = "player";
+                    st.player = sessionPlayerJson;
+                    return st;
+                }
                 try {
                     auto pj = nlohmann::json::parse(st.player);
                     pj["remote"] = {{"rawEvents", surface.rawKeyEvents()},
@@ -949,7 +986,7 @@ int main(int argc, char** argv) {
         // remote through the Wayland keyboard listener).
         auto handleRemoteKey = [&shellRuntime, &sessionPlaying, &stopRequested,
                                 &pauseRequested](ui::RemoteKey key) {
-            if (sessionPlaying) {
+            if (sessionPlaying.load()) {
                 // The player owns input while it is the visible surface.
                 if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
                     stopRequested.store(true);
@@ -989,61 +1026,127 @@ int main(int argc, char** argv) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
             const int64_t monoNs =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-            // Open request from the Sources screen: one direct-play attempt.
-            if (!sessionPlaying) {
-                if (const auto open = shellRuntime->takePendingOpen()) {
+            // Open request from the Sources screen: one direct-play attempt,
+            // started only once the exported video plane exists.
+            if (const auto open = shellRuntime->takePendingOpen()) {
+                pendingOpenUri = open->uri;
+                pendingOpenAt = now;
+                shellRuntime->setSourceStatus("Opening " + open->uri);
+            }
+            if (!session && !pendingOpenUri.empty()) {
+                const bool windowReady = surface.exportedReady() && !surface.exportedWindowId().empty();
+                const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        now - pendingOpenAt)
+                                        .count();
+                if (!windowReady && waited < kWindowReadyTimeoutMs) {
+                    // bounded wait; the frame loop keeps servicing Back
+                } else if (!windowReady) {
+                    shellRuntime->setSourceStatus("Cannot play: no video plane");
+                    std::cout << "silo: video plane not available after "
+                              << kWindowReadyTimeoutMs << "ms" << std::endl;
+                    pendingOpenUri.clear();
+                } else {
+                    const std::string uri = pendingOpenUri;
+                    pendingOpenUri.clear();
                     session = std::make_unique<media::PlayerSession>(
                         sessionDemux, player::makeStarfishPipeline());
                     media::PlaybackRequest req;
-                    req.source.uri = open->uri;
-                    // Direct play needs the exported video plane; without it
-                    // the pipeline would submit successfully with no picture.
+                    req.source.uri = uri;
                     req.windowId = surface.exportedWindowId();
-                    if (const media::LibraryEntry* entry = library.find(open->uri)) {
+                    if (const media::LibraryEntry* entry = library.find(uri)) {
                         if (!entry->watched) req.startPositionNs = entry->positionNs;
                     }
                     std::string openError;
                     if (session->open(req, openError)) {
-                        sessionUri = open->uri;
-                        sessionPlaying = true;
-                        shellRuntime->setSourceStatus("Playing " + open->uri);
-                        std::cout << "silo: session playing " << open->uri << std::endl;
+                        sessionUri = uri;
+                        sessionPlaying.store(true);
+                        sessionActive = true;
+                        lastProgressPersistNs = monoNs;
+                        shellRuntime->setSourceStatus("Playing " + uri);
+                        std::cout << "silo: session playing " << uri << std::endl;
                     } else {
-                        session->stop(openError);
+                        std::string ignored;
+                        session->stop(ignored);
                         session.reset();
                         sessionDemux.close();
+                        sessionPlaying.store(false);
+                        sessionActive = false;
                         shellRuntime->setSourceStatus("Cannot play: " + openError);
                         std::cout << "silo: session open failed: " << openError << std::endl;
                     }
                 }
             } else if (session) {
+                const media::SessionState before = session->snapshot().state;
                 if (pauseRequested.exchange(false)) {
-                    if (session->snapshot().state == media::SessionState::Paused)
-                        session->play();
-                    else
-                        session->pause();
+                    if (before == media::SessionState::Paused) {
+                        if (!session->play()) shellRuntime->setSourceStatus("Resume refused");
+                        else shellRuntime->setSourceStatus("Playing");
+                    } else if (!session->pause()) {
+                        shellRuntime->setSourceStatus("Pause refused");
+                    } else {
+                        shellRuntime->setSourceStatus("Paused");
+                        persistProgress(false); // a pause is a safe checkpoint
+                    }
                 }
                 if (stopRequested.exchange(false)) {
-                    endSession("");
+                    endSession("userStop", "Stopped");
                 } else {
                     session->tick(monoNs);
+                    // Periodic checkpoint from observed progress only.
+                    if (monoNs - lastProgressPersistNs > 5000000000LL) {
+                        lastProgressPersistNs = monoNs;
+                        if (session->snapshot().hasPosition) persistProgress(false);
+                    }
+                    // Capture the terminal snapshot BEFORE the only teardown
+                    // transition: never dereference `session` after it.
+                    const media::SessionSnapshot snap = session->snapshot();
+                    if (snap.state == media::SessionState::Stopped) {
+                        endSession("naturalEnd", "Finished");
+                    } else if (snap.state == media::SessionState::Failed) {
+                        endSession("failed", "Playback failed: " + snap.error);
+                    }
                 }
-                if (session->snapshot().state == media::SessionState::Stopped) {
-                    endSession("Finished"); // settled EOS
-                } else if (session->snapshot().state == media::SessionState::Failed) {
-                    endSession("Playback failed: " + session->snapshot().error);
-                }
+            }
+            // Publish the session's immutable evidence once per frame: /state
+            // must describe the production attempt, not a stale default.
+            if (session) {
+                const media::SessionSnapshot snap = session->snapshot();
+                const auto& route = session->route();
+                nlohmann::json j;
+                j["active"] = true;
+                j["state"] = static_cast<int>(snap.state);
+                j["error"] = snap.error.empty() ? nlohmann::json(nullptr)
+                                                : nlohmann::json(snap.error);
+                j["position"] = snap.hasPosition ? nlohmann::json(snap.positionNs)
+                                                 : nlohmann::json(nullptr);
+                j["requestedPosition"] = snap.requestedPositionNs;
+                j["duration"] = snap.durationNs;
+                j["firstFrame"] = snap.firstFrameSeen;
+                j["videoStream"] = snap.videoStream;
+                j["audioStream"] = snap.audioStream;
+                j["poll"] = {{"fedVideo", snap.fedVideo}, {"fedAudio", snap.fedAudio},
+                             {"skipped", snap.skipped}, {"refused", snap.refused}};
+                j["route"] = {{"videoCodec", route.videoCodec},
+                              {"width", route.width},
+                              {"height", route.height},
+                              {"dolbyProfile", route.dolbyProfile},
+                              {"dolbyDualTrack", route.dolbyDualTrack},
+                              {"audioCodec", route.audio.wireCodec},
+                              {"audioPassthrough", !route.audio.softwareOutput}};
+                sessionPlayerJson = j.dump(-1, ' ', false,
+                                           nlohmann::json::error_handler_t::replace);
             }
             shellRuntime->step(now);
             // While a direct-play session owns the video plane the shell must
-            // not paint over it: present the pipeline output untouched.
-            if (!sessionPlaying) {
+            // not paint over it: playback presents overlay-only.
+            if (sessionActive) {
+                surface.renderFramePlayback();
+            } else {
                 const std::vector<ui::PaintRect> paint =
                     shellRuntime->paint(now, ui::Rgb{0x12, 0x34, 0x56});
                 surface.renderFrame(paint);
-            } else {
-                surface.renderFrame();
             }
+            server.publishState(buildState());
         } else {
             surface.renderFrame();
         }

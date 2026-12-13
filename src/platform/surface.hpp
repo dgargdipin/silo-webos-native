@@ -32,6 +32,9 @@ public:
     // Split render/present so capture can run before swap (Task 5).
     bool renderFrame(); // existing hello render + subtitle overlay, no swap
     bool renderFrame(std::span<const ui::PaintRect> paint); // shell paint + overlay
+    // Production playback: transparent clear + overlay only. The hello/version
+    // texture must never be composited over the exported video plane.
+    bool renderFramePlayback();
     void presentFrame(); // eglSwapBuffers + present timing
     // Render (no swap) and read back the frame as an in-memory PNG.
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
@@ -80,6 +83,7 @@ public:
 
 private:
     bool render(); // clear + text quad + overlay, no swap
+    bool renderInternal(bool drawVersionText);
     void drawOverlayQuad(); // assumes the text program/blend are set up by caller
 
     int width_ = 1920;

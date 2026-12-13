@@ -715,3 +715,22 @@ vendoring manifest/README (final review)`):
     scheduler pacing; load/first-frame/stall/drain timeouts fail loudly.
   * Demuxer audio selection now resets on close (a reused demuxer no
     longer inherits the previous file's track).
+- M3 remediation Wave B (platform lane, work item 1 + part of 4/7):
+  session ownership made single-transition and observable.
+  * One teardown path `endSession(outcome, status)` captures the terminal
+    snapshot, persists only observed progress, unloads exactly once and
+    destroys the attempt; callers never touch the session afterwards (the
+    Back path previously dereferenced a destroyed session).
+  * `sessionPlaying` is atomic (the HTTP worker reads it), and a new attempt
+    resets the one-shot pause/stop flags.
+  * Natural end retires Continue Watching (markWatched); user stop keeps the
+    resume point; progress checkpoints every 5s only when hasPosition.
+  * Open waits (bounded, 5s) for the exported video plane and passes its id
+    into Load; without a plane the attempt fails loudly instead of playing
+    into nowhere.
+  * Playback presents through `Surface::renderFramePlayback()`: transparent
+    clear + subtitle/OSD overlay only, never the hello/version texture.
+  * `/state` is published every frame from the frame thread and reports the
+    live session (route "player", state, observed position or null, error,
+    first-frame, stream ids, fed/skipped/refused counts, route codecs, DV
+    profile, passthrough flag) instead of a stale default.
