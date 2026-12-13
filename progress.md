@@ -768,3 +768,17 @@ vendoring manifest/README (final review)`):
   * SourcesModel: same hardening plus a bounded source count.
   * `media::redact`: URI/text redaction (userinfo stripped, query values
     redacted, names kept) for logs, state and UI.
+- Wave 1 batch A merged (host + cross green):
+  * Q1: one FIFO for every external command, atomic route generation,
+    reserved Back/Stop admission (an admitted command is never rewritten),
+    Pending/Pending->Applied completion states, and the dead duplicate
+    key deque removed.
+  * H: honest debug API - /input admits with a command id, /sources is
+    strictly validated and answers 202+id (no payload echo), /commands/{id}
+    distinguishes pending / applied / rejected / cancelled / expired with
+    bounded age-expired retention and 404 for ids never admitted; error
+    text is redacted.
+  * X1: trusted QA launch gate - the app-dir gate file is the only trust
+    root (symlinked, world-writable or third-party gates refused), staged
+    spike config is consulted only after the gate validates, SILO_QA can
+    veto but never grant, and the refusal is published in /state.
