@@ -950,3 +950,29 @@ vendoring manifest/README (final review)`):
   player object is built through the shared playback-evidence schema (nullable
   unknowns) with the terminal attempt record retained after teardown instead of
   being blanked.
+- Wave 6 merged (host + cross green): the P0 repairs Astra's periodic review
+  demanded.
+  * WK: MediaIoWorker attempt identity is component-wise (a seek carries a new
+    segment, a selection a new track revision, both admitted against the
+    session), stale-segment packets and EOF are rejected, selection publishes a
+    completion, blocked producers wake on seek/close, close acknowledgement
+    belongs to the attempt that owns the resources, a failed-open cancel no
+    longer spins, and read == pushed+filtered+refused+failed.
+  * SW: StateWorker loads before any mutation (two workers can no longer
+    overwrite each other), a premature flush cannot replace a store, an
+    uncertain write adopts the landed state and blocks further mutation,
+    json_store refuses a document that would exceed its own read cap,
+    completion upserts, and ordering is revision-based so a backwards clock
+    cannot reject a newer update.
+  * EQ: Ether plans are quarantined - an unproven concrete release is not
+    Playable and no raw URI is handed over, plan identity/timeline/audio
+    selection and allowed=false/negative-start/missing-source cases are
+    rejected, 401 is classified from the transport path, and a rejected start
+    triggers a coordinated cleanup.
+  * C2: production playback now runs through MediaIoWorker - PlayerSession owns
+    no demuxer, open() admits and pumpOpen() enforces the deadline across
+    ticks, route planning consumes the published inventory, seek needs the
+    producer's acknowledgement plus a fresh presentation, and teardown
+    cancels/closes with a bounded ack wait.
+  * F3: Home screen (settled hero, Continue Watching + Recently Added rails,
+    bounded windows, honest empty states, Add source on cold launch).

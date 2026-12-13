@@ -60,6 +60,7 @@ extern "C" {
 #include "player/load_payload.hpp"
 #include "player/audio_transcode.hpp"
 #include "player/packet_queue.hpp"
+#include "player/media_io_worker.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "player/subtitle_decoder.hpp"
 #endif
@@ -629,7 +630,8 @@ int main(int argc, char** argv) {
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;
-    player::Demuxer sessionDemux;
+    // The only media I/O owner: one thread, one demuxer, per attempt.
+    player::MediaIoWorker mediaIo;
     // Read by the HTTP workers: atomic, never a plain bool.
     std::atomic<bool> sessionPlaying{false};
     std::atomic<bool> stopRequested{false};
@@ -725,7 +727,6 @@ int main(int argc, char** argv) {
         evidence.observe(terminal, session->route(), player::PipelineStats{});
         sessionPlayerJson = evidence.json(diagForEvidence);
         session.reset();
-        sessionDemux.close();
         sessionPlaying.store(false);
         sessionActive = false;
         sessionUri.clear();
@@ -1168,7 +1169,7 @@ int main(int argc, char** argv) {
                     const std::string uri = pendingOpenUri;
                     pendingOpenUri.clear();
                     session = std::make_unique<media::PlayerSession>(
-                        sessionDemux, player::makeStarfishPipeline());
+                        mediaIo, player::makeStarfishPipeline());
                     // Identity is stable (path+size+mtime locally, catalogue id
                     // for network); the URI is only the current locator.
                     const std::string sessionId = media::mediaIdentity(uri);
@@ -1190,7 +1191,6 @@ int main(int argc, char** argv) {
                         std::string ignored;
                         session->stop(ignored);
                         session.reset();
-                        sessionDemux.close();
                         sessionPlaying.store(false);
                         sessionActive = false;
                         shellRuntime->setSourceStatus("Cannot play: " + openError);
