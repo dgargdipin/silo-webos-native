@@ -869,9 +869,13 @@ int main(int argc, char** argv) {
     }
     std::cout << "silo: hello frame loop starting" << std::endl;
     for (;;) {
-        surface.drawFrame();
-        server.serviceScreenshot(); // EGL-affine capture for /screenshot
+        // Frame order (M2 Task 5): pump input, render once, service a
+        // waiting capture for THIS frame, then present, then spike work
+        // and state publication below.
         surface.dispatchEvents(spike.nextWaitMs);
+        surface.renderFrame();
+        server.serviceScreenshot(); // EGL-affine capture before swap
+        surface.presentFrame();
 #ifdef SILO_HAVE_FFMPEG
         if (spike.active) {
             spike.nextWaitMs = 16;

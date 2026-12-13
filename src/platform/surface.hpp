@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <functional>
+#include <span>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -9,6 +10,7 @@
 
 #include "platform/remote_input.hpp"
 #include "platform/rolling_timing.hpp"
+#include "ui/paint.hpp"
 
 namespace platform {
 
@@ -27,6 +29,10 @@ class Surface {
 public:
     bool init(const std::string& versionText);
     void drawFrame(); // clear + version text quad + swap
+    // Split render/present so capture can run before swap (Task 5).
+    bool renderFrame(); // existing hello render + subtitle overlay, no swap
+    bool renderFrame(std::span<const ui::PaintRect> paint); // shell paint + overlay
+    void presentFrame(); // eglSwapBuffers + present timing
     // Render (no swap) and read back the frame as an in-memory PNG.
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
     bool captureFramePNG(std::string& pngOut);
@@ -58,7 +64,8 @@ public:
     void onExportedWindowId(const char* windowId, uint32_t exportedType);
 
 private:
-    bool render(); // clear + text quad, no swap
+    bool render(); // clear + text quad + overlay, no swap
+    void drawOverlayQuad(); // assumes the text program/blend are set up by caller
 
     int width_ = 1920;
     int height_ = 1080;
@@ -80,6 +87,9 @@ private:
     void* wlSurface_ = nullptr;
     void* compositor_ = nullptr;
     void* exported_ = nullptr;
+    void* shellPainter_ = nullptr; // GlesShellPainter* (device only)
+    std::vector<ui::PaintRect> lastPaint_;
+    bool hasLastPaint_ = false;
     mutable std::mutex exportedMutex_;
     std::string exportedWindowId_;
     std::atomic<bool> exportedReady_{false};

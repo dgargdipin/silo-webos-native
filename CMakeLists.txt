@@ -48,7 +48,7 @@ target_include_directories(silo PRIVATE src third_party)
 # real libs at runtime, R10); host builds keep the version-print demo.
 if(CMAKE_SYSROOT)
   target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp
-    src/player/starfish_pipeline.cpp)
+    src/platform/gles_shell.cpp src/player/starfish_pipeline.cpp)
   find_library(SILO_PLAYERAPIS_LIBRARY NAMES playerAPIs REQUIRED)
   find_library(SILO_PF_LIBRARY NAMES pf-1.0 REQUIRED)
   target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY} ${SILO_PF_LIBRARY} luna-service2 dl)

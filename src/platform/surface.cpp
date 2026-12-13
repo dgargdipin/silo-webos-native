@@ -9,6 +9,7 @@
 #include "surface.hpp"
 
 #include "platform/frame_png.hpp"
+#include "platform/gles_shell.hpp"
 #include "ui/bitmap_font.hpp"
 
 #include <unistd.h>
@@ -320,6 +321,7 @@ bool Surface::init(const std::string& versionText) {
 }
 
 bool Surface::render() {
+    hasLastPaint_ = false;
     // Transparent clear: the exported video plane is composited BELOW this
     // EGL surface, so an opaque clear hides the picture entirely.
     glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
@@ -341,7 +343,18 @@ bool Surface::render() {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    // Overlay quad (subtitle bitmap) above the exported video plane.
+    drawOverlayQuad();
+    glDisable(GL_BLEND);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    return true;
+}
+
+void Surface::drawOverlayQuad() {
+    if (!program_) return;
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(program_);
     {
         std::vector<uint8_t> px;
         int ow = 0, oh = 0, ox = 0, oy = 0;
@@ -374,17 +387,43 @@ bool Surface::render() {
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         }
     }
-    glDisable(GL_BLEND);
-    glDisableVertexAttribArray(0);
-    glDisableVertexAttribArray(1);
-    return true;
 }
 
-void Surface::drawFrame() {
+bool Surface::renderFrame() {
     using Clock = std::chrono::steady_clock;
-    const auto renderStart = Clock::now();
-    render();
-    renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - renderStart).count());
+    const auto start = Clock::now();
+    const bool ok = render();
+    renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    return ok;
+}
+
+bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    lastPaint_.assign(paint.begin(), paint.end());
+    hasLastPaint_ = true;
+    glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    auto* painter = static_cast<GlesShellPainter*>(shellPainter_);
+    if (!painter) {
+        painter = new GlesShellPainter();
+        shellPainter_ = painter;
+    }
+    const bool ok = painter->init();
+    if (ok) {
+        glDisable(GL_DEPTH_TEST);
+        painter->draw(width_, height_, paint);
+        drawOverlayQuad();
+        glDisable(GL_BLEND);
+        glDisableVertexAttribArray(0);
+        glDisableVertexAttribArray(1);
+    }
+    renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+    return ok;
+}
+
+void Surface::presentFrame() {
+    using Clock = std::chrono::steady_clock;
     const auto swapStart = Clock::now();
     if (eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_)) {
         ++frames_;
@@ -393,6 +432,11 @@ void Surface::drawFrame() {
         if (presentErrors_ == 1) logEgl("eglSwapBuffers failed");
     }
     swapTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - swapStart).count());
+}
+
+void Surface::drawFrame() {
+    renderFrame();
+    presentFrame();
 }
 
 void Surface::setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx) {
@@ -413,6 +457,10 @@ void Surface::clearOverlay() {
 
 bool Surface::captureFramePNG(std::string& pngOut) {
     if (!eglDisplay_) return false;
+    if (hasLastPaint_) {
+        if (!renderFrame(lastPaint_)) return false;
+        return readGlesFramePng(width_, height_, pngOut);
+    }
     render();
     glFinish();
     std::vector<uint8_t> bottomUp((size_t)width_ * height_ * 4);
