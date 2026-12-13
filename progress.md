@@ -563,3 +563,11 @@ vendoring manifest/README (final review)`):
   verified: one displaced rectangle and one changed pixel both fail with
   exit 1. Leak gate PASS (ASan/UBSan/LSan + Valgrind, 2 ctest targets
   including the golden driver).
+- Astra overnight consult #3 applied: device integration is Task-5 priority 1.
+  The normal (non-spike) device launch now runs ShellRuntime: shared typed
+  key handler enqueues into the runtime, the frame loop steps it at one UI
+  sample, paints via the GLES shell painter, captures before present, and
+  publishes the shell snapshot; an explicit spike launch keeps the legacy
+  hello/spike route, exported plane and subtitle overlay untouched. Headless
+  capture now uses the stepped frame's own sample time. Host, cross green.
+  TV smoke (remote equivalence, panel appearance) remains the deferred gate.

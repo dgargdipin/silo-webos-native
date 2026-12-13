@@ -41,7 +41,9 @@ extern "C" {
 #include <nlohmann/json.hpp>
 
 #include "platform/debug_server.hpp"
+#include "platform/shell_runtime.hpp"
 #include "platform/surface.hpp"
+#include "ui/shell_paint.hpp"
 #ifdef SILO_HAVE_FFMPEG
 #include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
@@ -586,6 +588,12 @@ int main(int argc, char** argv) {
     }
 #endif
 
+    // Route selection (M2): an explicit spike (spike.enabled + fixture)
+    // keeps the legacy hello/spike route; a normal launch is the shell.
+    std::unique_ptr<platform::ShellRuntime> shellRuntime;
+    if (!spike.active)
+        shellRuntime = std::make_unique<platform::ShellRuntime>(std::chrono::steady_clock::now());
+
     // Debug API (Task 6): flag+token gated, loopback unless the LAN flag
     // is also set. Files live in the dev-mode app dir (override with
     // SILO_DEBUG_DIR); no env var substitutes for the files. Device port
@@ -593,7 +601,9 @@ int main(int argc, char** argv) {
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
-    auto buildState = [&surface, &spike]() -> debugapi::State {
+    auto buildState = [&surface, &spike, &shellRuntime]() -> debugapi::State {
+            if (shellRuntime)
+                return shellRuntime->snapshot(surface.frames(), surface.presentErrors());
             debugapi::State s;
             s.route = spike.active ? "spike" : "hello";
             s.focusedElement = "hello";
@@ -853,7 +863,8 @@ int main(int argc, char** argv) {
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
         // One handler for both input sources (debug API and the physical
         // remote through the Wayland keyboard listener).
-        auto handleRemoteKey = [](ui::RemoteKey key) {
+        auto handleRemoteKey = [&shellRuntime](ui::RemoteKey key) {
+            if (shellRuntime) return shellRuntime->enqueue(key);
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
             return true;
         };
@@ -873,7 +884,15 @@ int main(int argc, char** argv) {
         // waiting capture for THIS frame, then present, then spike work
         // and state publication below.
         surface.dispatchEvents(spike.nextWaitMs);
-        surface.renderFrame();
+        if (shellRuntime) {
+            const ui::FrameTime now = std::chrono::steady_clock::now();
+            shellRuntime->step(now);
+            const std::vector<ui::PaintRect> paint =
+                ui::buildShellPaint(shellRuntime->shell(), now, ui::Rgb{0x12, 0x34, 0x56});
+            surface.renderFrame(paint);
+        } else {
+            surface.renderFrame();
+        }
         server.serviceScreenshot(); // EGL-affine capture before swap
         surface.presentFrame();
 #ifdef SILO_HAVE_FFMPEG

@@ -13,17 +13,18 @@ namespace platform {
 
 int runHeadlessShell(const debugapi::Config& config) {
     using namespace std::chrono_literals;
-    ShellRuntime runtime(std::chrono::steady_clock::now());
+    ui::FrameTime frameNow = std::chrono::steady_clock::now();
+    ShellRuntime runtime(frameNow);
     debugapi::Server server;
     // A valid snapshot exists before the listener starts (pollers must
     // never observe the default empty state).
     server.publishState(runtime.snapshot(0, 0));
     server.setKeyHandler([&runtime](ui::RemoteKey key) { return runtime.enqueue(key); });
-    server.setScreenshotProvider([&runtime](std::string& png) {
+    server.setScreenshotProvider([&runtime, &frameNow](std::string& png) {
         // Same paint list the GLES backend draws on device; the host
         // reference rasterizes it deterministically.
         const std::vector<ui::PaintRect> paint = ui::buildShellPaint(
-            runtime.shell(), std::chrono::steady_clock::now(), ui::Rgb{0x12, 0x34, 0x56});
+            runtime.shell(), frameNow, ui::Rgb{0x12, 0x34, 0x56});
         png = encodeFramePng(rasterizeShell(1920, 1080, paint), 1920, 1080);
         return !png.empty();
     });
@@ -33,6 +34,7 @@ int runHeadlessShell(const debugapi::Config& config) {
         // One sample per frame: advance the frame-owned runtime, then let a
         // waiting capture read THAT frame, then publish its state.
         const ui::FrameTime now = std::chrono::steady_clock::now();
+        frameNow = now; // capture reads this same sample, not a later clock
         runtime.step(now);
         server.serviceScreenshot(); // rasterizes the just-sampled frame
         server.publishState(runtime.snapshot(++frames, 0));
