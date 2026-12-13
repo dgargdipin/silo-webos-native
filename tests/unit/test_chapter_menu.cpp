@@ -1,0 +1,218 @@
+#include <doctest.h>
+
+#include <chrono>
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "player/chapter_navigation.hpp"
+#include "ui/chapter_menu.hpp"
+
+using namespace std::chrono_literals;
+
+namespace {
+
+constexpr int64_t kSecond = 1000000000LL;
+
+ui::FrameTime frameAt(int milliseconds) {
+    return ui::FrameTime{} + std::chrono::milliseconds(milliseconds);
+}
+
+player::Chapter chapter(int64_t startSeconds, int64_t endSeconds, std::string name = {}) {
+    return player::Chapter{startSeconds * kSecond, endSeconds * kSecond, std::move(name)};
+}
+
+// `count` named chapters one minute apart.
+player::ChapterNavigation numberedChapters(int count) {
+    std::vector<player::Chapter> chapters;
+    for (int i = 0; i < count; ++i)
+        chapters.push_back(chapter(i * 60, (i + 1) * 60, "Chapter " + std::to_string(i + 1)));
+    return player::ChapterNavigation(std::move(chapters), count * 60 * kSecond);
+}
+
+std::string rowId(int index) { return "chapter-menu-row-" + std::to_string(index); }
+
+const ui::Element& row(const ui::ChapterMenu& menu, int index) {
+    const ui::Element* e = ui::findElement(menu.root(), rowId(index));
+    REQUIRE(e != nullptr);
+    return *e;
+}
+
+bool marked(const ui::Element& row) {
+    return row.text.rfind(ui::ChapterMenu::kCurrentMarker, 0) == 0;
+}
+
+int markedCount(const ui::ChapterMenu& menu, int count) {
+    int markedRows = 0;
+    for (int i = 0; i < count; ++i)
+        if (marked(row(menu, i))) ++markedRows;
+    return markedRows;
+}
+
+} // namespace
+
+TEST_CASE("ChapterMenu: rows show the timestamp and name, the current one marked") {
+    const auto chapters = numberedChapters(3);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/1);
+
+    REQUIRE(ui::findElement(menu.root(), rowId(0)) != nullptr);
+    CHECK(row(menu, 0).text == "0:00:00 - Chapter 1");
+    CHECK(row(menu, 1).text ==
+          std::string(ui::ChapterMenu::kCurrentMarker) + "0:01:00 - Chapter 2");
+    CHECK(row(menu, 2).text == "0:02:00 - Chapter 3");
+    CHECK(markedCount(menu, 3) == 1);
+    CHECK(menu.focusedIndex() == 1); // opens on the chapter being watched
+    CHECK(menu.currentIndex() == 1);
+    CHECK(menu.windowStart() == 0);
+}
+
+TEST_CASE("ChapterMenu: Up and Down move exactly one visible focus and clamp at the edges") {
+    const auto chapters = numberedChapters(5);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    const ui::FrameTime settled = frameAt(200);
+
+    CHECK(menu.handleKey(ui::RemoteKey::Up, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.focusedIndex() == 0); // Up on the first row clamps
+
+    CHECK(menu.handleKey(ui::RemoteKey::Down, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.focusedIndex() == 1);
+    CHECK(menu.handleKey(ui::RemoteKey::Down, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.focusedIndex() == 2);
+
+    // One focus pose, on the focused row, after the 120 ms transition.
+    int lifted = 0;
+    for (int i = 0; i < 5; ++i) {
+        const ui::FocusPose pose = menu.pose(rowId(i), settled);
+        if (pose.liftPx > 0.0f) {
+            ++lifted;
+            CHECK(i == 2);
+        }
+    }
+    CHECK(lifted == 1);
+
+    CHECK(menu.handleKey(ui::RemoteKey::Up, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.focusedIndex() == 1);
+    while (menu.focusedIndex() < 4) menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(menu.focusedIndex() == 4);
+    CHECK(menu.handleKey(ui::RemoteKey::Down, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.focusedIndex() == 4); // Down on the last row clamps
+}
+
+TEST_CASE("ChapterMenu: a long list scrolls inside a bounded window") {
+    const auto chapters = numberedChapters(20);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+
+    // Exactly the window rows are in the tree: a long list never grows it.
+    CHECK(ui::findElement(menu.root(), rowId(ui::ChapterMenu::kVisibleRows)) == nullptr);
+    CHECK(ui::findElement(menu.root(), rowId(ui::ChapterMenu::kVisibleRows - 1)) != nullptr);
+    CHECK(menu.windowStart() == 0);
+
+    for (int i = 0; i < ui::ChapterMenu::kVisibleRows; ++i)
+        menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(menu.focusedIndex() == ui::ChapterMenu::kVisibleRows);
+    CHECK(menu.windowStart() == 1); // scrolled by one to keep focus visible
+    CHECK(ui::findElement(menu.root(), rowId(0)) == nullptr);
+    CHECK(ui::findElement(menu.root(), rowId(ui::ChapterMenu::kVisibleRows)) != nullptr);
+
+    while (menu.focusedIndex() < 19) menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(menu.focusedIndex() == 19);
+    CHECK(menu.windowStart() == 20 - ui::ChapterMenu::kVisibleRows);
+    CHECK(row(menu, 19).visible);
+
+    // Scrolling back up walks the window back one row at a time.
+    for (int i = 0; i < ui::ChapterMenu::kVisibleRows; ++i)
+        menu.handleKey(ui::RemoteKey::Up, frameAt(0));
+    CHECK(menu.focusedIndex() == 20 - ui::ChapterMenu::kVisibleRows - 1);
+    CHECK(menu.windowStart() == 20 - ui::ChapterMenu::kVisibleRows - 1);
+}
+
+TEST_CASE("ChapterMenu: Enter selects the focused chapter and Back closes") {
+    const auto chapters = numberedChapters(4);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+
+    CHECK(menu.handleKey(ui::RemoteKey::Enter, frameAt(0)) == ui::ChapterMenu::Action::Selected);
+    CHECK(menu.focusedIndex() == 0);
+
+    menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(menu.handleKey(ui::RemoteKey::Enter, frameAt(0)) == ui::ChapterMenu::Action::Selected);
+    CHECK(menu.focusedIndex() == 2);
+    CHECK(chapters.jumpTarget(menu.focusedIndex()) == 120 * kSecond);
+
+    CHECK(menu.handleKey(ui::RemoteKey::Back, frameAt(0)) == ui::ChapterMenu::Action::Dismissed);
+    CHECK(menu.handleKey(ui::RemoteKey::Left, frameAt(0)) == ui::ChapterMenu::Action::None);
+}
+
+TEST_CASE("ChapterMenu: a file without chapters shows no rows and no fake chapter") {
+    const player::ChapterNavigation chapters({}, 1800 * kSecond);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/-1);
+
+    CHECK(menu.focusedId().empty());
+    CHECK(menu.focusedIndex() == -1);
+    CHECK(ui::findElement(menu.root(), rowId(0)) == nullptr);
+    const ui::Element* empty = ui::findElement(menu.root(), "chapter-menu-empty");
+    REQUIRE(empty != nullptr);
+    CHECK(empty->text == "No chapters");
+    CHECK(empty->visible);
+
+    CHECK(menu.handleKey(ui::RemoteKey::Down, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.handleKey(ui::RemoteKey::Up, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.handleKey(ui::RemoteKey::Enter, frameAt(0)) == ui::ChapterMenu::Action::None);
+    CHECK(menu.handleKey(ui::RemoteKey::Back, frameAt(0)) == ui::ChapterMenu::Action::Dismissed);
+}
+
+TEST_CASE("ChapterMenu: the current mark follows the observed position, not focus") {
+    const auto chapters = numberedChapters(4);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    REQUIRE(marked(row(menu, 0)));
+
+    menu.setCurrentIndex(3);
+    CHECK(markedCount(menu, 4) == 1);
+    CHECK(marked(row(menu, 3)));
+    CHECK_FALSE(marked(row(menu, 0)));
+    CHECK(menu.focusedIndex() == 0); // the viewer's focus did not jump
+
+    menu.setCurrentIndex(-1); // position before the first chapter start
+    CHECK(markedCount(menu, 4) == 0);
+}
+
+TEST_CASE("ChapterMenu: unknown names fall back to the timestamp") {
+    const player::ChapterNavigation chapters(
+        {chapter(0, 300, "Opening"), chapter(300, 600), chapter(600, 900, "   ")},
+        900 * kSecond);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    CHECK(row(menu, 1).text == "0:05:00");
+    CHECK(row(menu, 2).text == "0:10:00");
+}
+
+TEST_CASE("ChapterMenu: duplicate and zero-length chapters collapse to one row") {
+    const player::ChapterNavigation chapters(
+        {chapter(0, 0), chapter(0, 0), chapter(60, 60, "Two"), chapter(60, 60, "Two")},
+        900 * kSecond);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    REQUIRE(chapters.count() == 2);
+    CHECK(row(menu, 1).text == "0:01:00 - Two");
+    CHECK(ui::findElement(menu.root(), rowId(2)) == nullptr);
+}
+
+TEST_CASE("ChapterMenu: the tree is an overlay, not a full-canvas replacement") {
+    const auto chapters = numberedChapters(3);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+
+    const ui::Element* panel = ui::findElement(menu.root(), "chapter-menu-panel");
+    REQUIRE(panel != nullptr);
+    CHECK(panel->visible);
+    CHECK(panel->rect.x > 0); // playback stays visible around the panel
+    CHECK(panel->rect.y > 0);
+    CHECK(panel->rect.w > 0);
+    CHECK(panel->rect.h > 0);
+
+    // The window height does not grow with the chapter count.
+    const ui::Element* list = ui::findElement(menu.root(), "chapter-menu-list");
+    REQUIRE(list != nullptr);
+    const int shortListHeight = list->rect.h;
+    ui::ChapterMenu longMenu(numberedChapters(40), /*currentIndex=*/0);
+    const ui::Element* longList = ui::findElement(longMenu.root(), "chapter-menu-list");
+    REQUIRE(longList != nullptr);
+    CHECK(longList->rect.h == shortListHeight);
+}
