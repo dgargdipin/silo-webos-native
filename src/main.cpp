@@ -625,7 +625,8 @@ int main(int argc, char** argv) {
     std::string sessionUri;
     // Bounded wait for the exported video plane before Load; without it the
     // pipeline would submit successfully with no picture.
-    std::string pendingOpenUri;
+    std::string pendingOpenUri; // frame thread only
+    std::atomic<bool> cancelPendingOpen{false};
     std::chrono::steady_clock::time_point pendingOpenAt{};
     constexpr int kWindowReadyTimeoutMs = 5000;
     // Last frame-thread state published to /state (frame thread only reads
@@ -989,7 +990,15 @@ int main(int argc, char** argv) {
         // One handler for both input sources (debug API and the physical
         // remote through the Wayland keyboard listener).
         auto handleRemoteKey = [&shellRuntime, &sessionPlaying, &stopRequested,
-                                &pauseRequested](ui::RemoteKey key) {
+                                &pauseRequested, &cancelPendingOpen](ui::RemoteKey key) {
+            // Back cancels an open that is still waiting for the video plane.
+            // The HTTP worker only records the intent: the frame thread owns
+            // pendingOpenUri, so nothing here touches it.
+            if (!sessionPlaying.load() &&
+                (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress)) {
+                cancelPendingOpen.store(true);
+                return true;
+            }
             if (sessionPlaying.load()) {
                 // The player owns input while it is the visible surface.
                 if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
@@ -1057,6 +1066,10 @@ int main(int argc, char** argv) {
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
             // Open request from the Sources screen: one direct-play attempt,
             // started only once the exported video plane exists.
+            if (cancelPendingOpen.exchange(false) && !pendingOpenUri.empty()) {
+                pendingOpenUri.clear();
+                shellRuntime->setSourceStatus("Cancelled");
+            }
             if (const auto open = shellRuntime->takePendingOpen()) {
                 pendingOpenUri = open->uri;
                 pendingOpenAt = now;

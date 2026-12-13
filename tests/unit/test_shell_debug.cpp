@@ -541,3 +541,28 @@ TEST_CASE("m3 concurrent admission while stepping keeps FIFO and loses nothing")
         fs::remove(sourcesPath, ec);
     }
 }
+
+TEST_CASE("m3 back in the same batch cancels an Enter that already opened") {
+    namespace fs = std::filesystem;
+    const fs::path mediaPath = fs::temp_directory_path() / "silo-enter-back.mkv";
+    std::ofstream(mediaPath) << "x";
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-enter-back.json";
+    {
+        media::SourcesModel model;
+        std::string error;
+        REQUIRE(model.add(mediaPath.string(), error));
+        REQUIRE(model.save(sourcesPath.string(), error));
+    }
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.route() == "sources");
+    // Enter then Back before the frame thread applies either of them.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    for (int i = 0; i < 4; ++i) rt.step(t0);
+    CHECK(rt.route() == "shell");
+    CHECK_FALSE(rt.takePendingOpen().has_value()); // nothing to start after Back
+    std::error_code ec;
+    fs::remove(mediaPath, ec);
+    fs::remove(sourcesPath, ec);
+}

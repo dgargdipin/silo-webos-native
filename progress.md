@@ -861,3 +861,10 @@ vendoring manifest/README (final review)`):
   those types through an injected Transport. A join test compiles both public
   headers together and drives a session through a client-shaped transport, so
   the two can never silently diverge again.
+- Platform fixes for Astra P0s (coordinator lane):
+  * Back now cancels an open that is waiting for the exported video plane.
+    The HTTP worker only sets an atomic intent; the frame thread owns the
+    pending URI, so there is no cross-thread string access.
+  * Back inside one command batch clears the runtime's pending open as well,
+    so Enter-then-Back can never leave an attempt that starts after the user
+    left (regression test added).

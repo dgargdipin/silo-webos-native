@@ -175,6 +175,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 if (action == ui::SourcesScreen::Action::Back) {
                     sourcesScreen_.reset();
                     route_ = "shell";
+                    // Back invalidates any open the same batch produced: a
+                    // pending attempt must never start after the user left.
+                    pendingOpen_.reset();
                     ++routeGeneration_; // invalidates queued route work
                 } else if (action == ui::SourcesScreen::Action::OpenSelected) {
                     // Open the focused row, never a stale model selection.
