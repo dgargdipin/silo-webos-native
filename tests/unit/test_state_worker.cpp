@@ -1,0 +1,500 @@
+#include <doctest.h>
+
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <optional>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "media/library_store.hpp"
+#include "media/sources_model.hpp"
+#include "media/state_directory.hpp"
+#include "media/state_worker.hpp"
+
+namespace {
+
+using namespace std::chrono_literals;
+
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        static int counter = 0;
+        path = std::filesystem::temp_directory_path() / ("silo-state-worker-" +
+                                                         std::to_string(::getpid()) + "-" +
+                                                         std::to_string(++counter));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace, ec);
+        std::filesystem::remove_all(path, ec);
+    }
+    std::string sub(const std::string& name) const { return (path / name).string(); }
+};
+
+struct TestClock {
+    std::atomic<int64_t> nowMs{0};
+    std::function<int64_t()> fn() {
+        return [this] { return nowMs.load(); };
+    }
+};
+
+std::string readFile(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void writeFile(const std::string& path, const std::string& text) {
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+void setMode(const std::filesystem::path& path, std::filesystem::perms perms) {
+    std::error_code ec;
+    std::filesystem::permissions(path, perms, std::filesystem::perm_options::replace, ec);
+}
+
+// A verified directory under the test root, exactly like production resolves it.
+media::StateDirectory durableDir(const TempDir& tmp) {
+    return media::resolveStateDirectoryUnderRoot(tmp.sub("state"));
+}
+
+media::StateDirectory sessionOnlyDir() {
+    media::StateDirectory dir;
+    dir.error = "no verified private state directory (session-only): test";
+    return dir;
+}
+
+std::string libraryPath(const media::StateDirectory& dir) {
+    return dir.path + "/" + media::StateWorker::kLibraryFile;
+}
+
+std::optional<media::StateResult> waitResult(media::StateWorker& worker) {
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        if (auto result = worker.poll()) return result;
+        std::this_thread::sleep_for(1ms);
+    }
+    return std::nullopt;
+}
+
+// Polls until the worker has been quiet for a while, so shutdown drains are
+// observed without a fixed sleep per result.
+std::vector<media::StateResult> drainQuiet(media::StateWorker& worker) {
+    std::vector<media::StateResult> results;
+    int quiet = 0;
+    for (int attempt = 0; attempt < 4000 && quiet < 100; ++attempt) {
+        if (auto result = worker.poll()) {
+            results.push_back(std::move(*result));
+            quiet = 0;
+        } else {
+            ++quiet;
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+    return results;
+}
+
+media::ProgressUpdate progress(const std::string& id, uint64_t revision, int64_t positionNs,
+                               int64_t durationNs, int64_t observedAtMs) {
+    media::ProgressUpdate update;
+    update.id = id;
+    update.title = "Title";
+    update.sourceUri = "http://host/a.mkv";
+    update.positionNs = positionNs;
+    update.durationNs = durationNs;
+    update.revision = revision;
+    update.observedAtMs = observedAtMs;
+    return update;
+}
+
+media::CompletionUpdate completion(const std::string& id, uint64_t revision, int64_t durationNs,
+                                   int64_t completedAtMs) {
+    media::CompletionUpdate update;
+    update.id = id;
+    update.title = "Title";
+    update.sourceUri = "http://host/a.mkv";
+    update.durationNs = durationNs;
+    update.revision = revision;
+    update.completedAtMs = completedAtMs;
+    return update;
+}
+
+} // namespace
+
+TEST_CASE("m3 state worker refuses mutations on a corrupt store until reset") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string path = libraryPath(dir);
+    const std::string corrupt = "{ this is not json";
+    writeFile(path, corrupt);
+
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->outcome == media::StateOutcome::Failed);
+    CHECK(loaded->status == media::StoreStatus::Corrupt);
+    CHECK(loaded->durable);
+    CHECK(loaded->error.find("corrupt") != std::string::npos);
+
+    worker.checkpoint(progress("ether:item-1:rel-1", 1, 100, 1000, 1000));
+    const auto refused = waitResult(worker);
+    REQUIRE(refused.has_value());
+    CHECK(refused->outcome == media::StateOutcome::Rejected);
+    CHECK(refused->status == media::StoreStatus::Corrupt);
+    CHECK(refused->error.find("reset") != std::string::npos);
+    CHECK(readFile(path) == corrupt); // never replaced without an explicit reset
+
+    worker.reset();
+    const auto reset = waitResult(worker);
+    REQUIRE(reset.has_value());
+    CHECK(reset->outcome == media::StateOutcome::Applied);
+
+    worker.checkpoint(progress("ether:item-1:rel-1", 2, 100, 1000, 1000));
+    const auto applied = waitResult(worker);
+    REQUIRE(applied.has_value());
+    CHECK(applied->outcome == media::StateOutcome::Applied);
+    REQUIRE(applied->library != nullptr);
+    REQUIRE(applied->library->find("ether:item-1:rel-1") != nullptr);
+    CHECK(readFile(path) != corrupt);
+
+    media::LibraryStore reopened;
+    std::string error;
+    REQUIRE(reopened.load(path, error));
+    REQUIRE(reopened.find("ether:item-1:rel-1") != nullptr);
+    CHECK(reopened.checkpoint("ether:item-1:rel-1") == media::Checkpoint{100, 1000});
+}
+
+TEST_CASE("m3 state worker reports a failed save and keeps the previous file") {
+    if (::geteuid() == 0) {
+        MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
+        return;
+    }
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string path = libraryPath(dir);
+
+    media::StateWorker worker(dir);
+    worker.checkpoint(progress("media-1", 1, 50, 100, 1000));
+    const auto applied = waitResult(worker);
+    REQUIRE(applied.has_value());
+    REQUIRE(applied->outcome == media::StateOutcome::Applied);
+    const std::string before = readFile(path);
+    REQUIRE_FALSE(before.empty());
+
+    setMode(dir.path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    worker.checkpoint(progress("media-1", 2, 60, 100, 2000));
+    const auto failed = waitResult(worker);
+    REQUIRE(failed.has_value());
+    CHECK(failed->outcome == media::StateOutcome::Failed);
+    CHECK(failed->status == media::StoreStatus::WriteFailed);
+    CHECK(failed->durable); // the directory is durable; this write was not
+    CHECK_FALSE(failed->error.empty());
+    CHECK(readFile(path) == before);
+    setMode(dir.path, std::filesystem::perms::owner_all);
+
+    // The failed checkpoint is not part of the committed state.
+    REQUIRE(failed->library != nullptr);
+    REQUIRE(failed->library->find("media-1") != nullptr);
+    CHECK(failed->library->find("media-1")->positionNs == 50);
+}
+
+TEST_CASE("m3 state worker reports uncertainty when a failed save's file changed") {
+    if (::geteuid() == 0) {
+        MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
+        return;
+    }
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string path = libraryPath(dir);
+
+    media::StateWorker worker(dir);
+    worker.checkpoint(progress("media-1", 1, 50, 100, 1000));
+    const auto committed = waitResult(worker);
+    REQUIRE(committed.has_value());
+    REQUIRE(committed->outcome == media::StateOutcome::Applied);
+
+    // A document the worker did not write: after the next save fails the
+    // destination no longer matches the committed state, so nothing about
+    // durability can be claimed.
+    media::LibraryStore foreign;
+    foreign.recordProgress("other", "Other", "http://host/other.mkv", 5, 10, 1);
+    std::string error;
+    REQUIRE(foreign.save(path, error));
+    const std::string foreignBytes = readFile(path);
+
+    setMode(dir.path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+    worker.checkpoint(progress("media-1", 2, 60, 100, 2000));
+    const auto uncertain = waitResult(worker);
+    REQUIRE(uncertain.has_value());
+    CHECK(uncertain->outcome == media::StateOutcome::Uncertain);
+    CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
+    CHECK_FALSE(uncertain->error.empty());
+    CHECK(readFile(path) == foreignBytes);
+    setMode(dir.path, std::filesystem::perms::owner_all);
+}
+
+TEST_CASE("m3 state worker ignores a stale checkpoint after completion") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.checkpoint(progress("media-1", 1, 40, 100, 1000));
+    const auto checkpoint = waitResult(worker);
+    REQUIRE(checkpoint.has_value());
+    REQUIRE(checkpoint->outcome == media::StateOutcome::Applied);
+    worker.complete(completion("media-1", 2, 100, 2000));
+    const auto complete = waitResult(worker);
+    REQUIRE(complete.has_value());
+    REQUIRE(complete->outcome == media::StateOutcome::Applied);
+    REQUIRE(complete->library->find("media-1") != nullptr);
+    CHECK(complete->library->find("media-1")->watched);
+    CHECK(complete->library->find("media-1")->positionNs == 100);
+
+    // Older revision than the completion: completion dominates.
+    worker.checkpoint(progress("media-1", 2, 50, 100, 3000));
+    const auto stale = waitResult(worker);
+    REQUIRE(stale.has_value());
+    CHECK(stale->outcome == media::StateOutcome::Ignored);
+    CHECK(stale->error.find("stale") != std::string::npos);
+    CHECK(stale->library->find("media-1")->watched);
+
+    // Newer revision but observed before the stored state: also stale.
+    worker.checkpoint(progress("media-1", 3, 50, 100, 1500));
+    const auto old = waitResult(worker);
+    REQUIRE(old.has_value());
+    CHECK(old->outcome == media::StateOutcome::Ignored);
+    CHECK(old->library->find("media-1")->watched);
+    CHECK(old->library->find("media-1")->positionNs == 100);
+
+    // A genuinely newer replay can re-open the item.
+    worker.checkpoint(progress("media-1", 4, 10, 100, 3000));
+    const auto replay = waitResult(worker);
+    REQUIRE(replay.has_value());
+    CHECK(replay->outcome == media::StateOutcome::Applied);
+    CHECK_FALSE(replay->library->find("media-1")->watched);
+    CHECK(replay->library->find("media-1")->positionNs == 10);
+}
+
+TEST_CASE("m3 state worker upserts a first-play completion") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.complete(completion("ether:item-7:rel-2", 1, 1000, 1000));
+    const auto complete = waitResult(worker);
+    REQUIRE(complete.has_value());
+    REQUIRE(complete->outcome == media::StateOutcome::Applied);
+    REQUIRE(complete->library->find("ether:item-7:rel-2") != nullptr);
+    CHECK(complete->library->find("ether:item-7:rel-2")->watched);
+    CHECK(complete->library->find("ether:item-7:rel-2")->positionNs == 1000);
+    CHECK_FALSE(complete->library->checkpoint("ether:item-7:rel-2").has_value());
+
+    media::LibraryStore reopened;
+    std::string error;
+    REQUIRE(reopened.load(libraryPath(dir), error));
+    REQUIRE(reopened.find("ether:item-7:rel-2") != nullptr);
+    CHECK(reopened.find("ether:item-7:rel-2")->watched);
+}
+
+TEST_CASE("m3 state worker persists source add and remove") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string mediaFile = tmp.sub("movie.mkv");
+    writeFile(mediaFile, "x");
+
+    media::StateWorker worker(dir);
+    worker.addSource("http://host/a.mkv");
+    const auto first = waitResult(worker);
+    REQUIRE(first.has_value());
+    REQUIRE(first->outcome == media::StateOutcome::Applied);
+    REQUIRE(first->sources->sources().size() == 1);
+
+    worker.addSource(mediaFile);
+    const auto second = waitResult(worker);
+    REQUIRE(second.has_value());
+    REQUIRE(second->outcome == media::StateOutcome::Applied);
+    REQUIRE(second->sources->sources().size() == 2);
+    const std::string identity = second->sources->sources().back().resourceIdentity;
+    REQUIRE_FALSE(identity.empty());
+
+    worker.addSource(mediaFile);
+    const auto duplicate = waitResult(worker);
+    REQUIRE(duplicate.has_value());
+    CHECK(duplicate->outcome == media::StateOutcome::Rejected);
+    CHECK(duplicate->error.find("already") != std::string::npos);
+
+    // Removal accepts the stable resource identity, not just the URI.
+    worker.removeSource(identity);
+    const auto removed = waitResult(worker);
+    REQUIRE(removed.has_value());
+    CHECK(removed->outcome == media::StateOutcome::Applied);
+    REQUIRE(removed->sources->sources().size() == 1);
+    CHECK(removed->sources->sources()[0].uri == "http://host/a.mkv");
+
+    worker.removeSource(identity);
+    const auto missing = waitResult(worker);
+    REQUIRE(missing.has_value());
+    CHECK(missing->outcome == media::StateOutcome::Rejected);
+    CHECK(missing->error.find("no such source") != std::string::npos);
+
+    media::SourcesModel reloaded;
+    std::string error;
+    REQUIRE(reloaded.load(dir.path + "/" + media::StateWorker::kSourcesFile, error));
+    REQUIRE(reloaded.sources().size() == 1);
+    CHECK(reloaded.sources()[0].uri == "http://host/a.mkv");
+}
+
+TEST_CASE("m3 state worker keeps working session-only without claiming durability") {
+    const media::StateDirectory dir = sessionOnlyDir();
+    REQUIRE_FALSE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->outcome == media::StateOutcome::Applied);
+    CHECK(loaded->status == media::StoreStatus::Absent);
+    CHECK_FALSE(loaded->durable);
+    CHECK(loaded->error.find("session-only") != std::string::npos);
+
+    worker.checkpoint(progress("media-1", 1, 25, 100, 1000));
+    const auto checkpoint = waitResult(worker);
+    REQUIRE(checkpoint.has_value());
+    CHECK(checkpoint->outcome == media::StateOutcome::Applied);
+    CHECK_FALSE(checkpoint->durable);
+    REQUIRE(checkpoint->library->find("media-1") != nullptr);
+    CHECK(checkpoint->library->find("media-1")->positionNs == 25);
+
+    worker.addSource("http://host/a.mkv");
+    const auto added = waitResult(worker);
+    REQUIRE(added.has_value());
+    CHECK(added->outcome == media::StateOutcome::Applied);
+    CHECK_FALSE(added->durable);
+    REQUIRE(added->sources->sources().size() == 1);
+
+    worker.complete(completion("media-1", 2, 100, 2000));
+    const auto complete = waitResult(worker);
+    REQUIRE(complete.has_value());
+    CHECK(complete->outcome == media::StateOutcome::Applied);
+    CHECK_FALSE(complete->durable);
+    CHECK(complete->library->find("media-1")->watched);
+
+    worker.flush();
+    const auto flushed = waitResult(worker);
+    REQUIRE(flushed.has_value());
+    CHECK(flushed->outcome == media::StateOutcome::Applied);
+    CHECK(flushed->status == media::StoreStatus::Ok);
+    CHECK_FALSE(flushed->durable);
+}
+
+TEST_CASE("m3 state worker drains queued writes on shutdown and reports them") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    media::StateWorker worker(dir);
+    for (uint64_t revision = 1; revision <= 5; ++revision)
+        worker.checkpoint(progress("media-1", revision, static_cast<int64_t>(revision) * 10, 100,
+                                   static_cast<int64_t>(revision) * 1000));
+    worker.requestShutdown();
+
+    // Requests after shutdown are answered, never executed.
+    worker.checkpoint(progress("media-2", 1, 5, 10, 9000));
+
+    const std::vector<media::StateResult> drained = drainQuiet(worker);
+    std::size_t applied = 0;
+    std::size_t rejected = 0;
+    for (const media::StateResult& result : drained) {
+        if (result.outcome == media::StateOutcome::Applied) ++applied;
+        if (result.outcome == media::StateOutcome::Rejected &&
+            result.error.find("shutting down") != std::string::npos)
+            ++rejected;
+    }
+    CHECK(applied == 5);
+    CHECK(rejected == 1);
+
+    media::LibraryStore reopened;
+    std::string error;
+    REQUIRE(reopened.load(libraryPath(dir), error));
+    REQUIRE(reopened.find("media-1") != nullptr);
+    CHECK(reopened.find("media-1")->positionNs == 50); // the last queued write landed
+    CHECK(reopened.find("media-2") == nullptr);
+}
+
+TEST_CASE("m3 state worker bounds retained results and expires them by age") {
+    TestClock clock;
+    // A small retained bound keeps the drop-oldest behaviour observable.
+    media::StateWorker bounded(sessionOnlyDir(), clock.fn(), 3);
+    std::vector<media::StateRequestId> ids;
+    for (int i = 0; i < 6; ++i) ids.push_back(bounded.load());
+    bounded.requestShutdown();
+    // Session-only loads finish at once; not polling yet keeps the retained set
+    // at its bound instead of racing the reader.
+    std::this_thread::sleep_for(50ms);
+    std::vector<media::StateResult> retained;
+    while (auto result = bounded.poll()) retained.push_back(std::move(*result));
+    REQUIRE(retained.size() == 3);
+    CHECK(retained[0].id == ids[3]);
+    CHECK(retained[2].id == ids[5]);
+
+    TestClock aged;
+    media::StateWorker worker(sessionOnlyDir(), aged.fn());
+    worker.load();
+    std::this_thread::sleep_for(50ms); // let the load finish without consuming it
+    aged.nowMs.store(media::StateWorker::kResultTtlMs);
+    CHECK_FALSE(worker.poll().has_value());
+}
+
+TEST_CASE("m3 state worker reopens cleanly after a failed save") {
+    if (::geteuid() == 0) {
+        MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
+        return;
+    }
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    {
+        media::StateWorker worker(dir);
+        worker.checkpoint(progress("media-1", 1, 40, 100, 1000));
+        const auto applied = waitResult(worker);
+        REQUIRE(applied.has_value());
+        REQUIRE(applied->outcome == media::StateOutcome::Applied);
+
+        setMode(dir.path, std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec);
+        worker.checkpoint(progress("media-1", 2, 90, 100, 2000));
+        const auto failed = waitResult(worker);
+        REQUIRE(failed.has_value());
+        CHECK(failed->outcome == media::StateOutcome::Failed);
+        setMode(dir.path, std::filesystem::perms::owner_all);
+    }
+
+    media::StateWorker reopened(dir);
+    reopened.load();
+    const auto loaded = waitResult(reopened);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->outcome == media::StateOutcome::Applied);
+    REQUIRE(loaded->library->find("media-1") != nullptr);
+    CHECK(loaded->library->find("media-1")->positionNs == 40); // only the committed write
+
+    reopened.checkpoint(progress("media-1", 2, 90, 100, 3000));
+    const auto recovered = waitResult(reopened);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->outcome == media::StateOutcome::Applied);
+    CHECK(recovered->library->find("media-1")->positionNs == 90);
+}
