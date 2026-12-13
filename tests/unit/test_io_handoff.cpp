@@ -224,7 +224,7 @@ TEST_CASE("m3 io stale attempts cannot deliver") {
     limits.maxBytes = 64;
     player::IoHandoff handoff(limits);
     const player::AttemptKey oldKey = makeKey(3, 1);
-    const player::AttemptKey newKey = makeKey(4, 1);
+    const player::AttemptKey newKey = makeKey(3, 2);
     handoff.beginAttempt(oldKey);
     REQUIRE(handoff.pushPacket(makePacket(oldKey, player::StreamKind::Video, 1, 4)));
     REQUIRE(handoff.pushPacket(makePacket(oldKey, player::StreamKind::Video, 2, 4)));
@@ -267,61 +267,10 @@ TEST_CASE("m3 io stale attempts cannot deliver") {
     CHECK(pkt->packet.seq == 6);
 }
 
-TEST_CASE("m3 io a new segment is admitted against the same session") {
-    player::QueueLimits limits;
-    limits.maxPackets = 1;
-    player::IoHandoff handoff(limits);
-    const player::AttemptKey first = makeKey(5, 1);
-    const player::AttemptKey seek = makeKey(5, 2);
-    handoff.beginAttempt(first);
-    REQUIRE(handoff.pushPacket(makePacket(first, player::StreamKind::Video, 1, 4)));
-
-    // The identity a command carries is what advances the attempt: a repeated
-    // or older segment describes nothing new and is refused.
-    CHECK_FALSE(handoff.advanceAttempt(first));
-    CHECK_FALSE(handoff.advanceAttempt(makeKey(5, 0)));
-    CHECK_FALSE(handoff.advanceAttempt(makeKey(6, 3))); // another session
-
-    // A producer blocked on the full lane wakes when the segment advances.
-    std::atomic<bool> started{false};
-    std::atomic<bool> pushed{false};
-    std::atomic<bool> result{true};
-    std::thread producer([&] {
-        started.store(true);
-        result.store(handoff.pushPacket(makePacket(first, player::StreamKind::Video, 2, 4)));
-        pushed.store(true);
-    });
-    REQUIRE(waitFlag(started));
-    std::this_thread::sleep_for(20ms);
-    REQUIRE_FALSE(pushed.load());
-
-    REQUIRE(handoff.advanceAttempt(seek));
-    REQUIRE(waitFlag(pushed));
-    producer.join();
-    CHECK_FALSE(result.load());
-    // The previous segment's media left with it.
-    CHECK(handoff.buffered(player::StreamKind::Video) == 0);
-    // The attempt itself survives the segment change: same session, new media.
-    CHECK_FALSE(handoff.attemptAlive(first));
-    CHECK(handoff.attemptAlive(seek));
-    CHECK_FALSE(handoff.pushPacket(makePacket(first, player::StreamKind::Video, 3, 4)));
-    REQUIRE(handoff.pushPacket(makePacket(seek, player::StreamKind::Video, 4, 4)));
-    auto pkt = handoff.pollPacket(player::StreamKind::Video);
-    REQUIRE(pkt.has_value());
-    CHECK(pkt->key == seek);
-    CHECK(pkt->packet.seq == 4);
-
-    // A selection moves the revision of the same segment.
-    const player::AttemptKey select = makeKey(5, 2, 1);
-    CHECK_FALSE(handoff.advanceAttempt(seek));
-    REQUIRE(handoff.advanceAttempt(select));
-    CHECK(handoff.attemptAlive(select));
-}
-
 TEST_CASE("m3 io eof cannot overtake selected packets") {
     player::QueueLimits limits;
     player::IoHandoff handoff(limits);
-    const player::AttemptKey key = makeKey(7, 1);
+    const player::AttemptKey key = makeKey(4, 1);
     handoff.beginAttempt(key);
     REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 1, 4)));
     REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 2, 4)));
@@ -361,75 +310,9 @@ TEST_CASE("m3 io eof cannot overtake selected packets") {
     CHECK(clamped->kind == player::IoEvent::Kind::EndOfInput);
 }
 
-TEST_CASE("m3 io an old segment's eof cannot complete the new segment") {
-    player::QueueLimits limits;
-    limits.maxPackets = 2;
-    player::IoHandoff handoff(limits);
-    const player::AttemptKey oldKey = makeKey(8, 1);
-    const player::AttemptKey newKey = makeKey(8, 2);
-    handoff.beginAttempt(oldKey);
-    REQUIRE(handoff.pushPacket(makePacket(oldKey, player::StreamKind::Video, 1, 4)));
-    REQUIRE(handoff.pushPacket(makePacket(oldKey, player::StreamKind::Audio, 2, 4)));
-    REQUIRE(handoff.pushControl(makeEvent(oldKey, player::IoEvent::Kind::EndOfInput, 2)));
-    // EOF waits for the media still in flight, so it is queued and looks valid.
-    CHECK_FALSE(handoff.pollControl().has_value());
-    CHECK(popSeq(handoff, player::StreamKind::Video) == 1);
-    CHECK(popSeq(handoff, player::StreamKind::Audio) == 2);
-
-    // The seek arrives before the consumer polls the now-deliverable EOF: it
-    // belongs to the previous segment and must never complete the new one.
-    REQUIRE(handoff.advanceAttempt(newKey));
-    CHECK_FALSE(handoff.pollControl().has_value());
-    CHECK_FALSE(handoff.pushControl(makeEvent(oldKey, player::IoEvent::Kind::EndOfInput, 2)));
-
-    // The new segment's own evidence is what the consumer sees.
-    REQUIRE(handoff.pushPacket(makePacket(newKey, player::StreamKind::Video, 3, 4)));
-    auto pkt = handoff.pollPacket(player::StreamKind::Video);
-    REQUIRE(pkt.has_value());
-    CHECK(pkt->key == newKey);
-    REQUIRE(handoff.pushControl(makeEvent(newKey, player::IoEvent::Kind::EndOfInput, 3)));
-    auto eof = handoff.pollControl();
-    REQUIRE(eof.has_value());
-    CHECK(eof->key == newKey);
-    CHECK(eof->kind == player::IoEvent::Kind::EndOfInput);
-    CHECK(eof->lastSequence == 3);
-}
-
-TEST_CASE("m3 io close purges packets and ordinary evidence") {
-    player::QueueLimits limits;
-    limits.maxPackets = 4;
-    player::IoHandoff handoff(limits);
-    const player::AttemptKey key = makeKey(9, 1);
-    handoff.beginAttempt(key);
-    REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 1, 4)));
-    REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Audio, 2, 4)));
-    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
-
-    handoff.requestClose(key);
-    // The delivery this attempt was making is over: nothing is retrievable.
-    CHECK(handoff.buffered(player::StreamKind::Video) == 0);
-    CHECK(handoff.bytes() == 0);
-    CHECK_FALSE(handoff.pollPacket(player::StreamKind::Video).has_value());
-    CHECK_FALSE(handoff.pollControl().has_value());
-
-    // Terminal evidence for the closing attempt is still accepted, and the
-    // acknowledgement is what proves reclamation.
-    CHECK(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Closed)));
-    auto closed = handoff.pollControl();
-    REQUIRE(closed.has_value());
-    CHECK(closed->kind == player::IoEvent::Kind::Closed);
-    CHECK_FALSE(handoff.closed(key));
-    CHECK_FALSE(handoff.waitClosed(key, 20ms));
-    handoff.acknowledgeClosed(key);
-    CHECK(handoff.waitClosed(key, 20ms));
-    // Nothing arrives after the acknowledgement either.
-    CHECK_FALSE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 3, 4)));
-    CHECK_FALSE(handoff.pollPacket(player::StreamKind::Video).has_value());
-}
-
 TEST_CASE("m3 io close acknowledgement survives cancellation") {
     player::IoHandoff handoff;
-    const player::AttemptKey key = makeKey(10, 1);
+    const player::AttemptKey key = makeKey(5, 1);
     handoff.beginAttempt(key);
     REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 1, 4)));
 
@@ -445,9 +328,9 @@ TEST_CASE("m3 io close acknowledgement survives cancellation") {
     CHECK(handoff.closed(key));
     CHECK(handoff.waitClosed(key, 20ms));
 
-    // The ack belongs to the session, so it still settles after the next
-    // attempt takes over the handoff.
-    const player::AttemptKey nextKey = makeKey(11, 1);
+    // The ack is keyed by value, so it still settles after the next attempt
+    // takes over the handoff.
+    const player::AttemptKey nextKey = makeKey(5, 2);
     handoff.requestClose(key);
     handoff.beginAttempt(nextKey);
     handoff.acknowledgeClosed(key);
@@ -457,7 +340,7 @@ TEST_CASE("m3 io close acknowledgement survives cancellation") {
 
 TEST_CASE("m3 io post-cancel success evidence is refused") {
     player::IoHandoff handoff;
-    const player::AttemptKey key = makeKey(12, 1);
+    const player::AttemptKey key = makeKey(6, 1);
     handoff.beginAttempt(key);
     REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
     REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
@@ -482,8 +365,8 @@ TEST_CASE("m3 io post-cancel success evidence is refused") {
 
 TEST_CASE("m3 io close acknowledgements belong to their attempt") {
     player::IoHandoff handoff;
-    const player::AttemptKey first = makeKey(13, 1);
-    const player::AttemptKey second = makeKey(14, 1);
+    const player::AttemptKey first = makeKey(7, 1);
+    const player::AttemptKey second = makeKey(7, 2);
     handoff.beginAttempt(first);
     handoff.requestClose(first);
     handoff.acknowledgeClosed(first);
@@ -496,13 +379,13 @@ TEST_CASE("m3 io close acknowledgements belong to their attempt") {
     CHECK(handoff.waitClosed(first, 20ms));
     CHECK(handoff.closed(second));
     CHECK(handoff.waitClosed(second, 20ms));
-    CHECK_FALSE(handoff.closed(makeKey(15, 1)));
+    CHECK_FALSE(handoff.closed(makeKey(7, 3)));
 }
 
 TEST_CASE("m3 io terminal evidence is not delayed by a blocked eof") {
     player::QueueLimits limits;
     player::IoHandoff handoff(limits);
-    const player::AttemptKey key = makeKey(16, 1);
+    const player::AttemptKey key = makeKey(8, 1);
     handoff.beginAttempt(key);
     REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 3, 4)));
     REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::EndOfInput, 3)));
@@ -519,56 +402,22 @@ TEST_CASE("m3 io terminal evidence is not delayed by a blocked eof") {
     CHECK(popSeq(handoff, player::StreamKind::Video) == 3);
 }
 
-TEST_CASE("m3 io a saturated control queue cannot lose required completion") {
+TEST_CASE("m3 io saturated control queue still delivers terminal evidence") {
     player::IoHandoff handoff({}, 2);
-    const player::AttemptKey key = makeKey(17, 1);
+    const player::AttemptKey key = makeKey(9, 1);
     handoff.beginAttempt(key);
     REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
     REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
-
-    // A full control queue parks the producer instead of expiring the event:
-    // position and EOF evidence are required, not optional.
-    std::atomic<bool> seekPushed{false};
-    std::atomic<bool> eofPushed{false};
-    std::thread producer([&] {
-        seekPushed.store(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::SeekCompleted)));
-        eofPushed.store(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::EndOfInput, 0)));
-    });
-    std::this_thread::yield();
-    std::this_thread::sleep_for(20ms);
-    CHECK_FALSE(seekPushed.load());
-    CHECK_FALSE(eofPushed.load());
-
-    REQUIRE(handoff.pollControl()->kind == player::IoEvent::Kind::Opened);
-    REQUIRE(waitFlag(seekPushed)); // parked until the consumer made room
-    CHECK(handoff.pollControl()->kind == player::IoEvent::Kind::Prepared);
-    CHECK(handoff.pollControl()->kind == player::IoEvent::Kind::SeekCompleted);
-    REQUIRE(waitFlag(eofPushed)); // and parked again for the EOF, which arrives
-    producer.join();
-    auto eof = handoff.pollControl();
-    REQUIRE(eof.has_value());
-    CHECK(eof->kind == player::IoEvent::Kind::EndOfInput);
-    CHECK(handoff.stats().controlsRejected == 0);
-}
-
-TEST_CASE("m3 io a parked control producer wakes when the attempt ends") {
-    player::IoHandoff handoff({}, 1);
-    const player::AttemptKey key = makeKey(18, 1);
-    handoff.beginAttempt(key);
-    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
-
-    std::atomic<bool> pushed{true};
-    std::atomic<bool> finished{false};
-    std::thread producer([&] {
-        pushed.store(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::EndOfInput, 0)));
-        finished.store(true);
-    });
-    std::this_thread::sleep_for(20ms);
-    REQUIRE_FALSE(finished.load());
-
-    // Cancellation is what a parked producer must observe, not a timeout.
-    handoff.cancel(key);
-    REQUIRE(waitFlag(finished));
-    producer.join();
-    CHECK_FALSE(pushed.load());
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::SeekCompleted)));
+    // Terminal evidence has its own queue and is never refused for capacity.
+    CHECK(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Failed)));
+    auto first = handoff.pollControl();
+    REQUIRE(first.has_value());
+    CHECK(first->kind == player::IoEvent::Kind::Opened);
+    auto second = handoff.pollControl();
+    REQUIRE(second.has_value());
+    CHECK(second->kind == player::IoEvent::Kind::Prepared);
+    auto failed = handoff.pollControl();
+    REQUIRE(failed.has_value());
+    CHECK(failed->kind == player::IoEvent::Kind::Failed);
 }

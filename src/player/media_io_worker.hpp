@@ -18,35 +18,26 @@ namespace player {
 // - One Demuxer and its AVIO belong to the worker thread for an attempt's
 //   whole lifetime; nothing else touches them. The caller only enqueues
 //   commands and polls the handoff, so no media I/O runs on the frame thread.
-// - Attempt identity is on every command, packet and event, and it is
-//   component-wise: the session names the opened source, a seek carries the
-//   new segment and a selection the new track revision. open() adopts a new
-//   session and requests stop on the previous one, so a superseded attempt
-//   cannot keep the source busy; a seek/selection advances the current one and
-//   the handoff discards the previous segment's media from that instant. Stale
-//   packets/events are refused by the handoff at the producer boundary and
-//   dropped again here at the consumer boundary.
+// - Attempt identity is on every command, packet and event. open() adopts a
+//   new attempt (beginAttempt) and requests stop on the previous one, so a
+//   superseded attempt cannot keep the source busy. Stale packets/events are
+//   refused by the handoff at the producer boundary and dropped again here at
+//   the consumer boundary.
 // - Cancellation reaches the transfer itself: cancel() requests the
 //   stop_source the demuxer and RangeAvio already observe, so an in-flight
 //   open/probe/read/seek aborts instead of waiting for the source, and a
 //   producer blocked on a full lane wakes with a refusal.
 // - close() only requests and wakes; the worker reclaims the demuxer and
 //   proves it through acknowledgeClosed(), so no caller ever joins the thread.
-//   Reclamation belongs to the attempt that owns the resources, so closing an
-//   attempt that is superseded while its transfer runs is acknowledged for
-//   that attempt once the transfer returned, never for whatever attempt is
-//   current by then.
 // - Video conversion (AVCC -> Annex-B) runs on the worker thread. A
 //   conversion failure is Failed evidence, never a pass-through of the
 //   unconverted bytes.
 // - EndOfInput is published only after the demuxer is drained and every read
-//   packet was pushed or counted (filtered/refused/failed), and it carries the
-//   last pushed sequence as watermark. Control evidence never expires: a full
-//   control queue parks the worker until the consumer polls.
+//   packet was pushed or counted (filtered/refused), and it carries the last
+//   pushed sequence as watermark.
 //
 // Return values of open/prepare/seek/select mean "admitted", never "done":
-// the outcome of the work is an event (Opened/Prepared/SeekCompleted/
-// SelectCompleted/Failed).
+// the outcome of the work is an event (Opened/Prepared/SeekCompleted/Failed).
 class MediaIoWorker final : public MediaIo {
 public:
     struct Config {
@@ -62,14 +53,13 @@ public:
     };
 
     // Honest accounting for one worker. packetsRead == packetsPushed +
-    // packetsFiltered + packetsRefused + packetsFailed once an attempt stops;
-    // none of these ever counts a packet that was silently discarded.
+    // packetsFiltered + packetsRefused once an attempt stops; none of these
+    // ever counts a packet that was silently discarded.
     struct Stats {
         uint64_t packetsRead = 0;      // read from the demuxer
         uint64_t packetsPushed = 0;    // handed to the consumer
         uint64_t packetsFiltered = 0;  // non-selected streams, never pushed
         uint64_t packetsRefused = 0;   // handoff refused the push (attempt ended)
-        uint64_t packetsFailed = 0;    // conversion or size rejection ended the attempt
         uint64_t packetsConverted = 0; // video packets converted to Annex-B
         uint64_t bytesPushed = 0;      // payload bytes handed off
         uint64_t staleDropped = 0;     // packets/events from a superseded attempt
@@ -83,20 +73,16 @@ public:
     MediaIoWorker(const MediaIoWorker&) = delete;
     MediaIoWorker& operator=(const MediaIoWorker&) = delete;
 
-    // Starts a new attempt. A session is opened once: a reopen uses a new
-    // session, so a superseded attempt stays identifiable for its own close
-    // acknowledgement.
+    // Starts a new attempt. A key equal to the current attempt's is refused:
+    // one attempt is opened once, so a reopen uses a new key (segment/revision).
     bool open(AttemptKey key, std::string resource) override;
     // Applies the selection, initializes conversion and positions at
     // selection.startNs before reading begins.
     bool prepare(AttemptKey key, IoSelection selection) override;
-    // The key must carry the new segment; the previous segment's queued
-    // packets and EOF are discarded on admission.
     bool seek(AttemptKey key, int64_t targetNs) override;
     // Changes the selected tracks only; selection.startNs belongs to prepare()
-    // and seek(). The key must carry the new trackRevision, and the applied
-    // selection is published as SelectCompleted before any packet of the new
-    // revision: the change takes effect at the next packet boundary.
+    // and seek(). Takes effect at the next packet boundary, so the media
+    // already handed off keeps its stream identity.
     bool select(AttemptKey key, IoSelection selection) override;
 
     std::optional<IoEvent> pollControl() override;
