@@ -48,6 +48,12 @@ struct SessionConfig {
     // publishes the probe inventory. The caller is never blocked on the
     // network; the deadline is enforced across ticks.
     int64_t openTimeoutNs = 15LL * 1000 * 1000 * 1000;
+    // Attempt identity allocated by the application (one id per playback
+    // attempt, unique for its lifetime). Non-zero: this attempt uses exactly
+    // that id for its media commands, packets, callbacks and snapshot, so the
+    // worker and the evidence agree on one identity. 0: the session numbers
+    // the attempt itself.
+    uint64_t attemptId = 0;
 };
 
 struct SessionSnapshot {
@@ -66,7 +72,10 @@ struct SessionSnapshot {
     int audioStream = -1;
     // Route decision the session stopped at. AudioChoiceRequired means the
     // file was opened but nothing is playing: the viewer picks a candidate.
+    // Only meaningful once dispositionKnown is true: before the probe
+    // inventory there is no decision to report, only an undecided attempt.
     player::RouteDisposition disposition = player::RouteDisposition::Playable;
+    bool dispositionKnown = false;
     std::vector<player::AudioCandidate> audioCandidates;
     // Requested, last observed and qualified positions are separate facts.
     // positionNs is the last presentation observed; it is only checkpoint

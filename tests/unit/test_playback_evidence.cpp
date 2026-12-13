@@ -1,8 +1,13 @@
 #include <doctest.h>
 
+#include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
 
+#include "../support/scripted_media_io.hpp"
+#include "../support/scripted_pipeline.hpp"
+#include "../support/virtual_clock.hpp"
+#include "media/player_session.hpp"
 #include "platform/playback_evidence.hpp"
 
 namespace {
@@ -14,6 +19,81 @@ json parseEvidence(const std::string& text) {
     REQUIRE_FALSE(parsed.is_discarded());
     return parsed;
 }
+
+player::StreamInfo videoStream() {
+    player::StreamInfo s;
+    s.index = 0;
+    s.kind = player::StreamKind::Video;
+    s.codecName = "h264";
+    s.width = 320;
+    s.height = 180;
+    s.fpsRate = 15;
+    s.fpsScale = 1;
+    return s;
+}
+
+player::StreamInfo audioStream() {
+    player::StreamInfo s;
+    s.index = 1;
+    s.kind = player::StreamKind::Audio;
+    s.codecName = "aac";
+    s.channels = 2;
+    s.sampleRate = 48000;
+    return s;
+}
+
+std::shared_ptr<player::OpenedMedia> inventory() {
+    auto opened = std::make_shared<player::OpenedMedia>();
+    opened->streams = {videoStream(), audioStream()};
+    opened->durationNs = 60000000000LL;
+    return opened;
+}
+
+media::PlaybackRequest request() {
+    media::PlaybackRequest req;
+    // HTTP is the production network route and needs no fixture on disk.
+    req.source.uri = "http://127.0.0.1:9/qa-fixture.mkv";
+    req.windowId = "wayland-window";
+    return req;
+}
+
+// One real session over the scripted producer/firmware doubles, so a terminal
+// record is observed through the same publication path production uses.
+struct ScriptedAttempt {
+    testsupport::VirtualClock clock;
+    testsupport::ScriptedMediaIo io;
+    testsupport::ScriptedPipeline* firmware = nullptr;
+    std::unique_ptr<media::PlayerSession> session;
+    int64_t nowNs = 0;
+
+    ScriptedAttempt(testsupport::ScriptedPipelineBehavior behavior, uint64_t attemptId) {
+        io.inventory = inventory();
+        auto pipeline = std::make_unique<testsupport::ScriptedPipeline>(clock, behavior);
+        firmware = pipeline.get();
+        media::SessionConfig cfg;
+        cfg.attemptId = attemptId;
+        session = std::make_unique<media::PlayerSession>(io, std::move(pipeline), cfg);
+    }
+
+    bool open() {
+        std::string error;
+        return session->open(request(), error);
+    }
+
+    const media::SessionSnapshot& snapshot() const { return session->snapshot(); }
+
+    // Steps the frame loop until `done` or the tick budget is spent.
+    template <typename Pred>
+    int tickUntil(Pred done, int maxTicks = 20000) {
+        int ticks = 0;
+        while (ticks < maxTicks && !done()) {
+            session->tick(nowNs);
+            nowNs += 1000000;
+            ++ticks;
+        }
+        return ticks;
+    }
+};
 
 } // namespace
 
@@ -38,11 +118,18 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
     CHECK(j["session"]["cleanup"] == "notRequired");
     CHECK(j["session"]["positionNs"].is_null());
     CHECK(j["session"]["observedPositionNs"].is_null());
+    CHECK(j["session"]["observedPositionSegment"].is_null());
     CHECK(j["session"]["landingNs"].is_null());
     CHECK(j["session"]["durationNs"].is_null());
-    CHECK_FALSE(j["session"]["loaded"].get<bool>());
-    CHECK_FALSE(j["session"]["playAccepted"].get<bool>());
-    CHECK_FALSE(j["session"]["eosProven"].get<bool>());
+    // No adapter sample: an unloaded attempt is not a measured "not loaded".
+    CHECK(j["session"]["loaded"].is_null());
+    CHECK(j["session"]["loadCompleted"].is_null());
+    CHECK(j["session"]["playAccepted"].is_null());
+    CHECK(j["session"]["unloadCompleted"].is_null());
+    CHECK(j["session"]["generation"].is_null());
+    CHECK(j["session"]["eosProven"].is_null());
+    // No probe inventory: the audio decision is still undecided.
+    CHECK(j["session"]["disposition"].is_null());
 
     CHECK(j["run"]["id"].is_null());
     CHECK(j["run"]["binarySha256"].is_null());
@@ -52,6 +139,7 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
 
     CHECK(j["clock"]["presentationPtsNs"].is_null());
     CHECK(j["clock"]["maxCallbackGapMs"].is_null());
+    CHECK(j["clock"]["frameReadyCount"].is_null());
     CHECK(j["clock"]["playbackRate"].is_null());
 
     CHECK(j["video"]["streamIndex"].is_null());
@@ -61,14 +149,26 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
     CHECK_FALSE(j["video"]["hdr"]["signallingAccepted"].get<bool>());
     CHECK(j["video"]["hdr"]["outputModeConfirmed"].is_null());
     CHECK(j["video"]["exportedReady"].is_null());
+    CHECK(j["video"]["fedPackets"].is_null());
+    CHECK(j["video"]["feedFullCount"].is_null());
+    // No DV configuration on the route: EL/RPU are unknown, not false.
+    CHECK(j["video"]["elPresent"].is_null());
+    CHECK(j["video"]["rpuPresent"].is_null());
 
     CHECK(j["audio"]["streamIndex"].is_null());
     CHECK(j["audio"]["sourceCodec"].is_null());
     CHECK(j["audio"]["sampleRateHz"].is_null());
     CHECK(j["audio"]["presentedPtsNs"].is_null());
+    CHECK(j["audio"]["route"] == "none");
+    // Receiver passthrough and accepted-track evidence are never inferred.
+    CHECK(j["audio"]["passthrough"].is_null());
+    CHECK(j["audio"]["acceptedStreamIndex"].is_null());
 
     CHECK(j["pipeline"]["firstError"].is_null());
     CHECK(j["pipeline"]["lastError"].is_null());
+    CHECK(j["pipeline"]["bufferFullCount"].is_null());
+    CHECK(j["pipeline"]["feedBufferFullCount"].is_null());
+    CHECK(j["pipeline"]["recentEvents"].empty());
 
     for (const char* timing : {"loopMs", "renderMs", "swapMs", "demuxMs", "feedMs"})
         CHECK(j["timing"][timing].is_null());
@@ -84,6 +184,8 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     session.cleanup = media::CleanupResult::Succeeded;
     session.attempt = 3;
     session.segment = 7;
+    session.dispositionKnown = true;
+    session.disposition = player::RouteDisposition::Playable;
     session.error = "pipeline error: decoder error";
     session.hasPosition = true;
     session.positionVerified = true;
@@ -107,6 +209,7 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     route.audio.wireCodec = "AC3 PLUS";
 
     player::PipelineStats stats;
+    stats.loads = 1;
     stats.generation = 7;
     stats.frameReady = 12;
     stats.hasPresentationPts = true;
@@ -148,12 +251,14 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     CHECK(j["session"]["attempt"] == 3);
     CHECK(j["session"]["generation"] == 7);
     CHECK(j["session"]["segment"] == 7);
+    CHECK(j["session"]["disposition"] == "playable");
     CHECK(j["session"]["eosRequested"] == 4);
     CHECK(j["session"]["eosSettledRequest"] == 4);
     CHECK(j["session"]["eosSettledGeneration"] == 7);
     CHECK(j["session"]["eosProven"]);
     CHECK(j["session"]["error"] == "pipeline error: decoder error");
     CHECK(j["session"]["positionNs"] == 9000000000LL);
+    CHECK(j["session"]["observedPositionSegment"] == 7);
     CHECK(j["clock"]["presentationPtsNs"] == 9000000000LL);
     CHECK(j["pipeline"]["firstError"] == "decoder error");
     CHECK(j["pipeline"]["errors"] == 1);
@@ -168,7 +273,8 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     CHECK(j["video"]["hdr"]["outputModeConfirmed"].is_null()); // never inferred
     CHECK(j["audio"]["sourceCodec"] == "eac3");
     CHECK(j["audio"]["wireCodec"] == "AC3 PLUS");
-    CHECK(j["audio"]["route"] == "passthrough");
+    CHECK(j["audio"]["route"] == "nativeElementary");
+    CHECK(j["audio"]["passthrough"].is_null());
 
     // A later attempt replaces the retained record; the default snapshot above
     // did not.
@@ -194,6 +300,7 @@ TEST_CASE("m3 evidence tracks a pending cleanup until it resolves") {
     CHECK_FALSE(evidence.retained()); // still owed: keep observing
 
     player::PipelineStats stats;
+    stats.loads = 1;
     stats.unloadCompleted = 1;
     session.cleanup = media::CleanupResult::Succeeded;
     evidence.observe(session, player::RoutePlan{}, stats);
@@ -202,4 +309,185 @@ TEST_CASE("m3 evidence tracks a pending cleanup until it resolves") {
     CHECK(j["session"]["outcome"] == "naturalEnd");
     CHECK(j["session"]["cleanup"] == "succeeded");
     CHECK(j["session"]["unloadCompleted"] == 1);
+}
+
+TEST_CASE("m3 a failed unload publishes outcome, cleanup and the final adapter sample") {
+    testsupport::ScriptedPipelineBehavior behavior;
+    behavior.inlineLoadCompleted = 1;
+    behavior.unloadOk = false; // the firmware refuses the Unload
+    ScriptedAttempt attempt(behavior, 4);
+    REQUIRE(attempt.open());
+    REQUIRE(attempt.snapshot().phase == media::SessionPhase::Opening);
+    attempt.tickUntil([&] { return attempt.snapshot().phase == media::SessionPhase::Starting; });
+    REQUIRE(attempt.snapshot().phase == media::SessionPhase::Starting);
+    CHECK(attempt.firmware->stats().loads == 1);
+
+    std::string stopError;
+    CHECK_FALSE(attempt.session->stop(stopError));
+    REQUIRE_FALSE(stopError.empty());
+
+    // The final facts are read from the still-owned attempt: the resolved
+    // cleanup from the snapshot, the counters from the adapter.
+    const media::SessionSnapshot terminal = attempt.snapshot();
+    const player::PipelineStats finalStats = attempt.session->pipelineStats();
+    CHECK(terminal.phase == media::SessionPhase::Terminal);
+    CHECK(terminal.cleanup == media::CleanupResult::Failed);
+    CHECK(terminal.outcome == media::SessionOutcome::UserStop);
+    CHECK(finalStats.loads == 1);
+    CHECK(finalStats.unloadCompleted == 0); // measured zero, not an unavailable sample
+
+    platform::PlaybackEvidence evidence;
+    evidence.observe(terminal, attempt.session->route(), finalStats);
+    CHECK(evidence.retained());
+    const json j = parseEvidence(evidence.json(platform::EvidenceDiagnostics{}));
+    CHECK(j["session"]["attempt"] == 4);
+    CHECK(j["session"]["phase"] == "terminal");
+    CHECK(j["session"]["outcome"] == "userStop");
+    CHECK(j["session"]["cleanup"] == "failed");
+    CHECK(j["session"]["cleanupError"] == stopError);
+    CHECK(j["session"]["loadCompleted"] == 1);
+    CHECK(j["session"]["loaded"] == true); // the refused Unload left it loaded
+    CHECK(j["session"]["unloadCompleted"] == 0);
+    CHECK(j["pipeline"]["firstError"] == "scripted Unload refused");
+    CHECK(j["pipeline"]["errors"] == 0);
+}
+
+TEST_CASE("m3 natural end retains evidence through teardown") {
+    testsupport::ScriptedPipelineBehavior behavior;
+    behavior.inlineLoadCompleted = 1;
+    behavior.playingBeforePlayReturns = true;
+    behavior.inlineEndOfStreams = 1; // the firmware settles the EOS inline
+    behavior.framePerAcceptedVideo = true;
+    ScriptedAttempt attempt(behavior, 5);
+    REQUIRE(attempt.open());
+    attempt.io.pushVideo(0, 0);
+    attempt.io.pushAudio(1, 0);
+    attempt.io.publishEndOfInput(attempt.io.lastSequence());
+    attempt.tickUntil(
+        [&] { return attempt.snapshot().phase == media::SessionPhase::Terminal; });
+    REQUIRE(attempt.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(attempt.snapshot().outcome == media::SessionOutcome::NaturalEnd);
+
+    std::string stopError;
+    CHECK(attempt.session->stop(stopError));
+    const media::SessionSnapshot terminal = attempt.snapshot();
+    const player::PipelineStats finalStats = attempt.session->pipelineStats();
+    CHECK(terminal.cleanup == media::CleanupResult::Succeeded);
+    CHECK(finalStats.unloadCompleted == 1);
+
+    platform::PlaybackEvidence evidence;
+    evidence.observe(terminal, attempt.session->route(), finalStats);
+    // The idle snapshot every later frame would publish must not erase it.
+    evidence.observe(media::SessionSnapshot{}, player::RoutePlan{}, player::PipelineStats{});
+    CHECK(evidence.retained());
+    const json j = parseEvidence(evidence.json(platform::EvidenceDiagnostics{}));
+    CHECK(j["session"]["outcome"] == "naturalEnd");
+    CHECK(j["session"]["cleanup"] == "succeeded");
+    CHECK(j["session"]["unloadCompleted"] == 1);
+    CHECK(j["session"]["loadCompleted"] == 1);
+    CHECK(j["session"]["loaded"] == false); // current state after the Unload
+    CHECK(j["session"]["eosProven"] == true);
+}
+
+TEST_CASE("m3 a refused open publishes terminal evidence instead of fabricated counters") {
+    // An unsupported route never reaches the adapter: the attempt is terminal
+    // and every adapter fact is unknown, not a zero that reads as observation.
+    ScriptedAttempt attempt({}, 6);
+    media::PlaybackRequest req;
+    req.source.uri = "smb://nas/clip.mkv"; // unsupported scheme
+    std::string error;
+    CHECK_FALSE(attempt.session->open(req, error));
+    CHECK_FALSE(error.empty());
+    std::string stopError;
+    CHECK(attempt.session->stop(stopError));
+
+    const media::SessionSnapshot terminal = attempt.snapshot();
+    const player::PipelineStats finalStats = attempt.session->pipelineStats();
+    CHECK(terminal.phase == media::SessionPhase::Terminal);
+    CHECK(terminal.outcome == media::SessionOutcome::Failed);
+    CHECK(terminal.cleanup == media::CleanupResult::Succeeded); // nothing was owed
+    CHECK(finalStats.loads == 0);
+
+    platform::PlaybackEvidence evidence;
+    evidence.observe(terminal, attempt.session->route(), finalStats);
+    CHECK(evidence.retained());
+    const json j = parseEvidence(evidence.json(platform::EvidenceDiagnostics{}));
+    CHECK(j["session"]["attempt"] == 6);
+    CHECK(j["session"]["outcome"] == "failed");
+    CHECK(j["session"]["cleanup"] == "succeeded");
+    CHECK(j["session"]["disposition"].is_null()); // no inventory: undecided
+    CHECK(j["session"]["loaded"].is_null());
+    CHECK(j["session"]["playAccepted"].is_null());
+    CHECK(j["session"]["unloadCompleted"].is_null());
+    CHECK(j["video"]["fedPackets"].is_null());
+    CHECK(j["pipeline"]["errors"].is_null());
+}
+
+TEST_CASE("m3 a second attempt gets a new id and stale evidence cannot answer for it") {
+    testsupport::ScriptedPipelineBehavior behavior;
+    behavior.inlineLoadCompleted = 1;
+    ScriptedAttempt first(behavior, 10);
+    REQUIRE(first.open());
+    first.tickUntil([&] { return first.snapshot().phase == media::SessionPhase::Starting; });
+    std::string stopError;
+    CHECK(first.session->stop(stopError));
+
+    platform::PlaybackEvidence evidence;
+    evidence.observe(first.snapshot(), first.session->route(), first.session->pipelineStats());
+    CHECK(evidence.retained());
+    CHECK(evidence.snapshot().attempt == 10);
+
+    // The application allocates the next attempt: a fresh session cannot reuse
+    // a frozen id, and the old record stays answerable until it does.
+    ScriptedAttempt second(behavior, 11);
+    REQUIRE(second.open());
+    second.tickUntil([&] { return second.snapshot().phase == media::SessionPhase::Starting; });
+    // Re-observing the previous attempt (e.g. a late poll) must not replace it.
+    evidence.observe(first.snapshot(), first.session->route(), first.session->pipelineStats());
+    CHECK(evidence.snapshot().attempt == 10);
+    evidence.observe(second.snapshot(), second.session->route(), second.session->pipelineStats());
+    CHECK_FALSE(evidence.retained());
+    CHECK(evidence.snapshot().attempt == 11);
+    CHECK(parseEvidence(evidence.json(platform::EvidenceDiagnostics{}))["session"]["attempt"] ==
+          11);
+
+    // A session that was not given an application id numbers its own attempt,
+    // so an unkeyed caller can never collide with the allocated sequence.
+    ScriptedAttempt unnumbered({}, 0);
+    REQUIRE(unnumbered.open());
+    CHECK(unnumbered.snapshot().attempt == 1);
+}
+
+TEST_CASE("m3 evidence redacts credential-bearing error and event text") {
+    media::SessionSnapshot session;
+    session.phase = media::SessionPhase::Terminal;
+    session.outcome = media::SessionOutcome::Failed;
+    session.cleanup = media::CleanupResult::Failed;
+    session.attempt = 2;
+    session.error = "open failed for http://user:secret@host.invalid/v.mkv?token=abcdef";
+    session.cleanupError = "close refused by https://host.invalid:8443/close?sig=deadbeef";
+
+    player::PipelineStats stats;
+    stats.loads = 1;
+    stats.errors = 1;
+    stats.firstError = "feed failed: http://host.invalid/a.mkv?X-Amz-Signature=feedsecret";
+    stats.lastError = stats.firstError;
+    player::PipelineEvent event;
+    event.seq = 12;
+    event.type = "strError";
+    event.text = "callback for http://host.invalid/b.mkv?X-Amz-Credential=eventsecret";
+    stats.recentEventRecords.push_back(event);
+
+    const json j =
+        parseEvidence(platform::playbackEvidenceJson(session, player::RoutePlan{}, stats, {}));
+    const std::string text = j.dump();
+
+    for (const char* secret : {"secret", "abcdef", "deadbeef", "feedsecret", "eventsecret"})
+        CHECK(text.find(secret) == std::string::npos);
+    // The raw event id and the mapped type survive redaction.
+    CHECK(j["pipeline"]["recentEvents"][0]["seq"] == 12);
+    CHECK(j["pipeline"]["recentEvents"][0]["type"] == "strError");
+    CHECK(j["session"]["cleanupError"].get<std::string>().find("sig=***") != std::string::npos);
+    CHECK(j["session"]["error"].get<std::string>().find("host.invalid/v.mkv") !=
+          std::string::npos);
 }

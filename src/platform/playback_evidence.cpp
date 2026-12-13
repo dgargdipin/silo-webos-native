@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "media/redact.hpp"
 #include "version.hpp"
 
 namespace platform {
@@ -11,6 +12,12 @@ using nlohmann::json;
 
 json nullString(const std::string& value) {
     return value.empty() ? json(nullptr) : json(value);
+}
+
+// Error and event text is untrusted: every URI-shaped token inside it loses
+// its userinfo and query values before it reaches /state.
+json nullText(const std::string& value) {
+    return value.empty() ? json(nullptr) : json(media::redactText(value));
 }
 
 json nullPositive(int value) {
@@ -66,6 +73,13 @@ const char* cleanupName(media::CleanupResult cleanup) {
     return "notRequired";
 }
 
+// What was submitted to the pipeline, not what the receiver does with it:
+// a native wire route is elementary submission, not proven passthrough.
+const char* plannedAudioRoute(const player::AudioRoute& route) {
+    if (!route.attached()) return "none";
+    return route.softwareOutput ? "software" : "nativeElementary";
+}
+
 const char* dispositionName(player::RouteDisposition disposition) {
     switch (disposition) {
         case player::RouteDisposition::Playable: return "playable";
@@ -92,6 +106,20 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     json pj;
     pj["schemaVersion"] = 1;
 
+    // An adapter sample exists only after this attempt reached the adapter's
+    // Load: without one (opening, refused open, no pipeline) every counter
+    // below is unmeasured and published null, never a measured-looking 0/false.
+    const bool adapter = stats.loads > 0;
+    const auto measured = [adapter](uint64_t value) {
+        return adapter ? json(value) : json(nullptr);
+    };
+    const auto measuredBool = [adapter](bool value) {
+        return adapter ? json(value) : json(nullptr);
+    };
+    const auto measuredPts = [adapter](bool has, int64_t value) {
+        return adapter && has ? json(value) : json(nullptr);
+    };
+
     // run: identity comes from compareArtifactIdentity, which publishes null
     // when either side of a hash is unavailable instead of a guessed match.
     json run = json::parse(player::runIdentityJson(diagnostics.run), nullptr, false);
@@ -104,33 +132,43 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     pj["run"] = std::move(run);
 
     // session: lifecycle outcome plus the exact EOS request/generation identity.
-    const bool eosProven = player::eosCompletionProven(
-        stats, stats.eosSettledRequest, stats.eosSettledGeneration);
+    const bool eosProven = adapter && player::eosCompletionProven(
+                                           stats, stats.eosSettledRequest, stats.eosSettledGeneration);
     pj["session"] = {
         {"phase", phaseName(session.phase)},
         {"outcome", outcomeJson(session.outcome)},
         {"cleanup", cleanupName(session.cleanup)},
-        {"cleanupError", nullString(session.cleanupError)},
+        {"cleanupError", nullText(session.cleanupError)},
         {"attempt", session.attempt},
-        {"generation", stats.generation},
-        {"segment", session.segment},
-        {"disposition", dispositionName(session.disposition)},
+        {"generation", measured(stats.generation)},
+        {"segment", adapter ? json(session.segment) : json(nullptr)},
+        // No decision before the probe inventory: the attempt is undecided.
+        {"disposition", session.dispositionKnown ? json(dispositionName(session.disposition))
+                                                 : json(nullptr)},
         {"videoStream", session.videoStream >= 0 ? json(session.videoStream) : json(nullptr)},
         {"audioStream", session.audioStream >= 0 ? json(session.audioStream) : json(nullptr)},
-        {"loaded", stats.loaded},
-        {"playAccepted", stats.playAccepted},
-        {"playingObserved", stats.playingObserved},
-        {"startupFailed", stats.startupFailed},
-        {"eosRequested", stats.eosRequested},
-        {"eosCompleted", stats.eosCompleted},
-        {"eosSettledRequest", stats.eosSettledRequest},
-        {"eosSettledGeneration", stats.eosSettledGeneration},
-        {"eosPending", stats.eosPending},
-        {"eosProven", eosProven},
-        {"unloadCompleted", stats.unloadCompleted},
+        // Current transport state, distinct from the historical loads below.
+        {"loaded", measuredBool(stats.loaded)},
+        {"loadCompleted", measured(stats.loadCompleted)},
+        {"playAccepted", measuredBool(stats.playAccepted)},
+        {"playingObserved", measuredBool(stats.playingObserved)},
+        {"startupFailed", measuredBool(stats.startupFailed)},
+        {"eosRequested", measured(stats.eosRequested)},
+        {"eosCompleted", measured(stats.eosCompleted)},
+        {"eosSettledRequest", measured(stats.eosSettledRequest)},
+        {"eosSettledGeneration", measured(stats.eosSettledGeneration)},
+        {"eosPending", measured(stats.eosPending)},
+        {"eosProven", adapter ? json(eosProven) : json(nullptr)},
+        {"unloadCompleted", measured(stats.unloadCompleted)},
         {"requestedPositionNs", session.requestedPositionNs},
         {"observedPositionNs", session.hasObservedPosition ? json(session.observedPositionNs)
                                                            : json(nullptr)},
+        // The observed sample's segment is only known once the position is
+        // qualified for the current segment; positionVerified stays the gate
+        // a current-segment consumer must apply.
+        {"observedPositionSegment", session.hasPosition && session.positionVerified
+                                        ? json(session.segment)
+                                        : json(nullptr)},
         {"positionVerified", session.hasPosition},
         {"positionNs", session.hasPosition ? json(session.positionNs) : json(nullptr)},
         {"hasLanding", session.hasLanding},
@@ -138,24 +176,27 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"landingTargetNs", session.hasLanding ? json(session.landingTargetNs) : json(nullptr)},
         {"firstFrameSeen", session.firstFrameSeen},
         {"durationNs", session.durationNs > 0 ? json(session.durationNs) : json(nullptr)},
-        {"error", nullString(session.error)},
+        {"error", nullText(session.error)},
     };
 
     // clock: presentation is only what the pipeline published.
     pj["clock"] = {
-        {"presentationPtsNs", stats.hasPresentationPts ? json(stats.presentationPtsNs)
-                                                       : json(nullptr)},
-        {"frameReadyCount", stats.frameReady},
-        {"fencedFrames", stats.fencedFrames},
-        {"maxCallbackGapMs", stats.frameReady > 1 ? json(stats.maxCallbackGapMs) : json(nullptr)},
+        {"presentationPtsNs", measuredPts(stats.hasPresentationPts, stats.presentationPtsNs)},
+        {"frameReadyCount", measured(stats.frameReady)},
+        {"fencedFrames", measured(stats.fencedFrames)},
+        {"maxCallbackGapMs", adapter && stats.frameReady > 1 ? json(stats.maxCallbackGapMs)
+                                                             : json(nullptr)},
         {"playbackRate", nullptr}, // not measured
-        {"droppedFrames", stats.droppedFrames},
+        {"droppedFrames", measured(stats.droppedFrames)},
     };
 
     // video: route facts plus the four independent HDR/DV evidence levels.
     const player::AudioCandidate* audioCandidate = nullptr;
     for (const player::AudioCandidate& candidate : route.audioCandidates)
         if (candidate.streamIndex == route.audio.streamIndex) audioCandidate = &candidate;
+    // A constructed HDR payload neither proves DV configuration nor metadata
+    // preservation: EL/RPU are unknown unless the route carried a DV config.
+    const bool dvConfigured = route.dolbyProfile > 0 || route.hdr.dvCompatibilityId >= 0;
     pj["video"] = {
         {"streamIndex", route.videoStreamIndex >= 0 ? json(route.videoStreamIndex)
                                                     : json(nullptr)},
@@ -171,8 +212,8 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"dvCompatibilityId", route.hdr.dvCompatibilityId >= 0
                                   ? json(route.hdr.dvCompatibilityId)
                                   : json(nullptr)},
-        {"elPresent", route.hdr.dvElPresent},
-        {"rpuPresent", route.hdr.dvRpuPresent},
+        {"elPresent", dvConfigured ? json(route.hdr.dvElPresent) : json(nullptr)},
+        {"rpuPresent", dvConfigured ? json(route.hdr.dvRpuPresent) : json(nullptr)},
         {"hdr",
          {{"metadataPreserved", session.hdr.metadataPreserved},
           {"signallingAccepted", session.hdr.signallingAccepted},
@@ -180,10 +221,10 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
           {"outputModeConfirmed", diagnostics.outputModeConfirmed.has_value()
                                       ? json(*diagnostics.outputModeConfirmed)
                                       : json(nullptr)}}},
-        {"fedPackets", stats.fedVideoPackets},
-        {"fedBytes", stats.fedVideoBytes},
-        {"lastFedPtsNs", stats.hasLastFedVideoPts ? json(stats.lastFedVideoPtsNs) : json(nullptr)},
-        {"feedFullCount", stats.feedBufferFull},
+        {"fedPackets", measured(stats.fedVideoPackets)},
+        {"fedBytes", measured(stats.fedVideoBytes)},
+        {"lastFedPtsNs", measuredPts(stats.hasLastFedVideoPts, stats.lastFedVideoPtsNs)},
+        {"feedFullCount", nullptr}, // firmware does not attribute a refusal to a stream
         {"maxFedEndNs", nullptr},   // the scheduler's accepted tail is not owned here
         {"leadMs", nullptr},        // ditto
         {"minLeadMs", nullptr},     // ditto
@@ -206,15 +247,15 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"channels", audioCandidate ? nullPositive(audioCandidate->channels) : json(nullptr)},
         {"layout", nullptr},   // not exposed by the demuxer
         {"framing", nullptr},  // not carried by the route
-        {"route", !route.audio.attached() ? json("none")
-                  : route.audio.softwareOutput ? json("software")
-                                               : json("passthrough")},
-        {"trackSelected", route.audio.streamIndex >= 0 ? json(route.audio.streamIndex)
-                                                       : json(nullptr)},
-        {"fedPackets", stats.fedAudioPackets},
-        {"fedBytes", stats.fedAudioBytes},
-        {"lastFedPtsNs", stats.hasLastFedAudioPts ? json(stats.lastFedAudioPtsNs) : json(nullptr)},
-        {"feedFullCount", stats.feedBufferFull},
+        // What Silo submits: software output or native elementary packets.
+        // Receiver passthrough is not an observed fact.
+        {"route", plannedAudioRoute(route.audio)},
+        {"passthrough", nullptr},
+        {"acceptedStreamIndex", nullptr}, // accepted-track evidence is not published
+        {"fedPackets", measured(stats.fedAudioPackets)},
+        {"fedBytes", measured(stats.fedAudioBytes)},
+        {"lastFedPtsNs", measuredPts(stats.hasLastFedAudioPts, stats.lastFedAudioPtsNs)},
+        {"feedFullCount", nullptr}, // aggregate only, see pipeline.feedBufferFullCount
         {"maxFedEndNs", nullptr},
         {"leadMs", nullptr},
         {"minLeadMs", nullptr},
@@ -226,6 +267,8 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"presentedPtsNs", nullptr},    // independent audio clock unobservable
     };
 
+    // seq is the adapter's raw event id; the mapped type is published beside
+    // it and the free-form text is redacted like every other diagnostic string.
     json events = json::array();
     for (const player::PipelineEvent& event : stats.recentEventRecords) {
         events.push_back({{"seq", event.seq},
@@ -233,15 +276,17 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                           {"generation", event.generation},
                           {"type", event.type},
                           {"numValue", event.numValue},
-                          {"text", event.text}});
+                          {"text", media::redactText(event.text)}});
     }
     pj["pipeline"] = {
         {"bufferLowCount", nullptr}, // firmware does not identify the stream
-        {"bufferFullCount", stats.bufferFullEvents},
-        {"feedErrors", stats.feedErrors},
-        {"errors", stats.errors},
-        {"firstError", nullString(stats.firstError)},
-        {"lastError", nullString(stats.lastError)},
+        // Aggregate counters, published once instead of once per stream.
+        {"bufferFullCount", measured(stats.bufferFullEvents)},
+        {"feedBufferFullCount", measured(stats.feedBufferFull)},
+        {"feedErrors", measured(stats.feedErrors)},
+        {"errors", measured(stats.errors)},
+        {"firstError", nullText(stats.firstError)},
+        {"lastError", nullText(stats.lastError)},
         {"recentEvents", std::move(events)},
     };
 
@@ -261,8 +306,11 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
 void PlaybackEvidence::observe(const media::SessionSnapshot& snapshot,
                                const player::RoutePlan& route,
                                const player::PipelineStats& stats) {
-    // A retained terminal record is only replaced by a newer attempt, never
-    // by the idle snapshot that follows teardown.
+    // Evidence is keyed on the application-allocated attempt id: an older
+    // attempt never replaces newer evidence, and a retained terminal record
+    // is only replaced by a newer attempt, never by the idle snapshot that
+    // follows teardown.
+    if (snapshot.attempt < snapshot_.attempt) return;
     if (frozen_ && snapshot.attempt <= snapshot_.attempt) return;
     snapshot_ = snapshot;
     route_ = route;

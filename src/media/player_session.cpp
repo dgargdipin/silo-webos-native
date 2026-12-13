@@ -164,7 +164,10 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
             return false;
         }
     }
-    const uint64_t attempt = snapshot_.attempt + 1;
+    // Application-allocated only for the first attempt of this object: a
+    // reused session must never repeat an identity the caller already froze.
+    const uint64_t attempt =
+        snapshot_.attempt == 0 && cfg_.attemptId != 0 ? cfg_.attemptId : snapshot_.attempt + 1;
     snapshot_ = SessionSnapshot{};
     route_ = player::RoutePlan{};
     core_.reset();
@@ -246,6 +249,7 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
     // call, so a disposition is reported without having started anything.
     route_ = player::planPlaybackRoute(inventory_->streams, inventory_->durationNs,
                                        requestedAudioStream_);
+    snapshot_.dispositionKnown = true;
     publishRoute();
     if (route_.disposition == player::RouteDisposition::AudioChoiceRequired) {
         // The resource stays open: a choice resolves this attempt without a
@@ -349,7 +353,10 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
 }
 
 player::PipelineStats PlayerSession::pipelineStats() const {
-    return core_ ? core_->pipelineStats() : player::PipelineStats{};
+    // The adapter outlives the core (the session owns it for the whole
+    // attempt), so the same accessor answers after stop() resolved the unload:
+    // terminal evidence keeps the final counters instead of default zeros.
+    return pipeline_ ? pipeline_->stats() : player::PipelineStats{};
 }
 
 bool PlayerSession::tick(int64_t nowNs) {

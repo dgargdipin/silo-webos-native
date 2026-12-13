@@ -45,7 +45,9 @@ struct EvidenceDiagnostics {
 // The `player` object of /state, schemaVersion 1: run/session/clock/video/
 // audio/pipeline/timing groups. Every fact the player did not observe is
 // null; no field is a guess (an unmeasured timing is not 0 ms, an
-// unconfirmed output mode is not false).
+// unconfirmed output mode is not false). Adapter counters are gated on the
+// adapter having observed this attempt at all (stats.loads > 0): with no
+// sample the whole group is null, never a measured-looking zero.
 std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                  const player::RoutePlan& route,
                                  const player::PipelineStats& stats,
@@ -54,8 +56,10 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
 // Retains one attempt's evidence. While the attempt is live every observation
 // replaces the record; once it reached Terminal with its cleanup resolved the
 // record is frozen, so a poll after natural end still shows the outcome,
-// cleanup result, EOS identity and failure text. A later attempt (higher
-// attempt id) replaces it; a default snapshot never does.
+// cleanup result, EOS identity and failure text. Records are keyed on the
+// application-allocated attempt id: a higher id replaces a frozen record, a
+// lower or equal one never does, so stale evidence cannot answer for a newer
+// attempt.
 class PlaybackEvidence {
 public:
     void observe(const media::SessionSnapshot& snapshot, const player::RoutePlan& route,

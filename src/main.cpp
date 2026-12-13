@@ -634,8 +634,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<media::PlayerSession> session;
     // The only media I/O owner: one thread, one demuxer, per attempt.
     player::MediaIoWorker mediaIo;
+    // True while the player owns the visible surface and its input, so the
+    // shell below neither paints over the video plane nor consumes keys.
     // Read by the HTTP workers: atomic, never a plain bool.
-    std::atomic<bool> sessionPlaying{false};
+    std::atomic<bool> sessionOwnsSurface{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> pauseRequested{false};
     // Player-owned keys are applied through those atomic intents, not through
@@ -664,6 +666,15 @@ int main(int argc, char** argv) {
     std::string sessionPlayerJson = "{}";
     bool sessionActive = false;
     int64_t lastProgressPersistNs = 0;
+    // One playback attempt identity per open, allocated here so a stale record
+    // can never answer for a newer attempt (the session and the media worker
+    // both use exactly this id).
+    uint64_t nextPlaybackAttempt = 1;
+    int64_t attemptStartedNs = -1;
+    // Real per-frame samples for the evidence timing groups; a group with no
+    // sample stays null. swap/demux/feed are not separable at this layer.
+    platform::EvidenceDiagnostics evidenceDiag;
+    uint64_t evidenceSeq = 0;
 
     // In-memory mirror of the committed library, refreshed from worker results
     // on the frame thread; resume decisions read only this snapshot.
@@ -708,29 +719,49 @@ int main(int argc, char** argv) {
         saveProgress(session->snapshot(), false, sessionUri);
     };
 
-    // The ONLY session teardown path: captures the outcome, unloads once,
-    // then destroys the attempt. Callers must not touch `session` after this.
-    auto endSession = [&](const char* outcome, const std::string& status) {
+    // Publishes this attempt's evidence in the typed v1 schema with the run's
+    // real elapsed time, sequence and timing samples. Shared by the per-frame
+    // path and the single terminal publication.
+    auto publishEvidence = [&](const media::SessionSnapshot& snap,
+                               const player::RoutePlan& route,
+                               const player::PipelineStats& stats, int64_t nowNs) {
+        evidenceDiag.mode = "production";
+        evidenceDiag.exportedReady = surface.exportedReady();
+        evidenceDiag.elapsedMs = attemptStartedNs < 0 ? -1 : (nowNs - attemptStartedNs) / 1000000;
+        evidenceDiag.snapshotSeq = ++evidenceSeq;
+        evidence.observe(snap, route, stats);
+        sessionPlayerJson = evidence.json(evidenceDiag);
+    };
+
+    // The ONLY session teardown path: resolves cleanup, publishes the FINAL
+    // snapshot and the FINAL adapter sample, then destroys the attempt.
+    // Callers must not touch `session` after this.
+    auto endSession = [&](media::SessionOutcome reason, const std::string& status) {
         if (!session) return;
-        const bool naturalEnd = std::string(outcome) == "naturalEnd";
-        // Natural completion is only committed after a successful unload:
-        // a teardown that did not happen must not retire the resume point.
-        const media::SessionSnapshot terminal = session->snapshot();
-        platform::EvidenceDiagnostics diagForEvidence;
-        diagForEvidence.mode = "production";
+        const bool naturalEnd = reason == media::SessionOutcome::NaturalEnd;
         const std::string uri = sessionUri;
         std::string stopError;
-        const bool stopped = session->stop(stopError);
+        const bool stopped = session->stop(stopError, reason);
+        // Read the terminal facts from the still-owned attempt: stop() resolved
+        // the cleanup, and the adapter it owns keeps its final counters
+        // (including UNLOADCOMPLETED) after the core is gone.
+        const media::SessionSnapshot terminal = session->snapshot();
+        const player::RoutePlan terminalRoute = session->route();
+        const player::PipelineStats terminalStats = session->pipelineStats();
         // A teardown that did not happen must not retire the resume point.
         saveProgress(terminal, naturalEnd && stopped, uri);
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
-        // The attempt's record is frozen with its terminal outcome; /state keeps
-        // answering what happened after the session object is gone.
-        evidence.observe(terminal, session->route(), session->pipelineStats());
-        sessionPlayerJson = evidence.json(diagForEvidence);
+        const int64_t stoppedAtNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        // The attempt's record is frozen with its outcome, cleanup and EOS
+        // identity; /state keeps answering after the session object is gone.
+        publishEvidence(terminal, terminalRoute, terminalStats, stoppedAtNs);
         session.reset();
-        sessionPlaying.store(false);
+        sessionOwnsSurface.store(false);
         sessionActive = false;
+        attemptStartedNs = -1;
         sessionUri.clear();
         if (shellRuntime) {
             if (!stopped)
@@ -1043,17 +1074,17 @@ int main(int argc, char** argv) {
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
         // One handler for both input sources (debug API and the physical
         // remote through the Wayland keyboard listener).
-        auto handleRemoteKey = [&shellRuntime, &sessionPlaying, &stopRequested,
+        auto handleRemoteKey = [&shellRuntime, &sessionOwnsSurface, &stopRequested,
                                 &pauseRequested, &cancelPendingOpen](ui::RemoteKey key) {
             // Back cancels an open that is still waiting for the video plane.
             // The HTTP worker only records the intent: the frame thread owns
             // pendingOpenUri, so nothing here touches it.
-            if (!sessionPlaying.load() &&
+            if (!sessionOwnsSurface.load() &&
                 (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress)) {
                 cancelPendingOpen.store(true);
                 return true;
             }
-            if (sessionPlaying.load()) {
+            if (sessionOwnsSurface.load()) {
                 // The player owns input while it is the visible surface.
                 if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
                     stopRequested.store(true);
@@ -1072,7 +1103,7 @@ int main(int argc, char** argv) {
         if (shellRuntime) {
             server.setKeySubmitHandler([&](ui::RemoteKey key) {
                 debugapi::Server::CommandAck ack;
-                if (sessionPlaying.load()) {
+                if (sessionOwnsSurface.load()) {
                     // The player owns input: not queued by the FIFO, so report
                     // the refusal through /commands instead of a success.
                     std::lock_guard<std::mutex> lock(playerIntentMutex);
@@ -1142,6 +1173,7 @@ int main(int argc, char** argv) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
         // and state publication below.
+        const auto frameStart = std::chrono::steady_clock::now();
         surface.dispatchEvents(spike.nextWaitMs);
         if (shellRuntime) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
@@ -1175,8 +1207,11 @@ int main(int argc, char** argv) {
                 } else {
                     const std::string uri = pendingOpenUri;
                     pendingOpenUri.clear();
+                    media::SessionConfig sessionConfig;
+                    // The attempt identity is allocated here, once per open.
+                    sessionConfig.attemptId = nextPlaybackAttempt++;
                     session = std::make_unique<media::PlayerSession>(
-                        mediaIo, player::makeStarfishPipeline());
+                        mediaIo, player::makeStarfishPipeline(), sessionConfig);
                     // Identity is stable (path+size+mtime locally, catalogue id
                     // for network); the URI is only the current locator.
                     const std::string sessionId = media::mediaIdentity(uri);
@@ -1186,22 +1221,24 @@ int main(int argc, char** argv) {
                     if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
                         if (!entry->watched) req.startPositionNs = entry->positionNs;
                     }
+                    attemptStartedNs = monoNs;
                     std::string openError;
                     if (session->open(req, openError)) {
                         sessionUri = uri;
-                        sessionPlaying.store(true);
+                        sessionOwnsSurface.store(true);
                         sessionActive = true;
                         lastProgressPersistNs = monoNs;
-                        shellRuntime->setSourceStatus("Playing " + media::redactUri(uri));
-                        std::cout << "silo: session playing " << media::redactText(uri) << std::endl;
+                        // Admission is not playback: the phase only becomes
+                        // Playing when the pipeline observes it.
+                        shellRuntime->setSourceStatus("Opening " + media::redactUri(uri));
+                        std::cout << "silo: session opening " << media::redactText(uri)
+                                  << std::endl;
                     } else {
-                        std::string ignored;
-                        session->stop(ignored);
-                        session.reset();
-                        sessionPlaying.store(false);
-                        sessionActive = false;
-                        shellRuntime->setSourceStatus("Cannot play: " + openError);
+                        // A refused open is a terminal attempt like any other:
+                        // its evidence is published and frozen by the single
+                        // teardown path, never dropped with the object.
                         std::cout << "silo: session open failed: " << openError << std::endl;
+                        endSession(media::SessionOutcome::Failed, "Cannot play: " + openError);
                     }
                 }
             } else if (session) {
@@ -1218,7 +1255,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (stopRequested.exchange(false)) {
-                    endSession("userStop", "Stopped");
+                    endSession(media::SessionOutcome::UserStop, "Stopped");
                 } else {
                     session->tick(monoNs);
                     // Periodic checkpoint from observed progress only.
@@ -1226,13 +1263,25 @@ int main(int argc, char** argv) {
                         lastProgressPersistNs = monoNs;
                         persistProgress();
                     }
-                    // Capture the terminal snapshot BEFORE the only teardown
-                    // transition: never dereference `session` after it.
+                    // The observed outcome decides the terminal path: a
+                    // cancelled attempt is never reported as a natural end.
                     const media::SessionSnapshot snap = session->snapshot();
-                    if (snap.state == media::SessionState::Stopped) {
-                        endSession("naturalEnd", "Finished");
-                    } else if (snap.state == media::SessionState::Failed) {
-                        endSession("failed", "Playback failed: " + snap.error);
+                    if (snap.phase == media::SessionPhase::Terminal) {
+                        switch (snap.outcome) {
+                            case media::SessionOutcome::NaturalEnd:
+                                endSession(media::SessionOutcome::NaturalEnd, "Finished");
+                                break;
+                            case media::SessionOutcome::Cancelled:
+                                endSession(media::SessionOutcome::Cancelled, "Cancelled");
+                                break;
+                            case media::SessionOutcome::UserStop:
+                                endSession(media::SessionOutcome::UserStop, "Stopped");
+                                break;
+                            default:
+                                endSession(media::SessionOutcome::Failed,
+                                           "Playback failed: " + snap.error);
+                                break;
+                        }
                     }
                 }
             }
@@ -1240,16 +1289,13 @@ int main(int argc, char** argv) {
             // the shared schema (nullable unknowns, no inferred facts).
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
-                evidence.observe(snap, session->route(), session->pipelineStats());
-                platform::EvidenceDiagnostics diag;
-                diag.mode = "production";
-                diag.exportedReady = surface.exportedReady();
-                sessionPlayerJson = evidence.json(diag);
+                publishEvidence(snap, session->route(), session->pipelineStats(), monoNs);
                 sessionActive = snap.phase != media::SessionPhase::Terminal;
             }
             shellRuntime->step(now);
             // While a direct-play session owns the video plane the shell must
             // not paint over it: playback presents overlay-only.
+            const auto renderStart = std::chrono::steady_clock::now();
             if (sessionActive) {
                 surface.renderFramePlayback();
             } else {
@@ -1257,7 +1303,13 @@ int main(int argc, char** argv) {
                     shellRuntime->paint(now, ui::Rgb{0x12, 0x34, 0x56});
                 surface.renderFrame(paint);
             }
+            evidenceDiag.renderMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - renderStart)
+                                          .count());
             server.publishState(buildState());
+            evidenceDiag.loopMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - frameStart)
+                                        .count());
         } else {
             surface.renderFrame();
         }
