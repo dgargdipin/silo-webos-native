@@ -9,6 +9,7 @@
 #include "surface.hpp"
 
 #include "platform/frame_png.hpp"
+#include "ui/bitmap_font.hpp"
 
 #include <unistd.h>
 
@@ -42,44 +43,7 @@ void logEgl(const char* where) {
 // Minimal 5x7 bitmap font for the characters the version label can
 // contain (hex gitdescribe + "silo"/"ffmpeg" + dotted version).
 // Rows are 5-bit MSB-first; unknown characters render blank.
-const std::unordered_map<char, std::array<uint8_t, 7>>& font() {
-    static const std::unordered_map<char, std::array<uint8_t, 7>> f = {
-        {' ', {0, 0, 0, 0, 0, 0, 0}},
-        {'.', {0, 0, 0, 0, 0, 12, 12}},
-        {'-', {0, 0, 0, 14, 0, 0, 0}},
-        {'+', {0, 4, 4, 14, 4, 4, 0}},
-        {':', {0, 4, 0, 0, 0, 4, 0}},
-        {'_', {0, 0, 0, 0, 0, 0, 31}},
-        {'/', {1, 2, 2, 4, 8, 8, 16}},
-        {'0', {14, 17, 19, 21, 25, 17, 14}},
-        {'1', {4, 12, 4, 4, 4, 4, 14}},
-        {'2', {14, 17, 1, 6, 8, 16, 31}},
-        {'3', {31, 2, 4, 2, 1, 17, 14}},
-        {'4', {2, 6, 10, 18, 31, 2, 2}},
-        {'5', {31, 16, 30, 1, 1, 17, 14}},
-        {'6', {6, 8, 16, 30, 17, 17, 14}},
-        {'7', {31, 1, 2, 4, 8, 8, 8}},
-        {'8', {14, 17, 17, 14, 17, 17, 14}},
-        {'9', {14, 17, 17, 15, 1, 2, 12}},
-        {'a', {0, 0, 14, 1, 15, 17, 15}},
-        {'b', {16, 16, 30, 17, 17, 17, 30}},
-        {'c', {0, 0, 14, 17, 16, 17, 14}},
-        {'d', {1, 1, 15, 17, 17, 17, 15}},
-        {'e', {0, 0, 14, 17, 31, 16, 14}},
-        {'f', {6, 9, 8, 30, 8, 8, 8}},
-        {'i', {4, 0, 12, 4, 4, 4, 14}},
-        {'l', {12, 4, 4, 4, 4, 4, 14}},
-        {'m', {0, 0, 26, 21, 21, 21, 21}},
-        {'o', {0, 0, 14, 17, 17, 17, 14}},
-        {'s', {0, 0, 15, 16, 14, 1, 30}},
-        {'v', {0, 0, 17, 17, 17, 10, 4}},
-        {'S', {15, 16, 16, 14, 1, 1, 30}},
-        {'I', {14, 4, 4, 4, 4, 4, 14}},
-        {'L', {16, 16, 16, 16, 16, 16, 31}},
-        {'O', {14, 17, 17, 17, 17, 17, 14}},
-    };
-    return f;
-}
+
 
 std::vector<uint8_t> renderTextRGBA(const std::string& text, int& w, int& h) {
     constexpr int kScale = 4;
@@ -87,13 +51,12 @@ std::vector<uint8_t> renderTextRGBA(const std::string& text, int& w, int& h) {
     w = (int)text.size() * kAdvance;
     h = kGlyphH;
     std::vector<uint8_t> px((size_t)w * h * 4, 0);
-    const auto& f = font();
     for (size_t ci = 0; ci < text.size(); ++ci) {
-        auto it = f.find(text[ci]);
-        if (it == f.end()) continue;
+        const uint8_t* rows = ui::bitmapGlyph(text[ci]);
+        if (!rows) continue;
         for (int row = 0; row < 7; ++row)
             for (int col = 0; col < 5; ++col)
-                if (it->second[row] & (1u << (4 - col)))
+                if (rows[row] & (1u << (4 - col)))
                     for (int sy = 0; sy < kScale; ++sy)
                         for (int sx = 0; sx < kScale; ++sx) {
                             int x = (int)ci * kAdvance + col * kScale + sx;

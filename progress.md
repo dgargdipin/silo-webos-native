@@ -548,3 +548,9 @@ vendoring manifest/README (final review)`):
   state; shell paint applies the eased pose (and shadow) to every
   focusable element, so outgoing focus animates back instead of only the
   focused button moving.
+- M2 Task 5 continued: the 5x7 glyph set moved to a shared ui/bitmap_font
+  (surface text quad and shell paint use one table; added the letters the
+  shell strings need), and shell paint now emits bitmap text as ordinary
+  horizontal-run rectangles - both backends consume the identical list.
+  Tests assert text runs exist, stay inside their element, and grow when
+  the status line is filled. Host + cross green.

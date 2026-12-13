@@ -5,6 +5,7 @@
 #include "platform/frame_png.hpp"
 #include "platform/software_frame.hpp"
 #include "ui/shell.hpp"
+#include "ui/layout.hpp"
 #include "ui/shell_paint.hpp"
 
 using namespace std::chrono_literals;
@@ -72,4 +73,34 @@ TEST_CASE("m2 shell frame encodes a valid 1920x1080 png") {
     CHECK((uint8_t)png[21] == 0);
     CHECK((uint8_t)png[22] == 0x04);
     CHECK((uint8_t)png[23] == 0x38);
+}
+
+TEST_CASE("m2 shell paint includes bitmap text runs") {
+    const ui::FrameTime t0{};
+    ui::Shell shell{t0};
+    const ui::FrameTime settled = t0 + 120ms;
+    const auto isText = [](const ui::PaintRect& r) {
+        return r.color.r == 0xE6 && r.color.g == 0xEE && r.color.b == 0xF5;
+    };
+    auto textCount = [&](const std::vector<ui::PaintRect>& paint) {
+        int n = 0;
+        for (const auto& r : paint) n += isText(r) ? 1 : 0;
+        return n;
+    };
+    auto paint = ui::buildShellPaint(shell, settled, kClear);
+    const int baseline = textCount(paint);
+    CHECK(baseline > 0); // title + button labels
+
+    // Empty status renders no glyphs; Enter fills it and adds runs that stay
+    // inside the status element's logical rect.
+    REQUIRE(shell.handleKey(ui::RemoteKey::Enter, settled));
+    paint = ui::buildShellPaint(shell, settled, kClear);
+    CHECK(textCount(paint) > baseline);
+    const ui::Rect status = ui::findElement(shell.root(), "shell-status")->rect;
+    int inStatus = 0;
+    for (const auto& r : paint) {
+        if (!isText(r)) continue;
+        if (ui::intersect(r.rect, status) == r.rect) ++inStatus;
+    }
+    CHECK(inStatus > 0);
 }
