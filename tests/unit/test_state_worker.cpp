@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "media/library_store.hpp"
+#include "media/redact.hpp"
 #include "media/sources_model.hpp"
 #include "media/state_directory.hpp"
 #include "media/state_worker.hpp"
@@ -616,4 +617,65 @@ TEST_CASE("m3 state worker reopens cleanly after a failed save") {
     REQUIRE(recovered.has_value());
     CHECK(recovered->outcome == media::StateOutcome::Applied);
     CHECK(recovered->library->find("media-1")->positionNs == 90);
+}
+
+TEST_CASE("m3 state worker keeps a network checkpoint keyed by a proved identity") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    // The delivery URI expires and carries a credential; the identity the probe
+    // proved does not. The binding keys every durable fact to that identity, so
+    // the checkpoint is found again after a restart while the URI is gone.
+    const std::string uri = "http://cdn.example/film.mkv?token=s3cr3t";
+    const std::string identity = media::mediaIdentity(uri, "9f3c-probe-digest");
+    REQUIRE(identity == "9f3c-probe-digest");
+    {
+        media::StateWorker worker(dir);
+        media::ProgressUpdate update = progress(identity, 1, 40, 100, 1000);
+        update.sourceUri = media::redactUri(uri);
+        worker.checkpoint(std::move(update));
+        const auto result = waitResult(worker);
+        REQUIRE(result.has_value());
+        CHECK(result->outcome == media::StateOutcome::Applied);
+        CHECK(result->durable);
+    }
+
+    media::StateWorker restarted(dir);
+    restarted.load();
+    const auto loaded = waitResult(restarted);
+    REQUIRE(loaded.has_value());
+    REQUIRE(loaded->library != nullptr);
+    REQUIRE(loaded->library->checkpoint(identity).has_value());
+    CHECK(loaded->library->checkpoint(identity)->positionNs == 40);
+    // The stored delivery path is redacted: the credential never reaches disk.
+    CHECK(readFile(libraryPath(dir)).find("s3cr3t") == std::string::npos);
+}
+
+TEST_CASE("m3 state worker makes a checkpoint visible only when its result commits") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    // The binding's one authoritative mirror: a committed library snapshot,
+    // replaced only by a result the worker produced.
+    std::shared_ptr<const media::LibraryStore> mirror = loaded->library;
+    REQUIRE(mirror != nullptr);
+    CHECK_FALSE(mirror->checkpoint("media-1").has_value());
+
+    worker.checkpoint(progress("media-1", 1, 25, 100, 1000));
+    // Queued is not committed: the mirror has nothing to resume from, and it
+    // cannot change behind a resume decision taken on this thread.
+    CHECK_FALSE(mirror->checkpoint("media-1").has_value());
+
+    const auto applied = waitResult(worker);
+    REQUIRE(applied.has_value());
+    REQUIRE(applied->outcome == media::StateOutcome::Applied);
+    mirror = applied->library;
+    REQUIRE(mirror->checkpoint("media-1").has_value());
+    CHECK(mirror->checkpoint("media-1")->positionNs == 25);
 }

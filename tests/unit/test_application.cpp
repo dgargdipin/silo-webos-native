@@ -388,6 +388,7 @@ TEST_CASE("start over begins at zero") {
     awaitStartDecision(player);
     player.resumeData.identity = "file:/media/film.mkv:1:2";
     player.resumeData.positionNs = kStoredNs;
+    player.probeFacts.resourceIdentity = player.resumeData.identity;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     probeAttempt(app, player);
     REQUIRE(app.resumePrompt() != nullptr);
@@ -471,6 +472,7 @@ TEST_CASE("watched retirement removes the session from Continue Watching") {
     player.resumeData.identity = id;
     player.resumeData.watched = true;
     player.resumeData.positionNs = 41 * 60'000'000'000LL;
+    player.probeFacts.resourceIdentity = id;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     probeAttempt(app, player);
     CHECK(app.resumePrompt() == nullptr);
@@ -494,6 +496,44 @@ TEST_CASE("an unknown identity never resumes") {
     CHECK_FALSE(app.snapshot().state.resume.identityKnown);
     CHECK_FALSE(app.snapshot().state.resume.offeredPositionNs.has_value());
     CHECK_FALSE(app.snapshot().state.resume.decision.has_value());
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
+    removeSources(list);
+}
+
+TEST_CASE("an empty probe identity never trusts a stored checkpoint") {
+    const auto list = sourcesWithOneMedia("unproven-probe");
+    StubPlayer player;
+    awaitStartDecision(player);
+    // Storage remembers a position for this source, but the attempt proved no
+    // identity: an unproven resource is UNKNOWN, so the stored checkpoint is
+    // neither read nor re-keyed through it.
+    player.resumeData.identity = "file:/media/film.mkv:1:2";
+    player.resumeData.positionNs = 41 * 60'000'000'000LL;
+    player.probeFacts.resourceIdentity.clear();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK_FALSE(app.snapshot().state.resume.identityKnown);
+    CHECK_FALSE(app.snapshot().state.resume.offeredPositionNs.has_value());
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
+    removeSources(list);
+}
+
+TEST_CASE("a different proved identity is not the stored resource") {
+    const auto list = sourcesWithOneMedia("other-version");
+    StubPlayer player;
+    awaitStartDecision(player);
+    // The file was replaced: same URI, different bytes. The stored position
+    // belongs to another version and is never offered for this one.
+    player.resumeData.identity = "file:/media/film.mkv:1:2";
+    player.resumeData.positionNs = 41 * 60'000'000'000LL;
+    player.probeFacts.resourceIdentity = "file:/media/film.mkv:48000:7";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK_FALSE(app.snapshot().state.resume.identityKnown);
     CHECK(player.startCalls == 1);
     CHECK(player.startPositionNs == 0);
     removeSources(list);

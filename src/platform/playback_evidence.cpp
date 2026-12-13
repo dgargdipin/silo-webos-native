@@ -153,6 +153,13 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"loadCompleted", measured(stats.loadCompleted)},
         {"playAccepted", measuredBool(stats.playAccepted)},
         {"playingObserved", measuredBool(stats.playingObserved)},
+        // Resume evidence: unset when the attempt never resumed, so an idle
+        // attempt is not published as a measured resume.
+        {"resumeCallbackBase", diagnostics.resumeCallbackBase
+                                   ? json(*diagnostics.resumeCallbackBase)
+                                   : json(nullptr)},
+        {"resumePending", diagnostics.resumePending ? json(*diagnostics.resumePending)
+                                                    : json(nullptr)},
         {"startupFailed", measuredBool(stats.startupFailed)},
         {"eosRequested", measured(stats.eosRequested)},
         {"eosCompleted", measured(stats.eosCompleted)},
@@ -281,6 +288,9 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     }
     pj["pipeline"] = {
         {"bufferLowCount", nullptr}, // firmware does not identify the stream
+        // Genuine PLAYING callbacks the adapter published: the baseline a
+        // transport resume is measured against.
+        {"playingCallbacks", measured(stats.playingCallbacks)},
         // Aggregate counters, published once instead of once per stream.
         {"bufferFullCount", measured(stats.bufferFullEvents)},
         {"feedBufferFullCount", measured(stats.feedBufferFull)},

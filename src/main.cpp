@@ -10,6 +10,7 @@
 #include <memory>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <iostream>
 #include <string>
 
@@ -662,6 +663,11 @@ int main(int argc, char** argv) {
     // The last position a checkpoint committed for this attempt: a checkpoint
     // is 15 s of VERIFIED advancing playback, never elapsed wall time.
     int64_t lastCheckpointPositionNs = 0;
+    // Resume evidence for a transport resume: the genuine PLAYING callback count
+    // this attempt baselined before its Play, and whether the resumed transport
+    // is still unobserved.
+    std::optional<uint64_t> resumeCallbackBase;
+    bool resumePending = false;
     // One playback attempt identity per open, allocated here so a stale record
     // can never answer for a newer attempt (the session and the media worker
     // both use exactly this id).
@@ -677,24 +683,39 @@ int main(int argc, char** argv) {
     std::shared_ptr<const media::LibraryStore> library;
     uint64_t progressRevision = 0;
     stateWorker.load();
+    // The attempt's one authoritative identity, captured at its probe and used
+    // for lookup, checkpoint and completion alike. Empty means the resource
+    // proved nothing, so no durable checkpoint may be keyed to it.
+    std::string attemptIdentity;
+    // Drains committed state results without blocking this thread. The mirror
+    // only ever moves to a state a result committed, so a checkpoint becomes
+    // resumable on the frame after its write finished, and a failure is reported
+    // instead of silently looking like a missing resume point.
+    auto pumpState = [&] {
+        while (auto result = stateWorker.poll()) {
+            if (result->library) library = std::move(result->library);
+            if (!result->error.empty() && result->outcome != media::StateOutcome::Applied &&
+                result->outcome != media::StateOutcome::Ignored)
+                std::cout << "silo: state: " << result->error << std::endl;
+        }
+    };
     // Persistence goes through the state worker: observed progress only, one
     // request per checkpoint, and the completion upserts the item so a first
     // play that ends before any checkpoint is still recorded.
     auto libraryFind = [&](const std::string& id) -> const media::LibraryEntry* {
         return library ? library->find(id) : nullptr;
     };
-    // Writes one resume fact. Progress is only ever written from a position the
-    // session qualified for the current segment, and only under a stable
-    // identity; a confirmed natural end (or verified progress at 95% of a KNOWN
-    // duration) retires the point through the completion update. An unknown
-    // duration retires only on that confirmed end.
+    // Writes one resume fact under the attempt's own identity: an unknown
+    // identity has nothing durable to write, and the stored sourceUri is the
+    // redacted delivery path so a signed URL never reaches the library file.
+    // Progress is only ever written from a position the session qualified for
+    // the current segment; a confirmed natural end (or verified progress at 95%
+    // of a KNOWN duration) retires the point through the completion update. An
+    // unknown duration retires only on that confirmed end.
     auto saveProgress = [&](const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri) {
-        if (uri.empty()) return;
-        const std::string id = media::mediaIdentity(uri);
-        // A signed URL has no stable identity: nothing durable may be keyed to
-        // it, and it can never be resumed against.
-        if (id.empty()) return;
+        if (attemptIdentity.empty()) return;
+        const std::string& id = attemptIdentity;
         const bool retire =
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
                                                         naturalEnd) &&
@@ -707,7 +728,7 @@ int main(int argc, char** argv) {
         if (retire) {
             media::CompletionUpdate update;
             update.id = id;
-            update.sourceUri = uri;
+            update.sourceUri = media::redactUri(uri);
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
             update.completedAtMs = nowMs;
@@ -715,7 +736,7 @@ int main(int argc, char** argv) {
         } else {
             media::ProgressUpdate update;
             update.id = id;
-            update.sourceUri = uri;
+            update.sourceUri = media::redactUri(uri);
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
@@ -744,6 +765,10 @@ int main(int argc, char** argv) {
         evidenceDiag.exportedReady = surface.exportedReady();
         evidenceDiag.elapsedMs = attemptStartedNs < 0 ? -1 : (nowNs - attemptStartedNs) / 1000000;
         evidenceDiag.snapshotSeq = ++evidenceSeq;
+        // Resume evidence is only ever what this attempt baselined and observed.
+        evidenceDiag.resumeCallbackBase = resumeCallbackBase;
+        evidenceDiag.resumePending =
+            resumeCallbackBase ? std::optional<bool>(resumePending) : std::nullopt;
         evidence.observe(snap, route, stats);
         sessionPlayerJson = evidence.json(evidenceDiag);
     };
@@ -776,6 +801,7 @@ int main(int argc, char** argv) {
         session.reset();
         attemptStartedNs = -1;
         sessionUri.clear();
+        attemptIdentity.clear();
         if (application) {
             if (!stopped)
                 application->setSourceStatus("Stop failed: " + stopError);
@@ -812,6 +838,9 @@ int main(int argc, char** argv) {
             if (session->open(req, error)) {
                 sessionUri = uri;
                 lastCheckpointPositionNs = 0;
+                attemptIdentity.clear(); // captured from this attempt's probe
+                resumeCallbackBase.reset();
+                resumePending = false;
                 // Admission is not playback: the inventory and the phase come
                 // from observed evidence.
                 std::cout << "silo: session probing " << media::redactText(uri) << std::endl;
@@ -843,12 +872,24 @@ int main(int argc, char** argv) {
             }
         };
         // The immutable inventory of the probed resource: identity, duration
-        // and the chapter list built once by the session.
+        // and the chapter list built once by the session. This is also where
+        // the attempt's one identity is captured.
         playbackBinding.probe = [&]() {
             platform::ProbeFacts facts;
             if (!session) return facts;
             if (const auto inventory = session->inventory())
                 facts.resourceIdentity = inventory->resourceIdentity;
+            // The identity of THIS attempt: the digest the demuxer proved for
+            // the opened bytes, or the local file's stat identity. A network
+            // resource that proved no digest leaves it empty, which stays
+            // unknown instead of becoming a URI-derived guess.
+            // Policy for a digest backed only by origin+path+length (no strong
+            // validator): durable network resume is OFFERED as a question and
+            // never claimed verified, because the viewer answers it before
+            // anything plays. Withholding it instead would drop every server
+            // that sends no validator, which is the case this fix is for.
+            attemptIdentity = media::mediaIdentity(sessionUri, facts.resourceIdentity);
+            facts.resourceIdentity = attemptIdentity;
             if (const player::ChapterNavigation* chapters = session->chapters())
                 facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
             return facts;
@@ -870,7 +911,14 @@ int main(int argc, char** argv) {
             return true;
         };
         playbackBinding.resume = [&](std::string&) {
-            return session && session->play();
+            if (!session) return false;
+            // Baseline before the call: a PLAYING callback raised from inside
+            // Play() is fresh evidence for this resume, the pre-pause one is not.
+            const uint64_t transport = session->pipelineStats().playingCallbacks;
+            if (!session->play()) return false;
+            resumeCallbackBase = transport;
+            resumePending = true;
+            return true;
         };
         playbackBinding.stop = [&](std::string&) {
             endSession(media::SessionOutcome::UserStop, "Stopped");
@@ -882,11 +930,11 @@ int main(int argc, char** argv) {
         playbackBinding.seekChapter = [&](int index, std::string&) {
             return session && session->seekChapter(index);
         };
-        // Durable facts of one source, keyed by its stable identity only. An
-        // unknown identity (a signed URL) has nothing to resume from.
-        playbackBinding.resumeFacts = [&](const std::string& uri) {
+        // Durable facts of this attempt, keyed by its own identity only: an
+        // unknown identity has nothing to resume from.
+        playbackBinding.resumeFacts = [&](const std::string&) {
             platform::ResumeFacts facts;
-            facts.identity = media::mediaIdentity(uri);
+            facts.identity = attemptIdentity;
             if (facts.identity.empty()) return facts;
             if (const media::LibraryEntry* entry = libraryFind(facts.identity)) {
                 facts.watched = entry->watched;
@@ -1305,8 +1353,18 @@ int main(int argc, char** argv) {
             // the shared schema (nullable unknowns, no inferred facts).
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
-                publishEvidence(snap, session->route(), session->pipelineStats(), monoNs);
+                const player::PipelineStats stats = session->pipelineStats();
+                // A resume is observed only by a PLAYING callback that arrived
+                // after it; an accepted Play is readiness, never transport.
+                if (resumeCallbackBase && resumePending &&
+                    stats.playingCallbacks != *resumeCallbackBase)
+                    resumePending = false;
+                publishEvidence(snap, session->route(), stats, monoNs);
             }
+            // Durable state first: a checkpoint is only resumable once its
+            // result committed, so this frame's open decision reads the mirror
+            // the worker actually committed.
+            pumpState();
             // Frame-owned input and open lifecycle: every physical and debug
             // key is applied here in one bounded FIFO order, and an attempt
             // starts only once the exported video plane exists.

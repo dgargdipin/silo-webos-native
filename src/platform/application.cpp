@@ -250,12 +250,12 @@ void Application::openDecision(ui::FrameTime now) {
     const ResumeFacts stored =
         player_.resumeFacts ? player_.resumeFacts(pendingUri_) : ResumeFacts{};
     resume_ = debugapi::ResumeState{};
-    // A remembered position is only meaningful for the resource the probe
-    // proved: with no stored identity (a signed URL) nothing may resume, and a
-    // probe that proved a different identity is not the stored resource.
-    resume_.identityKnown = !stored.identity.empty() &&
-                            (probe_.resourceIdentity.empty() ||
-                             probe_.resourceIdentity == stored.identity);
+    // A remembered position is only meaningful for the resource this attempt
+    // proved: an empty probe identity means nothing was identified (a source
+    // that proved no identity), so no stored checkpoint is read or re-keyed
+    // through it, and a different proved identity is not the stored resource.
+    resume_.identityKnown = !stored.identity.empty() && !probe_.resourceIdentity.empty() &&
+                            probe_.resourceIdentity == stored.identity;
     resume_.watched = stored.watched;
     if (!shouldOfferResume(resume_.identityKnown, stored.watched, stored.positionNs)) {
         beginPlayback(0, now);

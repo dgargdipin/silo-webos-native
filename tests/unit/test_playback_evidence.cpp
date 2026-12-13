@@ -128,6 +128,9 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
     CHECK(j["session"]["unloadCompleted"].is_null());
     CHECK(j["session"]["generation"].is_null());
     CHECK(j["session"]["eosProven"].is_null());
+    // Nothing resumed yet: no baseline and no pending resume is a fact.
+    CHECK(j["session"]["resumeCallbackBase"].is_null());
+    CHECK(j["session"]["resumePending"].is_null());
     // No probe inventory: the audio decision is still undecided.
     CHECK(j["session"]["disposition"].is_null());
 
@@ -166,6 +169,7 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
 
     CHECK(j["pipeline"]["firstError"].is_null());
     CHECK(j["pipeline"]["lastError"].is_null());
+    CHECK(j["pipeline"]["playingCallbacks"].is_null());
     CHECK(j["pipeline"]["bufferFullCount"].is_null());
     CHECK(j["pipeline"]["feedBufferFullCount"].is_null());
     CHECK(j["pipeline"]["recentEvents"].empty());
@@ -497,4 +501,31 @@ TEST_CASE("m3 evidence redacts credential-bearing error and event text") {
     CHECK(j["session"]["cleanupError"].get<std::string>().find("sig=***") != std::string::npos);
     CHECK(j["session"]["error"].get<std::string>().find("host.invalid/v.mkv") !=
           std::string::npos);
+}
+
+TEST_CASE("m3 evidence exports playing callbacks and the resume baseline") {
+    // The device probe reads exactly these three to prove a transport resume
+    // was observed: the adapter's callback counter, the count the resume
+    // baselined, and whether that resumed transport is still unobserved.
+    const media::SessionSnapshot session;
+    const player::RoutePlan route;
+    player::PipelineStats stats;
+    stats.loads = 1; // an adapter sample exists: the counters are measured
+    stats.playingCallbacks = 3;
+    platform::EvidenceDiagnostics diagnostics;
+    diagnostics.resumeCallbackBase = 2;
+    diagnostics.resumePending = true;
+    const json j =
+        parseEvidence(platform::playbackEvidenceJson(session, route, stats, diagnostics));
+    CHECK(j["pipeline"]["playingCallbacks"] == 3);
+    CHECK(j["session"]["resumeCallbackBase"] == 2);
+    CHECK(j["session"]["resumePending"] == true);
+
+    // The resume observed a later PLAYING callback: pending resolves to false,
+    // the baseline stays the one that was taken.
+    diagnostics.resumePending = false;
+    const json resolved =
+        parseEvidence(platform::playbackEvidenceJson(session, route, stats, diagnostics));
+    CHECK(resolved["session"]["resumeCallbackBase"] == 2);
+    CHECK(resolved["session"]["resumePending"] == false);
 }

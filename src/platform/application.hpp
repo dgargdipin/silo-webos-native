@@ -50,7 +50,12 @@ using CommandResult = ShellRuntime::CommandResult;
 // What the probe proved about the opened resource. A resource that proved no
 // identity may still play; it may never be resumed against.
 struct ProbeFacts {
-    std::string resourceIdentity; // empty: the source proved none (a signed URL)
+    // The attempt's authoritative identity: what the probe proved about the
+    // opened resource (a local file's canonical-path + size + mtime identity is
+    // one, a network resource's validated digest is another). Empty means
+    // nothing was identified: no durable checkpoint may be read or written for
+    // this attempt.
+    std::string resourceIdentity;
     // The immutable chapter list of the probed resource, null when it has none.
     std::shared_ptr<const player::ChapterNavigation> chapters;
 };

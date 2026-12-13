@@ -35,6 +35,11 @@ struct EvidenceDiagnostics {
     // observed it. Unset stays null in the snapshot.
     std::optional<bool> outputModeConfirmed;
     std::optional<bool> exportedReady;
+    // Transport-resume evidence: the genuine PLAYING callback count baselined
+    // before the resume's Play, and whether that resumed transport is still
+    // unobserved. Unset means this attempt never resumed.
+    std::optional<uint64_t> resumeCallbackBase;
+    std::optional<bool> resumePending;
     TimingSummary loopMs;
     TimingSummary renderMs;
     TimingSummary swapMs;
