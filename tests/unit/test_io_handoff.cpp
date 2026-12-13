@@ -337,3 +337,87 @@ TEST_CASE("m3 io close acknowledgement survives cancellation") {
     CHECK(handoff.waitClosed(key, 20ms));
     CHECK(handoff.attemptAlive(nextKey));
 }
+
+TEST_CASE("m3 io post-cancel success evidence is refused") {
+    player::IoHandoff handoff;
+    const player::AttemptKey key = makeKey(6, 1);
+    handoff.beginAttempt(key);
+    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
+    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
+    auto opened = handoff.pollControl();
+    REQUIRE(opened.has_value());
+    CHECK(opened->kind == player::IoEvent::Kind::Opened);
+
+    handoff.cancel(key);
+    // A cancelled attempt has no success to publish, even for its own key.
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::SeekCompleted)));
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::EndOfInput, 0)));
+
+    // Terminal evidence is still accepted and is what the consumer sees.
+    CHECK(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Cancelled)));
+    auto cancelled = handoff.pollControl();
+    REQUIRE(cancelled.has_value());
+    CHECK(cancelled->kind == player::IoEvent::Kind::Cancelled);
+    CHECK_FALSE(handoff.pollControl().has_value());
+}
+
+TEST_CASE("m3 io close acknowledgements belong to their attempt") {
+    player::IoHandoff handoff;
+    const player::AttemptKey first = makeKey(7, 1);
+    const player::AttemptKey second = makeKey(7, 2);
+    handoff.beginAttempt(first);
+    handoff.requestClose(first);
+    handoff.acknowledgeClosed(first);
+
+    handoff.beginAttempt(second);
+    handoff.requestClose(second);
+    // The newer attempt's acknowledgement must not overwrite the earlier one.
+    handoff.acknowledgeClosed(second);
+    CHECK(handoff.closed(first));
+    CHECK(handoff.waitClosed(first, 20ms));
+    CHECK(handoff.closed(second));
+    CHECK(handoff.waitClosed(second, 20ms));
+    CHECK_FALSE(handoff.closed(makeKey(7, 3)));
+}
+
+TEST_CASE("m3 io terminal evidence is not delayed by a blocked eof") {
+    player::QueueLimits limits;
+    player::IoHandoff handoff(limits);
+    const player::AttemptKey key = makeKey(8, 1);
+    handoff.beginAttempt(key);
+    REQUIRE(handoff.pushPacket(makePacket(key, player::StreamKind::Video, 3, 4)));
+    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::EndOfInput, 3)));
+    player::IoEvent failed = makeEvent(key, player::IoEvent::Kind::Failed);
+    failed.error = "decoder rejected the packet";
+    REQUIRE(handoff.pushControl(std::move(failed)));
+    // Media is still queued, so EOF waits: the failure does not.
+    auto event = handoff.pollControl();
+    REQUIRE(event.has_value());
+    CHECK(event->kind == player::IoEvent::Kind::Failed);
+    CHECK(event->error == "decoder rejected the packet");
+    // The blocked EOF is stale after the failure: it is never published later.
+    CHECK_FALSE(handoff.pollControl().has_value());
+    CHECK(popSeq(handoff, player::StreamKind::Video) == 3);
+}
+
+TEST_CASE("m3 io saturated control queue still delivers terminal evidence") {
+    player::IoHandoff handoff({}, 2);
+    const player::AttemptKey key = makeKey(9, 1);
+    handoff.beginAttempt(key);
+    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Opened)));
+    REQUIRE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Prepared)));
+    CHECK_FALSE(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::SeekCompleted)));
+    // Terminal evidence has its own queue and is never refused for capacity.
+    CHECK(handoff.pushControl(makeEvent(key, player::IoEvent::Kind::Failed)));
+    auto first = handoff.pollControl();
+    REQUIRE(first.has_value());
+    CHECK(first->kind == player::IoEvent::Kind::Opened);
+    auto second = handoff.pollControl();
+    REQUIRE(second.has_value());
+    CHECK(second->kind == player::IoEvent::Kind::Prepared);
+    auto failed = handoff.pollControl();
+    REQUIRE(failed.has_value());
+    CHECK(failed->kind == player::IoEvent::Kind::Failed);
+}

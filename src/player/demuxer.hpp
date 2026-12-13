@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -179,11 +180,16 @@ public:
     Demuxer(const Demuxer&) = delete;
     Demuxer& operator=(const Demuxer&) = delete;
 
-    bool open(const std::string& path, std::string& error, CancelCheck cancel = {});
-    // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl. A stalled transfer
-    // is abandoned through `cancel` alone: a transfer already in flight
-    // finishes first (range-avio bounds it to its curl timeout).
-    bool openUrl(const std::string& url, std::string& error, CancelCheck cancel = {});
+    bool open(const std::string& path, std::string& error, CancelCheck cancel = {},
+              std::stop_source stop = {});
+    // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl. `stop` is the
+    // attempt's externally triggerable stop source: the caller keeps a copy
+    // (std::stop_source copies share one state) and can request it from any
+    // thread, which aborts an in-flight range transfer directly through curl
+    // even before FFmpeg's interrupt callback exists. The predicate is the
+    // second path and also requests the same source.
+    bool openUrl(const std::string& url, std::string& error, CancelCheck cancel = {},
+                 std::stop_source stop = {});
     void close();
     bool isOpen() const;
     // The exact path/URL handed to FFmpeg by open()/openUrl(). Kept for
@@ -232,10 +238,14 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
     // Clears the per-open state and installs the attempt's cancellation.
-    void beginOpen(CancelCheck cancel);
+    void beginOpen(CancelCheck cancel, std::stop_source stop);
     // Records a classified open failure (closes the attempt) and returns false.
     bool failOpen(DemuxError cls, const std::string& message, std::string& error);
-    bool cancelled() const { return cancel_ && cancel_(); }
+    bool cancelled() const;
+    // Classifies a failed range read: cancellation and a recorded transfer
+    // failure are not a clean end of input. Returns true when the source
+    // itself explains the failure (fcancel/fdetail filled in).
+    bool sourceFailure(bool& fcancel, std::string& fdetail) const;
     std::vector<StreamInfo> streams_;
     std::vector<Chapter> chapters_;
     int selectedAudio_ = -1;

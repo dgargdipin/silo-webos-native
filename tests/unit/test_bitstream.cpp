@@ -360,17 +360,65 @@ TEST_CASE("annexb converter: malformed input fails instead of passing bytes thro
     CHECK(hevcNalTypes(*good.data) == std::vector<int>{32, 19});
 }
 
-TEST_CASE("annexb converter: AVCC pass-through without usable extradata is an error") {
-    // The FFmpeg bsf passes packets through unchanged when it has no hvcC
-    // to parse ("The input looks like it is Annex B already"). Those bytes
-    // are still length-prefixed, so reporting success would hand the
-    // pipeline AVCC labeled as Annex-B.
+TEST_CASE("annexb converter: ambiguous framing is refused, never passed through") {
+    // No codec configuration proves the framing, so bytes that happen to open
+    // 00 00 01 cannot be classified: refuse instead of converting or handing
+    // them downstream as Annex-B.
     player::AnnexBConverter converter;
-    REQUIRE(converter.open("hevc", {}));
-    const std::string avcc = avccPacket({{0x26, 0x01, 0xAA, 0xBB}});
+    CHECK_FALSE(converter.open("hevc", {}));
+    CHECK_FALSE(converter.active());
+    CHECK_FALSE(converter.reset());
+
+    // Two length-prefixed NALs without hvcC: the first length is 256, so the
+    // packet opens 00 00 01 00 and "looks like" Annex-B.
+    const std::string avcc = avccPacket({std::vector<uint8_t>(256, 0x11), {0x26, 0x01, 0xAA}});
+    CHECK(avcc.compare(0, 4, std::string("\x00\x00\x01\x00", 4)) == 0);
     player::Packet out;
     CHECK_FALSE(converter.convert(videoPacket(avcc, 0), out));
     CHECK(out.data == nullptr);
     CHECK(converter.lastGrowthBytes() == -1);
+
+    // Extradata that is neither hvcC (configurationVersion 1) nor start-code
+    // parameter sets proves nothing either.
+    CHECK_FALSE(converter.open("hevc", {0x02, 0x03, 0x04}));
+    CHECK_FALSE(converter.active());
+}
+
+TEST_CASE("annexb converter: explicit Annex-B framing is validated and passed through") {
+    // Annex-B parameter sets in the container configuration prove the stream
+    // already carries start codes.
+    const std::vector<uint8_t> annexbConfig = {0x00, 0x00, 0x00, 0x01, 0x40, 0x01, 0x0A, 0x0B};
+    player::AnnexBConverter converter;
+    REQUIRE(converter.open("hevc", annexbConfig));
+    CHECK(converter.active());
+
+    const std::vector<uint8_t> vps = {0x40, 0x01, 0x0A, 0x0B};
+    const std::vector<uint8_t> idr = {0x26, 0x01, 0xAA, 0xBB};
+    const std::string annexb = nal(vps) + nal(idr);
+    const player::Packet in = videoPacket(annexb, 5000);
+    player::Packet out;
+    REQUIRE(converter.convert(in, out));
+    CHECK(*out.data == annexb); // unchanged bytes, no re-framing
+    CHECK(converter.lastGrowthBytes() == 0);
+    CHECK(hevcNalTypes(*out.data) == std::vector<int>{32, 19});
+    CHECK(out.kind == in.kind);
+    CHECK(out.ptsNs == in.ptsNs);
+    CHECK(out.dtsNs == in.dtsNs);
+    CHECK(out.seq == in.seq);
+    CHECK(out.keyFrame == in.keyFrame);
+
+    // A packet that is not a complete Annex-B unit is refused, not forwarded.
+    player::Packet bad;
+    CHECK_FALSE(converter.convert(videoPacket(avccPacket({{0x26, 0x01, 0xAA}}), 0), bad));
+    CHECK(bad.data == nullptr);
+    CHECK_FALSE(converter.convert(videoPacket(std::string("\x00\x00\x01", 3), 0), bad));
+
+    // The opt-in strip policies still apply on the pass-through route.
+    converter.setStripDolbyVision(true);
+    const std::string withRpu = nal({0x26, 0x01, 0xAA}) + nal({0x7C, 0x01, 0x11});
+    player::Packet stripped;
+    REQUIRE(converter.convert(videoPacket(withRpu, 0), stripped));
+    CHECK(stripped.data->find(std::string("\x11", 1)) == std::string::npos);
+    CHECK(converter.lastGrowthBytes() < 0);
 }
 #endif

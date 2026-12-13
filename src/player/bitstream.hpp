@@ -36,9 +36,13 @@ public:
     AnnexBConverter& operator=(const AnnexBConverter&) = delete;
 
     // codecName: FFmpeg name ("h264"/"hevc"). Returns false for other
-    // codecs (caller feeds packets unconverted).
+    // codecs (caller feeds packets unconverted) and when the elementary
+    // framing cannot be proven: hvcC/avcC extradata proves length-prefixed
+    // NALUs, start-code extradata proves Annex-B. A packet that merely opens
+    // 00 00 01 can be length-prefixed (a 256-byte first NALU), so ambiguous
+    // framing is refused instead of converted or passed through.
     bool open(const std::string& codecName, const std::vector<uint8_t>& extradata);
-    bool active() const { return bsf_ != nullptr; }
+    bool active() const { return bsf_ != nullptr || annexBInput_; }
     // Applied to HEVC output in convert() (DV-off fallback only).
     void setStripDolbyVision(bool on) { stripDv_ = on; }
     // Applied to HEVC output in convert(). Off by default: HDR10+ is
@@ -47,10 +51,12 @@ public:
 
     // Converts one packet; output keeps input timestamps/flags, data is
     // the Annex-B bytes (all bsf output packets concatenated). Fails when
-    // the bsf cannot parse the input or when its output is not Annex-B
-    // framed: the bsf passes a packet through unchanged when it has no
-    // usable extradata, and reporting that as converted would hand callers
-    // AVCC bytes as Annex-B. On failure `out` is untouched.
+    // the framing is unresolved, the bsf cannot parse the input, or the
+    // output is not a complete Annex-B NAL sequence: the bsf passes a packet
+    // through unchanged when it has no usable extradata, and reporting that
+    // as converted would hand callers AVCC bytes as Annex-B. With Annex-B
+    // configuration the packet is validated and passed through unchanged.
+    // On failure `out` is untouched.
     bool convert(const Packet& in, Packet& out);
     // Bytes the last successful convert() added (output minus input; a
     // strip policy can make it negative). -1 before the first conversion,
@@ -70,6 +76,9 @@ private:
     std::string codec_;
     bool stripDv_ = false;
     bool stripHdr10_ = false;
+    // True when the container's configuration proves the stream already
+    // carries start codes, so conversion is validation plus pass-through.
+    bool annexBInput_ = false;
     std::vector<uint8_t> extradata_;
     int64_t lastGrowthBytes_ = -1;
 };

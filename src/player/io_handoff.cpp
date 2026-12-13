@@ -17,6 +17,17 @@ IoHandoff::IoHandoff(QueueLimits limits, size_t controlCapacity)
 
 bool IoHandoff::isCurrentLocked(AttemptKey key) const { return hasKey_ && key == key_; }
 
+bool IoHandoff::isTerminal(IoEvent::Kind kind) {
+    return kind == IoEvent::Kind::Failed || kind == IoEvent::Kind::Cancelled ||
+           kind == IoEvent::Kind::Closed;
+}
+
+bool IoHandoff::closedLocked(AttemptKey key) const {
+    for (const AttemptKey& ack : closed_)
+        if (ack == key) return true;
+    return false;
+}
+
 void IoHandoff::discardLanesLocked() {
     for (size_t i = 0; i < kLaneCount; ++i) {
         for (const IoPacket& pkt : lanes_[i]) {
@@ -36,8 +47,10 @@ void IoHandoff::beginAttempt(AttemptKey key) {
     closeRequested_ = false;
     lastPushedSeq_ = 0;
     discardLanesLocked();
-    stats_.controlsRejected += control_.size();
+    stats_.controlsRejected += control_.size() + terminal_.size();
     control_.clear();
+    terminal_.clear();
+    terminalSeen_ = false;
     wake_.notify_all();
 }
 
@@ -55,13 +68,30 @@ std::optional<IoPacket> IoHandoff::pollPacket(StreamKind kind) {
 
 std::optional<IoEvent> IoHandoff::pollControl() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (control_.empty()) return std::nullopt;
-    if (control_.front().kind == IoEvent::Kind::EndOfInput &&
-        eofBlockedLocked(control_.front().lastSequence))
-        return std::nullopt;
-    IoEvent out = std::move(control_.front());
-    control_.pop_front();
-    return out;
+    // Ordinary events keep FIFO order; a blocked EndOfInput is the only one
+    // that waits, and it must never withhold terminal evidence behind it.
+    if (!control_.empty()) {
+        const IoEvent& front = control_.front();
+        const bool blocked = front.kind == IoEvent::Kind::EndOfInput &&
+                             eofBlockedLocked(front.lastSequence);
+        if (!blocked) {
+            IoEvent out = std::move(control_.front());
+            control_.pop_front();
+            return out;
+        }
+    }
+    if (!terminal_.empty()) {
+        IoEvent out = std::move(terminal_.front());
+        terminal_.pop_front();
+        if (out.kind == IoEvent::Kind::Failed || out.kind == IoEvent::Kind::Cancelled) {
+            // The attempt ended here: ordinary evidence queued behind the
+            // terminal event is stale, never a later success.
+            stats_.controlsRejected += control_.size();
+            control_.clear();
+        }
+        return out;
+    }
+    return std::nullopt;
 }
 
 bool IoHandoff::eofBlockedLocked(uint64_t watermark) const {
@@ -95,18 +125,18 @@ void IoHandoff::requestClose(AttemptKey key) {
 
 bool IoHandoff::waitClosed(AttemptKey key) {
     std::unique_lock<std::mutex> lock(mutex_);
-    wake_.wait(lock, [&] { return hasClosedKey_ && closedKey_ == key; });
+    wake_.wait(lock, [&] { return closedLocked(key); });
     return true;
 }
 
 bool IoHandoff::waitClosed(AttemptKey key, std::chrono::milliseconds timeout) {
     std::unique_lock<std::mutex> lock(mutex_);
-    return wake_.wait_for(lock, timeout, [&] { return hasClosedKey_ && closedKey_ == key; });
+    return wake_.wait_for(lock, timeout, [&] { return closedLocked(key); });
 }
 
 bool IoHandoff::closed(AttemptKey key) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return hasClosedKey_ && closedKey_ == key;
+    return closedLocked(key);
 }
 
 bool IoHandoff::pushPacket(IoPacket packet) {
@@ -140,9 +170,28 @@ bool IoHandoff::pushPacket(IoPacket packet) {
 
 bool IoHandoff::pushControl(IoEvent event) {
     std::lock_guard<std::mutex> lock(mutex_);
-    // Terminal evidence after cancel()/requestClose() is still accepted: only
-    // a superseded attempt and control capacity can refuse an event.
-    if (!isCurrentLocked(event.key) || control_.size() >= controlCapacity_) {
+    // A superseded attempt's evidence belongs to nobody, terminal or not.
+    if (!isCurrentLocked(event.key)) {
+        ++stats_.controlsRejected;
+        return false;
+    }
+    if (isTerminal(event.kind)) {
+        // Terminal evidence is never refused for capacity; a duplicate kind
+        // for the same attempt is already represented, so it is dropped as a
+        // repeat instead of growing the queue.
+        for (const IoEvent& queued : terminal_)
+            if (queued.kind == event.kind) return true;
+        if (event.kind == IoEvent::Kind::Failed || event.kind == IoEvent::Kind::Cancelled)
+            terminalSeen_ = true;
+        terminal_.push_back(std::move(event));
+        return true;
+    }
+    // Success and position evidence is only meaningful before invalidation.
+    if (cancelled_ || closeRequested_ || terminalSeen_) {
+        ++stats_.controlsRejected;
+        return false;
+    }
+    if (control_.size() >= controlCapacity_) {
         ++stats_.controlsRejected;
         return false;
     }
@@ -157,8 +206,10 @@ bool IoHandoff::attemptAlive(AttemptKey key) const {
 
 void IoHandoff::acknowledgeClosed(AttemptKey key) {
     std::lock_guard<std::mutex> lock(mutex_);
-    hasClosedKey_ = true;
-    closedKey_ = key;
+    if (!closedLocked(key)) {
+        closed_.push_back(key);
+        if (closed_.size() > kMaxCloseAcks) closed_.pop_front();
+    }
     wake_.notify_all();
 }
 

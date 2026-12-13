@@ -17,6 +17,9 @@ namespace player {
 //
 // - Control events have their own bounded queue, so saturation of the packet
 //   lanes can never withhold Opened/Failed/EndOfInput/Closed evidence.
+// - Terminal evidence (Failed/Cancelled/Closed) has a queue of its own: it is
+//   never refused for control capacity and never waits behind media or a
+//   blocked EndOfInput.
 // - Packet lanes are bounded per stream (packet count) and together (bytes),
 //   so neither a video burst nor an audio burst can grow memory unbounded.
 // - Packet payloads are the existing immutable Packet data pointer; nothing
@@ -47,14 +50,18 @@ public:
     // Stop the attempt now: discard its buffered media and pending events and
     // wake blocked producers. Idempotent, and ignored for a key that is not
     // the current attempt. Terminal events the producer still pushes for this
-    // key are accepted, so cancellation evidence is not lost.
+    // key are accepted, so cancellation evidence is not lost; from here on
+    // Opened/Prepared/SeekCompleted/EndOfInput for this attempt are refused,
+    // because a cancelled attempt has no success to publish.
     void cancel(AttemptKey key);
     // Stop and reclaim: the producer stops producing, releases resources and
     // then acknowledgeClosed(). Buffered media is left for the superseding
-    // attempt to discard.
+    // attempt to discard. Like cancel(), it refuses new success evidence.
     void requestClose(AttemptKey key);
     // Close acknowledgement: blocks until the producer reports this exact key
-    // reclaimed, or (timed overload) until the timeout expires.
+    // reclaimed, or (timed overload) until the timeout expires. Settled per
+    // attempt, so a later attempt's acknowledgement never hides an earlier
+    // one.
     bool waitClosed(AttemptKey key);
     bool waitClosed(AttemptKey key, std::chrono::milliseconds timeout);
     bool closed(AttemptKey key) const;
@@ -67,9 +74,11 @@ public:
     // are decoded in the worker), or the packet alone exceeds the byte
     // budget. Every false means "report Failed", never "drop the packet".
     bool pushPacket(IoPacket packet);
-    // Never waits for packet capacity. Returns false when the control queue is
-    // full or the key is not the current attempt; the producer keeps the event
-    // and retries, so control evidence is never dropped silently.
+    // Never waits for packet capacity. Returns false when the ordinary control
+    // queue is full, the key is not the current attempt, or a success/position
+    // event arrives after invalidation; the producer keeps the event and
+    // retries, so control evidence is never dropped silently. Terminal events
+    // (Failed/Cancelled/Closed) are always accepted for the current attempt.
     bool pushControl(IoEvent event);
     // Liveness check between pushes: false once the attempt is superseded,
     // cancelled or closing, so long-running producer work stops there too.
@@ -91,10 +100,16 @@ public:
 
 private:
     static constexpr size_t kLaneCount = 2;
+    // Closed acknowledgements are queried within the attempt's lifecycle, so a
+    // bounded history is enough; older keys stay "not acknowledged" rather
+    // than being answered by a newer attempt's acknowledgement.
+    static constexpr size_t kMaxCloseAcks = 8;
     static int laneIndex(StreamKind kind);
+    static bool isTerminal(IoEvent::Kind kind);
 
     bool isCurrentLocked(AttemptKey key) const;
     bool eofBlockedLocked(uint64_t watermark) const;
+    bool closedLocked(AttemptKey key) const;
     void discardLanesLocked();
 
     mutable std::mutex mutex_;
@@ -110,14 +125,18 @@ private:
     bool closeRequested_ = false;
     uint64_t lastPushedSeq_ = 0;
 
-    // Close acknowledgement is keyed by value and survives cancellation and
-    // supersession: the controller can still prove the old resources are gone.
-    bool hasClosedKey_ = false;
-    AttemptKey closedKey_;
+    // Per-attempt close acknowledgements: the controller can still prove an
+    // earlier attempt's resources are gone after a newer one is adopted.
+    std::deque<AttemptKey> closed_;
 
     std::deque<IoPacket> lanes_[kLaneCount];
     size_t bytes_ = 0;
     std::deque<IoEvent> control_;
+    // Failed/Cancelled/Closed for the current attempt, outside the ordinary
+    // control capacity. `terminalSeen_` records that Failed/Cancelled was
+    // published, so later success evidence is refused rather than queued.
+    std::deque<IoEvent> terminal_;
+    bool terminalSeen_ = false;
     Stats stats_;
 };
 

@@ -84,6 +84,30 @@ int64_t parseLength(const std::string& v) {
     return n;
 }
 
+// Checked int64 addition; false when a + b would overflow.
+bool addChecked(int64_t a, int64_t b, int64_t& out) {
+    return !__builtin_add_overflow(a, b, &out);
+}
+
+// scheme://authority of an absolute URL (empty when it has none). Query and
+// fragment are excluded because they can carry a per-request signature.
+std::string urlOrigin(const std::string& url) {
+    const auto schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return {};
+    const auto authEnd = url.find_first_of("/?#", schemeEnd + 3);
+    return url.substr(0, authEnd);
+}
+
+// Path of an absolute URL without query/fragment.
+std::string urlPath(const std::string& url) {
+    const auto schemeEnd = url.find("://");
+    if (schemeEnd == std::string::npos) return {};
+    const auto begin = url.find('/', schemeEnd + 3);
+    if (begin == std::string::npos) return "/";
+    const auto end = url.find_first_of("?#", begin);
+    return url.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+}
+
 size_t headerCb(char* p, size_t n, size_t m, void* u) {
     auto* hs = static_cast<ResponseMeta*>(u);
     const std::string line(p, n * m);
@@ -151,8 +175,17 @@ RangeInfo parseContentRange(const std::string& cr) {
 }
 
 std::string shortField(const std::string& v) {
-    if (v.size() <= (size_t)kMaxErrorField) return v;
-    return v.substr(0, (size_t)kMaxErrorField) + "...";
+    // Header values are server-controlled: keep only printable ASCII so a
+    // crafted value cannot inject control characters into errors or state.
+    std::string out;
+    out.reserve(v.size() < (size_t)kMaxErrorField ? v.size() : (size_t)kMaxErrorField);
+    for (char ch : v) {
+        if (out.size() >= (size_t)kMaxErrorField) break;
+        const unsigned char c = (unsigned char)ch;
+        out.push_back(c >= 0x20 && c < 0x7F ? ch : '?');
+    }
+    if (v.size() > out.size()) out += "...";
+    return out;
 }
 
 } // namespace
@@ -170,6 +203,10 @@ struct RangeImpl {
     std::stop_token stop;
     std::string etag;                 // resource identity from the first window
     std::string lastModified;
+    // Effective resource after redirects: origin must stay the same, and a
+    // changed path needs a matching validator to prove the same bytes.
+    std::string origin;
+    std::string path;
     std::string lastError;
 };
 
@@ -177,7 +214,7 @@ struct RangeImpl {
 // the transport failure for a non-Ok result.
 static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
                           std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
-                          std::string& detail) {
+                          std::string& detail, std::string& effective) {
     if (im->stop.stop_requested()) {
         im->cancelled = true;
         return FetchOutcome::Cancelled;
@@ -216,6 +253,9 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     const CURLcode rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
+    char* effectiveUrl = nullptr;
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &effectiveUrl);
+    if (effectiveUrl) effective = effectiveUrl;
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(c);
     body = std::move(sink.body);
@@ -247,7 +287,12 @@ static int fillWindow(RangeImpl* im) {
         return AVERROR_EXIT;
     }
     const int64_t start = im->pos;
-    int64_t end = start + kWindow - 1;
+    int64_t end = 0;
+    if (!addChecked(start, kWindow - 1, end)) {
+        // A wrapped end would look like EOF and be reported as a clean end.
+        im->lastError = "range window overflows at offset " + std::to_string(start);
+        return AVERROR(EIO);
+    }
     if (im->size >= 0 && end >= im->size) end = im->size - 1;
     if (end < start) return AVERROR_EOF;
 
@@ -255,7 +300,8 @@ static int fillWindow(RangeImpl* im) {
     long http = 0;
     ResponseMeta meta;
     std::string detail;
-    const FetchOutcome outcome = fetch(im, start, end, body, http, meta, detail);
+    std::string effective;
+    const FetchOutcome outcome = fetch(im, start, end, body, http, meta, detail, effective);
     im->httpCode = (int)http;
     switch (outcome) {
         case FetchOutcome::Cancelled:
@@ -326,25 +372,46 @@ static int fillWindow(RangeImpl* im) {
         return AVERROR(EIO);
     }
     // Resource identity: a changed validator means the bytes behind the same
-    // URL are different, so continuing would splice two resources.
+    // URL are different, so continuing would splice two resources. A
+    // validator that first appears says nothing about earlier windows, but
+    // once held it must stay present and equal: losing it drops the proof.
     const auto checkIdentity = [&](const std::string& got, std::string& held, const char* name) {
-        if (got.empty()) return true;
         if (held.empty()) {
-            held = got;
+            if (!got.empty()) held = got;
             return true;
         }
         if (got == held) return true;
         im->lastError = std::string("resource changed mid-stream: ") + name + " " +
-                        shortField(held) + " -> " + shortField(got);
+                        shortField(held) +
+                        (got.empty() ? " is missing from this response"
+                                     : " -> " + shortField(got));
         return false;
     };
     if (!checkIdentity(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
     if (!checkIdentity(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
 
+    // Effective-resource continuity: origin must stay identical, and a changed
+    // path is only acceptable while a held validator proves the same bytes.
+    const std::string origin = urlOrigin(effective);
+    const std::string path = urlPath(effective);
+    if (!origin.empty()) {
+        if (im->origin.empty()) {
+            im->origin = origin;
+            im->path = path;
+        } else if (origin != im->origin ||
+                   (path != im->path && im->etag.empty() && im->lastModified.empty())) {
+            im->lastError = "effective resource changed across redirects";
+            return AVERROR(EIO);
+        }
+    }
+
     im->ranged = true;
     if (info.total >= 0) im->size = info.total;
     im->window = std::move(body);
     im->windowPos = start;
+    // lastError describes the most recent transfer: a later success clears it,
+    // so a stale failure cannot turn a genuine end of input into a fault.
+    im->lastError.clear();
     return 0;
 }
 
@@ -379,8 +446,12 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
     }
     int w = whence & ~AVSEEK_SIZE;
     if (w == SEEK_END && im->size < 0) return AVERROR(ENOSUP);
-    int64_t absPos = (w == SEEK_SET) ? offset : (w == SEEK_CUR) ? im->pos + offset
-                     : (w == SEEK_END) ? im->size + offset : offset;
+    int64_t absPos = 0;
+    const bool ok = w == SEEK_SET   ? (absPos = offset, true)
+                    : w == SEEK_CUR ? addChecked(im->pos, offset, absPos)
+                    : w == SEEK_END ? addChecked(im->size, offset, absPos)
+                                    : (absPos = offset, true);
+    if (!ok) return AVERROR(EOVERFLOW);
     if (absPos < 0) return AVERROR(EINVAL);
     im->pos = absPos;
     // Inside the current window: keep it. Outside: drop (next read refills).
@@ -403,6 +474,7 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
     impl_->lastError.clear(); impl_->httpCode = 0; impl_->size = -1; impl_->ranged = false;
     impl_->pos = 0; impl_->window.clear(); impl_->windowPos = 0;
     impl_->cancelled = false; impl_->etag.clear(); impl_->lastModified.clear();
+    impl_->origin.clear(); impl_->path.clear();
     curl_global_init(CURL_GLOBAL_DEFAULT);
     impl_->avioBuf = (uint8_t*)av_malloc(64 * 1024);
     if (!impl_->avioBuf) { error = "range-avio: av_malloc failed"; return false; }

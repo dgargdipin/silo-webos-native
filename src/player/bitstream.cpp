@@ -144,10 +144,50 @@ AnnexBConverter::~AnnexBConverter() {
     if (bsf_) av_bsf_free((AVBSFContext**)&bsf_);
 }
 
+namespace {
+
+// The container's codec configuration is the framing proof: hvcC/avcC records
+// carry configurationVersion 1, Annex-B parameter sets open with a start code.
+bool startsWithStartCode(const std::vector<uint8_t>& e) {
+    return e.size() >= 4 && e[0] == 0 && e[1] == 0 &&
+           (e[2] == 1 || (e[2] == 0 && e[3] == 1));
+}
+
+// A complete Annex-B access unit: it starts with a start code, every NAL unit
+// carries at least its 2-byte header, and no header sets the forbidden bit.
+// Length-prefixed bytes are not rejected by shape alone (a 256-byte first NALU
+// opens 00 00 01 00), which is why framing also has to be proven by
+// configuration before this validation runs.
+bool validAnnexB(const std::string& b) {
+    const auto* d = (const unsigned char*)b.data();
+    const size_t n = b.size();
+    if (n < 4 || d[0] != 0 || d[1] != 0) return false;
+    size_t i = 0;
+    if (d[2] == 1) i = 3;
+    else if (d[2] == 0 && d[3] == 1) i = 4;
+    else return false;
+    while (true) {
+        size_t next = n;
+        for (size_t j = i; j + 2 < n; ++j) {
+            if (d[j] == 0 && d[j + 1] == 0 && d[j + 2] == 1) {
+                next = j;
+                break;
+            }
+        }
+        if (next - i < 2) return false;      // no room for the NAL header
+        if ((d[i] & 0x80) != 0) return false; // forbidden_zero_bit must be clear
+        if (next == n) return true;
+        i = next + 3;
+    }
+}
+
+} // namespace
+
 bool AnnexBConverter::open(const std::string& codecName, const std::vector<uint8_t>& extradata) {
     // Any open() attempt drops the previous context first: on failure the
     // converter is inactive and cannot pretend to have converted.
     if (bsf_) av_bsf_free((AVBSFContext**)&bsf_);
+    annexBInput_ = false;
     lastGrowthBytes_ = -1;
     const char* bsfName = nullptr;
     int codecId = AV_CODEC_ID_NONE;
@@ -159,6 +199,16 @@ bool AnnexBConverter::open(const std::string& codecName, const std::vector<uint8
         codecId = AV_CODEC_ID_HEVC;
     } else {
         return false;
+    }
+    // Ambiguous framing is a failure, not a pass-through: without hvcC/avcC
+    // or start-code parameter sets the bytes cannot be classified.
+    const bool annexb = startsWithStartCode(extradata);
+    if (!annexb && (extradata.empty() || extradata[0] != 1)) return false;
+    if (annexb) {
+        codec_ = codecName;
+        extradata_ = extradata;
+        annexBInput_ = true;
+        return true;
     }
     const AVBitStreamFilter* filter = av_bsf_get_by_name(bsfName);
     if (!filter) return false;
@@ -194,26 +244,28 @@ bool AnnexBConverter::reset() {
     return open(codec_, extradata_);
 }
 
-namespace {
-
-// The bsf emits Annex-B, so converted output must open with a start code.
-// Without this check a packet the bsf could not parse (it says
-// "The input looks like it is Annex B already" when extradata is missing)
-// would pass through as AVCC and be reported as converted.
-bool startsAnnexB(const std::string& b) {
-    const auto* d = (const unsigned char*)b.data();
-    return (b.size() >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1) ||
-           (b.size() >= 3 && d[0] == 0 && d[1] == 0 && d[2] == 1);
-}
-
-} // namespace
-
 bool AnnexBConverter::convert(const Packet& in, Packet& out) {
     lastGrowthBytes_ = -1;
+    if (!in.data || in.size() == 0) return false;
+    if (annexBInput_) {
+        // Framing is proven by configuration: validate the packet as a whole
+        // Annex-B unit and pass it through unchanged (metadata included).
+        std::string bytes = *in.data;
+        if (!validAnnexB(bytes)) return false;
+        if (codec_ == "hevc") {
+            if (stripHdr10_) bytes = stripHevcHdr10PlusSei(bytes);
+            if (stripDv_) bytes = stripHevcDolbyVisionNals(bytes);
+            if (bytes.empty()) return false;
+        }
+        lastGrowthBytes_ = (int64_t)bytes.size() - (int64_t)in.size();
+        out = in;
+        out.data = std::make_shared<const std::string>(std::move(bytes));
+        return true;
+    }
     AVBSFContext* ctx = (AVBSFContext*)bsf_;
     // av_bsf_send_packet treats a NULL/0-size packet as an EOF flush that
     // poisons the context, so empty input is rejected here explicitly.
-    if (!ctx || !in.data || in.size() == 0 || in.size() > (size_t)INT32_MAX) return false;
+    if (!ctx || in.size() > (size_t)INT32_MAX) return false;
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return false;
     pkt->data = (uint8_t*)in.data->data();
@@ -244,7 +296,7 @@ bool AnnexBConverter::convert(const Packet& in, Packet& out) {
         av_packet_unref(opkt);
     }
     av_packet_free(&opkt);
-    if (!any || !startsAnnexB(*joined)) return false;
+    if (!any || !validAnnexB(*joined)) return false;
     if (codec_ == "hevc") {
         // Metadata removal is opt-in: ordinary playback keeps HDR10+ SEI and
         // DV RPU/EL NALs exactly as the file carries them.

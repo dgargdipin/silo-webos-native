@@ -22,7 +22,9 @@ extern "C" {
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -37,16 +39,16 @@ extern "C" {
 namespace {
 constexpr int64_t kWin = 256 * 1024;
 
-std::string fixtureBytesPath() {
+std::string fixtureBytesPath(const char* name = "spike-clear.mkv") {
     for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
-        std::string cand = base + "/spike-clear.mkv";
+        std::string cand = base + "/" + name;
         if (std::filesystem::exists(cand)) return cand;
     }
     return "";
 }
 
-std::vector<uint8_t> fixturePayload() {
-    const std::string path = fixtureBytesPath();
+std::vector<uint8_t> fixturePayload(const char* name = "spike-clear.mkv") {
+    const std::string path = fixtureBytesPath(name);
     if (path.empty()) return {};
     std::ifstream f(path, std::ios::binary);
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -110,6 +112,11 @@ struct Server {
         std::lock_guard<std::mutex> lk(m);
         released = true;
         cv.notify_all();
+    }
+    // Arm a one-shot truncated response for the next transfer on /failafter.
+    void failNextBody() {
+        std::lock_guard<std::mutex> lk(m);
+        failNext = true;
     }
 
     int listenFd = -1;
@@ -191,6 +198,63 @@ private:
             cv.wait_for(wait, std::chrono::seconds(10), [&] { return released; });
         };
 
+        if (path == "/redirswitch") {
+            // The effective resource after the redirect changes between
+            // requests: identity continuity is broken.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /file.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /other.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path == "/other.mkv") {
+            serveWindow("", total);
+            return;
+        }
+        if (path == "/etagonce.mkv") {
+            // ETag on the first response only: the later range loses the
+            // identity proof.
+            serveWindow(reqNo == 1 ? std::string("ETag: \"v1\"\r\n") : std::string(), total);
+            return;
+        }
+        if (path == "/nostartotal.mkv") {
+            // Total is unknown ("*"), so the AVIO size stays unresolved.
+            if (s < 0) s = 0;
+            if (e >= total) e = total - 1;
+            const std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+                                  std::to_string(e - s + 1) + "\r\nContent-Range: bytes " +
+                                  std::to_string(s) + "-" + std::to_string(e) +
+                                  "/*\r\nConnection: close\r\n\r\n";
+            if (!sendAll(fd, h)) return;
+            sendAll(fd, std::string((const char*)data.data() + s, (size_t)(e - s + 1)));
+            return;
+        }
+        if (path == "/evilrange.mkv") {
+            // A server-controlled header value with control bytes must not
+            // reach diagnostics verbatim.
+            const std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes x" +
+                                  std::string(1, '\x01') + "y/" + std::to_string(total) +
+                                  "\r\nConnection: close\r\n\r\n";
+            sendAll(fd, h);
+            sendAll(fd, std::string((const char*)data.data(), 4));
+            return;
+        }
+        if (path == "/failafter.mkv") {
+            bool fail = false;
+            {
+                std::lock_guard<std::mutex> lk(m);
+                fail = failNext;
+                failNext = false;
+            }
+            if (!fail) {
+                serveWindow("", total);
+                return;
+            }
+            if (s < 0) s = 0;
+            if (e >= total) e = total - 1;
+            if (!sendAll(fd, header206(s, e, total, ""))) return;
+            sendAll(fd, std::string((const char*)data.data() + s, (size_t)((e - s + 1) / 2)));
+            return;
+        }
         if (path == "/redir") {
             sendAll(fd, "HTTP/1.1 307 Temporary Redirect\r\nLocation: /file.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
@@ -301,6 +365,7 @@ private:
     std::condition_variable cv;
     int requests = 0;
     bool released = false;
+    bool failNext = false;
 };
 
 void checkInventory(player::Demuxer& d) {
@@ -564,4 +629,146 @@ TEST_CASE("range-avio: no successful read survives cancellation") {
     CHECK(avio.cancelled());
     CHECK(srv.requestCount() == 1); // no refill was issued after cancellation
 }
+
+TEST_CASE("range-avio: demuxer cancellation aborts a stalled initial fetch") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::Demuxer d;
+    std::stop_source stop;
+    std::string err;
+    std::jthread canceller([&] {
+        srv.waitForRequests(1);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stop.request_stop();
+    });
+    const auto t0 = std::chrono::steady_clock::now();
+    // The server sent headers but never the body. FFmpeg's interrupt callback
+    // is not installed until the range open returns, so only the attempt's
+    // shared stop source can end this transfer.
+    const bool opened = d.openUrl(srv.base() + "/slowhead.mkv", err, {}, stop);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+    srv.release();
+    CHECK_FALSE(opened);
+    CHECK(d.errorClass() == player::DemuxError::Cancelled);
+    CHECK(ms < 5000);
+}
+
+TEST_CASE("range-avio: a validator that disappears invalidates the identity") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/etagonce.mkv", err));
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("ETag") != std::string::npos);
+    CHECK(avio.lastError().find("missing") != std::string::npos);
+
+    // A new attempt holds no validator, so the server's own first response is
+    // the identity proof again instead of an inherited failure.
+    REQUIRE(avio.open(srv.base() + "/etagonce.mkv", err));
+    auto* retry = avio.context();
+    REQUIRE(avio_seek(retry, 2 * kWin, SEEK_SET) == 2 * kWin);
+    CHECK(avio_read(retry, buf, sizeof(buf)) == 1024);
+}
+
+TEST_CASE("range-avio: a range window overflow is a failure, not EOF") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/nostartotal.mkv", err));
+    CHECK(avio.size() == -1); // total unknown: the window end must be computed
+    auto* pb = avio.context();
+    const int64_t far = std::numeric_limits<int64_t>::max() - 1024;
+    REQUIRE(avio_seek(pb, far, SEEK_SET) == far);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("overflow") != std::string::npos);
+}
+
+TEST_CASE("range-avio: redirect to another resource fails the refill") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/redirswitch", err));
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("effective resource") != std::string::npos);
+}
+
+TEST_CASE("range-avio: server-controlled header text is sanitized in diagnostics") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    CHECK_FALSE(avio.open(srv.base() + "/evilrange.mkv", err));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("Content-Range") != std::string::npos);
+    CHECK(avio.lastError().find('\x01') == std::string::npos);
+    CHECK(avio.lastError().find('?') != std::string::npos);
+}
+
+TEST_CASE("range-avio: demuxer separates cancellation and transfer failure from EOF") {
+    SUBCASE("genuine end of input") {
+        Server srv(fixturePayload());
+        REQUIRE(srv.start());
+        player::Demuxer d;
+        std::string err;
+        INFO(err);
+        REQUIRE(d.openUrl(srv.base() + "/file.mkv", err));
+        player::Packet p;
+        while (d.readNext(p)) {}
+        CHECK(d.eof());
+        CHECK(d.errorClass() == player::DemuxError::None);
+    }
+    SUBCASE("cancellation") {
+        Server srv(fixturePayload());
+        REQUIRE(srv.start());
+        std::stop_source stop;
+        player::Demuxer d;
+        std::string err;
+        INFO(err);
+        REQUIRE(d.openUrl(srv.base() + "/file.mkv", err, {}, stop));
+        player::Packet p;
+        REQUIRE(d.readNext(p));
+        stop.request_stop();
+        while (d.readNext(p)) {}
+        CHECK_FALSE(d.eof());
+        CHECK(d.errorClass() == player::DemuxError::Cancelled);
+    }
+    SUBCASE("transfer failure") {
+        Server srv(fixturePayload("spike3.mkv"));
+        REQUIRE(srv.start());
+        player::Demuxer d;
+        std::string err;
+        INFO(err);
+        REQUIRE(d.openUrl(srv.base() + "/failafter.mkv", err));
+        // Every later transfer is truncated behind a valid Content-Range.
+        srv.failNextBody();
+        const int64_t target = d.durationNs() > 0 ? d.durationNs() * 9 / 10 : 1000000000LL;
+        if (d.seekToNs(target)) {
+            player::Packet p;
+            while (d.readNext(p)) {}
+        }
+        CHECK_FALSE(d.eof());
+        CHECK(d.errorClass() != player::DemuxError::None);
+        CHECK(d.errorClass() != player::DemuxError::Cancelled);
+        INFO(d.error());
+        CHECK_FALSE(d.error().empty());
+    }
+}
+
 #endif

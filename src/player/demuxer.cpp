@@ -34,9 +34,10 @@ int64_t rescaleToNs(int64_t value, AVRational timeBase) {
 
 // Bridge from the caller's cancellation predicate into FFmpeg's interrupt
 // callback. The callback runs inside a read attempt, so it can only stop the
-// attempt at the next transfer boundary; for range AVIO it also requests the
-// stop source the token handed to RangeAvio came from, which aborts a queued
-// transfer and keeps every later one cancelled.
+// attempt at the next transfer boundary. The stop source is the attempt's
+// externally triggerable cancellation: the caller owns a copy, so a request
+// from another thread reaches curl directly even before this callback is
+// installed, and the predicate requests the same source for FFmpeg.
 struct CancelProbe {
     const CancelCheck* cancel = nullptr;
     std::stop_source* stop = nullptr;
@@ -44,6 +45,7 @@ struct CancelProbe {
 
 int cancelInterrupt(void* opaque) {
     auto* probe = static_cast<CancelProbe*>(opaque);
+    if (probe->stop && probe->stop->stop_requested()) return 1;
     if (probe->cancel && *probe->cancel && (*probe->cancel)()) {
         if (probe->stop) probe->stop->request_stop();
         return 1;
@@ -57,7 +59,9 @@ struct Demuxer::Impl {
     AVFormatContext* fmt = nullptr;
     std::unique_ptr<RangeAvio> avio; // owns AVIOContext while fmt->pb points at it
     CancelProbe probe;               // referenced by fmt->interrupt_callback
-    std::stop_source stop;           // range-avio token requested by the interrupt callback
+    // The attempt's cancellation, shared with curl and FFmpeg. A caller copy
+    // can have already requested it before open() is even reached.
+    std::stop_source stop;
 };
 
 Demuxer::Demuxer() : impl_(std::make_unique<Impl>()) {}
@@ -97,14 +101,25 @@ void Demuxer::close() {
     cancel_ = {};
 }
 
-void Demuxer::beginOpen(CancelCheck cancel) {
+void Demuxer::beginOpen(CancelCheck cancel, std::stop_source stop) {
     close();
     error_.clear();
     errorClass_ = DemuxError::None;
     cancel_ = std::move(cancel);
-    impl_->stop = std::stop_source{};
+    impl_->stop = std::move(stop);
     impl_->probe.cancel = &cancel_;
     impl_->probe.stop = &impl_->stop;
+}
+
+bool Demuxer::cancelled() const {
+    return (cancel_ && cancel_()) || impl_->stop.stop_requested();
+}
+
+bool Demuxer::sourceFailure(bool& fcancel, std::string& fdetail) const {
+    if (!impl_->avio) return false;
+    fcancel = impl_->avio->cancelled();
+    fdetail = impl_->avio->lastError();
+    return fcancel || !fdetail.empty();
 }
 
 bool Demuxer::failOpen(DemuxError cls, const std::string& message, std::string& error) {
@@ -191,8 +206,9 @@ bool hasDolbyVisionTag(const std::string& codecTag) {
     return codecTag == "dvhe" || codecTag == "dvh1";
 }
 
-bool Demuxer::open(const std::string& path, std::string& error, CancelCheck cancel) {
-    beginOpen(std::move(cancel));
+bool Demuxer::open(const std::string& path, std::string& error, CancelCheck cancel,
+                   std::stop_source stop) {
+    beginOpen(std::move(cancel), std::move(stop));
     source_ = path;
     // The context is allocated here so the attempt is interruptible before the
     // first read: avformat_open_input only honours a callback set on the
@@ -212,8 +228,9 @@ bool Demuxer::open(const std::string& path, std::string& error, CancelCheck canc
     return finishOpen(error);
 }
 
-bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel) {
-    beginOpen(std::move(cancel));
+bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel,
+                      std::stop_source stop) {
+    beginOpen(std::move(cancel), std::move(stop));
     source_ = url;
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
@@ -472,16 +489,31 @@ bool Demuxer::readNext(Packet& out) {
     int rc = av_read_frame(impl_->fmt, pkt);
     if (rc < 0) {
         av_packet_free(&pkt);
+        // Cancellation and a range transfer failure are not a clean end of
+        // input: FFmpeg can surface either as AVERROR_EOF once the read
+        // callback has failed, so the source is asked before EOF is believed.
+        bool sourceCancelled = false;
+        std::string sourceDetail;
+        const bool sourceFailed = sourceFailure(sourceCancelled, sourceDetail);
+        if (rc == AVERROR_EOF && cancelled()) sourceCancelled = true;
+        if (sourceCancelled || rc == AVERROR_EXIT) {
+            error_ = "read cancelled";
+            errorClass_ = DemuxError::Cancelled;
+            return false;
+        }
+        if (sourceFailed) {
+            error_ = "av_read_frame failed: " + sourceDetail;
+            errorClass_ = DemuxError::Read;
+            return false;
+        }
         if (rc == AVERROR_EOF) {
             eof_ = true;
             return false;
         }
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
-        // An abandoned read surfaces as AVERROR_EXIT (interrupt callback);
-        // report the attempt as cancelled, not as a source fault.
-        errorClass_ = (rc == AVERROR_EXIT || cancelled()) ? DemuxError::Cancelled : DemuxError::Read;
         error_ = "av_read_frame failed: " + std::string(buf);
+        errorClass_ = DemuxError::Read;
         return false;
     }
     const AVStream* st = impl_->fmt->streams[pkt->stream_index];
@@ -608,8 +640,16 @@ bool Demuxer::seekToNs(int64_t targetNs) {
     if (rc < 0) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
+        bool sourceCancelled = false;
+        std::string sourceDetail;
+        const bool sourceFailed = sourceFailure(sourceCancelled, sourceDetail);
         error_ = "av_seek_frame failed: " + std::string(buf);
-        errorClass_ = (rc == AVERROR_EXIT || cancelled()) ? DemuxError::Cancelled : DemuxError::Seek;
+        if (sourceCancelled || cancelled()) {
+            errorClass_ = DemuxError::Cancelled;
+        } else {
+            if (sourceFailed) error_ += " (range: " + sourceDetail + ")";
+            errorClass_ = DemuxError::Seek;
+        }
         return false;
     }
     eof_ = false;

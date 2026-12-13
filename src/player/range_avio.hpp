@@ -11,10 +11,13 @@ struct RangeImpl;
 // window; seek outside the window resets it and refills via a new
 // Range request. Redirects are followed (HTTP/HTTPS only, at most 10
 // hops). Strict: a 200 for a ranged request, a malformed or inconsistent
-// Content-Range, a changed ETag/Last-Modified/total, or a truncated body
-// fails with a classified error instead of corrupting the stream; every
-// transfer stays bounded to the requested window. Error strings never
-// echo the URL (it may carry credentials/signatures).
+// Content-Range, a changed or disappearing ETag/Last-Modified/total, a
+// redirect that changes the effective resource, an overflowing range or
+// seek, or a truncated body fails with a classified error instead of
+// corrupting the stream; every transfer stays bounded to the requested
+// window. Error strings never echo the URL (it may carry
+// credentials/signatures) and server-supplied header values are capped to
+// printable text.
 // Cancellation: setStopToken() aborts the probe and in-flight transfers
 // promptly; reads then fail with AVERROR_EXIT and cancelled() stays true,
 // so a caller can tell cancellation from EOF (AVERROR_EOF) and a fault.
