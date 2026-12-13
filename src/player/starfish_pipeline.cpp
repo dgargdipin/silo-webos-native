@@ -65,23 +65,37 @@ const char* callbackEventName(int type) {
 class StarfishPipeline final : public PipelineAdapter {
 public:
     ~StarfishPipeline() override {
-        const auto api = pinApi();
-        if (api) {
-            std::string err;
-            (void)unload(300, err);
+        {
+            const auto api = pinApi();
+            if (api) {
+                std::string err;
+                (void)unload(300, err);
+            }
         }
         // Callbacks dereference this adapter: stop new entries, then wait for
         // the ones already running (one may be blocked in Play()/setHdrInfo).
         callbackRegistry_.gate()->disable();
         callbackRegistry_.gate()->drain();
+        // Destroy the API OUTSIDE mutex_ and BEFORE reclaiming registrations:
+        // its destructor can invoke a callback synchronously, and that
+        // callback still reads its registration's gate. Reclaiming first would
+        // free the registration memory underneath it (and holding mutex_ here
+        // would deadlock that callback).
+        {
+            std::shared_ptr<StarfishMediaAPIs> api;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                api = std::move(api_);
+            }
+            api.reset();
+        }
         // A successful final unload proves only the registration it completed
         // on: earlier timed-out registrations stay owned until their own proof
-        // arrives. Unproven ones are abandoned so a late trampoline only ever
-        // touches the disabled gate, never freed memory.
+        // arrives. Unproven ones move to the process-wide retained registry so
+        // a late trampoline only ever touches a live registration and its
+        // disabled gate, never freed memory.
         callbackRegistry_.reclaimProven();
         callbackRegistry_.abandonUnproven();
-        std::lock_guard<std::mutex> lock(mutex_);
-        api_.reset();
     }
 
     // The TV libraries throw C++ exceptions across the ABI (observed:
@@ -192,20 +206,26 @@ public:
         auto* registration = callbackRegistry_.add(loadContext, this);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
             auto* registration = static_cast<CallbackRegistry::Registration*>(data);
-            // Keep the gate alive locally: an abandoned registration may
+            // Keep the gate alive locally: a retained registration may
             // outlive the adapter, and leave() must complete on a live gate.
             const std::shared_ptr<CallbackGate> gate = registration->gate;
+            // Proof belongs to the registration, not to the EosTracker's
+            // current context: a late UNLOADCOMPLETED from an earlier
+            // timed-out load still proves that load's teardown even though
+            // dispatch rejects it as stale.
+            const bool unloadCompleted = callbackEvent(type) == CallbackEvent::UnloadCompleted;
             // The gate lives outside the adapter: it can be checked even while
             // the adapter is being destroyed, and drain() keeps the adapter
             // alive until this callback leaves.
-            if (!gate->enter()) return;
+            if (!gate->enter()) {
+                // Adapter gone or going: dispatch nothing, but process the late
+                // teardown proof before rejecting so its retained registration
+                // is reclaimed instead of leaking.
+                CallbackRegistry::onDisabledCallback(*registration, unloadCompleted);
+                return;
+            }
             try {
-                // Proof belongs to the registration, not to the EosTracker's
-                // current context: a late UNLOADCOMPLETED from an earlier
-                // timed-out load still proves that load's teardown even though
-                // dispatch rejects it as stale.
-                if (callbackEvent(type) == CallbackEvent::UnloadCompleted)
-                    CallbackRegistry::proveTeardown(*registration);
+                if (unloadCompleted) CallbackRegistry::proveTeardown(*registration);
                 static_cast<StarfishPipeline*>(registration->owner)
                     ->onEvent(type, numValue, strValue, registration->generation);
             } catch (...) {
@@ -219,10 +239,14 @@ public:
             error = "Starfish Load failed (payload follows in log)";
             recordError(error);
             std::fprintf(stderr, "silo-player: Load payload: %s\n", payload.c_str());
+            // Destroy the API outside mutex_ (its destructor may call back).
+            std::shared_ptr<StarfishMediaAPIs> failed;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                api_.reset();
+                failed = std::move(api_);
             }
+            failed.reset();
+            api.reset(); // drop this load's pin too, outside the lock
             return false;
         }
         {

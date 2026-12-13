@@ -161,7 +161,8 @@ private:
 // on, so a registration may only be freed once ITS OWN teardown was proven (an
 // UNLOADCOMPLETED delivered for it): a later successful unload proves nothing
 // about an earlier timed-out one. Registrations are main-thread owned; a
-// trampoline only flips its own registration's proof flag.
+// trampoline only touches its own registration (proof, and reclaim once the
+// adapter is gone).
 class CallbackRegistry {
 public:
     struct Registration {
@@ -193,29 +194,62 @@ public:
         registration.teardownProven.store(true);
     }
 
+    // A trampoline that reached a disabled gate still processes a late
+    // UNLOADCOMPLETED before being rejected: the proof belongs to this
+    // registration, and once it is retained (adapter destroyed) the proof lets
+    // the retained memory be reclaimed instead of leaking until exit. Nothing
+    // is dispatched -- the adapter is gone or going.
+    static void onDisabledCallback(Registration& registration, bool unloadCompleted) {
+        if (!unloadCompleted) return;
+        Retained& retained = retainedRegistry();
+        std::lock_guard<std::mutex> lock(retained.mutex);
+        registration.teardownProven.store(true);
+        for (auto it = retained.registrations.begin(); it != retained.registrations.end(); ++it) {
+            if (it->get() == &registration) {
+                // Freed under the lock, before the caller (which holds its own
+                // gate copy) returns; the registration is not touched again.
+                retained.registrations.erase(it);
+                return;
+            }
+        }
+    }
+
     // Free every registration whose teardown is proven; unproven ones stay
     // owned. Call only with the gate drained (no callback in flight).
     size_t reclaimProven() {
-        size_t retained = 0;
+        // Serialize with a late callback proving its registration from the
+        // retained registry: a proof must not race the decision to free.
+        Retained& retained = retainedRegistry();
+        std::lock_guard<std::mutex> lock(retained.mutex);
+        size_t remaining = 0;
         for (auto it = registrations_.begin(); it != registrations_.end();) {
             if ((*it)->teardownProven.load()) {
                 it = registrations_.erase(it);
             } else {
                 ++it;
-                ++retained;
+                ++remaining;
             }
         }
-        return retained;
+        return remaining;
     }
 
-    // Adapter destruction: stop owning the unproven registrations without
-    // freeing them; a late trampoline may still dereference one and only
-    // touches the disabled gate. Proven ones are freed.
+    // Adapter destruction: the unproven registrations move to the process-wide
+    // retained registry, which outlives the adapter. A late trampoline may
+    // still dereference one (only touching its live registration and the
+    // disabled gate), and a late teardown proof reclaims it from there.
+    // Proven ones are freed.
     void abandonUnproven() {
-        for (auto& registration : registrations_) {
-            if (!registration->teardownProven.load()) (void)registration.release();
-        }
+        Retained& retained = retainedRegistry();
+        std::lock_guard<std::mutex> lock(retained.mutex);
+        for (auto& registration : registrations_)
+            retained.registrations.push_back(std::move(registration));
         registrations_.clear();
+        // A proof that arrived while the adapter was being destroyed (a late
+        // callback under a disabled gate) is already reclaimable.
+        for (auto it = retained.registrations.begin(); it != retained.registrations.end();) {
+            if ((*it)->teardownProven.load()) it = retained.registrations.erase(it);
+            else ++it;
+        }
     }
 
     size_t size() const { return registrations_.size(); }
@@ -226,7 +260,26 @@ public:
         return count;
     }
 
+    // Registrations retained after their adapter was destroyed (tests).
+    static size_t retainedSize() {
+        Retained& retained = retainedRegistry();
+        std::lock_guard<std::mutex> lock(retained.mutex);
+        return retained.registrations.size();
+    }
+
 private:
+    // Registrations abandoned by destroyed adapters, shared by the process:
+    // they must outlive their adapter, and are freed once their own teardown
+    // proof arrives. Destroyed only at exit, when no callback can still run.
+    struct Retained {
+        std::mutex mutex;
+        std::deque<std::unique_ptr<Registration>> registrations;
+    };
+    static Retained& retainedRegistry() {
+        static Retained retained;
+        return retained;
+    }
+
     std::shared_ptr<CallbackGate> gate_;
     std::deque<std::unique_ptr<Registration>> registrations_;
 };

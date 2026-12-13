@@ -1244,14 +1244,27 @@ TEST_CASE("callback registry: a final unload proves only its own registration") 
 }
 
 TEST_CASE("callback registry: a failed unload retains only unproven registrations") {
+    const size_t baseline = player::CallbackRegistry::retainedSize();
     player::CallbackRegistry registry;
     auto* proven = registry.add(1, nullptr);
-    (void)registry.add(2, nullptr);
+    auto* late = registry.add(2, nullptr);
     player::CallbackRegistry::proveTeardown(*proven);
     // Failed final unload: nothing new is proven, but the earlier proof still
     // reclaims its registration instead of leaking every registration.
     CHECK(registry.reclaimProven() == 1);
     CHECK(registry.unproven() == 1);
+    // Adapter destruction: the unproven registration outlives it (a late
+    // callback may still dereference it) instead of being freed.
+    registry.abandonUnproven();
+    CHECK(registry.size() == 0);
+    CHECK(player::CallbackRegistry::retainedSize() == baseline + 1);
+    // A late non-teardown callback is rejected without reclaiming anything.
+    player::CallbackRegistry::onDisabledCallback(*late, false);
+    CHECK(player::CallbackRegistry::retainedSize() == baseline + 1);
+    // A late UNLOADCOMPLETED still proves teardown: the retained registration
+    // is reclaimed, so the production path does not leak.
+    player::CallbackRegistry::onDisabledCallback(*late, true);
+    CHECK(player::CallbackRegistry::retainedSize() == baseline);
 }
 
 TEST_CASE("callback error: a retired registration cannot update current error statistics") {
