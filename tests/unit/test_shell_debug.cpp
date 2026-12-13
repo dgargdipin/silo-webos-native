@@ -185,12 +185,13 @@ TEST_CASE("m2 debug input is bounded") {
     auto res = cli.Post("/input", R"({"key":"right"})", "application/json");
     REQUIRE(res);
     CHECK(res->status == 503); // full queue is surfaced, not dropped silently
-    rt.step(t0);              // drain one batch
+    // Drains in bounded per-frame batches (kMaxCommandsPerFrame each).
+    for (int i = 0; i < 8; ++i) rt.step(t0);
     res = cli.Post("/input", R"({"key":"enter"})", "application/json");
     REQUIRE(res);
     CHECK(res->status == 200);
     // FIFO: 64 rights then enter; focus clamps at the last edge.
-    rt.step(t0);
+    for (int i = 0; i < 8; ++i) rt.step(t0);
     CHECK(ui::findElement(rt.shell().root(), "shell-status")->text == "Enter Two");
     srv.stop();
 }
@@ -274,6 +275,63 @@ TEST_CASE("m3 runtime adds and removes sources, persisting them") {
     platform::ShellRuntime reloaded(t0, sourcesPath.string());
     CHECK(reloaded.focusedId() == "source-0");
     CHECK(ui::findElement(reloaded.root(), "source-1") == nullptr);
+    std::error_code ec;
+    fs::remove(mediaPath, ec);
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 source commands are admitted, applied on the frame thread and pollable") {
+    namespace fs = std::filesystem;
+    const fs::path mediaPath = fs::temp_directory_path() / "silo-cmd-media.mkv";
+    std::ofstream(mediaPath) << "x";
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-cmd-sources.json";
+    {
+        std::error_code ec;
+        fs::remove(sourcesPath, ec);
+    }
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+
+    std::string error;
+    const std::uint64_t addId =
+        rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                  mediaPath.string(), error);
+    REQUIRE(addId != 0);
+    CHECK(ui::findElement(rt.root(), "sources-empty") != nullptr); // not applied yet
+    rt.step(t0);
+    CHECK(ui::findElement(rt.root(), "source-0") != nullptr);
+    std::uint64_t generation = 0;
+    CHECK(rt.completion(addId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(fs::exists(sourcesPath)); // durable before reporting applied
+
+    // A rejected command carries the reason, never a silent success.
+    const std::uint64_t badId =
+        rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                  "smb://nas/x.mkv", error);
+    REQUIRE(badId != 0);
+    rt.step(t0);
+    CHECK(rt.completion(badId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Rejected);
+    CHECK(error.find("unsupported") != std::string::npos);
+
+    // A Back that changes the route cancels work still queued behind it:
+    // fill one frame's command budget, then queue Back plus a source add.
+    for (int i = 0; i < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
+        REQUIRE(rt.enqueue(ui::RemoteKey::Right));
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    const std::uint64_t staleId =
+        rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                  "http://host/late.mkv", error);
+    REQUIRE(staleId != 0);
+    rt.step(t0); // the frame budget is spent on the Rights
+    rt.step(t0); // Back applies (route generation bumps), the add is cancelled
+    CHECK(rt.route() == "shell");
+    CHECK(rt.completion(staleId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Cancelled);
+    CHECK(rt.completion(999999, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Expired);
+
     std::error_code ec;
     fs::remove(mediaPath, ec);
     fs::remove(sourcesPath, ec);

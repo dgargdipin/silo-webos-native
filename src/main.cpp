@@ -1001,11 +1001,36 @@ int main(int argc, char** argv) {
         };
         server.setKeyHandler(handleRemoteKey);
         if (shellRuntime) {
-            server.setSourceHandler(
-                [rt = shellRuntime.get()](const std::string& uri, std::string& error) {
-                    return rt->addSource(uri, error);
-                },
-                [rt = shellRuntime.get()](const std::string& uri) { return rt->removeSource(uri); });
+            // Admission only: the frame thread applies and records the result,
+            // so an HTTP worker never touches the live UI or the store.
+            server.setSourceHandler([rt = shellRuntime.get()](const std::string& uri, bool add) {
+                debugapi::Server::CommandAck ack;
+                std::string error;
+                ack.id = rt->submit(add ? platform::ShellRuntime::CommandOp::AddSource
+                                        : platform::ShellRuntime::CommandOp::RemoveSource,
+                                    ui::RemoteKey::Enter, uri, error);
+                ack.accepted = ack.id != 0;
+                ack.error = error;
+                return ack;
+            });
+            server.setCommandLookup([rt = shellRuntime.get()](std::uint64_t id) -> std::string {
+                std::string error;
+                std::uint64_t generation = 0;
+                const auto state = rt->completion(id, error, generation);
+                const char* name = "idle";
+                switch (state) {
+                    case platform::ShellRuntime::CommandResult::State::Applied: name = "applied"; break;
+                    case platform::ShellRuntime::CommandResult::State::Rejected: name = "rejected"; break;
+                    case platform::ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
+                    case platform::ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
+                    default: break;
+                }
+                return nlohmann::json{{"id", id},
+                                      {"state", name},
+                                      {"error", error},
+                                      {"routeGeneration", generation}}
+                    .dump();
+            });
         }
         surface.setRemoteKeyHandler([handleRemoteKey](ui::RemoteKey key) { handleRemoteKey(key); });
         // Publish the first real snapshot BEFORE the server accepts

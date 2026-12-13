@@ -88,12 +88,21 @@ public:
     void setScreenshotProvider(std::function<bool(std::string&)> fn) { screenshotProvider_ = std::move(fn); }
     // Returns true when the key was accepted (queued); false => /input 503.
     void setKeyHandler(std::function<bool(ui::RemoteKey)> fn) { keyHandler_ = std::move(fn); }
-    // POST /sources {"url": "<uri>"} -> add | DELETE-style {"remove": uri}.
-    // Returns false with a reason when the source is refused.
-    void setSourceHandler(std::function<bool(const std::string&, std::string&)> add,
-                          std::function<bool(const std::string&)> remove) {
-        addSource_ = std::move(add);
-        removeSource_ = std::move(remove);
+    // POST /sources {"url": ...} | {"remove": ...} enqueues a frame-thread
+    // command; the HTTP response is an admission (202 + command id), never a
+    // claim that the mutation happened.
+    struct CommandAck {
+        bool accepted = false;
+        std::uint64_t id = 0;
+        std::string error;
+    };
+    void setSourceHandler(std::function<CommandAck(const std::string&, bool add)> handler) {
+        sourceHandler_ = std::move(handler);
+    }
+    // JSON for GET /commands/{id}: {"id":n,"state":"applied|rejected|cancelled|expired",
+    // "error":..., "routeGeneration":n}. Empty string when unknown.
+    void setCommandLookup(std::function<std::string(std::uint64_t)> fn) {
+        commandLookup_ = std::move(fn);
     }
 
     bool start(const Config& cfg);
@@ -135,8 +144,8 @@ private:
     State published_;
     std::function<bool(std::string&)> screenshotProvider_;
     std::function<bool(ui::RemoteKey)> keyHandler_;
-    std::function<bool(const std::string&, std::string&)> addSource_;
-    std::function<bool(const std::string&)> removeSource_;
+    std::function<CommandAck(const std::string&, bool)> sourceHandler_;
+    std::function<std::string(std::uint64_t)> commandLookup_;
 
     std::mutex logMutex_;
     std::deque<std::string> log_; // last 50 lines, server-side

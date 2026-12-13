@@ -105,32 +105,140 @@ std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
     return out;
 }
 
-bool ShellRuntime::enqueue(ui::RemoteKey key) {
-    std::lock_guard<std::mutex> lock(queueMutex_);
-    if (queued_.size() >= kMaxQueued) return false;
-    queued_.push_back(key);
-    return true;
+std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
+                                  std::string& error) {
+    constexpr std::size_t kMaxUriBytes = 2048;
+    constexpr std::size_t kMaxCompletions = 256;
+    if (uri.size() > kMaxUriBytes) {
+        error = "source uri too long";
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    if (commands_.size() >= kMaxQueued) {
+        error = "command queue full";
+        return 0;
+    }
+    Command cmd;
+    cmd.id = nextCommandId_++;
+    cmd.op = op;
+    cmd.key = key;
+    cmd.uri = uri;
+    cmd.routeGeneration = routeGeneration_;
+    commands_.push_back(std::move(cmd));
+    // Bound the completion log without dropping an id the caller may still
+    // poll: oldest entries expire first.
+    while (completions_.size() > kMaxCompletions) completions_.pop_front();
+    return commands_.back().id;
 }
 
-void ShellRuntime::step(ui::FrameTime now) {
-    std::deque<ui::RemoteKey> batch;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        batch.swap(queued_);
+ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, std::string& error,
+                                                           std::uint64_t& routeGeneration) const {
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    for (const CommandResult& r : completions_) {
+        if (r.id != id) continue;
+        error = r.error;
+        routeGeneration = r.routeGeneration;
+        return r.state;
     }
-    for (ui::RemoteKey key : batch) {
-        if (sourcesScreen_) {
-            const auto action = sourcesScreen_->handleKey(key, now);
-            if (action == ui::SourcesScreen::Action::Back) {
-                sourcesScreen_.reset();
-                route_ = "shell";
-            } else if (action == ui::SourcesScreen::Action::OpenSelected) {
-                if (const media::MediaSource* selected = sourcesModel_->selected())
-                    pendingOpen_ = *selected;
+    error = "unknown or expired command";
+    routeGeneration = routeGeneration_;
+    return CommandResult::State::Expired;
+}
+
+void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
+                                 std::uint64_t generation) {
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    constexpr std::size_t kMaxCompletions = 256;
+    completions_.push_back(CommandResult{id, state, std::move(error), generation});
+    while (completions_.size() > kMaxCompletions) completions_.pop_front();
+}
+
+void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
+    if (cmd.routeGeneration != routeGeneration_) {
+        finishCommand(cmd.id, CommandResult::State::Cancelled, "route changed",
+                      routeGeneration_);
+        return;
+    }
+    switch (cmd.op) {
+        case CommandOp::Key: {
+            if (sourcesScreen_) {
+                const auto action = sourcesScreen_->handleKey(cmd.key, now);
+                if (action == ui::SourcesScreen::Action::Back) {
+                    sourcesScreen_.reset();
+                    route_ = "shell";
+                    ++routeGeneration_; // invalidates queued route work
+                } else if (action == ui::SourcesScreen::Action::OpenSelected) {
+                    if (const media::MediaSource* selected = sourcesModel_->selected())
+                        pendingOpen_ = *selected;
+                }
+            } else {
+                shell_.handleKey(cmd.key, now);
             }
+            finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+            return;
+        }
+        case CommandOp::AddSource:
+        case CommandOp::RemoveSource: {
+            std::string error;
+            const bool ok = cmd.op == CommandOp::AddSource ? addSource(cmd.uri, error)
+                                                           : removeSource(cmd.uri);
+            finishCommand(cmd.id, ok ? CommandResult::State::Applied
+                                     : CommandResult::State::Rejected,
+                          ok ? std::string() : error, routeGeneration_);
+            return;
+        }
+    }
+}
+
+bool ShellRuntime::enqueue(ui::RemoteKey key) {
+    std::string error;
+    if (submit(CommandOp::Key, key, {}, error) != 0) return true;
+    // Queue full: coalesce-admit Back/Stop so navigation can never wedge.
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    if (key == ui::RemoteKey::Back && !commands_.empty()) {
+        commands_.back().key = ui::RemoteKey::Back;
+        return true;
+    }
+    return false;
+}
+
+
+void ShellRuntime::step(ui::FrameTime now) {
+    std::deque<Command> batch;
+    {
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        batch.swap(commands_);
+    }
+    // Bounded per-frame work: commands are applied in FIFO order, never while
+    // the queue mutex is held (callbacks may call back into the runtime).
+    int applied = 0;
+    std::deque<Command> deferred;
+    for (const Command& cmd : batch) {
+        if (applied >= kMaxCommandsPerFrame) {
+            deferred.push_back(cmd); // keep FIFO order for the next frame
             continue;
         }
-        shell_.handleKey(key, now);
+        applyCommand(cmd, now);
+        ++applied;
+    }
+    if (!deferred.empty()) {
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        // Commands submitted while this frame ran are newer: they stay behind.
+        commands_.insert(commands_.end(), deferred.begin(), deferred.end());
+    }
+    // Physical remote keys arrive on the frame thread already; keep that path
+    // dead simple and ordered with the command queue above.
+    std::deque<ui::RemoteKey> keys;
+    {
+        std::lock_guard<std::mutex> lock(queueMutex_);
+        keys.swap(queued_);
+    }
+    for (ui::RemoteKey key : keys) {
+        Command cmd;
+        cmd.op = CommandOp::Key;
+        cmd.key = key;
+        cmd.routeGeneration = routeGeneration_;
+        applyCommand(cmd, now);
     }
 }
 

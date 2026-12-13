@@ -174,26 +174,38 @@ bool Server::start(const Config& cfg) {
             res.set_content("{\"error\":\"bad body\"}", "application/json");
             return;
         }
-        if (!remove.empty()) {
-            if (!removeSource_ || !removeSource_(remove)) {
-                res.status = 404;
-                res.set_content("{\"error\":\"source not found\"}", "application/json");
-                return;
-            }
-            logLine("sources: removed " + remove);
-            res.set_content(nlohmann::json{{"ok", true}, {"removed", remove}}.dump(),
-                            "application/json");
-            return;
-        }
-        std::string error;
-        if (!addSource_ || !addSource_(url, error)) {
+        const bool adding = remove.empty();
+        const std::string payload = adding ? url : remove;
+        if (!sourceHandler_ || payload.empty()) {
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", error.empty() ? "source refused" : error}}.dump(),
+            res.set_content("{\"error\":\"missing url\"}", "application/json");
+            return;
+        }
+        const CommandAck ack = sourceHandler_(payload, adding);
+        if (!ack.accepted) {
+            res.status = 503;
+            res.set_content(nlohmann::json{{"error", ack.error.empty() ? "not accepted" : ack.error}}
+                                .dump(),
                             "application/json");
             return;
         }
-        logLine("sources: added " + url);
-        res.set_content(nlohmann::json{{"ok", true}, {"url", url}}.dump(), "application/json");
+        // Admission only; the frame thread applies and records the result.
+        logLine(std::string("sources: ") + (adding ? "add queued" : "remove queued"));
+        res.status = 202;
+        res.set_content(nlohmann::json{{"queued", true}, {"id", ack.id}}.dump(),
+                        "application/json");
+    });
+
+    svr.Get(R"(/commands/(\d+))", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        const std::uint64_t id = std::strtoull(req.matches[1].str().c_str(), nullptr, 10);
+        const std::string body = commandLookup_ ? commandLookup_(id) : std::string();
+        if (body.empty()) {
+            res.status = 404;
+            res.set_content("{\"error\":\"unknown command\"}", "application/json");
+            return;
+        }
+        res.set_content(body, "application/json");
     });
 
     // 127.0.0.1 unless lan && tokenSet (bindAny).

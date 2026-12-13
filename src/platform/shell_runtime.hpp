@@ -44,10 +44,30 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
 class ShellRuntime {
 public:
     static constexpr std::size_t kMaxQueued = 64;
+    // Bounded per-frame command application (FIFO, remainder next frame).
+    static constexpr int kMaxCommandsPerFrame = 16;
     // sourcesPath: when set, the Sources screen is the initial route (its
     // model is loaded from that JSON file); otherwise the M2 shell runs.
     explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "");
 
+    // Cross-thread command submission (HTTP workers, physical remote). Every
+    // externally initiated mutation goes through this one bounded FIFO and is
+    // applied on the frame thread; the caller gets an id to poll, never a
+    // claim that the work happened.
+    enum class CommandOp { Key, AddSource, RemoveSource };
+    struct CommandResult {
+        enum class State { Idle, Applied, Rejected, Cancelled, Expired };
+        std::uint64_t id = 0;
+        State state = State::Idle;
+        std::string error;
+        std::uint64_t routeGeneration = 0;
+    };
+    // Returns 0 with a reason when the queue is full or the payload is
+    // invalid; otherwise the command id.
+    std::uint64_t submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
+                         std::string& error);
+    CommandResult::State completion(std::uint64_t id, std::string& error,
+                                    std::uint64_t& routeGeneration) const;
     bool enqueue(ui::RemoteKey key);
     void step(ui::FrameTime now);
     const ui::Shell& shell() const { return shell_; }
@@ -77,6 +97,22 @@ private:
     std::optional<media::SourcesModel> sourcesModel_;
     std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
     std::optional<media::MediaSource> pendingOpen_;
+
+    struct Command {
+        std::uint64_t id = 0;
+        CommandOp op = CommandOp::Key;
+        ui::RemoteKey key = ui::RemoteKey::Enter;
+        std::string uri;
+        std::uint64_t routeGeneration = 0;
+    };
+    void applyCommand(const Command& cmd, ui::FrameTime now);
+    void finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
+                       std::uint64_t generation);
+    mutable std::mutex commandMutex_;
+    std::deque<Command> commands_;
+    std::deque<CommandResult> completions_; // bounded, newest last
+    std::uint64_t nextCommandId_ = 1;
+    std::uint64_t routeGeneration_ = 1;
     mutable std::mutex queueMutex_;
     std::deque<ui::RemoteKey> queued_;
     PlayerDiagnostics diagnostics_;

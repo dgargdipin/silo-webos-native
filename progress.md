@@ -734,3 +734,13 @@ vendoring manifest/README (final review)`):
     live session (route "player", state, observed position or null, error,
     first-frame, stream ids, fed/skipped/refused counts, route codecs, DV
     profile, passthrough flag) instead of a stale default.
+- M3 remediation Wave C (platform lane, Astra decision 6 / finding 6):
+  every externally initiated mutation now goes through one bounded,
+  frame-owned command queue. /input and /sources admit a command id (202
+  for sources), the frame thread applies at most 16 per frame in FIFO
+  order, and results are pollable at GET /commands/{id}
+  (applied/rejected/cancelled/expired). Route changes bump a generation
+  that cancels work queued for the old route, and a full queue still
+  coalesce-admits Back so navigation cannot wedge. HTTP workers never
+  touch the UI, session or store. Host-tested ordering, admission,
+  rejection reasons, cancellation and expiry.
