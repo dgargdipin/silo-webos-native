@@ -203,9 +203,12 @@ def open_and_settle(api, previous_attempt, timeout_s=40):
     def terminal():
         state = api.state()
         player = player_of(state)
-        if not str(state.get("route", "")).startswith("player"):
+        # The visible route is deliberately not part of this match: production
+        # retains the terminal record after it returns to the list, so a short
+        # attempt can be terminal (and back on Sources) before this poll runs.
+        if not terminal_resolved(player):
             return None
-        return (state, player) if terminal_resolved(player) else None
+        return (state, player) if attempt_of(player) == attempt else None
 
     state, player = wait_for(terminal, timeout_s, "terminal evidence with a resolved cleanup")
     session = session_of(player)
@@ -223,6 +226,20 @@ def open_and_settle(api, previous_attempt, timeout_s=40):
                "no frame was seen but the outcome is %r" % (session.get("outcome"),), state)
         expect(bool(session.get("error")), "failed attempt has no error text", state)
     return attempt
+
+
+def leave_player(api, timeout_s=25):
+    """Returns the state of the list route, leaving the player only if it is
+    still the visible route: an attempt that already ended (terminal evidence is
+    retained after returning to Sources) must not be sent a Back that would
+    navigate the list underneath instead."""
+    def on_list():
+        state = api.state()
+        return state if not str(state.get("route", "")).startswith("player") else None
+
+    if str(api.state().get("route", "")).startswith("player"):
+        api.key("back")
+    return wait_for(on_list, timeout_s, "return to the list")
 
 
 def run_flow(api, uri, allow_session_only):
@@ -244,14 +261,8 @@ def run_flow(api, uri, allow_session_only):
     # 3. Enter opens it: the typed evidence appears with a fresh attempt id.
     first_attempt = open_and_settle(api, None)
 
-    # 4. Back stops the attempt and returns to the list with the source kept.
-    api.key("back")
-
-    def left_player():
-        state = api.state()
-        return state if not str(state.get("route", "")).startswith("player") else None
-
-    st = wait_for(left_player, 25, "return to the list")
+    # 4. The attempt returns to the list with the source kept.
+    st = leave_player(api)
     ids = [e.get("id") for e in st.get("elements", [])]
     expect("source-0" in ids, "source disappeared after playback", st)
     # Terminal evidence is retained: the attempt is still answerable, with its
@@ -267,8 +278,7 @@ def run_flow(api, uri, allow_session_only):
     second_attempt = open_and_settle(api, first_attempt)
     expect(second_attempt > first_attempt,
            "the second open reused attempt %r" % (second_attempt,))
-    api.key("back")
-    wait_for(left_player, 25, "return to the list after the second attempt")
+    leave_player(api)
 
 
 def self_test():

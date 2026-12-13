@@ -1,0 +1,270 @@
+#include <doctest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "media/sources_model.hpp"
+#include "platform/application.hpp"
+
+// The frame-owned application service: one command FIFO for physical and debug
+// input, the pending-open lifecycle (window wait, probing, cancellation) and
+// the player's input and transport. A recording binding stands in for
+// media::PlayerSession, so the controller is exercised without media I/O.
+
+using namespace std::chrono_literals;
+using nlohmann::json;
+using platform::AppCommand;
+using platform::Application;
+using platform::PlayerBinding;
+using platform::ShellRuntime;
+using platform::WindowState;
+
+namespace {
+
+constexpr ui::FrameTime kStart{};
+// The exported plane a device reports once Wayland exported the window.
+const WindowState kReady{true, "win-7"};
+
+// One registered, available source: the Sources screen must be able to open it.
+std::filesystem::path sourcesWithOneMedia(const std::string& name) {
+    namespace fs = std::filesystem;
+    const fs::path media = fs::temp_directory_path() / ("silo-app-" + name + ".mkv");
+    std::ofstream(media) << "x";
+    const fs::path list = fs::temp_directory_path() / ("silo-app-" + name + ".json");
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add(media.string(), error));
+    REQUIRE(model.save(list.string(), error));
+    return list;
+}
+
+void removeSources(const std::filesystem::path& list) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove(fs::path(list).replace_extension(".mkv"), ec);
+    fs::remove(list, ec);
+}
+
+// Recording binding: every call the controller makes is observed, and each
+// answer is scripted per test.
+struct StubPlayer {
+    PlayerBinding::OpenState openState = PlayerBinding::OpenState::Opened;
+    PlayerBinding::OpenState pollState = PlayerBinding::OpenState::Opened;
+    bool active = true;
+    bool paused = false;
+    std::string evidence = "{}";
+    std::vector<std::string> calls;
+    int opens = 0;
+    int stopCalls = 0;
+    std::int64_t seekTarget = -1;
+
+    PlayerBinding binding() {
+        PlayerBinding b;
+        b.open = [this](const std::string& uri, const std::string&, std::string& error) {
+            ++opens;
+            calls.push_back("open");
+            if (openState == PlayerBinding::OpenState::Failed) error = "probe refused";
+            return openState;
+        };
+        b.poll = [this](std::string& error) {
+            calls.push_back("poll");
+            if (pollState == PlayerBinding::OpenState::Failed) error = "probe refused";
+            return pollState;
+        };
+        b.pause = [this](std::string&) {
+            calls.push_back("pause");
+            paused = true;
+            return true;
+        };
+        b.resume = [this](std::string&) {
+            calls.push_back("resume");
+            paused = false;
+            return true;
+        };
+        b.stop = [this](std::string&) {
+            calls.push_back("stop");
+            ++stopCalls;
+            active = false;
+            return true;
+        };
+        b.seekTo = [this](std::int64_t targetNs, std::string&) {
+            calls.push_back("seek");
+            seekTarget = targetNs;
+            return true;
+        };
+        b.active = [this] { return active; };
+        b.hudModel = [this] {
+            ui::PlayerHudModel model;
+            model.title = "Fixture";
+            model.paused = paused;
+            model.positionNs = 60'000'000'000LL;
+            model.durationNs = 600'000'000'000LL;
+            return model;
+        };
+        b.evidence = [this] { return evidence; };
+        return b;
+    }
+};
+
+const std::string* elementText(const platform::AppSnapshot& snapshot, const std::string& id) {
+    for (const debugapi::Element& e : snapshot.state.elements)
+        if (e.id == id) return &e.text;
+    return nullptr;
+}
+
+// Opens the selected source and asserts the attempt owns the plane.
+void openAttempt(Application& app, StubPlayer& player) {
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    REQUIRE(player.opens == 1);
+    REQUIRE(app.hud() != nullptr);
+    REQUIRE(app.snapshot().playerOwnsSurface);
+    CHECK(app.snapshot().state.route == "player");
+}
+
+} // namespace
+
+TEST_CASE("physical and debug keys share one command order") {
+    const auto list = sourcesWithOneMedia("order");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    // The physical remote enters the FIFO at id 2, the debug API at id 3: one
+    // sequence, one application order, one pollable id per key.
+    REQUIRE(app.enqueue(ui::RemoteKey::Enter)); // physical: pause
+    const platform::CommandAck debug = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
+    REQUIRE(debug.accepted); // debug: resume
+    CHECK(debug.id == 3);
+    // Admitted, not executed: both are pending until the frame thread runs.
+    CHECK(app.completion(2).state == ShellRuntime::CommandResult::State::Pending);
+    CHECK(app.completion(3).state == ShellRuntime::CommandResult::State::Pending);
+    app.step(kStart, kReady);
+    CHECK(app.completion(2).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(3).state == ShellRuntime::CommandResult::State::Applied);
+    // Application order is admission order: Enter then Enter is pause, resume.
+    REQUIRE(player.calls.size() == 3);
+    CHECK(player.calls[0] == "open");
+    CHECK(player.calls[1] == "pause");
+    CHECK(player.calls[2] == "resume");
+    removeSources(list);
+}
+
+TEST_CASE("Back cancels an open awaiting the exported window") {
+    const auto list = sourcesWithOneMedia("await");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, WindowState{false, ""}); // no plane yet: the open waits
+    CHECK(player.opens == 0);
+    CHECK(elementText(app.snapshot(), "sources-status") != nullptr);
+    // Physical Back cancels the wait before any attempt exists.
+    REQUIRE(app.enqueue(ui::RemoteKey::Back));
+    app.step(kStart + 16ms, WindowState{false, ""});
+    CHECK(player.opens == 0);
+    CHECK(app.snapshot().state.route == "sources");
+    // The plane appears later: a cancelled open must not start on it.
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.opens == 0);
+    CHECK(player.stopCalls == 0); // nothing was started, so nothing to stop
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    removeSources(list);
+}
+
+TEST_CASE("Back cancels probing and cannot reopen on a late result") {
+    const auto list = sourcesWithOneMedia("probe");
+    StubPlayer player;
+    player.openState = PlayerBinding::OpenState::Probing;
+    player.pollState = PlayerBinding::OpenState::Probing;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    // The probe is still running: it owns the plane, nothing is playing yet.
+    CHECK(player.calls.back() == "open");
+    // Back abandons the probing attempt instead of leaving the player.
+    REQUIRE(app.enqueue(ui::RemoteKey::Back));
+    app.step(kStart + 16ms, kReady);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    // The abandoned probe answers anyway (late Opened): it cannot revive the
+    // attempt and it cannot open a second one.
+    player.pollState = PlayerBinding::OpenState::Opened;
+    player.active = true;
+    app.step(kStart + 32ms, kReady);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    CHECK(player.opens == 1);
+    CHECK_FALSE(app.snapshot().playerOwnsSurface);
+    removeSources(list);
+}
+
+TEST_CASE("player Enter reaches HUD and transport") {
+    const auto list = sourcesWithOneMedia("transport");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    // The HUD is the player's input target, focused on the transport.
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.hud()->focusedId() == "player-hud-play");
+    CHECK(app.snapshot().state.focusedElement == "player-hud-play");
+    // Enter activates the focused control: the transport, not the list.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.calls.back() == "pause");
+    CHECK(player.paused);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.calls.back() == "resume");
+    CHECK_FALSE(player.paused);
+    // Up reaches the timeline and Right seeks through it.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+    app.step(kStart, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.calls.back() == "seek");
+    CHECK(player.seekTarget == 70'000'000'000LL); // observed position + 10s step
+    // Back closes the chrome first, then leaves playback.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK_FALSE(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    removeSources(list);
+}
+
+TEST_CASE("terminal evidence survives return to Sources") {
+    const auto list = sourcesWithOneMedia("evidence");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    player.evidence = json{{"schemaVersion", 1},
+                           {"session", {{"attempt", 4},
+                                        {"phase", "terminal"},
+                                        {"outcome", "naturalEnd"},
+                                        {"cleanup", "succeeded"}}}}
+                          .dump();
+    // The attempt ends on its own: the plane is released, the record is not.
+    player.active = false;
+    app.step(kStart + 16ms, kReady);
+    CHECK(app.hud() == nullptr);
+    CHECK_FALSE(app.snapshot().playerOwnsSurface);
+    CHECK(app.snapshot().state.route == "sources");
+    const json retained = json::parse(app.snapshot().state.player);
+    CHECK(retained["session"]["attempt"] == 4);
+    CHECK(retained["session"]["phase"] == "terminal");
+    CHECK(retained["session"]["cleanup"] == "succeeded");
+    // A new attempt starts on the same route; the retained record is still
+    // answerable until the next attempt publishes its own.
+    app.step(kStart + 32ms, kReady);
+    CHECK(json::parse(app.snapshot().state.player)["session"]["attempt"] == 4);
+    removeSources(list);
+}

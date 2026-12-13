@@ -43,6 +43,7 @@ extern "C" {
 #include <luna-service2/lunaservice.h>
 #include <nlohmann/json.hpp>
 
+#include "platform/application.hpp"
 #include "platform/debug_server.hpp"
 #include "platform/playback_evidence.hpp"
 #include "platform/shell_runtime.hpp"
@@ -629,42 +630,21 @@ int main(int argc, char** argv) {
         // verified: the list works for this session and the UI says so.
         shellRuntime = std::make_unique<platform::ShellRuntime>(
             std::chrono::steady_clock::now(), sourcesPath, /*enableSources=*/true);
+    // Frame-owned application service (X2): owns the shell route, the one
+    // command FIFO for physical and debug input, the pending-open lifecycle and
+    // the player's input and transport. Created below, once its playback
+    // binding exists.
+    std::unique_ptr<platform::Application> application;
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;
     // The only media I/O owner: one thread, one demuxer, per attempt.
     player::MediaIoWorker mediaIo;
-    // True while the player owns the visible surface and its input, so the
-    // shell below neither paints over the video plane nor consumes keys.
-    // Read by the HTTP workers: atomic, never a plain bool.
-    std::atomic<bool> sessionOwnsSurface{false};
-    std::atomic<bool> stopRequested{false};
-    std::atomic<bool> pauseRequested{false};
-    // Player-owned keys are applied through those atomic intents, not through
-    // the command FIFO (Q2/X2 unifies them). /input must not claim an
-    // execution it cannot report, so such an admission gets an id from its own
-    // range and /commands answers "rejected" with the reason instead of a
-    // success; the id range keeps it from colliding with ShellRuntime ids.
-    constexpr std::uint64_t kPlayerIntentIdBase = 1ull << 32;
-    std::uint64_t nextPlayerIntentId = kPlayerIntentIdBase;
-    std::mutex playerIntentMutex;
-    struct PlayerIntentResult {
-        std::uint64_t id = 0;
-        std::string state;
-    };
-    std::deque<PlayerIntentResult> playerIntentResults;
     std::string sessionUri;
-    // Bounded wait for the exported video plane before Load; without it the
-    // pipeline would submit successfully with no picture.
-    std::string pendingOpenUri; // frame thread only
-    std::atomic<bool> cancelPendingOpen{false};
-    std::chrono::steady_clock::time_point pendingOpenAt{};
-    constexpr int kWindowReadyTimeoutMs = 5000;
     // Last frame-thread state published to /state (frame thread only reads
     // and writes it; the server keeps its own immutable copy).
     platform::PlaybackEvidence evidence;
     std::string sessionPlayerJson = "{}";
-    bool sessionActive = false;
     int64_t lastProgressPersistNs = 0;
     // One playback attempt identity per open, allocated here so a stale record
     // can never answer for a newer attempt (the session and the media worker
@@ -759,19 +739,100 @@ int main(int argc, char** argv) {
         // identity; /state keeps answering after the session object is gone.
         publishEvidence(terminal, terminalRoute, terminalStats, stoppedAtNs);
         session.reset();
-        sessionOwnsSurface.store(false);
-        sessionActive = false;
         attemptStartedNs = -1;
         sessionUri.clear();
-        if (shellRuntime) {
+        if (application) {
             if (!stopped)
-                shellRuntime->setSourceStatus("Stop failed: " + stopError);
+                application->setSourceStatus("Stop failed: " + stopError);
             else if (!status.empty())
-                shellRuntime->setSourceStatus(status);
+                application->setSourceStatus(status);
             else
-                shellRuntime->setSourceStatus("");
+                application->setSourceStatus("");
         }
     };
+
+    // The device binding of the platform-neutral application: the media attempt
+    // (demux, pipeline, evidence, persistence) stays here; the application owns
+    // admission, the exported-window wait, cancellation and player input.
+    platform::PlayerBinding playbackBinding;
+    if (shellRuntime) {
+        playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
+                                   std::string& error)
+            -> platform::PlayerBinding::OpenState {
+            media::SessionConfig sessionConfig;
+            // The attempt identity is allocated here, once per open.
+            sessionConfig.attemptId = nextPlaybackAttempt++;
+            session = std::make_unique<media::PlayerSession>(
+                mediaIo, player::makeStarfishPipeline(), sessionConfig);
+            // Identity is stable (path+size+mtime locally, catalogue id for
+            // network); the URI is only the current locator.
+            const std::string sessionId = media::mediaIdentity(uri);
+            media::PlaybackRequest req;
+            req.source.uri = uri;
+            req.windowId = windowId;
+            if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
+                if (!entry->watched) req.startPositionNs = entry->positionNs;
+            }
+            attemptStartedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   std::chrono::steady_clock::now().time_since_epoch())
+                                   .count();
+            if (session->open(req, error)) {
+                sessionUri = uri;
+                lastProgressPersistNs = attemptStartedNs;
+                // Admission is not playback: the phase only becomes Playing
+                // when the pipeline observes it.
+                std::cout << "silo: session opening " << media::redactText(uri) << std::endl;
+                return platform::PlayerBinding::OpenState::Opened;
+            }
+            // A refused open is a terminal attempt like any other: its evidence
+            // is published and frozen by the single teardown path, never
+            // dropped with the object.
+            std::cout << "silo: session open failed: " << error << std::endl;
+            endSession(media::SessionOutcome::Failed, "Cannot play: " + error);
+            return platform::PlayerBinding::OpenState::Failed;
+        };
+        // This binding's open() is synchronous, so it never reports Probing;
+        // poll() is only the interface's honest answer if it were asked.
+        playbackBinding.poll = [](std::string& error) {
+            error = "no probing attempt";
+            return platform::PlayerBinding::OpenState::Failed;
+        };
+        playbackBinding.pause = [&](std::string&) {
+            if (!session || !session->pause()) return false;
+            persistProgress(); // a pause is a safe checkpoint
+            return true;
+        };
+        playbackBinding.resume = [&](std::string&) {
+            return session && session->play();
+        };
+        playbackBinding.stop = [&](std::string&) {
+            endSession(media::SessionOutcome::UserStop, "Stopped");
+            return true;
+        };
+        playbackBinding.seekTo = [&](std::int64_t targetNs, std::string&) {
+            return session && session->seekToNs(targetNs);
+        };
+        playbackBinding.active = [&] { return session != nullptr; };
+        playbackBinding.hudModel = [&]() -> ui::PlayerHudModel {
+            ui::PlayerHudModel model;
+            // The locator is the only title this wave publishes; credentials
+            // are redacted like every other diagnostic text.
+            model.title = media::redactUri(sessionUri);
+            if (session) {
+                const media::SessionSnapshot snap = session->snapshot();
+                model.paused = snap.phase == media::SessionPhase::Paused;
+                if (snap.hasPosition) model.positionNs = snap.positionNs;
+                if (snap.durationNs > 0) model.durationNs = snap.durationNs;
+            }
+            return model;
+        };
+        // Retained by the application: the terminal record stays answerable
+        // after the attempt is gone.
+        playbackBinding.evidence = [&] { return sessionPlayerJson; };
+    }
+    if (shellRuntime)
+        application = std::make_unique<platform::Application>(std::move(shellRuntime),
+                                                              std::move(playbackBinding));
 #endif
 
     // Debug API (Task 6): flag+token gated, loopback unless the LAN flag
@@ -781,21 +842,12 @@ int main(int argc, char** argv) {
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
-    auto buildState = [&surface, &spike, &shellRuntime, &sessionPlayerJson,
-                       &sessionActive, &launch]() -> debugapi::State {
-            if (shellRuntime) {
-                debugapi::State st = shellRuntime->snapshot(surface.frames(), surface.presentErrors());
-                if (sessionActive) {
-                    // The route is the player while a session owns the screen.
-                    st.route = "player";
-                    st.state = "player";
-                }
-                if (!sessionPlayerJson.empty()) {
-                    // Retained terminal evidence: after the attempt ends the
-                    // outcome, error and EOS identity must still be answerable.
-                    st.player = sessionPlayerJson;
-                }
-                if (sessionActive) return st;
+    auto buildState = [&surface, &spike, &application, &launch]() -> debugapi::State {
+            if (application) {
+                debugapi::State st = application->snapshot().state;
+                st.frames = surface.frames();
+                st.presentErrors = surface.presentErrors();
+                if (application->snapshot().playerOwnsSurface) return st;
                 try {
                     auto pj = nlohmann::json::parse(st.player);
                     pj["remote"] = {{"rawEvents", surface.rawKeyEvents()},
@@ -1072,94 +1124,53 @@ int main(int argc, char** argv) {
                                                     appDir + "/debugapi.token",
                                                     appDir + "/debugapi.lan", port);
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
-        // One handler for both input sources (debug API and the physical
-        // remote through the Wayland keyboard listener).
-        auto handleRemoteKey = [&shellRuntime, &sessionOwnsSurface, &stopRequested,
-                                &pauseRequested, &cancelPendingOpen](ui::RemoteKey key) {
-            // Back cancels an open that is still waiting for the video plane.
-            // The HTTP worker only records the intent: the frame thread owns
-            // pendingOpenUri, so nothing here touches it.
-            if (!sessionOwnsSurface.load() &&
-                (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress)) {
-                cancelPendingOpen.store(true);
-                return true;
-            }
-            if (sessionOwnsSurface.load()) {
-                // The player owns input while it is the visible surface.
-                if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
-                    stopRequested.store(true);
-                    return true;
-                }
-                if (key == ui::RemoteKey::Enter) pauseRequested.store(true);
-                return true;
-            }
-            if (shellRuntime) return shellRuntime->enqueue(key);
-            std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
-            return true;
-        };
-        // Admission only: the frame thread applies and records the result, so
-        // an HTTP worker never touches the live UI or the store. In spike mode
-        // there is no command queue, so /input has no admission and refuses.
-        if (shellRuntime) {
-            server.setKeySubmitHandler([&](ui::RemoteKey key) {
+        // One admission path for both input sources: a physical key and a
+        // debug key are the same AppCommand in the same bounded FIFO, so
+        // /commands answers for both (X2 unification). In spike mode there is
+        // no command queue, so /input has no admission and refuses.
+        if (application) {
+            server.setKeySubmitHandler([app = application.get()](ui::RemoteKey key) {
                 debugapi::Server::CommandAck ack;
-                if (sessionOwnsSurface.load()) {
-                    // The player owns input: not queued by the FIFO, so report
-                    // the refusal through /commands instead of a success.
-                    std::lock_guard<std::mutex> lock(playerIntentMutex);
-                    ack.id = nextPlayerIntentId++;
-                    playerIntentResults.push_back({ack.id, "rejected"});
-                    while (playerIntentResults.size() > 64) playerIntentResults.pop_front();
-                    ack.accepted = true;
-                    return ack;
-                }
-                std::string error;
-                ack.id = shellRuntime->submit(platform::ShellRuntime::CommandOp::Key, key, {}, error);
-                ack.accepted = ack.id != 0;
-                ack.error = error;
+                const platform::CommandAck admitted = app->submit(
+                    platform::AppCommand{platform::AppCommand::Kind::Key, key, {}});
+                ack.accepted = admitted.accepted;
+                ack.id = admitted.id;
+                ack.error = admitted.error;
                 return ack;
             });
-            server.setSourceHandler([rt = shellRuntime.get()](const std::string& uri, bool add) {
+            server.setSourceHandler([app = application.get()](const std::string& uri, bool add) {
                 debugapi::Server::CommandAck ack;
-                std::string error;
-                ack.id = rt->submit(add ? platform::ShellRuntime::CommandOp::AddSource
-                                        : platform::ShellRuntime::CommandOp::RemoveSource,
-                                    ui::RemoteKey::Enter, uri, error);
-                ack.accepted = ack.id != 0;
-                ack.error = error;
+                const platform::CommandAck admitted = app->submit(
+                    platform::AppCommand{add ? platform::AppCommand::Kind::AddSource
+                                             : platform::AppCommand::Kind::RemoveSource,
+                                         ui::RemoteKey::Enter, uri});
+                ack.accepted = admitted.accepted;
+                ack.id = admitted.id;
+                ack.error = admitted.error;
                 return ack;
             });
-            server.setCommandLookup([&, rt = shellRuntime.get()](std::uint64_t id) -> std::string {
-                {
-                    std::lock_guard<std::mutex> lock(playerIntentMutex);
-                    for (const PlayerIntentResult& result : playerIntentResults)
-                        if (result.id == id)
-                            return nlohmann::json{
-                                       {"id", id},
-                                       {"state", result.state},
-                                       {"error", "player owns input; use the player command path"}}
-                                .dump();
-                }
-                std::string error;
-                std::uint64_t generation = 0;
-                const auto state = rt->completion(id, error, generation);
+            server.setCommandLookup([app = application.get()](std::uint64_t id) -> std::string {
+                const platform::CommandResult result = app->completion(id);
                 const char* name = "idle";
-                switch (state) {
-                    case platform::ShellRuntime::CommandResult::State::Applied: name = "applied"; break;
-                    case platform::ShellRuntime::CommandResult::State::Rejected: name = "rejected"; break;
-                    case platform::ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
-                    case platform::ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
-                    case platform::ShellRuntime::CommandResult::State::SessionOnly: name = "session-only"; break;
+                switch (result.state) {
+                    case platform::CommandResult::State::Applied: name = "applied"; break;
+                    case platform::CommandResult::State::Rejected: name = "rejected"; break;
+                    case platform::CommandResult::State::Cancelled: name = "cancelled"; break;
+                    case platform::CommandResult::State::Expired: name = "expired"; break;
+                    case platform::CommandResult::State::SessionOnly: name = "session-only"; break;
                     default: break;
                 }
                 return nlohmann::json{{"id", id},
                                       {"state", name},
-                                      {"error", error},
-                                      {"routeGeneration", generation}}
+                                      {"error", result.error},
+                                      {"routeGeneration", result.routeGeneration}}
                     .dump();
             });
         }
-        surface.setRemoteKeyHandler([handleRemoteKey](ui::RemoteKey key) { handleRemoteKey(key); });
+        surface.setRemoteKeyHandler([app = application.get()](ui::RemoteKey key) {
+            if (app && app->enqueue(key)) return;
+            std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
+        });
         // Publish the first real snapshot BEFORE the server accepts
         // requests: a poller that reads the default empty player would see a
         // null codec and could classify it as a final answer
@@ -1175,113 +1186,37 @@ int main(int argc, char** argv) {
         // and state publication below.
         const auto frameStart = std::chrono::steady_clock::now();
         surface.dispatchEvents(spike.nextWaitMs);
-        if (shellRuntime) {
+        if (application) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
             const int64_t monoNs =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
-            // Open request from the Sources screen: one direct-play attempt,
-            // started only once the exported video plane exists.
-            if (cancelPendingOpen.exchange(false) && !pendingOpenUri.empty()) {
-                pendingOpenUri.clear();
-                shellRuntime->setSourceStatus("Cancelled");
-            }
-            if (const auto open = shellRuntime->takePendingOpen()) {
-                pendingOpenUri = open->uri;
-                pendingOpenAt = now;
-                // A signed link's path can carry credentials: status text is
-                // diagnostics, so it only ever shows the redacted form.
-                shellRuntime->setSourceStatus("Opening " + media::redactUri(open->uri));
-            }
-            if (!session && !pendingOpenUri.empty()) {
-                const bool windowReady = surface.exportedReady() && !surface.exportedWindowId().empty();
-                const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        now - pendingOpenAt)
-                                        .count();
-                if (!windowReady && waited < kWindowReadyTimeoutMs) {
-                    // bounded wait; the frame loop keeps servicing Back
-                } else if (!windowReady) {
-                    shellRuntime->setSourceStatus("Cannot play: no video plane");
-                    std::cout << "silo: video plane not available after "
-                              << kWindowReadyTimeoutMs << "ms" << std::endl;
-                    pendingOpenUri.clear();
-                } else {
-                    const std::string uri = pendingOpenUri;
-                    pendingOpenUri.clear();
-                    media::SessionConfig sessionConfig;
-                    // The attempt identity is allocated here, once per open.
-                    sessionConfig.attemptId = nextPlaybackAttempt++;
-                    session = std::make_unique<media::PlayerSession>(
-                        mediaIo, player::makeStarfishPipeline(), sessionConfig);
-                    // Identity is stable (path+size+mtime locally, catalogue id
-                    // for network); the URI is only the current locator.
-                    const std::string sessionId = media::mediaIdentity(uri);
-                    media::PlaybackRequest req;
-                    req.source.uri = uri;
-                    req.windowId = surface.exportedWindowId();
-                    if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
-                        if (!entry->watched) req.startPositionNs = entry->positionNs;
-                    }
-                    attemptStartedNs = monoNs;
-                    std::string openError;
-                    if (session->open(req, openError)) {
-                        sessionUri = uri;
-                        sessionOwnsSurface.store(true);
-                        sessionActive = true;
-                        lastProgressPersistNs = monoNs;
-                        // Admission is not playback: the phase only becomes
-                        // Playing when the pipeline observes it.
-                        shellRuntime->setSourceStatus("Opening " + media::redactUri(uri));
-                        std::cout << "silo: session opening " << media::redactText(uri)
-                                  << std::endl;
-                    } else {
-                        // A refused open is a terminal attempt like any other:
-                        // its evidence is published and frozen by the single
-                        // teardown path, never dropped with the object.
-                        std::cout << "silo: session open failed: " << openError << std::endl;
-                        endSession(media::SessionOutcome::Failed, "Cannot play: " + openError);
-                    }
+            // The live attempt advances first: its observed facts are this
+            // frame's evidence, and a terminal outcome retires the attempt.
+            if (session) {
+                session->tick(monoNs);
+                // Periodic checkpoint from observed progress only.
+                if (monoNs - lastProgressPersistNs > 5000000000LL) {
+                    lastProgressPersistNs = monoNs;
+                    persistProgress();
                 }
-            } else if (session) {
-                const media::SessionState before = session->snapshot().state;
-                if (pauseRequested.exchange(false)) {
-                    if (before == media::SessionState::Paused) {
-                        if (!session->play()) shellRuntime->setSourceStatus("Resume refused");
-                        else shellRuntime->setSourceStatus("Playing");
-                    } else if (!session->pause()) {
-                        shellRuntime->setSourceStatus("Pause refused");
-                    } else {
-                        shellRuntime->setSourceStatus("Paused");
-                        persistProgress(); // a pause is a safe checkpoint
-                    }
-                }
-                if (stopRequested.exchange(false)) {
-                    endSession(media::SessionOutcome::UserStop, "Stopped");
-                } else {
-                    session->tick(monoNs);
-                    // Periodic checkpoint from observed progress only.
-                    if (monoNs - lastProgressPersistNs > 5000000000LL) {
-                        lastProgressPersistNs = monoNs;
-                        persistProgress();
-                    }
-                    // The observed outcome decides the terminal path: a
-                    // cancelled attempt is never reported as a natural end.
-                    const media::SessionSnapshot snap = session->snapshot();
-                    if (snap.phase == media::SessionPhase::Terminal) {
-                        switch (snap.outcome) {
-                            case media::SessionOutcome::NaturalEnd:
-                                endSession(media::SessionOutcome::NaturalEnd, "Finished");
-                                break;
-                            case media::SessionOutcome::Cancelled:
-                                endSession(media::SessionOutcome::Cancelled, "Cancelled");
-                                break;
-                            case media::SessionOutcome::UserStop:
-                                endSession(media::SessionOutcome::UserStop, "Stopped");
-                                break;
-                            default:
-                                endSession(media::SessionOutcome::Failed,
-                                           "Playback failed: " + snap.error);
-                                break;
-                        }
+                // The observed outcome decides the terminal path: a cancelled
+                // attempt is never reported as a natural end.
+                const media::SessionSnapshot snap = session->snapshot();
+                if (snap.phase == media::SessionPhase::Terminal) {
+                    switch (snap.outcome) {
+                        case media::SessionOutcome::NaturalEnd:
+                            endSession(media::SessionOutcome::NaturalEnd, "Finished");
+                            break;
+                        case media::SessionOutcome::Cancelled:
+                            endSession(media::SessionOutcome::Cancelled, "Cancelled");
+                            break;
+                        case media::SessionOutcome::UserStop:
+                            endSession(media::SessionOutcome::UserStop, "Stopped");
+                            break;
+                        default:
+                            endSession(media::SessionOutcome::Failed,
+                                       "Playback failed: " + snap.error);
+                            break;
                     }
                 }
             }
@@ -1290,17 +1225,22 @@ int main(int argc, char** argv) {
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 publishEvidence(snap, session->route(), session->pipelineStats(), monoNs);
-                sessionActive = snap.phase != media::SessionPhase::Terminal;
             }
-            shellRuntime->step(now);
-            // While a direct-play session owns the video plane the shell must
-            // not paint over it: playback presents overlay-only.
+            // Frame-owned input and open lifecycle: every physical and debug
+            // key is applied here in one bounded FIFO order, and an attempt
+            // starts only once the exported video plane exists.
+            const platform::WindowState window{
+                surface.exportedReady() && !surface.exportedWindowId().empty(),
+                surface.exportedWindowId()};
+            application->step(now, window);
+            // While the player owns the video plane the shell must not paint
+            // over it: playback presents overlay-only.
             const auto renderStart = std::chrono::steady_clock::now();
-            if (sessionActive) {
+            if (application->snapshot().playerOwnsSurface) {
                 surface.renderFramePlayback();
             } else {
                 const std::vector<ui::PaintRect> paint =
-                    shellRuntime->paint(now, ui::Rgb{0x12, 0x34, 0x56});
+                    application->paint(now, ui::Rgb{0x12, 0x34, 0x56});
                 surface.renderFrame(paint);
             }
             evidenceDiag.renderMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(

@@ -203,6 +203,15 @@ ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, st
     return CommandResult::State::Expired;
 }
 
+ShellRuntime::CommandResult ShellRuntime::completion(std::uint64_t id) const {
+    CommandResult result;
+    result.id = id;
+    result.state = completion(id, result.error, result.routeGeneration, &result.durable);
+    return result;
+}
+
+void ShellRuntime::playerInputChanged() { ++routeGeneration_; }
+
 void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
                                  std::uint64_t generation, bool durable) {
     std::lock_guard<std::mutex> lock(commandMutex_);
@@ -244,6 +253,12 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     }
     switch (cmd.op) {
         case CommandOp::Key: {
+            // The player comes first: while it owns the input, its keys are
+            // applied through it instead of the screen underneath.
+            if (playerInput_ && playerInput_(cmd.key, now)) {
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             if (addScreen_) {
                 const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {

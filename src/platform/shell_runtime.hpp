@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -111,7 +112,19 @@ public:
     CommandResult::State completion(std::uint64_t id, std::string& error,
                                     std::uint64_t& routeGeneration,
                                     bool* durable = nullptr) const;
+    // The same result as one value, for a frame-owned caller that only polls.
+    CommandResult completion(std::uint64_t id) const;
     bool enqueue(ui::RemoteKey key);
+    // Frame-owned player input. While set, every admitted key is offered here
+    // after the route-generation check: true means the player consumed it (its
+    // keys are commands like any other, applied on the frame thread in FIFO
+    // order), false means the screen below owns it.
+    void setPlayerInput(std::function<bool(ui::RemoteKey, ui::FrameTime)> handler) {
+        playerInput_ = std::move(handler);
+    }
+    // The player taking or releasing the surface invalidates work admitted for
+    // the previous input owner, exactly like a route change.
+    void playerInputChanged();
     void step(ui::FrameTime now);
     const ui::Shell& shell() const { return shell_; }
     // Current route root/focus. The route ids are "shell", "sources" and
@@ -180,6 +193,7 @@ private:
     std::uint64_t applyingId_ = 0; // admitted, being applied right now
     // Read by submitting threads, bumped by the frame thread on route change.
     std::atomic<std::uint64_t> routeGeneration_{1};
+    std::function<bool(ui::RemoteKey, ui::FrameTime)> playerInput_;
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
 };
