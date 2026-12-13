@@ -105,7 +105,9 @@ codex exec -m gpt-6.3-astra -c model_reasoning_effort="high" \
   cat /tmp/astra/review-raw.md
 } > "$OUT"
 
+# Commit ONLY the review document: an unattended pass must never sweep up
+# whatever a lane or the coordinator happens to have staged.
 git add "$OUT"
-git commit -q -m "docs: periodic Astra review ($TIP)" || true
+git commit -q -m "docs: periodic Astra review ($TIP)" -- "$OUT" || true
 echo "$TIP" > "$LAST_FILE"
 echo "astra-review: wrote $OUT"
