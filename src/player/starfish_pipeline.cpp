@@ -512,8 +512,19 @@ private:
         bool ttd = setTimeToDecode(ptsNs);
         if (!ttd) {
             bool fb = false;
+            // The fallback needs the same player guard as the segment helper:
+            // a null api/player must be a recorded failure, never a deref.
+            if (!api || !api->player) {
+                std::fprintf(stderr, "silo-player: setContentInfoFallback skipped: %s null\n",
+                             !api ? "api" : "api->player");
+                return false;
+            }
             fb = guarded([&] {
                 auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+                if (!player) {
+                    std::fprintf(stderr, "silo-player: setContentInfoFallback player null\n");
+                    return false;
+                }
                 auto pipelinePtr = player->getPipeline();
                 if (!pipelinePtr) {
                     std::fprintf(stderr, "silo-player: setContentInfoFallback getPipeline() null\n");

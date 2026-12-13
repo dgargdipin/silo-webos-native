@@ -570,8 +570,13 @@ TEST_CASE("watchdog -> drain handoff: production transition with a delayed old E
     eos.quiesceSegment();
     CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::WaitQuiescence);
     CHECK(eos.request() == 0);
-    // The delayed callback is consumed: only now can the drain arm.
+    // The delayed callback is consumed: but a duplicate can follow it, so
+    // only teardown proves the old callback context is gone.
     CHECK_FALSE(eos.onCallback());
+    CHECK(eos.hardFenced());
+    CHECK(eos.request() == 0);
+    CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::WaitQuiescence);
+    eos.quiesceTeardown(); // UNLOADCOMPLETED: the only isolation proof
     CHECK(handoff.drainTick(!eos.quiescent(), 0) == player::EosDrainPolicy::Action::Send);
     // A pushEos refused by the fence never reached the firmware: no retry.
     CHECK(handoff.onPushFailed(false) == player::EosDrainPolicy::Action::WaitQuiescence);
@@ -725,7 +730,11 @@ TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed requ
     CHECK_FALSE(eos.onCallback());
     CHECK_FALSE(eos.settled());
     CHECK(eos.staleRejected() == 1);
-    CHECK(eos.quiescent());
+    // Consuming one callback proves nothing: the old context is not isolated
+    // and a duplicate may still arrive. Only teardown allows a rearm.
+    CHECK(eos.hardFenced());
+    CHECK(eos.request() == 0);
+    eos.quiesceTeardown();
     CHECK(eos.request() == 2);
     CHECK(eos.pendingGeneration() == 2);
     CHECK(eos.onCallback());
@@ -733,6 +742,51 @@ TEST_CASE("eos tracker: late prior-segment callback cannot settle a rearmed requ
     CHECK(eos.completed() == 2);
     CHECK(eos.completedGeneration() == 2);
     CHECK_FALSE(eos.onCallback()); // duplicate cannot re-settle
+}
+
+TEST_CASE("eos tracker: an old duplicate after the consumed callback cannot arm a request") {
+    // Reproduced with the wave-5 rule: reset -> consume the old callback ->
+    // rearm -> the next old duplicate settled request 2. A duplicate is not
+    // distinguishable from a genuine completion without an isolated callback
+    // context, so the rearm itself must wait for teardown.
+    player::EosTracker eos;
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    eos.reset(2);
+    CHECK_FALSE(eos.onCallback()); // the owed callback from request 1
+    CHECK(eos.request() == 0);      // no request 2 to settle
+    CHECK_FALSE(eos.onCallback()); // the old duplicate arrives: nothing to settle
+    CHECK(eos.completed() == 0);
+    CHECK(eos.staleRejected() == 2);
+    eos.quiesceTeardown();
+    REQUIRE(eos.request() == 2);
+    CHECK(eos.onCallback());
+    CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
+}
+
+TEST_CASE("eos tracker: an old duplicate after rearming cannot yield a second completion") {
+    // Teardown is the isolation proof, so a callback after it is a firmware
+    // contract violation and is indistinguishable from the genuine one (the
+    // event carries no request id; documented on EosTracker). What is
+    // guaranteed: it settles at most one request, the genuine callback is
+    // rejected, and no further request is armed without teardown again.
+    player::EosTracker eos;
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    REQUIRE(eos.onCallback());
+    eos.quiesceTeardown();
+    eos.reset(2);
+    REQUIRE(eos.request() == 2);
+    CHECK(eos.onCallback()); // the old duplicate: unavoidable settle of request 2
+    CHECK_FALSE(eos.onCallback()); // the genuine callback is the over-count
+    CHECK(eos.requested() == 2);
+    CHECK(eos.completed() == 2);
+    CHECK(eos.request() == 0); // no request 3 from unproven quiescence
+    eos.quiesceTeardown();
+    CHECK(eos.request() == 0); // request 2 is settled: a new generation is needed
+    eos.reset(3);
+    CHECK(eos.request() == 3);
 }
 
 TEST_CASE("eos tracker: a new-segment frame is not proof the old callback is gone") {
@@ -747,7 +801,9 @@ TEST_CASE("eos tracker: a new-segment frame is not proof the old callback is gon
     CHECK(eos.request() == 0); // no request 2 before the owed callback
     CHECK_FALSE(eos.onCallback()); // the late EOS from request 1
     CHECK(eos.completed() == 0);   // it settles nothing
-    CHECK(eos.quiescent());
+    // Still no request 2: the consumed callback may have a duplicate.
+    CHECK(eos.request() == 0);
+    eos.quiesceTeardown();
     REQUIRE(eos.request() == 2);
     CHECK(eos.onCallback());
     CHECK(eos.completed() == 2);
@@ -977,16 +1033,19 @@ TEST_CASE("feed scheduler: no presentation callback stays bounded, never deadloc
 TEST_CASE("seek drain sequencing: eos waits until both required seeks complete") {
     using player::SeekDrainAction;
     // Not seek mode: EOS is never gated.
-    CHECK(player::seekDrainAction(false, false, false, false) == SeekDrainAction::SendEos);
+    CHECK(player::seekDrainAction(false, false, false, false, false) == SeekDrainAction::SendEos);
     // Seek 2 required: EOS stays deferred even when a landing is observed
     // before seek 2 was dispatched (the reproduced suppression).
-    CHECK(player::seekDrainAction(true, true, false, false) == SeekDrainAction::WaitSeek2);
-    CHECK(player::seekDrainAction(true, true, false, true) == SeekDrainAction::FireSeek2);
+    CHECK(player::seekDrainAction(true, true, false, false, false) == SeekDrainAction::WaitSeek2);
+    CHECK(player::seekDrainAction(true, true, false, true, false) == SeekDrainAction::FireSeek2);
     // Seek 1 not dispatched yet: never fire seek 2 from a stale landing.
-    CHECK(player::seekDrainAction(true, false, false, true) == SeekDrainAction::WaitSeek2);
-    // Both seeks complete: EOS may proceed.
-    CHECK(player::seekDrainAction(true, true, true, false) == SeekDrainAction::SendEos);
-    CHECK(player::seekDrainAction(true, true, true, true) == SeekDrainAction::SendEos);
+    CHECK(player::seekDrainAction(true, false, false, true, false) == SeekDrainAction::WaitSeek2);
+    // Seek 2 dispatched is not seek 2 landed: EOS still waits for a fresh
+    // second-segment presentation.
+    CHECK(player::seekDrainAction(true, true, true, true, false) == SeekDrainAction::WaitSeek2);
+    // Both seeks landed: EOS may proceed.
+    CHECK(player::seekDrainAction(true, true, true, true, true) == SeekDrainAction::SendEos);
+    CHECK(player::seekDrainAction(true, true, true, false, true) == SeekDrainAction::WaitSeek2);
 }
 
 TEST_CASE("audio switch reprime window: only a latched in-window acceptance proves the switch") {

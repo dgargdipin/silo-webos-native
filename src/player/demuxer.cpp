@@ -57,9 +57,11 @@ void Demuxer::close() {
     chapters_.clear();
     durationNs_ = 0;
     eof_ = false;
+    source_.clear();
     videoCursors_.clear();
     dedupeVideo_ = false;
     dedupeStream_ = -1;
+    dedupeAmbiguous_ = false;
 }
 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
@@ -141,6 +143,7 @@ bool hasDolbyVisionTag(const std::string& codecTag) {
 bool Demuxer::open(const std::string& path, std::string& error) {
     close();
     error_.clear();
+    source_ = path;
     AVFormatContext* fmt = nullptr;
     int rc = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
     if (rc < 0 || !fmt) {
@@ -157,6 +160,7 @@ bool Demuxer::open(const std::string& path, std::string& error) {
 bool Demuxer::openUrl(const std::string& url, std::string& error) {
     close();
     error_.clear();
+    source_ = url;
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
     std::string aerr;
@@ -424,12 +428,14 @@ bool Demuxer::readNext(Packet& out) {
                     dedupeVideo_ = false; // first packet past the old read position
                     break;
                 case DecodeOrder::Unknown:
-                    // No position and no dts on one side: return the packet
-                    // rather than guess from reordered PTS, and stay armed
-                    // until an exact comparison proves it past the baseline.
-                    // shortcut: such a stream may re-feed the queued prefix,
-                    // upgrade when FFmpeg exposes a decode-order index.
-                    break;
+                    // No position and no dts on one side: this packet cannot
+                    // be proven past the old read position, so returning it
+                    // could duplicate video already queued. Reject the
+                    // ambiguous reprime rather than guess from reordered PTS;
+                    // the caller is told so it can fail the switch.
+                    dedupeAmbiguous_ = true;
+                    av_packet_free(&pkt);
+                    continue;
             }
         }
         VideoCursor& cur = videoCursors_[p.streamIndex];
@@ -448,6 +454,7 @@ bool Demuxer::readNext(Packet& out) {
 
 void Demuxer::armVideoDedupe(int videoStreamIndex) {
     dedupeStream_ = videoStreamIndex;
+    dedupeAmbiguous_ = false;
     const auto it = videoCursors_.find(videoStreamIndex);
     dedupePos_ = it != videoCursors_.end() ? it->second.pos : -1;
     dedupeDtsNs_ = it != videoCursors_.end() ? it->second.dtsNs : 0;

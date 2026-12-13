@@ -38,6 +38,66 @@ TEST_CASE("artifact identity: match, mismatch and unavailable snapshots") {
     CHECK(player::compareArtifactIdentity("", "") == ArtifactIdentity::Unavailable);
 }
 
+TEST_CASE("run identity json: staged/match fields for both artifacts, nulls when unavailable") {
+    // Every artifact publishes the same three fields. Unavailable is JSON
+    // null (never false, never a substituted empty string).
+    player::RunIdentity none;
+    auto j = nlohmann::json::parse(player::runIdentityJson(none));
+    CHECK(j["id"].is_null());
+    for (const char* name : {"binarySha256", "fixtureSha256"}) {
+        CAPTURE(name);
+        CHECK(j[std::string(name)].is_null());
+        CHECK(j[std::string(name) + "Staged"].is_null());
+        CHECK(j[std::string(name) + "Match"].is_null());
+    }
+
+    player::RunIdentity both;
+    both.runId = "run-1";
+    both.binarySha256 = std::string(64, 'a');
+    both.binaryStagedSha256 = std::string(64, 'a');
+    both.fixtureSha256 = std::string(64, 'b');
+    both.fixtureStagedSha256 = std::string(64, 'c');
+    j = nlohmann::json::parse(player::runIdentityJson(both));
+    CHECK(j["id"] == "run-1");
+    CHECK(j["binarySha256"] == std::string(64, 'a'));
+    CHECK(j["binarySha256Staged"] == std::string(64, 'a'));
+    CHECK(j["binarySha256Match"] == true);
+    CHECK(j["fixtureSha256"] == std::string(64, 'b'));
+    CHECK(j["fixtureSha256Staged"] == std::string(64, 'c'));
+    CHECK(j["fixtureSha256Match"] == false);
+
+    // One side unavailable: that artifact's match is null, the other keeps
+    // its independent verdict.
+    both.fixtureStagedSha256.clear();
+    j = nlohmann::json::parse(player::runIdentityJson(both));
+    CHECK(j["fixtureSha256Staged"].is_null());
+    CHECK(j["fixtureSha256Match"].is_null());
+    CHECK(j["binarySha256Match"] == true);
+}
+
+TEST_CASE("run identity descriptor: staged fields are validated, never guessed") {
+    player::RunIdentity id;
+    CHECK_FALSE(player::parseRunIdentity("not json", id));
+    CHECK_FALSE(player::parseRunIdentity("[]", id));
+
+    const std::string upper(64, 'A');
+    CHECK(player::parseRunIdentity(
+        std::string(R"({"runId":"run-9","binarySha256":")") + upper +
+            R"(","fixtureSha256":null})",
+        id));
+    CHECK(id.runId == "run-9");
+    CHECK(id.binaryStagedSha256 == std::string(64, 'a')); // normalized like the runner
+    CHECK(id.fixtureStagedSha256.empty());                // null is unavailable
+
+    // A malformed or non-string hash is unavailable, not trusted.
+    CHECK(player::parseRunIdentity(R"({"binarySha256":"abc"})", id));
+    CHECK(id.binaryStagedSha256.empty());
+    CHECK(player::parseRunIdentity(R"({"fixtureSha256":42})", id));
+    CHECK(id.fixtureStagedSha256.empty());
+    CHECK(player::parseRunIdentity(R"({"fixtureSha256":")" + std::string(63, 'f') + "z\"}", id));
+    CHECK(id.fixtureStagedSha256.empty());
+}
+
 TEST_CASE("load payload: Kodi BUFFERSTREAM shape") {
     player::LoadSpec spec;
     spec.windowId = "win-1";

@@ -132,8 +132,11 @@ inline std::string sanitizeUtf8(const std::string& text, size_t maxBytes) {
 //    activity. An unsettled in-flight request is consumed by that fence;
 //  - while a request from the fenced generation is still owed, no frame or
 //    segment event can prove it is gone: only its callback (or teardown) can;
+//  - consuming that callback proves nothing either: a duplicate can follow,
+//    so after a reset over an in-flight request rearming requires pipeline
+//    teardown (an isolated callback context);
 //  - a SETTLED callback can duplicate after the fact, and no callback can
-//    prove it will not, so a post-settlement reset is hard-fenced: only
+//    prove it will not, so a post-settlement reset is hard-fenced too: only
 //    pipeline teardown (unload) proves quiescence. Teardown proof survives
 //    the reset, so the next load can rearm.
 //
@@ -196,9 +199,14 @@ public:
             // A frame from the new segment does NOT prove it already arrived.
             fenced_ = true;
             callbackOwed_ = true;
+            // And consuming it proves nothing either: a duplicate can follow.
+            // Only teardown (or an isolated callback context) can prove the
+            // old generation is gone, so no request may be armed before that.
+            hardFenced_ = true;
         } else if (generationCallbacks_ > 0) {
             // A duplicate of an already rejected callback may still arrive.
             fenced_ = true;
+            hardFenced_ = true;
         }
         pending_ = 0;
         settled_ = false;
@@ -386,10 +394,14 @@ enum class SeekDrainAction {
     SendEos,   // no required seek pending: the EOS path may run
 };
 inline SeekDrainAction seekDrainAction(bool seekMode, bool seek1Dispatched,
-                                       bool seek2Dispatched, bool landingObserved) {
-    if (!seekMode || seek2Dispatched) return SeekDrainAction::SendEos;
-    if (seek1Dispatched && landingObserved) return SeekDrainAction::FireSeek2;
-    return SeekDrainAction::WaitSeek2;
+                                       bool seek2Dispatched, bool seek1Landed,
+                                       bool seek2Landed) {
+    if (!seekMode) return SeekDrainAction::SendEos;
+    if (!seek1Dispatched || !seek1Landed) return SeekDrainAction::WaitSeek2;
+    if (!seek2Dispatched) return SeekDrainAction::FireSeek2;
+    // Dispatch is not landing: EOS waits for a fresh presentation from the
+    // second segment too (the caller bounds this wait with a timeout).
+    return seek2Landed ? SeekDrainAction::SendEos : SeekDrainAction::WaitSeek2;
 }
 
 // Audio-switch reprime window. The switch repositions the demuxer near

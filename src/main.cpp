@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <array>
 #include <algorithm>
 #include <memory>
@@ -292,15 +293,30 @@ int main() {
         int videoTransfer = -1;
     } spike;
     {
-        // The runner stages exact artifacts and passes their identity at
-        // launch: /state.run must echo it instead of hardcoding null.
+        // Staged identity descriptor, read ONCE at startup: the runner stages
+        // spike.identity.json as {runId, binarySha256, fixtureSha256} for the
+        // exact artifacts it placed in the app dir. The launch environment is
+        // only a fallback for fields the descriptor does not carry (older
+        // runners transport them via SILO_LAUNCH_ENV_FILE).
         const auto launchIdentity = [](const char* name) {
             const char* value = std::getenv(name);
             return value && *value ? std::string(value) : std::string();
         };
-        spike.runId = launchIdentity("SILO_RUN_ID");
-        spike.stagedBinarySha256 = launchIdentity("SILO_BINARY_SHA256");
-        spike.stagedFixtureSha256 = launchIdentity("SILO_FIXTURE_SHA256");
+        player::RunIdentity staged;
+        std::ifstream in(appDir + "/spike.identity.json", std::ios::binary);
+        if (in) {
+            const std::string text((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+            if (!player::parseRunIdentity(text, staged))
+                std::cerr << "silo: spike.identity.json is not a JSON object; ignoring" << std::endl;
+        }
+        spike.runId = !staged.runId.empty() ? staged.runId : launchIdentity("SILO_RUN_ID");
+        spike.stagedBinarySha256 = !staged.binaryStagedSha256.empty()
+                                       ? staged.binaryStagedSha256
+                                       : launchIdentity("SILO_BINARY_SHA256");
+        spike.stagedFixtureSha256 = !staged.fixtureStagedSha256.empty()
+                                        ? staged.fixtureStagedSha256
+                                        : launchIdentity("SILO_FIXTURE_SHA256");
     }
 #ifdef SILO_HAVE_FFMPEG
     {
@@ -340,7 +356,7 @@ int main() {
                 // here and stay null.
                 spike.observedBinarySha256 = hashRunningExecutable();
                 if (spike.mode != "range")
-                    spike.observedFixtureSha256 = hashFile(fixturePath);
+                    spike.observedFixtureSha256 = hashFile(spike.demux.source());
                 // One initial audio track: filter every other audio stream
                 // at the demuxer so a mixed-track file cannot contaminate
                 // the single audio queue (an explicit switch flips it).
@@ -649,38 +665,20 @@ int main() {
                     // Equivalent-artifact comparison: observed is hashed on the
                     // device, staged came from the runner. null when either side
                     // is unavailable (never a guessed match).
-                    const auto artifactMatch = [](const std::string& observed,
-                                                  const std::string& staged) -> json {
-                        switch (player::compareArtifactIdentity(observed, staged)) {
-                            case player::ArtifactIdentity::Match: return true;
-                            case player::ArtifactIdentity::Mismatch: return false;
-                            case player::ArtifactIdentity::Unavailable: break;
-                        }
-                        return nullptr;
-                    };
+                    const player::RunIdentity runIdentity{
+                        spike.runId, spike.observedBinarySha256, spike.stagedBinarySha256,
+                        spike.observedFixtureSha256, spike.stagedFixtureSha256};
 
                     pj["schemaVersion"] = 1;
-                    pj["run"] = {
-                        {"id", spike.runId.empty() ? json(nullptr) : json(spike.runId)},
-                        {"gitSha", SILO_VERSION},
-                        // Independently hashed on device: the running
-                        // executable and the opened fixture, not an echo of
-                        // the runner's expectations.
-                        {"binarySha256", spike.observedBinarySha256.empty() ? json(nullptr)
-                                                                            : json(spike.observedBinarySha256)},
-                        {"binarySha256Staged", spike.stagedBinarySha256.empty() ? json(nullptr)
-                                                                                 : json(spike.stagedBinarySha256)},
-                        {"binarySha256Match", artifactMatch(spike.observedBinarySha256, spike.stagedBinarySha256)},
-                        {"fixtureSha256", spike.observedFixtureSha256.empty() ? json(nullptr)
-                                                                             : json(spike.observedFixtureSha256)},
-                        {"fixtureSha256Staged", spike.stagedFixtureSha256.empty() ? json(nullptr)
-                                                                                  : json(spike.stagedFixtureSha256)},
-                        {"fixtureSha256Match", artifactMatch(spike.observedFixtureSha256, spike.stagedFixtureSha256)},
-                        {"mode", spike.mode},
-                        {"firmware", nullptr},
-                        {"elapsedMs", msSince(spike.startedAt)},
-                        {"snapshotSeq", ++spike.snapshotSeq},
-                    };
+                    {
+                        auto run = nlohmann::json::parse(player::runIdentityJson(runIdentity));
+                        run["gitSha"] = SILO_VERSION;
+                        run["mode"] = spike.mode;
+                        run["firmware"] = nullptr;
+                        run["elapsedMs"] = msSince(spike.startedAt);
+                        run["snapshotSeq"] = ++spike.snapshotSeq;
+                        pj["run"] = std::move(run);
+                    }
                     const char* stageName = spike.stage == 1 ? "feeding"
                                            : spike.stage == 2 ? "draining"
                                            : spike.stage == 3 ? "done"
@@ -839,6 +837,11 @@ int main() {
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
             return true;
         });
+        // Publish the first real snapshot BEFORE the server accepts
+        // requests: a poller that reads the default empty player would see a
+        // null codec and could classify it as a final answer
+        // (codec-unverified) while the app is still starting.
+        server.publishState(buildState());
         if (!server.start(cfg))
             std::cout << "silo: debug server not started (no flag/token; frame loop continues)" << std::endl;
     }
@@ -1357,6 +1360,14 @@ int main() {
                     const int64_t demuxStartedNs = monoNs();
                     const bool readOk = spike.demux.readNext(pkt);
                     spike.demuxTiming.add(monoNs() - demuxStartedNs);
+                    // The switch repositions the demuxer; if re-read video cannot
+                    // be proven past the old read position (no file position and no
+                    // dts), it was dropped instead of duplicated. Reject the
+                    // reprime explicitly instead of playing an ambiguous timeline.
+                    if (spike.demux.dedupeAmbiguous()) {
+                        fail("audio switch: ambiguous video reprime (no position/dts)");
+                        break;
+                    }
                     if (!readOk) {
                         if (!spike.demux.eof() && !spike.demux.error().empty())
                             fail("demux: " + spike.demux.error());
@@ -1601,13 +1612,16 @@ int main() {
                 // during drain (all packets were feed-ahead accepted before
                 // seek 1, stage 1 exits at once). Once the seek-1 landing
                 // PTS is observed, fire seek 2 from here and re-enter feed.
-                // EOS is never dispatched while seek 2 is still required: an
-                // early EOS would suppress it permanently yet still permit
-                // `done`.
+                // EOS is never dispatched while a required seek is still
+                // pending: an early EOS would suppress it permanently yet
+                // still permit `done`. Dispatch is not landing: seek 2 must
+                // also present a fresh frame (bounded by the timeout below).
+                const bool freshPresentation =
+                    st.frameReady > spike.seekFrameBase && st.hasPresentationPts;
                 const player::SeekDrainAction seekAction = player::seekDrainAction(
                     spike.mode == "seek", spike.seekDone.load(), spike.seek2Done.load(),
-                    st.frameReady > spike.seekFrameBase && st.hasPresentationPts &&
-                        st.presentationPtsNs >= 1000000000LL);
+                    freshPresentation && st.presentationPtsNs >= 1000000000LL,
+                    freshPresentation);
                 if (seekAction == player::SeekDrainAction::FireSeek2) {
                     // Fresh presentation only: the pipeline keeps the pre-seek
                     // PTS until the next FRAMEREADY, and that stale sample is
@@ -1626,7 +1640,8 @@ int main() {
                     if (!spike.seekDone.load())
                         fail("seek never dispatched");
                     else if (msSince(spike.stageAt) > 10000)
-                        fail("seek2 landing timeout");
+                        fail(spike.seek2Done.load() ? "seek2 landing timeout"
+                                                    : "seek1 landing timeout");
                 } else if (!spike.eosSent) {
                     // Request-before-call bookkeeping lives in the adapter
                     // (pushEos reserves the request before the ABI call), so

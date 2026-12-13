@@ -89,6 +89,60 @@ bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet) {
     return route.attached() && packet.streamIndex == route.streamIndex;
 }
 
+namespace {
+
+// A declared hash is exactly 64 hex digits, lowercased; anything else is no
+// identity at all. Same rule the runner applies to what it stages.
+std::string normalizedSha256(const std::string& value) {
+    if (value.size() != 64) return {};
+    std::string out = value;
+    for (char& c : out) {
+        const bool digit = c >= '0' && c <= '9';
+        const bool lower = c >= 'a' && c <= 'f';
+        const bool upper = c >= 'A' && c <= 'F';
+        if (!digit && !lower && !upper) return {};
+        if (upper) c = static_cast<char>(c - 'A' + 'a');
+    }
+    return out;
+}
+
+} // namespace
+
+std::string runIdentityJson(const RunIdentity& identity) {
+    using nlohmann::json;
+    json out;
+    out["id"] = identity.runId.empty() ? json(nullptr) : json(identity.runId);
+    const auto pair = [&out](const char* name, const std::string& observed,
+                             const std::string& staged) {
+        const std::string key = name;
+        out[key] = observed.empty() ? json(nullptr) : json(observed);
+        out[key + "Staged"] = staged.empty() ? json(nullptr) : json(staged);
+        switch (compareArtifactIdentity(observed, staged)) {
+            case ArtifactIdentity::Match: out[key + "Match"] = true; break;
+            case ArtifactIdentity::Mismatch: out[key + "Match"] = false; break;
+            case ArtifactIdentity::Unavailable: out[key + "Match"] = nullptr; break;
+        }
+    };
+    pair("binarySha256", identity.binarySha256, identity.binaryStagedSha256);
+    pair("fixtureSha256", identity.fixtureSha256, identity.fixtureStagedSha256);
+    return out.dump();
+}
+
+bool parseRunIdentity(const std::string& text, RunIdentity& out) {
+    using nlohmann::json;
+    const json parsed = json::parse(text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) return false;
+    out = RunIdentity{};
+    const auto str = [&parsed](const char* key) -> std::string {
+        const auto it = parsed.find(key);
+        return it != parsed.end() && it->is_string() ? it->get<std::string>() : std::string();
+    };
+    out.runId = str("runId");
+    out.binaryStagedSha256 = normalizedSha256(str("binarySha256"));
+    out.fixtureStagedSha256 = normalizedSha256(str("fixtureSha256"));
+    return true;
+}
+
 std::string audioOptInfoJson(const std::string& wireCodec, int channels,
                              int sampleRate, int aacProfile, bool hasExtradata) {
     using nlohmann::json;

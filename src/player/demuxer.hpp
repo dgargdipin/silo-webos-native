@@ -125,6 +125,9 @@ public:
     bool openUrl(const std::string& url, std::string& error); // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl
     void close();
     bool isOpen() const;
+    // The exact path/URL handed to FFmpeg by open()/openUrl(): artifact
+    // identity hashes THIS descriptor, not a path reconstructed elsewhere.
+    const std::string& source() const { return source_; }
 
     const std::vector<StreamInfo>& streams() const { return streams_; }
     const std::vector<Chapter>& chapters() const { return chapters_; }
@@ -150,7 +153,11 @@ public:
     // decode order: file position, then dts) until the first new one, then
     // disarms itself. Other tracks and streams are untouched. Used by the
     // audio switch, which keeps the queued video instead of clearing it.
+    // A packet whose decode order cannot be proven (no position and no dts on
+    // one side) is dropped too, never returned as possibly-duplicate video;
+    // dedupeAmbiguous() reports that so the caller can reject the reprime.
     void armVideoDedupe(int videoStreamIndex);
+    bool dedupeAmbiguous() const { return dedupeAmbiguous_; }
 
 private:
     bool finishOpen(std::string& error);
@@ -162,6 +169,7 @@ private:
     int64_t durationNs_ = 0;
     bool eof_ = false;
     std::string error_;
+    std::string source_; // exact path/URL passed to avformat_open_input
     // Decode-order read cursor of the last returned packet, per video track
     // (a cursor from another track says nothing about the re-read one).
     struct VideoCursor {
@@ -176,6 +184,7 @@ private:
     int64_t dedupePos_ = -1;
     int64_t dedupeDtsNs_ = 0;
     bool dedupeHasDts_ = false;
+    bool dedupeAmbiguous_ = false;
 };
 
 } // namespace player

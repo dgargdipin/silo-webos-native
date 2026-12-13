@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 
+#include "player/artifact_hash.hpp"
 #include "player/packet_queue.hpp"
 
 namespace player {
@@ -73,5 +74,15 @@ std::string audioRouteError(const AudioRoute& route);
 // Feed invariant: true only for an audio packet from the route's stream
 // while the route is attached.
 bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet);
+
+// /state.run identity fields as one JSON object: id plus, per artifact,
+// <name>Sha256 (observed on device), <name>Sha256Staged and <name>Sha256Match
+// (true/false, or null when either side is unavailable -- never a guessed
+// match). Unavailable strings are published as null.
+std::string runIdentityJson(const RunIdentity& identity);
+// Parse a staged identity descriptor (spike.identity.json). False when the
+// text is not a JSON object; a missing, null or malformed field stays empty
+// (unavailable) instead of becoming an untrusted value.
+bool parseRunIdentity(const std::string& text, RunIdentity& out);
 
 } // namespace player

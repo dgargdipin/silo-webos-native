@@ -122,4 +122,15 @@ inline ArtifactIdentity compareArtifactIdentity(const std::string& observed,
     return observed == staged ? ArtifactIdentity::Match : ArtifactIdentity::Mismatch;
 }
 
+// Run identity as published by /state.run: the launch run id and, for each
+// artifact, the hash observed on the device next to the hash the runner says
+// it staged. Empty strings mean unavailable (published as JSON null).
+struct RunIdentity {
+    std::string runId;
+    std::string binarySha256;
+    std::string binaryStagedSha256;
+    std::string fixtureSha256;
+    std::string fixtureStagedSha256;
+};
+
 } // namespace player
