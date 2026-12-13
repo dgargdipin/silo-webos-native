@@ -88,7 +88,11 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 5 * sizeof(float), verts.data());
-    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float), verts.data() + 2);
+    // Byte offset to the color field: `verts.data() + 2` would advance two
+    // whole vertices, not two floats.
+    glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 5 * sizeof(float),
+                          reinterpret_cast<const void*>(
+                              reinterpret_cast<const char*>(verts.data()) + 2 * sizeof(float)));
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)verts.size());
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);

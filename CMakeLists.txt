@@ -146,6 +146,23 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
   target_link_libraries(silo_shell_golden PRIVATE Threads::Threads)
+  option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)
+  if(SILO_M2_MESA AND NOT CMAKE_CROSSCOMPILING)
+    find_library(EGL_LIBRARY NAMES EGL REQUIRED)
+    find_library(GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
+    target_sources(silo_shell_golden PRIVATE src/platform/mesa_context.cpp src/platform/gles_shell.cpp)
+    target_link_libraries(silo_shell_golden PRIVATE ${EGL_LIBRARY} ${GLESV2_LIBRARY})
+    target_compile_definitions(silo_shell_golden PRIVATE SILO_HAVE_MESA=1)
+    add_test(NAME m2_shell_mesa COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_shell_goldens.py
+      --driver $<TARGET_FILE:silo_shell_golden>
+      --expected ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/m2
+      --actual ${CMAKE_CURRENT_BINARY_DIR}/m2-mesa-actual
+      --mesa)
+    set_tests_properties(m2_shell_mesa PROPERTIES ENVIRONMENT
+      "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe")
+  endif()
+
   add_test(NAME m2_shell_goldens COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_shell_goldens.py
     --driver $<TARGET_FILE:silo_shell_golden>

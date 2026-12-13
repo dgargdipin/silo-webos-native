@@ -571,3 +571,13 @@ vendoring manifest/README (final review)`):
   hello/spike route, exported plane and subtitle overlay untouched. Headless
   capture now uses the stepped frame's own sample time. Host, cross green.
   TV smoke (remote equivalence, panel appearance) remains the deferred gate.
+- M2 Task 7 PASS (Mesa/llvmpipe): surfaceless EGL + GLES2 pbuffer works in the
+  Docker host image (renderer "llvmpipe (LLVM 15.0.6, 256 bits)"); the SAME
+  gles_shell.cpp used on device is compiled into the experiment
+  (SILO_M2_MESA=ON), with m2_shell_mesa comparing against the reviewed
+  goldens: alpha exact, RGB delta <=2 except at most 0.1% of pixels, exact
+  focus probes at (310,136) on the 60ms/settled frames, renderer must contain
+  llvmpipe. Three consecutive runs pass. Default build stays Mesa-free and
+  green (unit + m2_shell_goldens). Real bug found and fixed by the
+  experiment: the painter's color-attribute offset advanced two vertices
+  instead of two floats. Mesa wiring is opt-in only.
