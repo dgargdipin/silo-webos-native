@@ -45,6 +45,8 @@ constexpr std::string_view kPlayId = "player-hud-play";
 constexpr std::string_view kPrevId = "player-hud-chapter-prev";
 constexpr std::string_view kNextId = "player-hud-chapter-next";
 constexpr std::string_view kChaptersId = "player-hud-chapters";
+constexpr std::string_view kAudioId = "player-hud-audio";
+constexpr std::string_view kSubtitlesId = "player-hud-subtitles";
 constexpr std::string_view kElapsedId = "player-hud-elapsed";
 constexpr std::string_view kDurationId = "player-hud-duration";
 constexpr std::string_view kProgressId = "player-hud-progress";
@@ -79,7 +81,8 @@ Element button(std::string_view id, std::string text, int width, int height) {
 
 } // namespace
 
-PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now) : lastActivity_(now) {
+PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
+    : lastActivity_(now), frameTime_(now) {
     state_.title = std::move(model.title);
     state_.positionNs = model.positionNs;
     state_.durationNs = model.durationNs;
@@ -96,6 +99,10 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now) : lastActivity_(now) {
 bool PlayerHud::hasTimeline() const { return timelineKnown(state_); }
 
 bool PlayerHud::hasChapters() const { return chapters_ && !chapters_->empty(); }
+
+bool PlayerHud::hasAudioTracks() const { return !audioTracks_.rows.empty(); }
+
+bool PlayerHud::hasSubtitleTracks() const { return !subtitleTracks_.rows.empty(); }
 
 int PlayerHud::chapterIndex() const {
     if (!hasChapters() || !state_.positionNs) return -1;
@@ -140,6 +147,10 @@ void PlayerHud::build() {
     transport.push_back(std::string(kPlayId));
     if (chapters) transport.push_back(std::string(kNextId));
     if (chapters) transport.push_back(std::string(kChaptersId));
+    // A menu exists only for the tracks the file carries, so a file with none
+    // offers no control that would open an empty list.
+    if (hasAudioTracks()) transport.push_back(std::string(kAudioId));
+    if (hasSubtitleTracks()) transport.push_back(std::string(kSubtitlesId));
 
     progressPx_ = 0;
     if (timeline) {
@@ -183,9 +194,14 @@ void PlayerHud::build() {
             bar.children.push_back(button(kPrevId, "< Prev", kButtonWidth, kTransportHeight));
         } else if (id == kNextId) {
             bar.children.push_back(button(kNextId, "Next >", kButtonWidth, kTransportHeight));
-        } else {
+        } else if (id == kChaptersId) {
             bar.children.push_back(
                 button(kChaptersId, "Chapters", kChaptersButtonWidth, kTransportHeight));
+        } else if (id == kAudioId) {
+            bar.children.push_back(button(kAudioId, "Audio", kButtonWidth, kTransportHeight));
+        } else if (id == kSubtitlesId) {
+            bar.children.push_back(
+                button(kSubtitlesId, "Subtitles", kChaptersButtonWidth, kTransportHeight));
         }
     }
     panel.children.push_back(std::move(bar));
@@ -275,7 +291,34 @@ void PlayerHud::setChapters(std::shared_ptr<const player::ChapterNavigation> cha
     if (!hasChapters()) menu_.reset();
 }
 
+void PlayerHud::setTrackModel(TrackMenuModel model) {
+    TrackMenuModel& stored = model.kind == TrackMenuModel::Kind::Audio ? audioTracks_
+                                                                       : subtitleTracks_;
+    if (stored == model) return; // the same rows again are not a change
+    const bool hadAudio = hasAudioTracks();
+    const bool hadSubtitles = hasSubtitleTracks();
+    stored = std::move(model);
+    // An open menu follows its rows without moving focus or its window.
+    if (trackMenuOpen_ && trackMenu_.model().kind == stored.kind) trackMenu_.update(stored);
+    if (hasAudioTracks() == hadAudio && hasSubtitleTracks() == hadSubtitles) return;
+    // The controls a track list carries appear or disappear: rebuild, and land
+    // focus where it was so the new controls do not steal it.
+    build();
+    animator_.reset(focus_.focusedId());
+}
+
+void PlayerHud::openTrackMenu(TrackMenuModel::Kind kind) {
+    const TrackMenuModel& model =
+        kind == TrackMenuModel::Kind::Audio ? audioTracks_ : subtitleTracks_;
+    // Focus never moves while the menu is open, so closing it lands the viewer
+    // back on the control that opened it.
+    trackMenu_.update(model);
+    trackMenu_.open();
+    trackMenuOpen_ = true;
+}
+
 void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
+    frameTime_ = now;
     if (structuralChange(state)) {
         state_ = state;
         rebuild(now);
@@ -292,7 +335,8 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
             menu_.reset(); // chapters vanished under an open overlay
     }
     // An open overlay counts as activity the viewer is looking at.
-    if (visible_ && !menu_ && now - lastActivity_ >= kAutoHideDelay) visible_ = false;
+    if (visible_ && !menu_ && !trackMenuOpen_ && now - lastActivity_ >= kAutoHideDelay)
+        visible_ = false;
 }
 
 void PlayerHud::update(PlayerHudModel model, FrameTime now) {
@@ -311,6 +355,14 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
 void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) const {
     if (!visible_) return; // hidden chrome contributes no geometry at all
     painter.append(root_, context);
+    if (!trackMenuOpen_) return;
+    // The track menu is a mode of the chrome, painted over it: its own focus and
+    // easing ride the same frame, sampled at the time this frame was driven with.
+    PaintContext menu = context;
+    menu.focusedId = trackMenu_.focusedId();
+    const PoseSource pose = [this](std::string_view id) { return trackMenu_.pose(id, frameTime_); };
+    menu.pose = &pose;
+    painter.append(trackMenu_.root(), menu);
 }
 
 void PlayerHud::openChapterMenu() {
@@ -328,7 +380,12 @@ PlayerHud::Result PlayerHud::activate() {
     if (id == kChaptersId) {
         openChapterMenu();
         // Never report an overlay that did not open.
-        return menu_ ? Result{Result::Kind::OpenChapterMenu, 0} : Result{};
+        return menu_ ? Result{Result::Kind::OpenChapterMenu, 0, -1} : Result{};
+    }
+    if (id == kAudioId || id == kSubtitlesId) {
+        openTrackMenu(id == kAudioId ? TrackMenuModel::Kind::Audio
+                                     : TrackMenuModel::Kind::Subtitle);
+        return {Result::Kind::OpenTrackMenu, 0, -1};
     }
     // The timeline carries no action of its own: Enter there dismisses the
     // chrome, which is the only way Enter hides a revealed HUD.
@@ -348,6 +405,33 @@ PlayerHud::Result PlayerHud::seekRelative(bool forward) const {
 
 PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
     lastActivity_ = now;
+    frameTime_ = now;
+
+    if (trackMenuOpen_) {
+        // A track menu is a mode of the chrome: it owns every key until it
+        // closes, and closing it never leaves the HUD.
+        const TrackMenuResult choice = trackMenu_.handleKey(key, now);
+        switch (choice.kind) {
+            case TrackMenuResult::Kind::Back:
+                trackMenuOpen_ = false;
+                return {};
+            case TrackMenuResult::Kind::Audio:
+                trackMenuOpen_ = false;
+                return {Result::Kind::AudioTrack, 0, choice.streamIndex};
+            case TrackMenuResult::Kind::Subtitle:
+                trackMenuOpen_ = false;
+                return {Result::Kind::SubtitleTrack, 0, choice.streamIndex};
+            case TrackMenuResult::Kind::SubtitlesOff:
+                trackMenuOpen_ = false;
+                return {Result::Kind::SubtitlesOff, 0, -1};
+            case TrackMenuResult::Kind::SubtitleSettings:
+                trackMenuOpen_ = false;
+                return {Result::Kind::SubtitleSettings, 0, -1};
+            case TrackMenuResult::Kind::None:
+                return {};
+        }
+        return {};
+    }
 
     if (menu_) {
         switch (menu_->handleKey(key, now)) {

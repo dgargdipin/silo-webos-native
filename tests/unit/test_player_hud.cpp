@@ -493,3 +493,226 @@ TEST_CASE("PlayerHud: a chapter list handed over once moves no focus") {
     hud.setChapters(nullptr);
     CHECK(element(hud, "player-hud-chapters") == nullptr);
 }
+
+// Track menus are a mode of the chrome: the rows come from the probe, the
+// transport bar opens them, and the HUD owns every key until they close.
+namespace {
+
+ui::TrackMenuModel audioTracks(int count, int activeIndex = 0) {
+    ui::TrackMenuModel model;
+    model.kind = ui::TrackMenuModel::Kind::Audio;
+    for (int i = 0; i < count; ++i) {
+        ui::TrackRow row;
+        row.streamIndex = 10 + i;
+        row.title = i == 0 ? "English" : "Commentary " + std::to_string(i);
+        row.detail = "AAC 5.1";
+        model.rows.push_back(std::move(row));
+    }
+    model.activeIndex = activeIndex;
+    return model;
+}
+
+ui::TrackMenuModel subtitleTracks(int count, int activeIndex) {
+    ui::TrackMenuModel model;
+    model.kind = ui::TrackMenuModel::Kind::Subtitle;
+    for (int i = 0; i < count; ++i) {
+        ui::TrackRow row;
+        row.streamIndex = 20 + i;
+        row.title = "English";
+        row.detail = "SRT";
+        model.rows.push_back(std::move(row));
+    }
+    model.activeIndex = activeIndex;
+    return model;
+}
+
+} // namespace
+
+TEST_CASE("PlayerHud: the track controls exist only for the tracks the file carries") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    CHECK(element(hud, "player-hud-audio") == nullptr);
+    CHECK(element(hud, "player-hud-subtitles") == nullptr);
+    CHECK(hud.trackMenu() == nullptr);
+
+    const std::string landing = hud.focusedId();
+    hud.setTrackModel(audioTracks(2));
+    REQUIRE(element(hud, "player-hud-audio") != nullptr);
+    CHECK(element(hud, "player-hud-audio")->text == "Audio");
+    CHECK(element(hud, "player-hud-subtitles") == nullptr);
+    CHECK(hud.focusedId() == landing); // the new control does not steal focus
+
+    hud.setTrackModel(subtitleTracks(2, 0));
+    REQUIRE(element(hud, "player-hud-subtitles") != nullptr);
+    CHECK(element(hud, "player-hud-subtitles")->text == "Subtitles");
+    CHECK(hud.focusedId() == landing);
+
+    // A file that carries no subtitle stream never offers to turn subtitles on.
+    hud.setTrackModel(subtitleTracks(0, -1));
+    CHECK(element(hud, "player-hud-subtitles") == nullptr);
+    CHECK(hud.focusedId() == landing);
+}
+
+TEST_CASE("PlayerHud: the transport bar opens the audio and the subtitle menu") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    hud.setTrackModel(subtitleTracks(2, 0));
+
+    focusControl(hud, "player-hud-audio");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    REQUIRE(hud.trackMenu() != nullptr);
+    CHECK(hud.trackMenu()->model().kind == ui::TrackMenuModel::Kind::Audio);
+    CHECK(hud.trackMenu()->focusedRow() == 0); // opens on the stream that is playing
+
+    // One overlay at a time: Back closes the audio menu before the other
+    // control can be reached.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    REQUIRE(hud.trackMenu() == nullptr);
+    focusControl(hud, "player-hud-subtitles");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    REQUIRE(hud.trackMenu() != nullptr);
+    CHECK(hud.trackMenu()->model().kind == ui::TrackMenuModel::Kind::Subtitle);
+    CHECK(hud.trackMenu()->focusedRow() == 1); // Off is row 0, the shown track row 1
+}
+
+TEST_CASE("PlayerHud: Back closes a track menu and returns to the control that opened it") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    focusControl(hud, "player-hud-audio");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    REQUIRE(hud.trackMenu() != nullptr);
+
+    // Keys belong to the menu: the chrome behind it does not move or hide.
+    const std::string row = hud.trackMenu()->focusedId();
+    CHECK(press(hud, RemoteKey::Down).kind == Kind::None);
+    CHECK(hud.trackMenu()->focusedId() != row);
+
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK(hud.trackMenu() == nullptr);
+    CHECK(hud.visible());
+    CHECK(hud.focusedId() == "player-hud-audio");
+
+    // The chrome is still live: the same Back now closes it.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.visible());
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::Back);
+}
+
+TEST_CASE("PlayerHud: a track choice reports the stream and closes the menu") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    focusControl(hud, "player-hud-audio");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+
+    hud.handleKey(RemoteKey::Down, kStart);
+    hud.handleKey(RemoteKey::Down, kStart);
+    const PlayerHud::Result result = press(hud, RemoteKey::Enter);
+    CHECK(result.kind == Kind::AudioTrack);
+    CHECK(result.streamIndex == 12); // the third row's stream, as the probe named it
+    CHECK(result.positionNs == 0);
+    CHECK(hud.trackMenu() == nullptr);
+    CHECK(hud.focusedId() == "player-hud-audio");
+}
+
+TEST_CASE("PlayerHud: subtitles can be turned off from the HUD") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(subtitleTracks(2, /*activeIndex=*/0));
+    focusControl(hud, "player-hud-subtitles");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    REQUIRE(hud.trackMenu() != nullptr);
+    REQUIRE(hud.trackMenu()->focusedRow() == 1);
+
+    CHECK(press(hud, RemoteKey::Up).kind == Kind::None);
+    CHECK(hud.trackMenu()->focusedRow() == 0); // Off remains reachable
+    const PlayerHud::Result off = press(hud, RemoteKey::Enter);
+    CHECK(off.kind == Kind::SubtitlesOff);
+    CHECK(off.streamIndex == -1);
+    CHECK(hud.trackMenu() == nullptr);
+
+    // The subtitle menu's last row is the settings entry the caller owns.
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    focusControl(hud, "player-hud-subtitles");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    hud.handleKey(RemoteKey::Down, kStart);
+    hud.handleKey(RemoteKey::Down, kStart);
+    CHECK(hud.trackMenu()->focusedRow() == 3); // Off, two tracks, then settings
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::SubtitleSettings);
+}
+
+TEST_CASE("PlayerHud: an open track menu follows the session without moving focus") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(8));
+    focusControl(hud, "player-hud-audio");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    const std::string row = hud.trackMenu()->focusedId();
+    const int window = hud.trackMenu()->windowStart();
+
+    ui::TrackMenuModel confirmed = audioTracks(8, /*activeIndex=*/3);
+    confirmed.pendingIndex = 0;
+    hud.setTrackModel(confirmed);
+    REQUIRE(hud.trackMenu() != nullptr);
+    CHECK(hud.trackMenu()->focusedId() == row);
+    CHECK(hud.trackMenu()->windowStart() == window);
+
+    // The chrome does not hide itself under an open menu.
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond),
+               frameAt(int(PlayerHud::kAutoHideDelay.count())));
+    CHECK(hud.visible());
+    CHECK(hud.trackMenu() != nullptr);
+
+    // Closed, the idle deadline applies again.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond),
+               frameAt(2 * int(PlayerHud::kAutoHideDelay.count())));
+    CHECK_FALSE(hud.visible());
+}
+
+TEST_CASE("PlayerHud: opening and closing a warmed track menu allocates nothing") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    hud.setTrackModel(subtitleTracks(2, 0));
+    focusControl(hud, "player-hud-audio");
+
+    const auto cycle = [&hud] {
+        hud.handleKey(RemoteKey::Enter, frameAt(0));
+        hud.handleKey(RemoteKey::Back, frameAt(0));
+    };
+    cycle();
+    cycle(); // warm: the row tree is built once and then reused
+
+    const std::size_t before = allocations();
+    for (int i = 0; i < 20; ++i) cycle();
+    CHECK(allocations() == before);
+    CHECK(hud.trackMenu() == nullptr);
+    CHECK(hud.focusedId() == "player-hud-audio");
+}
+
+TEST_CASE("PlayerHud: an open track menu is painted over the chrome") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    ui::FramePainter painter;
+    ui::PaintContext context;
+    context.focusedId = hud.focusedId();
+    const ui::PoseSource pose = [&hud](std::string_view id) { return hud.pose(id, kStart); };
+    context.pose = &pose;
+
+    painter.beginFrame();
+    hud.appendTo(painter, context);
+    const std::size_t chrome = painter.finish().rectangles.size();
+    CHECK(chrome > 0);
+
+    focusControl(hud, "player-hud-audio");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    painter.beginFrame();
+    hud.appendTo(painter, context);
+    const ui::UiFrame painted = painter.finish();
+    CHECK(painted.rectangles.size() > chrome);
+    // An overlay, not a replacement: the frame is never cleared.
+    for (const ui::PaintRect& rect : painted.rectangles)
+        CHECK(rect.rect != ui::Rect{0, 0, 1920, 1080});
+
+    // Closing the menu takes its geometry off the frame again.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    painter.beginFrame();
+    hud.appendTo(painter, context);
+    CHECK(painter.finish().rectangles.size() == chrome);
+}

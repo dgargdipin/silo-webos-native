@@ -41,5 +41,8 @@ inline constexpr Rgb kTextPrimary{0xE6, 0xEE, 0xF5};
 inline constexpr Rgb kTextMuted{0x9A, 0xA6, 0xB2};
 inline constexpr Rgb kTrack{44, 44, 50};
 inline constexpr Rgb kProgress{0x5A, 0x9F, 0xD4};
+// A list row the file cannot play: it carries its reason as text, and the fill
+// tells it apart from the rows that can be chosen.
+inline constexpr Rgb kRefusedRow{0x3A, 0x1F, 0x24};
 
 } // namespace ui::theme

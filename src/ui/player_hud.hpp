@@ -12,6 +12,7 @@
 #include "ui/element.hpp"
 #include "ui/focus.hpp"
 #include "ui/input.hpp"
+#include "ui/track_menu.hpp"
 
 namespace ui {
 
@@ -66,11 +67,24 @@ public:
             NextChapter,
             PrevChapter,
             OpenChapterMenu,
+            // A track menu opened. It is a mode of the chrome: the caller has
+            // nothing to do beyond noting that the HUD owns the input.
+            OpenTrackMenu,
+            // The viewer chose a stream; streamIndex names it.
+            AudioTrack,
+            SubtitleTrack,
+            // Subtitles were turned off (streamIndex -1), or the viewer asked
+            // for the subtitle settings the caller owns.
+            SubtitlesOff,
+            SubtitleSettings,
             Back
         };
         Kind kind = Kind::None;
         // SeekTo target / SeekRelative delta; 0 for every other kind.
         std::int64_t positionNs = 0;
+        // Chosen stream for AudioTrack, SubtitleTrack and SubtitlesOff; -1 for
+        // every other kind.
+        int streamIndex = -1;
     };
 
     static constexpr std::int64_t kSeekStepNs = 10'000'000'000LL;
@@ -87,6 +101,9 @@ public:
     bool visible() const { return visible_; }
     // The open chapter list, or null. The caller paints it over the HUD.
     const ChapterMenu* chapterMenu() const { return menu_ ? &*menu_ : nullptr; }
+    // The open track menu, or null. appendTo() paints it over the chrome, so a
+    // caller only reads it to inspect what the viewer sees.
+    const TrackMenu* trackMenu() const { return trackMenuOpen_ ? &trackMenu_ : nullptr; }
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
 
     // Replaces the model and hides the HUD once it has been idle for
@@ -105,6 +122,13 @@ public:
     // is not a change and moves no focus.
     void setChapters(std::shared_ptr<const player::ChapterNavigation> chapters);
 
+    // The rows of one track menu, as the probe published them. This is a fact
+    // update, not a per-frame call: the same rows again are not a change, and
+    // an open menu follows them without moving focus. A kind with no rows has
+    // no control and no menu, so a file that carries no subtitle stream never
+    // offers to turn subtitles on.
+    void setTrackModel(TrackMenuModel model);
+
     // Appends what the chrome contributes to a frame: nothing while hidden, and
     // never a per-pixel expansion of text.
     void appendTo(FramePainter& painter, const PaintContext& context) const;
@@ -122,6 +146,9 @@ private:
     std::string chapterLabel() const;
     int progressWidth() const;
     void openChapterMenu();
+    void openTrackMenu(TrackMenuModel::Kind kind);
+    bool hasAudioTracks() const;
+    bool hasSubtitleTracks() const;
     Result activate();
     Result seekRelative(bool forward) const;
     void build();
@@ -137,7 +164,15 @@ private:
     FocusController focus_;
     FocusAnimator animator_;
     std::optional<ChapterMenu> menu_;
+    // Retained rather than re-created per opening: a warmed menu open and close
+    // allocates nothing.
+    TrackMenu trackMenu_;
+    TrackMenuModel audioTracks_;
+    TrackMenuModel subtitleTracks_;
+    bool trackMenuOpen_ = false;
     FrameTime lastActivity_{};
+    // The frame being painted, so the track menu's focus eases with it.
+    FrameTime frameTime_{};
     std::int64_t elapsedSecond_ = -1;
     int progressPx_ = -1;
     bool visible_ = true;
