@@ -1,0 +1,124 @@
+{
+  "content_id": "00000000000000010000000000002a2f",
+  "title": "Sanitized Movie",
+  "original_title": "Sanitized Movie",
+  "type": "movie",
+  "overview": "A sanitized overview.",
+  "year": 2019,
+  "runtime": 138,
+  "genres": ["Drama"],
+  "keywords": [],
+  "studios": ["Sanitized Studio"],
+  "rating_tmdb": 7.4,
+  "status": "matched",
+  "content_rating": "PG-13",
+  "original_language": "en",
+  "release_date": "2019-03-01",
+  "user_state": {
+    "played": false,
+    "is_favorite": false,
+    "in_watchlist": false,
+    "not_interested": false
+  },
+  "play_content_id": "00000000000000010000000000002a2f",
+  "themes": {
+    "owner_id": "00000000000000010000000000002a2f",
+    "items": []
+  },
+  "ratings": [
+    { "source": "tmdb", "name": "TMDB", "score": 74, "display": "7.4" }
+  ],
+  "subtitles": [],
+  "user_data": {
+    "played": false,
+    "watched_count": 0,
+    "unplayed_count": 1,
+    "in_progress_count": 1,
+    "is_in_progress": true,
+    "position_seconds": 1830.5,
+    "duration_seconds": 8280
+  },
+  "versions": [
+    {
+      "file_id": "9001",
+      "resolution": "2160p",
+      "codec_video": "hevc",
+      "codec_audio": "eac3",
+      "hdr": true,
+      "container": "mkv",
+      "duration": 8280,
+      "file_size": 19044761600,
+      "bitrate": 18000,
+      "added_at": "2024-05-01T00:00:00.000Z",
+      "file_name": "Sanitized.Movie.2019.2160p.mkv",
+      "effective_audio_track_index": 0,
+      "effective_audio_language": "en",
+      "audio_tracks": [
+        {
+          "default": true,
+          "codec": "eac3",
+          "language": "en",
+          "title": "English 5.1",
+          "channels": 6,
+          "layout": "5.1(side)",
+          "sample_rate": 48000,
+          "bitrate": 640
+        }
+      ],
+      "video_tracks": [
+        {
+          "codec": "hevc",
+          "color_range": "tv",
+          "dv_enhancement_layer": "none",
+          "hdr10_plus": false,
+          "width": 3840,
+          "height": 2160,
+          "bit_depth": 10,
+          "bitrate": 17400,
+          "profile": "Main 10",
+          "level": 153,
+          "frame_rate": "23.976",
+          "aspect_ratio": "16:9",
+          "pixel_format": "yuv420p10le",
+          "color_primaries": "bt2020",
+          "color_space": "bt2020nc",
+          "color_transfer": "smpte2084",
+          "video_range_type": "HDR10",
+          "dv_config_present": false,
+          "dv_bl_compat_id_present": false,
+          "interlaced": false
+        }
+      ]
+    }
+  ],
+  "playback_variants": [
+    {
+      "variant_id": "9001",
+      "default_file_id": "9001",
+      "part_count": 1,
+      "total_duration": 8280,
+      "parts": [
+        {
+          "part_index": 1,
+          "default_file_id": "9001",
+          "total_duration": 8280,
+          "versions": [
+            {
+              "file_id": "9001",
+              "resolution": "2160p",
+              "codec_video": "hevc",
+              "codec_audio": "eac3",
+              "hdr": true,
+              "container": "mkv",
+              "duration": 8280,
+              "file_size": 19044761600,
+              "bitrate": 18000,
+              "added_at": "2024-05-01T00:00:00.000Z",
+              "file_name": "Sanitized.Movie.2019.2160p.mkv"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

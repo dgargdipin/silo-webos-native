@@ -1,0 +1,77 @@
+{
+  "outcome": "playable",
+  "protocol_version": 3,
+  "server_features": ["playback_plan_v3", "neutral_playback_v3_contract_v1"],
+  "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+  "playback_plan": {
+    "protocol_version": 3,
+    "plan_id": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+    "delivery": "server_transcode_hls",
+    "plan_attempt_key": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "stream": {
+      "url": "/api/v2/playback/transcode/3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa/master.m3u8",
+      "protocol": "hls",
+      "container": "hls",
+      "mime_type": "application/vnd.apple.mpegurl",
+      "headers": {
+        "X-Silo-Device-Id": "living-room-tv"
+      },
+      "header_refresh": "none"
+    },
+    "timeline": {
+      "source_start_seconds": 0,
+      "stream_origin_seconds": 0,
+      "player_start_seconds": 0,
+      "timeline_offset_seconds": 0,
+      "can_seek_anywhere": true,
+      "seek_restoration": "player_position"
+    },
+    "selected_tracks": {
+      "audio": {
+        "id": "file:9001:audio:0",
+        "index": 0
+      }
+    },
+    "effective_recipe": {
+      "video_codec": "h264",
+      "audio_codec": "aac",
+      "bitrate_kbps": 8000,
+      "width": 1920,
+      "height": 1080,
+      "frame_rate": 23.976,
+      "dynamic_range": "hdr10",
+      "audio_channels": 2
+    },
+    "transformations": [
+      {
+        "name": "video_transcode",
+        "executor": "ffmpeg",
+        "recipe_version": "1",
+        "validated_claims": ["hevc_decode"]
+      },
+      {
+        "name": "audio_transcode",
+        "executor": "ffmpeg",
+        "recipe_version": "1",
+        "validated_claims": ["audio_decode", "fewer_channels"]
+      }
+    ],
+    "applied_quirks": [],
+    "runtime_corrections": [],
+    "degradation_warnings": [],
+    "decision_reason": "client_cannot_decode",
+    "requested_media_file_id": "9001",
+    "effective_media_file_id": "9001",
+    "subtitle_fidelity_policy": "allow_simplified_rendering",
+    "available_qualities": [
+      {
+        "label": "1080p",
+        "display_name": "1080p",
+        "height": 1080,
+        "bitrate_kbps": 8000,
+        "preserves_source": false
+      }
+    ]
+  }
+}

@@ -1,0 +1,46 @@
+{
+  "outcome": "playable",
+  "protocol_version": 3,
+  "server_features": ["playback_plan_v3", "neutral_playback_v3_contract_v1"],
+  "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+  "playback_plan": {
+    "protocol_version": 3,
+    "plan_id": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+    "delivery": "server_remux_hls",
+    "plan_attempt_key": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "stream": {
+      "url": "/api/v2/playback/transcode/3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa/master.m3u8",
+      "protocol": "hls",
+      "container": "hls",
+      "mime_type": "application/vnd.apple.mpegurl",
+      "headers": {
+        "X-Silo-Device-Id": "living-room-tv"
+      },
+      "header_refresh": "none"
+    },
+    "timeline": {
+      "source_start_seconds": 0,
+      "stream_origin_seconds": 0,
+      "player_start_seconds": 0,
+      "timeline_offset_seconds": 0,
+      "can_seek_anywhere": true,
+      "seek_restoration": "player_position"
+    },
+    "selected_tracks": {
+      "audio": {
+        "id": "file:9001:audio:0",
+        "index": 0
+      }
+    },
+    "transformations": [],
+    "applied_quirks": [],
+    "runtime_corrections": [],
+    "degradation_warnings": [],
+    "decision_reason": "container_remux",
+    "requested_media_file_id": "9001",
+    "effective_media_file_id": "9001",
+    "subtitle_fidelity_policy": "allow_simplified_rendering",
+    "available_qualities": []
+  }
+}

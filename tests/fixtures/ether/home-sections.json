@@ -1,0 +1,67 @@
+{
+  "sections": [
+    {
+      "id": "continue",
+      "title": "Continue Watching",
+      "section_type": "continue_watching",
+      "customized": false,
+      "featured": false,
+      "is_custom": false,
+      "item_limit": 2,
+      "total_count": 2,
+      "items": [
+        {
+          "content_id": "00000000000000010000000000002a2f",
+          "title": "Sanitized Movie",
+          "type": "movie",
+          "overview": "A sanitized overview.",
+          "year": 2019,
+          "runtime": 138,
+          "genres": ["Drama"],
+          "keywords": [],
+          "studios": ["Sanitized Studio"],
+          "rating_tmdb": 7.4,
+          "status": "matched",
+          "user_state": {
+            "played": false,
+            "is_favorite": false,
+            "in_watchlist": false,
+            "not_interested": false
+          },
+          "play_content_id": "00000000000000010000000000002a2f",
+          "item_source": "in_progress",
+          "position_seconds": 1830.5,
+          "duration_seconds": 8280,
+          "poster_url": "http://ether.invalid/api/v2/images/sanitized-poster/movie_poster",
+          "backdrop_url": "http://ether.invalid/api/v2/images/sanitized-backdrop/movie_backdrop"
+        },
+        {
+          "content_id": "00000000000000010000000000002b10",
+          "title": "Sanitized Series",
+          "type": "episode",
+          "overview": "A sanitized episode overview.",
+          "year": 2021,
+          "runtime": 48,
+          "genres": ["Drama"],
+          "keywords": [],
+          "studios": ["Sanitized Studio"],
+          "rating_tmdb": 8.1,
+          "status": "matched",
+          "user_state": {
+            "played": false,
+            "is_favorite": true,
+            "in_watchlist": false,
+            "not_interested": false
+          },
+          "play_content_id": "00000000000000010000000000002b10",
+          "series_id": "00000000000000010000000000001001",
+          "series_title": "Sanitized Series",
+          "season_number": 2,
+          "episode_number": 4,
+          "item_source": "next_up",
+          "still_url": "http://ether.invalid/api/v2/images/sanitized-still/movie_still"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,146 @@
+{
+  "outcome": "playable",
+  "protocol_version": 3,
+  "server_features": [
+    "playback_plan_v3",
+    "neutral_playback_v3_contract_v1",
+    "embedded_subtitles_v1",
+    "playback_route_diagnostics",
+    "seek_reanchor_v1",
+    "direct_stream_resume_v1",
+    "header_authenticated_media_v1",
+    "sequenced_progress_v1",
+    "plan_source_duration_v1",
+    "plan_active_quality_v1",
+    "hls_subtitle_renditions_v1",
+    "hls_remux_subtitle_renditions_v1"
+  ],
+  "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+  "playback_plan": {
+    "protocol_version": 3,
+    "plan_id": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "session_id": "3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+    "delivery": "original_http",
+    "plan_attempt_key": "b6d0f4c2-1e37-4c58-9f0a-7d2b8e6a1c33",
+    "stream": {
+      "url": "/api/v2/stream/3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa",
+      "protocol": "http_progressive",
+      "container": "mkv",
+      "mime_type": "video/mkv",
+      "headers": {
+        "X-Silo-Device-Id": "living-room-tv"
+      },
+      "header_refresh": "none"
+    },
+    "timeline": {
+      "source_start_seconds": 0,
+      "stream_origin_seconds": 0,
+      "player_start_seconds": 0,
+      "timeline_offset_seconds": 0,
+      "can_seek_anywhere": true,
+      "seek_restoration": "player_position"
+    },
+    "selected_tracks": {
+      "audio": {
+        "id": "file:9001:audio:0",
+        "index": 0
+      }
+    },
+    "effective_recipe": {
+      "video_codec": "hevc",
+      "audio_codec": "eac3",
+      "bitrate_kbps": 18000,
+      "width": 3840,
+      "height": 2160,
+      "frame_rate": 23.976,
+      "dynamic_range": "hdr10",
+      "audio_channels": 6,
+      "audio_layout": "5.1(side)"
+    },
+    "claims": {
+      "video": {
+        "hdr10": true,
+        "hdr10_plus": false,
+        "hlg": false,
+        "dolby_vision": false
+      },
+      "audio": {
+        "passthrough": false,
+        "atmos_preserved": false,
+        "codec": "eac3",
+        "reason": "original_runtime"
+      },
+      "subtitles": {
+        "ass_styling_preserved": false,
+        "bitmap_overlay": false,
+        "bitmap_sidecar": false
+      }
+    },
+    "subtitle": {
+      "mode": "render",
+      "track_id": "file:9001:subtitle:0",
+      "embedded": {
+        "stream_index": 2,
+        "container_track_id": "3"
+      },
+      "inventory": [
+        {
+          "track_id": "file:9001:subtitle:0",
+          "combined_index": 0,
+          "source": "embedded",
+          "codec": "subrip",
+          "language": "eng",
+          "label": "English",
+          "forced": false,
+          "default": false,
+          "hearing_impaired": false,
+          "delivery": "burn_in_only"
+        }
+      ]
+    },
+    "transformations": [],
+    "applied_quirks": [],
+    "runtime_corrections": [],
+    "degradation_warnings": [],
+    "decision_reason": "original_runtime",
+    "requested_media_file_id": "9001",
+    "effective_media_file_id": "9001",
+    "source": {
+      "media_file_id": "9001",
+      "hdr10_plus": false,
+      "dv_enhancement_layer": "none",
+      "duration_seconds": 8280,
+      "container": "mkv",
+      "bitrate_kbps": 18000,
+      "video_codec": "hevc",
+      "width": 3840,
+      "height": 2160,
+      "bit_depth": 10,
+      "video_profile": "Main 10",
+      "video_level": 153,
+      "frame_rate": 23.976,
+      "color_range": "tv",
+      "dynamic_range": "hdr10",
+      "audio_codec": "eac3",
+      "audio_channels": 6,
+      "audio_layout": "5.1(side)"
+    },
+    "subtitle_fidelity_policy": "allow_simplified_rendering",
+    "available_qualities": [
+      {
+        "label": "1080p",
+        "display_name": "1080p",
+        "height": 1080,
+        "bitrate_kbps": 8000,
+        "preserves_source": false
+      },
+      {
+        "label": "720p",
+        "display_name": "720p",
+        "height": 720,
+        "bitrate_kbps": 4000,
+        "preserves_source": false
+      }
+    ]
+  }
+}

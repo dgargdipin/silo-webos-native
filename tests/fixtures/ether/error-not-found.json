@@ -1,0 +1,7 @@
+{
+  "type": "https://siloserver.org/docs/api/v2/problems/not_found",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "The requested resource was not found.",
+  "instance": "urn:silo:request:5c1e0f7a-8d2b-4c46-9f3a-1b7e2c9d4a60"
+}

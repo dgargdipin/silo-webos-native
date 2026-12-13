@@ -1,0 +1,21 @@
+{
+  "status": "approved",
+  "poll_after": 5,
+  "profile_id": "",
+  "profile_token": "",
+  "temporary": false,
+  "tokens": {
+    "access_token": "sanitized-access-token",
+    "refresh_token": "sanitized-refresh-token",
+    "expires_in": 3600,
+    "user": {
+      "id": "00000000000000020000000000000007",
+      "username": "sanitized-viewer",
+      "email": "viewer@example.invalid",
+      "role": "user",
+      "permissions": [],
+      "download_allowed": false,
+      "password_change_required": false
+    }
+  }
+}

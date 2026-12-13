@@ -1,0 +1,183 @@
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
+
+// The subset of Ether's Silo HTTP contract (internal/frontends/silo) the
+// native client uses, with strict validation: a document that does not carry
+// every field below is refused here, never silently degraded at playback
+// time. See docs/ether/api.md for the file:line source of each field.
+namespace ether {
+
+enum class ContractError {
+    Ok,
+    Malformed,         // body is not a JSON object
+    MissingField,      // a required field is absent
+    WrongType,         // a field is present with the wrong JSON type
+    UnsupportedVersion, // a revision/protocol the client does not implement
+    NotOriginalQuality, // a plan that does not deliver the original file bytes
+};
+
+const char* contractErrorName(ContractError error);
+
+template <typename T>
+struct Parsed {
+    ContractError error = ContractError::Ok;
+    std::string detail; // why the document was refused; empty when Ok
+    T value{};
+
+    bool ok() const { return error == ContractError::Ok; }
+    explicit operator bool() const { return ok(); }
+};
+
+// POST /api/v2/auth/login, and the tokens of an approved device poll.
+struct AuthUser {
+    std::string id;
+    std::string username;
+    std::string email;
+    std::string role;
+    bool downloadAllowed = false;
+    bool passwordChangeRequired = false;
+};
+
+struct AuthSession {
+    std::string accessToken;
+    std::string refreshToken;
+    std::string tokenType = "Bearer";
+    int64_t expiresInSeconds = 0;
+    AuthUser user;
+};
+
+// GET /api/v2/playback/capabilities.
+struct PlaybackCapabilities {
+    std::string revision; // "ether-playback-v3"
+    std::string state;
+    bool allowed = false;
+    std::string installationId;
+    std::vector<int> protocolVersions;
+    std::vector<std::string> features;
+    std::vector<std::string> deliveries;
+};
+
+// One card of a Home or library row.
+struct TitleCard {
+    std::string contentId;
+    std::string title;
+    std::string type; // movie, series, season, episode
+    std::string overview;
+    int year = 0;
+    int runtimeMinutes = 0;
+    std::string playContentId;
+    std::string posterUrl;
+    std::string backdropUrl;
+    std::string logoUrl;
+    std::string stillUrl;
+    bool played = false;
+    bool inProgress = false;
+    double positionSeconds = 0;
+    double durationSeconds = 0;
+};
+
+struct HomeSection {
+    std::string id;
+    std::string title;
+    std::string sectionType;
+    bool featured = false;
+    int itemLimit = 0;
+    std::vector<TitleCard> items;
+};
+
+// GET /api/v2/home/sections.
+struct HomePage {
+    std::vector<HomeSection> sections;
+};
+
+// One playable file of an item: its file_id is the input of playback/start.
+struct MediaVersion {
+    std::string fileId;
+    std::string resolution;
+    std::string videoCodec;
+    std::string audioCodec;
+    std::string container;
+    std::string fileName;
+    bool hdr = false;
+    int64_t durationSeconds = 0;
+    int64_t fileSize = 0;
+    int bitrateKbps = 0;
+};
+
+// GET /api/v2/catalog/items/{id} (and /api/v2/watch/{id}).
+struct ItemDetail {
+    std::string contentId;
+    std::string title;
+    std::string type;
+    std::string overview;
+    int year = 0;
+    std::vector<MediaVersion> versions;
+    bool played = false;
+    bool inProgress = false;
+    double positionSeconds = 0;
+};
+
+struct StreamEndpoint {
+    std::string url; // server-relative, e.g. /api/v2/stream/{session}
+    std::string protocol; // "http_progressive" for an original file
+    std::string container;
+    std::string mimeType;
+    std::map<std::string, std::string> headers;
+};
+
+struct Timeline {
+    double sourceStartSeconds = 0;
+    double streamOriginSeconds = 0;
+    double playerStartSeconds = 0;
+    double timelineOffsetSeconds = 0;
+    bool canSeekAnywhere = false;
+    std::string seekRestoration;
+};
+
+// POST /api/v2/playback/start, accepted only when it delivers the original
+// file (delivery "original_http"). A remux or transcode answer is refused.
+struct PlaybackPlan {
+    std::string outcome; // "playable"
+    int protocolVersion = 0;
+    std::string sessionId;
+    std::string planId;
+    std::string delivery;
+    StreamEndpoint stream;
+    Timeline timeline;
+    std::string decisionReason;
+    int audioTrackIndex = -1;
+    std::string subtitleMode; // off, burn_in, sidecar
+    std::string subtitleTrackId;
+};
+
+// POST /api/v2/playback/{session}/progress.
+struct ProgressAck {
+    std::string outcome; // applied, replayed, stale, stopped, conflict
+    double positionSeconds = 0;
+    uint64_t sequence = 0;
+    bool isPaused = false;
+    std::string stopId;
+};
+
+// application/problem+json error body.
+struct ApiProblem {
+    std::string type;
+    std::string title;
+    std::string detail;
+    std::string instance;
+    int status = 0;
+};
+
+Parsed<AuthSession> parseAuthSession(const std::string& body);
+Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body);
+Parsed<HomePage> parseHomePage(const std::string& body);
+Parsed<ItemDetail> parseItemDetail(const std::string& body);
+Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body);
+Parsed<ProgressAck> parseProgressAck(const std::string& body);
+Parsed<ApiProblem> parseApiProblem(const std::string& body);
+
+} // namespace ether
