@@ -886,3 +886,27 @@ vendoring manifest/README (final review)`):
     characters with signed-URL punctuation byte-for-byte, rejects malformed
     UTF-8, edits whole code points and refuses overlength instead of truncating.
     The debug server now has exactly one admission function.
+- Wave 3 lane A (lifecycle/audio/evidence) merged after finishing it by hand
+  (the lane hit its wall clock with the work staged, not committed):
+  * PlaybackCore now builds candidates and picks the active audio route through
+    player::buildNativeAudioRoute/audioStreamPriority, so a commentary track can
+    no longer outrank the programme, DTS profile 61 is declared DTSX, and a
+    track with unobserved channels is refused instead of declared playable.
+  * Playing requires current-attempt Play acceptance; Load and Starting have
+    separate deadlines.
+  * Seek landing is segment-scoped: fence armed after flush, target-relative
+    tolerance, checkpoint eligibility invalidated, seeks refused while
+    draining, paused time excluded.
+  * Frozen presentation is diagnosed separately from frame-callback activity.
+  * Pipeline failure has global precedence (Draining/Paused included), so a
+    decoder error can never become a natural end.
+  * HDR signalling is a route precondition: a refused setHdrInfo fails before
+    any packet is fed, and the four evidence levels (metadata preserved,
+    signalling accepted, decoding observed, output mode confirmed) stay
+    independent with output mode never inferred. A stream with no colour
+    metadata is never guessed as HDR (regression test on a real no-metadata
+    fixture; the previous test fixture was misnamed and carried none).
+  * Session phases/outcomes/cleanup results are explicit, a second open is
+    refused, chooseAudio() resolves the choice without reopening, and
+    src/platform/playback_evidence.* publishes the retained, nullable /state
+    evidence record including a terminal snapshot.
