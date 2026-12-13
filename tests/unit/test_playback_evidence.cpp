@@ -451,11 +451,18 @@ TEST_CASE("m3 a second attempt gets a new id and stale evidence cannot answer fo
     CHECK(parseEvidence(evidence.json(platform::EvidenceDiagnostics{}))["session"]["attempt"] ==
           11);
 
-    // A session that was not given an application id numbers its own attempt,
-    // so an unkeyed caller can never collide with the allocated sequence.
+    // A session that was not given an application id takes a process-wide id,
+    // so an unkeyed caller can never collide with the allocated sequence (and
+    // never restarts at 1 after a previous attempt was frozen).
     ScriptedAttempt unnumbered({}, 0);
     REQUIRE(unnumbered.open());
-    CHECK(unnumbered.snapshot().attempt == 1);
+    const uint64_t firstAuto = unnumbered.snapshot().attempt;
+    CHECK(firstAuto >= 1); // a real id, never the 0 sentinel
+    CHECK(firstAuto != 10);
+    CHECK(firstAuto != 11);
+    ScriptedAttempt unnumbered2({}, 0);
+    REQUIRE(unnumbered2.open());
+    CHECK(unnumbered2.snapshot().attempt > firstAuto); // monotonic, never restarting
 }
 
 TEST_CASE("m3 evidence redacts credential-bearing error and event text") {
