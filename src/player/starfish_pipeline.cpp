@@ -65,49 +65,55 @@ const char* callbackEventName(int type) {
 class StarfishPipeline final : public PipelineAdapter {
 public:
     ~StarfishPipeline() override {
-        bool quiescent = true;
         const auto api = pinApi();
         if (api) {
             std::string err;
-            quiescent = unload(300, err);
+            (void)unload(300, err);
         }
         // Callbacks dereference this adapter: stop new entries, then wait for
         // the ones already running (one may be blocked in Play()/setHdrInfo).
-        callbackGate_->disable();
-        callbackGate_->drain();
+        callbackRegistry_.gate()->disable();
+        callbackRegistry_.gate()->drain();
+        // A successful final unload proves only the registration it completed
+        // on: earlier timed-out registrations stay owned until their own proof
+        // arrives. Unproven ones are abandoned so a late trampoline only ever
+        // touches the disabled gate, never freed memory.
+        callbackRegistry_.reclaimProven();
+        callbackRegistry_.abandonUnproven();
         std::lock_guard<std::mutex> lock(mutex_);
         api_.reset();
-        if (!quiescent) {
-            // Firmware never proved teardown (unload failed or timed out): a
-            // late trampoline may still arrive. Keep its context alive so it
-            // only ever touches the disabled gate, never freed memory.
-            for (auto& context : callbackContexts_) (void)context.release();
-            callbackContexts_.clear();
-        }
     }
 
     // The TV libraries throw C++ exceptions across the ABI (observed:
     // std::out_of_range "No such node (args)" -> SIGABRT). Never let one
     // escape into the app: convert to recorded errors. Callable WITHOUT
-    // mutex_ held; records under lock on failure.
+    // mutex_ held; records under lock on failure. callbackContext is 0 for
+    // main-thread calls; a callback passes its Load registration so a retired
+    // callback's exception cannot update the current load's statistics.
     template <typename F>
-    bool guarded(F&& fn, const char* what) {
+    bool guarded(F&& fn, const char* what, uint64_t callbackContext = 0) {
         try {
             return fn();
         } catch (const std::exception& e) {
-            recordError(std::string(what) + " threw: " + e.what());
-            std::fprintf(stderr, "silo-player: %s threw: %s\n", what, e.what());
+            const std::string msg = std::string(what) + " threw: " + e.what();
+            std::fprintf(stderr, "silo-player: %s\n", msg.c_str());
+            recordError(msg, callbackContext);
             return false;
         } catch (...) {
-            recordError(std::string(what) + " threw unknown exception");
-            std::fprintf(stderr, "silo-player: %s threw unknown exception\n", what);
+            const std::string msg = std::string(what) + " threw unknown exception";
+            std::fprintf(stderr, "silo-player: %s\n", msg.c_str());
+            recordError(msg, callbackContext);
             return false;
         }
     }
 
-    void recordError(const std::string& raw) {
-        const std::string msg = sanitizeUtf8(raw, 512);
+    void recordError(const std::string& raw, uint64_t callbackContext = 0) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (callbackContext != 0) {
+            (void)recordCallbackErrorIfCurrent(stats_, eos_, callbackContext, raw);
+            return;
+        }
+        const std::string msg = sanitizeUtf8(raw, 512);
         stats_.lastError = msg;
         if (stats_.firstError.empty()) stats_.firstError = msg;
         stats_.errors++;
@@ -179,27 +185,36 @@ public:
             }
         }
         const std::string payload = buildLoadPayload(spec2);
-        // One callback registration per Load, kept alive for the pipeline's
-        // lifetime: a callback from an older Load may still arrive and must be
-        // identifiable as stale instead of settling the current request.
-        callbackContexts_.push_back(std::make_unique<CallbackContext>(
-            CallbackContext{callbackGate_, this, loadContext}));
-        CallbackContext* context = callbackContexts_.back().get();
+        // One callback registration per Load, kept alive until its own
+        // teardown is proven: a callback from an older Load may still arrive
+        // and must be identifiable as stale instead of settling the current
+        // request.
+        auto* registration = callbackRegistry_.add(loadContext, this);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
-            auto* ctx = static_cast<CallbackContext*>(data);
+            auto* registration = static_cast<CallbackRegistry::Registration*>(data);
+            // Keep the gate alive locally: an abandoned registration may
+            // outlive the adapter, and leave() must complete on a live gate.
+            const std::shared_ptr<CallbackGate> gate = registration->gate;
             // The gate lives outside the adapter: it can be checked even while
             // the adapter is being destroyed, and drain() keeps the adapter
             // alive until this callback leaves.
-            if (!ctx->gate->enter()) return;
+            if (!gate->enter()) return;
             try {
-                ctx->pipeline->onEvent(type, numValue, strValue, ctx->generation);
+                // Proof belongs to the registration, not to the EosTracker's
+                // current context: a late UNLOADCOMPLETED from an earlier
+                // timed-out load still proves that load's teardown even though
+                // dispatch rejects it as stale.
+                if (callbackEvent(type) == CallbackEvent::UnloadCompleted)
+                    CallbackRegistry::proveTeardown(*registration);
+                static_cast<StarfishPipeline*>(registration->owner)
+                    ->onEvent(type, numValue, strValue, registration->generation);
             } catch (...) {
                 // Never unwind into the firmware ABI.
             }
-            ctx->gate->leave();
+            gate->leave();
         };
         bool loadOk = false;
-        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, context); return loadOk; }, "Load");
+        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, registration); return loadOk; }, "Load");
         if (!loadOk) {
             error = "Starfish Load failed (payload follows in log)";
             recordError(error);
@@ -708,7 +723,8 @@ private:
             const auto api = pinCurrentApi(callbackContext);
             bool ok = false;
             if (api) {
-                guarded([&] { ok = api->setHdrInfo(actions.wantHdr.c_str()); return ok; }, "setHdrInfo");
+                guarded([&] { ok = api->setHdrInfo(actions.wantHdr.c_str()); return ok; },
+                        "setHdrInfo", callbackContext);
             }
             // The callback may have blocked while a newer Load registered:
             // commitHdr re-checks the context under the lock before touching
@@ -722,7 +738,7 @@ private:
             const auto api = pinCurrentApi(callbackContext);
             if (api) {
                 bool ok = false;
-                guarded([&] { ok = api->Play(); return ok; }, "Play");
+                guarded([&] { ok = api->Play(); return ok; }, "Play", callbackContext);
                 dispatch.commitPlay(callbackContext, ok);
             }
         }
@@ -743,17 +759,10 @@ private:
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
     EosTracker eos_;        // guarded by mutex_
-    // Shared with every callback context (and outliving the adapter when
-    // teardown could not be proven): callbacks check it before touching this.
-    std::shared_ptr<CallbackGate> callbackGate_ = std::make_shared<CallbackGate>();
-    // Per-Load callback registration contexts, never freed while old
-    // callbacks may arrive (main thread appends; callbacks read their own).
-    struct CallbackContext {
-        std::shared_ptr<CallbackGate> gate;
-        StarfishPipeline* pipeline;
-        uint64_t generation;
-    };
-    std::deque<std::unique_ptr<CallbackContext>> callbackContexts_;
+    // Per-Load callback registrations and their shared entry gate. The gate is
+    // consulted by every trampoline before it touches this adapter, and an
+    // unproven registration keeps it alive after the adapter is destroyed.
+    CallbackRegistry callbackRegistry_;
     CallbackGap frameGap_;  // guarded by mutex_
     uint64_t eventSeq_ = 0;  // guarded by mutex_
 };

@@ -56,6 +56,16 @@ std::string sanitizeUtf8(const char* data, size_t size, size_t maxBytes) {
     return out;
 }
 
+bool recordCallbackErrorIfCurrent(PipelineStats& stats, const EosTracker& eos,
+                                  uint64_t callbackContext, const std::string& raw) {
+    const std::string msg = sanitizeUtf8(raw, 512);
+    if (!eos.acceptsContext(callbackContext)) return false;
+    stats.lastError = msg;
+    if (stats.firstError.empty()) stats.firstError = msg;
+    stats.errors++;
+    return true;
+}
+
 CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, CallbackEvent event,
                                                     int rawType, const char* rawName,
                                                     int64_t numValue, const std::string& text,

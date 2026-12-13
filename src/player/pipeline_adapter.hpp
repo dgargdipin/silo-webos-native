@@ -134,10 +134,11 @@ public:
         return true;
     }
     void leave() {
-        if (active_.fetch_sub(1) == 1) {
-            std::lock_guard<std::mutex> lock(drainedMutex_);
-            drainedCv_.notify_all();
-        }
+        // Decrement under the same mutex drain() waits on: otherwise drain()
+        // can observe active_ == 0 and return (destroying the gate) between
+        // the decrement and this thread taking the lock to notify.
+        std::lock_guard<std::mutex> lock(drainedMutex_);
+        if (active_.fetch_sub(1) == 1) drainedCv_.notify_all();
     }
     // No callback may enter after this. Entered callbacks are unaffected.
     void disable() { enabled_.store(false); }
@@ -153,6 +154,81 @@ private:
     std::atomic<uint64_t> active_{0};
     std::mutex drainedMutex_;
     std::condition_variable drainedCv_;
+};
+
+// One callback registration per Load and the shared entry gate. Firmware keeps
+// the context pointer passed to Load() and may call it after the adapter moved
+// on, so a registration may only be freed once ITS OWN teardown was proven (an
+// UNLOADCOMPLETED delivered for it): a later successful unload proves nothing
+// about an earlier timed-out one. Registrations are main-thread owned; a
+// trampoline only flips its own registration's proof flag.
+class CallbackRegistry {
+public:
+    struct Registration {
+        std::shared_ptr<CallbackGate> gate;
+        uint64_t generation = 0;
+        void* owner = nullptr; // opaque to the registry (the adapter)
+        std::atomic<bool> teardownProven{false};
+    };
+
+    CallbackRegistry() : gate_(std::make_shared<CallbackGate>()) {}
+
+    // Every registration holds the gate too, so it outlives the adapter
+    // exactly as long as an unproven registration does.
+    std::shared_ptr<CallbackGate> gate() const { return gate_; }
+
+    // Register the callback context of one successful Load.
+    Registration* add(uint64_t generation, void* owner) {
+        registrations_.push_back(std::make_unique<Registration>());
+        Registration& registration = *registrations_.back();
+        registration.gate = gate_;
+        registration.generation = generation;
+        registration.owner = owner;
+        return &registration;
+    }
+
+    // From the registration's own trampoline: UNLOADCOMPLETED was delivered,
+    // so no callback from it can remain.
+    static void proveTeardown(Registration& registration) {
+        registration.teardownProven.store(true);
+    }
+
+    // Free every registration whose teardown is proven; unproven ones stay
+    // owned. Call only with the gate drained (no callback in flight).
+    size_t reclaimProven() {
+        size_t retained = 0;
+        for (auto it = registrations_.begin(); it != registrations_.end();) {
+            if ((*it)->teardownProven.load()) {
+                it = registrations_.erase(it);
+            } else {
+                ++it;
+                ++retained;
+            }
+        }
+        return retained;
+    }
+
+    // Adapter destruction: stop owning the unproven registrations without
+    // freeing them; a late trampoline may still dereference one and only
+    // touches the disabled gate. Proven ones are freed.
+    void abandonUnproven() {
+        for (auto& registration : registrations_) {
+            if (!registration->teardownProven.load()) (void)registration.release();
+        }
+        registrations_.clear();
+    }
+
+    size_t size() const { return registrations_.size(); }
+    size_t unproven() const {
+        size_t count = 0;
+        for (const auto& registration : registrations_)
+            if (!registration->teardownProven.load()) ++count;
+        return count;
+    }
+
+private:
+    std::shared_ptr<CallbackGate> gate_;
+    std::deque<std::unique_ptr<Registration>> registrations_;
 };
 
 // Bounded, valid-UTF-8 copy of untrusted firmware/callback text: invalid
@@ -352,6 +428,13 @@ inline void publishEosStats(PipelineStats& stats, const EosTracker& eos) {
     stats.eosCallbacks = eos.callbacks();
     stats.eosStaleRejected = eos.staleRejected();
 }
+
+// Record an error raised while handling a callback, under the caller's stats
+// lock: a callback whose Load registration was retired must not overwrite the
+// current load's error statistics (the same mutex that retires it guards this
+// check). Returns true when recorded.
+bool recordCallbackErrorIfCurrent(PipelineStats& stats, const EosTracker& eos,
+                                  uint64_t callbackContext, const std::string& raw);
 
 // Post-flush seek setup fence. flush() closes it and it opens only once the
 // seek sequence (setTimeToDecode + sendSegmentEvent) has actually been

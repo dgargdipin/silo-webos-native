@@ -1227,6 +1227,53 @@ player::CallbackDispatch::Actions dispatchEvent(DispatchFixture& f, uint64_t con
 
 } // namespace
 
+TEST_CASE("callback registry: a final unload proves only its own registration") {
+    player::CallbackRegistry registry;
+    auto* first = registry.add(1, nullptr);
+    auto* second = registry.add(2, nullptr);
+    // The final unload's UNLOADCOMPLETED is delivered for the current Load.
+    player::CallbackRegistry::proveTeardown(*second);
+    CHECK(registry.reclaimProven() == 1);
+    CHECK(registry.size() == 1);
+    CHECK(registry.unproven() == 1);
+    // The earlier timed-out load's own late callback still proves it, and only
+    // then is it reclaimed.
+    player::CallbackRegistry::proveTeardown(*first);
+    CHECK(registry.reclaimProven() == 0);
+    CHECK(registry.size() == 0);
+}
+
+TEST_CASE("callback registry: a failed unload retains only unproven registrations") {
+    player::CallbackRegistry registry;
+    auto* proven = registry.add(1, nullptr);
+    (void)registry.add(2, nullptr);
+    player::CallbackRegistry::proveTeardown(*proven);
+    // Failed final unload: nothing new is proven, but the earlier proof still
+    // reclaims its registration instead of leaking every registration.
+    CHECK(registry.reclaimProven() == 1);
+    CHECK(registry.unproven() == 1);
+}
+
+TEST_CASE("callback error: a retired registration cannot update current error statistics") {
+    DispatchFixture f;
+    f.registerLoad(1);
+    f.registerLoad(2); // the current Load registration
+    {
+        std::lock_guard<std::mutex> lock(f.mutex);
+        CHECK_FALSE(player::recordCallbackErrorIfCurrent(f.stats, f.eos, 1, "retired boom"));
+    }
+    CHECK(f.stats.errors == 0);
+    CHECK(f.stats.lastError.empty());
+    CHECK(f.stats.firstError.empty());
+    {
+        std::lock_guard<std::mutex> lock(f.mutex);
+        CHECK(player::recordCallbackErrorIfCurrent(f.stats, f.eos, 2, "current boom"));
+    }
+    CHECK(f.stats.errors == 1);
+    CHECK(f.stats.lastError == "current boom");
+    CHECK(f.stats.firstError == "current boom");
+}
+
 TEST_CASE("callback dispatch: a stale UNLOADCOMPLETED cannot clear the new load's EOS or readiness") {
     DispatchFixture f;
     f.registerLoad(1);
@@ -1315,4 +1362,25 @@ TEST_CASE("callback gate: drain returns immediately when no callback is active")
     gate.disable();
     gate.drain();
     CHECK(gate.active() == 0);
+}
+
+TEST_CASE("callback gate: drain cannot return while leave still holds the gate") {
+    // Teardown race: when leave() decrements before locking, drain() can
+    // return (and the gate be destroyed) before leave() notifies. Under ASan a
+    // premature destruction is a use-after-free on the drain mutex.
+    for (int i = 0; i < 100; ++i) {
+        auto gate = std::make_unique<player::CallbackGate>();
+        player::CallbackGate* raw = gate.get();
+        std::atomic<bool> entered{false};
+        std::thread callback([&, raw] {
+            entered = raw->enter();
+            raw->leave();
+        });
+        while (!entered.load()) std::this_thread::yield();
+        raw->disable();
+        std::thread drainer([raw] { raw->drain(); });
+        drainer.join();
+        gate.reset(); // only safe once leave() released the gate
+        callback.join();
+    }
 }
