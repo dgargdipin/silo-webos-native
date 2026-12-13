@@ -1,7 +1,10 @@
 #include <doctest.h>
 
+#include <unistd.h>
+
 #include <filesystem>
 #include <fstream>
+#include <string>
 
 #include "media/sources_model.hpp"
 
@@ -11,9 +14,11 @@ struct TempFile {
     std::filesystem::path media;
     std::filesystem::path config;
     TempFile() {
+        static int counter = 0;
         const auto base = std::filesystem::temp_directory_path();
-        media = base / "silo-src-model-media.mkv";
-        config = base / "silo-src-model-config.json";
+        const std::string tag = std::to_string(::getpid()) + "-" + std::to_string(++counter);
+        media = base / ("silo-src-model-media-" + tag + ".mkv");
+        config = base / ("silo-src-model-config-" + tag + ".json");
         std::ofstream(media) << "x";
         std::error_code ec;
         std::filesystem::remove(config, ec);
@@ -25,6 +30,11 @@ struct TempFile {
     }
 };
 
+std::string readFile(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
 } // namespace
 
 TEST_CASE("m3 sources model validates, dedupes and selects") {
@@ -32,6 +42,7 @@ TEST_CASE("m3 sources model validates, dedupes and selects") {
     media::SourcesModel model;
     std::string error;
     REQUIRE(model.load(tmp.config.string(), error));
+    CHECK(model.status() == media::StoreStatus::Absent);
     CHECK(model.selected() == nullptr);
     REQUIRE(model.add(tmp.media.string(), error));
     REQUIRE(model.add("http://192.168.1.5:8766/movie.mkv", error));
@@ -75,6 +86,7 @@ TEST_CASE("m3 sources model persists across loads") {
     REQUIRE(model.add("http://host/a.mkv", error));
     model.select(1);
     REQUIRE(model.save(tmp.config.string(), error));
+    CHECK(model.status() == media::StoreStatus::Ok);
 
     media::SourcesModel loaded;
     REQUIRE(loaded.load(tmp.config.string(), error));
@@ -87,4 +99,51 @@ TEST_CASE("m3 sources model persists across loads") {
     media::SourcesModel reloaded;
     REQUIRE(reloaded.load(tmp.config.string(), error));
     CHECK_FALSE(reloaded.sources()[0].available);
+}
+
+TEST_CASE("m3 sources model caps the list with an explicit error") {
+    TempFile tmp;
+    media::SourcesModel model;
+    std::string error;
+    for (std::size_t i = 0; i < media::SourcesModel::kMaxSources; ++i)
+        REQUIRE(model.add("http://host/s" + std::to_string(i) + ".mkv", error));
+    CHECK(model.sources().size() == media::SourcesModel::kMaxSources);
+    CHECK_FALSE(model.add("http://host/one-too-many.mkv", error));
+    CHECK(error.find("limit") != std::string::npos);
+    CHECK(model.sources().size() == media::SourcesModel::kMaxSources);
+
+    // A file beyond the cap is schema-invalid, not silently truncated.
+    std::string doc = R"({"version": 1, "sources": [)";
+    for (std::size_t i = 0; i < media::SourcesModel::kMaxSources + 1; ++i) {
+        if (i) doc += ",";
+        doc += R"({"uri": "http://host/f)" + std::to_string(i) + R"(.mkv"})";
+    }
+    doc += "]}";
+    std::ofstream(tmp.config, std::ios::binary | std::ios::trunc) << doc;
+    media::SourcesModel oversized;
+    CHECK_FALSE(oversized.load(tmp.config.string(), error));
+    CHECK(oversized.status() == media::StoreStatus::UnsupportedSchema);
+    CHECK(error.find("too many sources") != std::string::npos);
+}
+
+TEST_CASE("m3 sources model reports corruption and never overwrites it") {
+    TempFile tmp;
+    const std::string corrupt = R"({"version": 1, "sources": {}})";
+    std::ofstream(tmp.config, std::ios::binary | std::ios::trunc) << corrupt;
+    media::SourcesModel model;
+    std::string error;
+    CHECK_FALSE(model.load(tmp.config.string(), error));
+    CHECK(model.status() == media::StoreStatus::UnsupportedSchema);
+    CHECK(model.needsReset());
+    CHECK(model.sources().empty());
+    CHECK(model.selected() == nullptr);
+    CHECK_FALSE(model.save(tmp.config.string(), error)); // never silently replaced
+    CHECK(error.find("reset") != std::string::npos);
+    CHECK(readFile(tmp.config) == corrupt);
+
+    model.reset();
+    CHECK_FALSE(model.needsReset());
+    REQUIRE(model.add(tmp.media.string(), error));
+    REQUIRE(model.save(tmp.config.string(), error));
+    CHECK(readFile(tmp.config).find(tmp.media.string()) != std::string::npos);
 }

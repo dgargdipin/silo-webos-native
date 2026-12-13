@@ -1,12 +1,15 @@
 #include "media/library_store.hpp"
 
 #include <algorithm>
-#include <fstream>
+#include <filesystem>
+#include <sys/stat.h>
 
 #include <nlohmann/json.hpp>
 
 namespace media {
 namespace {
+
+constexpr int64_t kSchemaVersion = 1;
 
 LibraryEntry* findEntry(std::vector<LibraryEntry>& entries, const std::string& id) {
     for (LibraryEntry& e : entries)
@@ -14,37 +17,151 @@ LibraryEntry* findEntry(std::vector<LibraryEntry>& entries, const std::string& i
     return nullptr;
 }
 
-} // namespace
-
-bool LibraryStore::load(const std::string& path, std::string& error) {
-    entries_.clear();
-    std::ifstream in(path);
-    if (!in) return true; // absent = empty library
-    try {
-        const nlohmann::json doc = nlohmann::json::parse(in);
-        for (const auto& j : doc.at("entries")) {
-            LibraryEntry e;
-            e.id = j.at("id").get<std::string>();
-            e.title = j.value("title", std::string());
-            e.sourceUri = j.value("sourceUri", std::string());
-            e.positionNs = j.value("positionNs", int64_t{0});
-            e.durationNs = j.value("durationNs", int64_t{0});
-            e.watched = j.value("watched", false);
-            e.updatedAtMs = j.value("updatedAtMs", int64_t{0});
-            entries_.push_back(std::move(e));
-        }
-    } catch (const std::exception& e) {
-        entries_.clear();
-        error = std::string("library store: corrupt file: ") + e.what();
+bool readString(const nlohmann::json& j, const char* key, bool required, std::string& out,
+                std::string& why) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) {
+        if (!required) return true;
+        why = std::string("missing \"") + key + "\"";
+        return false;
+    }
+    if (!it->is_string()) {
+        why = std::string("\"") + key + "\" is not a string";
+        return false;
+    }
+    out = it->get<std::string>();
+    if (required && out.empty()) {
+        why = std::string("empty \"") + key + "\"";
         return false;
     }
     return true;
 }
 
-bool LibraryStore::save(const std::string& path, std::string& error) const {
+bool readInt(const nlohmann::json& j, const char* key, int64_t& out, std::string& why) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_number_integer()) {
+        why = std::string("\"") + key + "\" is not an integer";
+        return false;
+    }
+    out = it->get<int64_t>();
+    if (out < 0) {
+        why = std::string("\"") + key + "\" is negative";
+        return false;
+    }
+    return true;
+}
+
+bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
+    if (!j.is_object()) {
+        why = "entry is not an object";
+        return false;
+    }
+    if (!readString(j, "id", true, out.id, why)) return false;
+    if (!readString(j, "title", false, out.title, why)) return false;
+    if (!readString(j, "sourceUri", false, out.sourceUri, why)) return false;
+    if (!readInt(j, "positionNs", out.positionNs, why)) return false;
+    if (!readInt(j, "durationNs", out.durationNs, why)) return false;
+    if (!readInt(j, "updatedAtMs", out.updatedAtMs, why)) return false;
+    const auto watched = j.find("watched");
+    if (watched != j.end() && !watched->is_null()) {
+        if (!watched->is_boolean()) {
+            why = "\"watched\" is not a boolean";
+            return false;
+        }
+        out.watched = watched->get<bool>();
+    }
+    if (out.durationNs > 0 && out.positionNs > out.durationNs) {
+        why = "positionNs exceeds durationNs for \"" + out.id + "\"";
+        return false;
+    }
+    return true;
+}
+
+// Strict on purpose: a structurally invalid document is reported, never
+// loaded as partial state.
+bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out, std::string& why) {
+    if (!doc.is_object()) {
+        why = "document is not an object";
+        return false;
+    }
+    if (const auto version = doc.find("version"); version == doc.end() || !version->is_number_integer()) {
+        why = "missing schema version";
+        return false;
+    } else if (version->get<int64_t>() != kSchemaVersion) {
+        why = "unsupported schema version " + std::to_string(version->get<int64_t>());
+        return false;
+    }
+    const auto entries = doc.find("entries");
+    if (entries == doc.end() || !entries->is_array()) {
+        why = "\"entries\" is not an array";
+        return false;
+    }
+    for (const auto& j : *entries) {
+        LibraryEntry entry;
+        if (!readEntry(j, entry, why)) return false;
+        if (findEntry(out, entry.id)) {
+            why = "duplicate id \"" + entry.id + "\"";
+            return false;
+        }
+        out.push_back(std::move(entry));
+    }
+    return true;
+}
+
+} // namespace
+
+std::string mediaIdentity(const std::string& sourceUri, const std::string& networkId) {
+    if (sourceUri.empty()) return networkId;
+    const auto schemeEnd = sourceUri.find("://");
+    const bool network = schemeEnd != std::string::npos &&
+                         sourceUri.compare(0, schemeEnd, "file") != 0;
+    if (network) return networkId;
+
+    std::string path = sourceUri;
+    if (path.rfind("file://", 0) == 0) path = path.substr(7);
+    struct stat st {};
+    if (::stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return networkId;
+    std::error_code ec;
+    const std::filesystem::path canonical = std::filesystem::canonical(path, ec);
+    if (ec) return networkId;
+    return "file:" + canonical.string() + ":" + std::to_string(static_cast<int64_t>(st.st_size)) +
+           ":" + std::to_string(static_cast<int64_t>(st.st_mtim.tv_sec)) + "." +
+           std::to_string(static_cast<int64_t>(st.st_mtim.tv_nsec));
+}
+
+bool LibraryStore::load(const std::string& path, std::string& error) {
+    entries_.clear();
+    needsReset_ = false;
+    error.clear();
+    const StoreRead read = readJsonStore(path);
+    status_ = read.status;
+    if (read.status == StoreStatus::Absent) return true; // absent = empty library
+    if (read.status != StoreStatus::Ok) {
+        needsReset_ = true;
+        error = read.error;
+        return false;
+    }
+    std::string why;
+    if (!readEntries(read.document, entries_, why)) {
+        entries_.clear();
+        needsReset_ = true;
+        status_ = StoreStatus::UnsupportedSchema;
+        error = path + ": invalid library document: " + why;
+        return false;
+    }
+    return true;
+}
+
+bool LibraryStore::save(const std::string& path, std::string& error) {
+    error.clear();
+    if (needsReset_) {
+        error = path + ": refusing to save over a store that could not be read (reset it first)";
+        return false;
+    }
     using nlohmann::json;
     json doc;
-    doc["version"] = 1;
+    doc["version"] = kSchemaVersion;
     doc["entries"] = json::array();
     for (const LibraryEntry& e : entries_) {
         doc["entries"].push_back({{"id", e.id},
@@ -55,37 +172,42 @@ bool LibraryStore::save(const std::string& path, std::string& error) const {
                                   {"watched", e.watched},
                                   {"updatedAtMs", e.updatedAtMs}});
     }
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        error = "library store: cannot write " + path;
+    const StoreWrite write = writeJsonStoreAtomic(path, doc);
+    if (write.status != StoreStatus::Ok) {
+        error = write.error;
         return false;
     }
-    out << doc.dump(2) << "\n";
-    if (!out.good()) {
-        error = "library store: write failed";
-        return false;
-    }
+    status_ = StoreStatus::Ok;
     return true;
+}
+
+void LibraryStore::reset() {
+    entries_.clear();
+    status_ = StoreStatus::Absent;
+    needsReset_ = false;
 }
 
 void LibraryStore::recordProgress(const std::string& id, const std::string& title,
                                   const std::string& sourceUri, int64_t positionNs,
                                   int64_t durationNs, int64_t nowMs) {
-    positionNs = std::max<int64_t>(0, positionNs);
-    if (durationNs > 0) positionNs = std::min(positionNs, durationNs);
     LibraryEntry* e = findEntry(entries_, id);
+    const int64_t effectiveDuration = durationNs > 0 ? durationNs : (e ? e->durationNs : 0);
+    const bool observed = positionNs >= 0;
+    if (!observed && e) return; // unobserved position never overwrites a resume point
+    int64_t position = observed ? positionNs : 0;
+    if (effectiveDuration > 0) position = std::min(position, effectiveDuration);
     if (!e) {
-        entries_.push_back(LibraryEntry{id, title, sourceUri, positionNs, durationNs, false, nowMs});
+        entries_.push_back(
+            LibraryEntry{id, title, sourceUri, position, std::max<int64_t>(0, effectiveDuration), false, nowMs});
         return;
     }
     e->title = title.empty() ? e->title : title;
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
-    e->positionNs = positionNs;
+    e->positionNs = position;
     if (durationNs > 0) e->durationNs = durationNs;
     // Progress below the end re-opens a watched item; an explicit
     // markWatched remains the only way to retire the resume point.
-    if (e->watched && e->durationNs > 0 && positionNs < e->durationNs)
-        e->watched = false;
+    if (e->watched && e->durationNs > 0 && position < e->durationNs) e->watched = false;
     e->updatedAtMs = nowMs;
 }
 
@@ -101,6 +223,12 @@ const LibraryEntry* LibraryStore::find(const std::string& id) const {
     for (const LibraryEntry& e : entries_)
         if (e.id == id) return &e;
     return nullptr;
+}
+
+std::optional<Checkpoint> LibraryStore::checkpoint(const std::string& id) const {
+    const LibraryEntry* e = find(id);
+    if (!e || e->watched || e->positionNs <= 0) return std::nullopt;
+    return Checkpoint{e->positionNs, e->durationNs};
 }
 
 std::vector<LibraryEntry> LibraryStore::recent(std::size_t limit) const {

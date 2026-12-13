@@ -2,13 +2,24 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
+#include "media/json_store.hpp"
+
 namespace media {
 
-// One resumable media version. `id` is the stable media/version identity;
-// progress is only ever written from observed presentation timestamps.
+// Stable media identity for a source. This is deliberately NOT the URL: local
+// files are identified by canonical path + size + mtime, so a replaced file is
+// a different version; network sources must supply their own stable id because
+// signed URLs expire. Returns "" when no stable identity could be observed —
+// callers must not invent one.
+std::string mediaIdentity(const std::string& sourceUri, const std::string& networkId = {});
+
+// One resumable media version. `id` is the stable identity from mediaIdentity()
+// and `sourceUri` the playable URI; they are stored separately on purpose.
+// Progress is only ever written from observed presentation timestamps.
 struct LibraryEntry {
     std::string id;
     std::string title;
@@ -20,23 +31,42 @@ struct LibraryEntry {
     bool operator==(const LibraryEntry&) const = default;
 };
 
+// A resumable checkpoint: only reported for entries with an observed position.
+struct Checkpoint {
+    int64_t positionNs = 0;
+    int64_t durationNs = 0;
+    bool operator==(const Checkpoint&) const = default;
+};
+
 // Minimal persistent library: sources, resume positions and recent playback.
 // JSON-backed until the first open/play/stop flow justifies SQLite.
 class LibraryStore {
 public:
-    // Missing file = empty library (not an error). Corrupt file = empty
-    // library plus a non-empty error, so callers can surface it honestly.
+    // Missing file = empty library (not an error). An unreadable, corrupt or
+    // schema-invalid file is an explicit error and blocks save() until
+    // reset(), so a bad store is never replaced by an empty one.
     bool load(const std::string& path, std::string& error);
-    bool save(const std::string& path, std::string& error) const;
+    bool save(const std::string& path, std::string& error);
 
-    // Clamps to [0, duration] and never moves a resume point backwards for
-    // the same id unless the new position is explicitly later content.
+    // Outcome of the last load(); Ok and Absent both mean the in-memory store
+    // is trustworthy.
+    StoreStatus status() const { return status_; }
+    // True when load() failed: saves are refused until reset().
+    bool needsReset() const { return needsReset_; }
+    void reset(); // explicitly discard an unreadable store
+
+    // Clamps to [0, effective duration]. An observed position always wins; a
+    // negative `positionNs` means "not observed" and leaves an existing resume
+    // point alone. A non-positive `durationNs` means unknown and the entry's
+    // known duration is used for clamping instead.
     void recordProgress(const std::string& id, const std::string& title,
                         const std::string& sourceUri, int64_t positionNs,
                         int64_t durationNs, int64_t nowMs);
     // Natural completion retires the resume point.
     void markWatched(const std::string& id, int64_t nowMs);
     const LibraryEntry* find(const std::string& id) const;
+    // Resume checkpoint for `id`; absent when unknown, retired or at zero.
+    std::optional<Checkpoint> checkpoint(const std::string& id) const;
     // Most recent unfinished items, newest first (Continue Watching).
     std::vector<LibraryEntry> recent(std::size_t limit) const;
     std::size_t size() const { return entries_.size(); }
@@ -44,6 +74,8 @@ public:
 
 private:
     std::vector<LibraryEntry> entries_;
+    StoreStatus status_ = StoreStatus::Absent;
+    bool needsReset_ = false;
 };
 
 } // namespace media

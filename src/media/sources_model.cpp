@@ -1,51 +1,128 @@
 #include "media/sources_model.hpp"
 
 #include <algorithm>
-#include <fstream>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
-namespace media {
+#include "media/redact.hpp"
 
-bool SourcesModel::load(const std::string& path, std::string& error) {
-    sources_.clear();
-    selected_ = -1;
-    std::ifstream in(path);
-    if (!in) return true; // absent = no sources
-    try {
-        const nlohmann::json doc = nlohmann::json::parse(in);
-        for (const auto& j : doc.at("sources")) {
-            MediaSource src;
-            src.uri = j.at("uri").get<std::string>();
-            src.type = SourceResolver::classify(src.uri);
-            src.available = SourceResolver::probe(src.uri).available;
-            sources_.push_back(std::move(src));
-        }
-        selected_ = doc.value("selected", sources_.empty() ? -1 : 0);
-        select(selected_);
-    } catch (const std::exception& e) {
-        sources_.clear();
-        selected_ = -1;
-        error = std::string("sources: corrupt file: ") + e.what();
+namespace media {
+namespace {
+
+constexpr int64_t kSchemaVersion = 1;
+
+bool readSources(const nlohmann::json& doc, std::vector<std::string>& uris, int& selected,
+                 std::string& why) {
+    if (!doc.is_object()) {
+        why = "document is not an object";
         return false;
+    }
+    const auto version = doc.find("version");
+    if (version == doc.end() || !version->is_number_integer()) {
+        why = "missing schema version";
+        return false;
+    }
+    if (version->get<int64_t>() != kSchemaVersion) {
+        why = "unsupported schema version " + std::to_string(version->get<int64_t>());
+        return false;
+    }
+    const auto sources = doc.find("sources");
+    if (sources == doc.end() || !sources->is_array()) {
+        why = "\"sources\" is not an array";
+        return false;
+    }
+    if (sources->size() > SourcesModel::kMaxSources) {
+        why = "too many sources: " + std::to_string(sources->size()) + " > " +
+              std::to_string(SourcesModel::kMaxSources);
+        return false;
+    }
+    for (const auto& j : *sources) {
+        if (!j.is_object()) {
+            why = "source is not an object";
+            return false;
+        }
+        const auto uri = j.find("uri");
+        if (uri == j.end() || !uri->is_string() || uri->get<std::string>().empty()) {
+            why = "source without a uri";
+            return false;
+        }
+        const std::string value = uri->get<std::string>();
+        if (std::find(uris.begin(), uris.end(), value) != uris.end()) {
+            why = "duplicate source uri";
+            return false;
+        }
+        uris.push_back(value);
+    }
+    const auto selectedIt = doc.find("selected");
+    if (selectedIt != doc.end() && !selectedIt->is_null()) {
+        if (!selectedIt->is_number_integer()) {
+            why = "\"selected\" is not an integer";
+            return false;
+        }
+        selected = static_cast<int>(selectedIt->get<int64_t>());
     }
     return true;
 }
 
-bool SourcesModel::save(const std::string& path, std::string& error) const {
+} // namespace
+
+bool SourcesModel::load(const std::string& path, std::string& error) {
+    sources_.clear();
+    selected_ = -1;
+    needsReset_ = false;
+    error.clear();
+    const StoreRead read = readJsonStore(path);
+    status_ = read.status;
+    if (read.status == StoreStatus::Absent) return true; // absent = no sources
+    if (read.status != StoreStatus::Ok) {
+        needsReset_ = true;
+        error = read.error;
+        return false;
+    }
+    std::vector<std::string> uris;
+    int selected = -1;
+    std::string why;
+    if (!readSources(read.document, uris, selected, why)) {
+        needsReset_ = true;
+        status_ = StoreStatus::UnsupportedSchema;
+        error = path + ": invalid sources document: " + why;
+        return false;
+    }
+    for (const std::string& uri : uris) {
+        sources_.push_back(SourceResolver::probe(uri));
+    }
+    selected_ = selected;
+    select(selected_);
+    return true;
+}
+
+bool SourcesModel::save(const std::string& path, std::string& error) {
+    error.clear();
+    if (needsReset_) {
+        error = path + ": refusing to save over a store that could not be read (reset it first)";
+        return false;
+    }
     using nlohmann::json;
     json doc;
-    doc["version"] = 1;
+    doc["version"] = kSchemaVersion;
     doc["sources"] = json::array();
     for (const MediaSource& s : sources_) doc["sources"].push_back({{"uri", s.uri}});
     doc["selected"] = selected_;
-    std::ofstream out(path, std::ios::trunc);
-    if (!out) {
-        error = "sources: cannot write " + path;
+    const StoreWrite write = writeJsonStoreAtomic(path, doc);
+    if (write.status != StoreStatus::Ok) {
+        error = write.error;
         return false;
     }
-    out << doc.dump(2) << "\n";
-    return out.good();
+    status_ = StoreStatus::Ok;
+    return true;
+}
+
+void SourcesModel::reset() {
+    sources_.clear();
+    selected_ = -1;
+    status_ = StoreStatus::Absent;
+    needsReset_ = false;
 }
 
 bool SourcesModel::add(const std::string& uri, std::string& error) {
@@ -59,13 +136,17 @@ bool SourcesModel::add(const std::string& uri, std::string& error) {
             return false;
         }
     }
+    if (sources_.size() >= kMaxSources) {
+        error = "source limit reached (" + std::to_string(kMaxSources) + ")";
+        return false;
+    }
     const MediaSource src = SourceResolver::probe(uri);
     if (!SourceResolver::supported(src.type)) {
         error = std::string("unsupported source type: ") + SourceResolver::typeName(src.type);
         return false;
     }
     if (!src.available) {
-        error = "source not available: " + uri;
+        error = "source not available: " + redactUri(uri);
         return false;
     }
     sources_.push_back(src);
