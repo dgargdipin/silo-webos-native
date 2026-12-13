@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -23,7 +24,12 @@
 //                              frames, presentErrors}
 //   GET  /screenshot  -> PNG via the screenshot provider
 //   POST /input       -> {"key":"up|down|left|right|enter|back|longpress"}
-//                        routes to the app key handler (M0: log + echo)
+//                        routes to the app key admission handler; the
+//                        response is an admission (200 + queued + id), never
+//                        a claim that the key was applied.
+//   GET  /commands/{id} -> {"id":n,"state":"pending|applied|rejected|
+//                            cancelled|expired","error":...,
+//                            "routeGeneration":n|null}
 //
 // Gating: the server starts only when enabled AND a token is set
 // (flag file + token file; LAN bind additionally needs the second flag
@@ -39,6 +45,9 @@ struct Config {
     std::string token;
     bool lan = false;
     uint16_t port = 1997; // host tunnel port; device main() overrides to 9999
+    // How long an admitted command id stays answerable; older admissions are
+    // dropped so /commands retention cannot grow without bound.
+    std::chrono::seconds commandRetention{600};
     // LAN bind only with the second flag (lan) AND a token set.
     bool bindAny() const { return lan && !token.empty(); }
 };
@@ -73,6 +82,10 @@ struct State {
 
 class Server {
 public:
+    // Bounded retention of admitted command ids (see /commands): at most this
+    // many ids are remembered, and only for Config::commandRetention.
+    static constexpr std::size_t kMaxRetainedCommands = 256;
+
     ~Server();
     Server(const Server&) = delete;
     Server& operator=(const Server&) = delete;
@@ -86,21 +99,32 @@ public:
     // Frame-owned value publication (preferred over the provider above).
     void publishState(State state);
     void setScreenshotProvider(std::function<bool(std::string&)> fn) { screenshotProvider_ = std::move(fn); }
-    // Returns true when the key was accepted (queued); false => /input 503.
-    void setKeyHandler(std::function<bool(ui::RemoteKey)> fn) { keyHandler_ = std::move(fn); }
-    // POST /sources {"url": ...} | {"remove": ...} enqueues a frame-thread
-    // command; the HTTP response is an admission (202 + command id), never a
-    // claim that the mutation happened.
+    // POST /input or POST /sources admission: accepted means queued by the
+    // frame-owned handler, never applied. id is what GET /commands/{id}
+    // polls; error is a refusal reason (never the submitted payload).
     struct CommandAck {
         bool accepted = false;
         std::uint64_t id = 0;
         std::string error;
     };
+    // Returns true when the key was accepted (queued); false => /input 503.
+    // Legacy overload: the response stays {"ok":true,"key":...} with no id.
+    void setKeyHandler(std::function<bool(ui::RemoteKey)> fn) { keyHandler_ = std::move(fn); }
+    // ID-bearing /input admission (production wiring): response is
+    // {"queued":true,"id":n,"key":...} so the caller can poll the result.
+    void setKeySubmitHandler(std::function<CommandAck(ui::RemoteKey)> fn) {
+        keySubmitHandler_ = std::move(fn);
+    }
+    // POST /sources {"url": ...} | {"remove": ...} enqueues a frame-thread
+    // command; the HTTP response is an admission (202 + command id), never a
+    // claim that the mutation happened.
     void setSourceHandler(std::function<CommandAck(const std::string&, bool add)> handler) {
         sourceHandler_ = std::move(handler);
     }
-    // JSON for GET /commands/{id}: {"id":n,"state":"applied|rejected|cancelled|expired",
-    // "error":..., "routeGeneration":n}. Empty string when unknown.
+    // JSON for GET /commands/{id}: {"id":n,"state":"pending|applied|rejected|
+    // cancelled|expired","error":...,"routeGeneration":n}. Empty string when
+    // the provider has no result; the server then answers "pending" for an id
+    // it admitted itself and 404 for an id it never saw.
     void setCommandLookup(std::function<std::string(std::uint64_t)> fn) {
         commandLookup_ = std::move(fn);
     }
@@ -132,6 +156,17 @@ private:
     std::condition_variable inflightCv_;
     int inflight_ = 0;
 
+    // Admitted ids + admission time only (no payloads, no queue): enough for
+    // /commands to tell "pending, not yet reported" from "never issued".
+    struct Admission {
+        std::uint64_t id = 0;
+        std::chrono::steady_clock::time_point at;
+    };
+    void recordAdmission(std::uint64_t id);
+    bool admissionKnown(std::uint64_t id);
+    std::mutex admissionMutex_;
+    std::deque<Admission> admissions_;
+
     struct Impl;
     std::unique_ptr<Impl> impl_; // httplib::Server (transport in .cpp only)
     Config cfg_;
@@ -144,6 +179,7 @@ private:
     State published_;
     std::function<bool(std::string&)> screenshotProvider_;
     std::function<bool(ui::RemoteKey)> keyHandler_;
+    std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
     std::function<std::string(std::uint64_t)> commandLookup_;
 

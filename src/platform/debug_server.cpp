@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 #include <utility>
 
+#include "media/redact.hpp"
 #include "platform/remote_input.hpp"
 
 namespace debugapi {
@@ -21,6 +22,9 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto kShotDeadline = 2000ms; // frame thread must service a capture
+// Nothing on the debug API takes a body bigger than a source URI, so a large
+// body is rejected before it is parsed (bounded work per request).
+constexpr std::size_t kMaxRequestBytes = 4096;
 
 std::string trim(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
@@ -58,6 +62,53 @@ std::string requestToken(const httplib::Request& req) {
     if (auth.size() > 7 && scheme == "bearer" && (auth[6] == ' ' || auth[6] == '\t'))
         return trim(auth.substr(7));
     return trim(req.get_header_value("X-Debug-Token"));
+}
+
+// Refusal text is returned to the caller, so it never carries a raw URI.
+std::string safeError(const std::string& error, const char* fallback) {
+    return media::redactText(error.empty() ? std::string(fallback) : error);
+}
+
+bool knownCommandState(const std::string& state) {
+    return state == "pending" || state == "applied" || state == "rejected" ||
+           state == "cancelled" || state == "expired";
+}
+
+// Digits only, no sign/space, and no unsigned overflow.
+bool parseCommandId(const std::string& raw, std::uint64_t& id) {
+    if (raw.empty() || raw.size() > 20) return false;
+    std::uint64_t value = 0;
+    for (char c : raw) {
+        if (c < '0' || c > '9') return false;
+        const std::uint64_t digit = static_cast<std::uint64_t>(c - '0');
+        if (value > (UINT64_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    }
+    id = value;
+    return true;
+}
+
+// routeGeneration is only reported when the provider actually observed one;
+// absent/garbage stays an explicit JSON null instead of an invented 0.
+nlohmann::json routeGenerationJson(const nlohmann::json& result) {
+    const auto it = result.find("routeGeneration");
+    if (it == result.end()) return nullptr;
+    if (it->is_number_unsigned()) return it->get<std::uint64_t>();
+    if (it->is_number_integer()) {
+        const long long value = it->get<long long>();
+        if (value >= 0) return static_cast<std::uint64_t>(value);
+    }
+    return nullptr;
+}
+
+std::string resultError(const nlohmann::json& result) {
+    const auto it = result.find("error");
+    return it != result.end() && it->is_string() ? it->get<std::string>() : std::string();
+}
+
+std::string resultState(const nlohmann::json& result) {
+    const auto it = result.find("state");
+    return it != result.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
 
 } // namespace
@@ -141,8 +192,14 @@ bool Server::start(const Config& cfg) {
     svr.Post("/input", [this](const httplib::Request& req, httplib::Response& res) {
         InflightGuard guard(this);
         std::string key;
+        if (req.body.size() > kMaxRequestBytes) {
+            res.status = 400;
+            res.set_content("{\"error\":\"body too large\"}", "application/json");
+            return;
+        }
         try {
-            key = nlohmann::json::parse(req.body).value("key", "");
+            const nlohmann::json body = nlohmann::json::parse(req.body);
+            if (body.is_object()) key = body.value("key", "");
         } catch (const std::exception&) {
             key.clear();
         }
@@ -152,7 +209,24 @@ bool Server::start(const Config& cfg) {
             res.set_content("{\"error\":\"bad key\"}", "application/json");
             return;
         }
-        // Acceptance means queued by the frame-owned handler.
+        // Acceptance means queued by the frame-owned handler, never applied.
+        if (keySubmitHandler_) {
+            const CommandAck ack = keySubmitHandler_(*parsed);
+            if (!ack.accepted || ack.id == 0) {
+                res.status = 503;
+                res.set_content(nlohmann::json{{"error", safeError(ack.error, "input not accepted")}}
+                                    .dump(),
+                                "application/json");
+                return;
+            }
+            recordAdmission(ack.id);
+            logLine("input: " + key); // key names only, never a payload
+            res.set_content(
+                nlohmann::json{{"queued", true}, {"id", ack.id}, {"key", key}}.dump(),
+                "application/json");
+            return;
+        }
+        // Legacy bool handler: same admission meaning, no id to poll.
         if (!keyHandler_ || !keyHandler_(*parsed)) {
             res.status = 503;
             res.set_content("{\"error\":\"input not accepted\"}", "application/json");
@@ -164,48 +238,86 @@ bool Server::start(const Config& cfg) {
 
     svr.Post("/sources", [this](const httplib::Request& req, httplib::Response& res) {
         InflightGuard guard(this);
-        std::string url, remove;
+        auto reject = [&res](const char* why) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", why}}.dump(), "application/json");
+        };
+        if (req.body.size() > kMaxRequestBytes) return reject("body too large");
+        nlohmann::json body;
         try {
-            const auto body = nlohmann::json::parse(req.body);
-            url = body.value("url", "");
-            remove = body.value("remove", "");
+            body = nlohmann::json::parse(req.body);
         } catch (const std::exception&) {
-            res.status = 400;
-            res.set_content("{\"error\":\"bad body\"}", "application/json");
-            return;
+            return reject("bad body");
         }
-        const bool adding = remove.empty();
-        const std::string payload = adding ? url : remove;
-        if (!sourceHandler_ || payload.empty()) {
-            res.status = 400;
-            res.set_content("{\"error\":\"missing url\"}", "application/json");
-            return;
-        }
-        const CommandAck ack = sourceHandler_(payload, adding);
-        if (!ack.accepted) {
+        if (!body.is_object()) return reject("bad body");
+        const bool hasUrl = body.contains("url");
+        const bool hasRemove = body.contains("remove");
+        // Ambiguous (both) and empty (neither) documents are refused, as are
+        // fields this endpoint does not define.
+        if (hasUrl == hasRemove) return reject("exactly one of url/remove required");
+        for (auto it = body.begin(); it != body.end(); ++it)
+            if (it.key() != "url" && it.key() != "remove") return reject("unknown field");
+        const nlohmann::json& field = body[hasUrl ? "url" : "remove"];
+        if (!field.is_string()) return reject("url must be a string");
+        const std::string payload = field.get<std::string>();
+        if (payload.empty()) return reject("missing url");
+        if (!sourceHandler_) {
             res.status = 503;
-            res.set_content(nlohmann::json{{"error", ack.error.empty() ? "not accepted" : ack.error}}
-                                .dump(),
+            res.set_content("{\"error\":\"source command not accepted\"}", "application/json");
+            return;
+        }
+        const CommandAck ack = sourceHandler_(payload, hasUrl);
+        if (!ack.accepted || ack.id == 0) {
+            res.status = 503;
+            res.set_content(nlohmann::json{{"error", safeError(ack.error, "not accepted")}}.dump(),
                             "application/json");
             return;
         }
         // Admission only; the frame thread applies and records the result.
-        logLine(std::string("sources: ") + (adding ? "add queued" : "remove queued"));
+        recordAdmission(ack.id);
+        logLine(std::string("sources: ") + (hasUrl ? "add queued" : "remove queued"));
         res.status = 202;
         res.set_content(nlohmann::json{{"queued", true}, {"id", ack.id}}.dump(),
                         "application/json");
     });
 
-    svr.Get(R"(/commands/(\d+))", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Get(R"(/commands/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
         InflightGuard guard(this);
-        const std::uint64_t id = std::strtoull(req.matches[1].str().c_str(), nullptr, 10);
-        const std::string body = commandLookup_ ? commandLookup_(id) : std::string();
-        if (body.empty()) {
+        std::uint64_t id = 0;
+        if (!parseCommandId(req.matches[1].str(), id)) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad command id\"}", "application/json");
+            return;
+        }
+        nlohmann::json result;
+        bool haveResult = false;
+        if (commandLookup_) {
+            const std::string body = commandLookup_(id);
+            if (!body.empty()) {
+                try {
+                    result = nlohmann::json::parse(body);
+                    haveResult = result.is_object();
+                } catch (const std::exception&) {
+                }
+            }
+        }
+        const bool known = admissionKnown(id);
+        std::string state = haveResult ? resultState(result) : std::string();
+        if (state == "idle") state = "pending"; // admitted, not applied
+        if (!knownCommandState(state)) state = "pending"; // no terminal answer yet
+        // An "expired" result for an id this server never admitted is not
+        // evidence the id existed: answer unknown instead of confirming it.
+        if (haveResult && state == "expired" && !known) haveResult = false;
+        if (!haveResult && !known) {
             res.status = 404;
             res.set_content("{\"error\":\"unknown command\"}", "application/json");
             return;
         }
-        res.set_content(body, "application/json");
+        nlohmann::json out = {{"id", id}, {"state", state}};
+        out["routeGeneration"] = haveResult ? routeGenerationJson(result) : nlohmann::json(nullptr);
+        // Provider errors can quote a rejected URI; redact before answering.
+        out["error"] = media::redactText(haveResult ? resultError(result) : std::string());
+        res.set_content(out.dump(), "application/json");
     });
 
     // 127.0.0.1 unless lan && tokenSet (bindAny).
@@ -280,6 +392,26 @@ bool Server::captureViaFrameThread(std::string& pngOut) {
         shotPng_.clear();
     }
     return ok;
+}
+
+void Server::recordAdmission(std::uint64_t id) {
+    std::lock_guard<std::mutex> lk(admissionMutex_);
+    const auto now = std::chrono::steady_clock::now();
+    while (!admissions_.empty() &&
+           (admissions_.size() >= kMaxRetainedCommands ||
+            now - admissions_.front().at >= cfg_.commandRetention))
+        admissions_.pop_front(); // oldest first: bounded and age-expired
+    admissions_.push_back(Admission{id, now});
+}
+
+bool Server::admissionKnown(std::uint64_t id) {
+    std::lock_guard<std::mutex> lk(admissionMutex_);
+    const auto now = std::chrono::steady_clock::now();
+    while (!admissions_.empty() && now - admissions_.front().at >= cfg_.commandRetention)
+        admissions_.pop_front();
+    for (const Admission& admission : admissions_)
+        if (admission.id == id) return true;
+    return false;
 }
 
 void Server::publishState(State state) {
