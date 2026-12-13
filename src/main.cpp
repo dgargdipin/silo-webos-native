@@ -1169,16 +1169,16 @@ int main(int argc, char** argv) {
                     pendingOpenUri.clear();
                     session = std::make_unique<media::PlayerSession>(
                         sessionDemux, player::makeStarfishPipeline());
+                    // Identity is stable (path+size+mtime locally, catalogue id
+                    // for network); the URI is only the current locator.
+                    const std::string sessionId = media::mediaIdentity(uri);
                     media::PlaybackRequest req;
                     req.source.uri = uri;
                     req.windowId = surface.exportedWindowId();
-                    // Identity is stable (path+size+mtime locally, catalogue id
-                    // for network); the URI is only the current locator.
                     if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
                         if (!entry->watched) req.startPositionNs = entry->positionNs;
                     }
                     std::string openError;
-                    const std::string sessionId = media::mediaIdentity(uri);
                     if (session->open(req, openError)) {
                         sessionUri = uri;
                         sessionPlaying.store(true);
