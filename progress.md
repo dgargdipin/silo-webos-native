@@ -846,3 +846,9 @@ vendoring manifest/README (final review)`):
     DTS:X / DTS-ES keep their wire profile and dtsInfo), explicit refusal
     reasons instead of lossy substitution, and no route with unobserved
     channels/sample rate.
+- CORRECTION (Astra review 2): the earlier note claiming packet O was
+  merged with batch D was wrong - the O commit (b6e6dec) was left behind in
+  its worktree while only V1 and U were cherry-picked. O is merged now, so
+  printable-ASCII coverage, UTF-8 text layout and the no-clear overlay paint
+  are genuinely in the tree. Ledger claims must be checked against git, not
+  against a lane report.
