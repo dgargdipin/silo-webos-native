@@ -9,11 +9,14 @@ bool isSchemeChar(char c) {
     return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '-' || c == '.';
 }
 
+// Characters that cannot appear in a URI (RFC 3986) and therefore end one in
+// surrounding prose. Parentheses, brackets and the other sub-delims CAN appear
+// in a path, so a title like "Movie.(2025).mkv?sig=..." stays one URI and its
+// query is redacted instead of being split off and leaked verbatim.
 bool isUriDelimiter(char c) {
     switch (c) {
         case ' ': case '\t': case '\n': case '\r': case '\v': case '\f':
-        case '"': case '\'': case '<': case '>': case '(': case ')':
-        case '[': case ']': case '{': case '}': case '`':
+        case '"': case '\'': case '<': case '>': case '{': case '}': case '`':
             return true;
         default:
             return false;

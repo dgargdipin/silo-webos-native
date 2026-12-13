@@ -48,3 +48,17 @@ TEST_CASE("m3 redactText scrubs URIs inside log lines") {
     CHECK(redacted.find("open failed for http://host:8080/vod/x.mkv?token=*** (retrying)") !=
           std::string::npos);
 }
+
+TEST_CASE("m3 a signed query after a title with parentheses stays private (F006)") {
+    const std::string line =
+        "open failed for https://cdn.example/Movie.(2025).mkv?sig=QA_ONLY_SIGNATURE (retrying)";
+    const std::string redacted = media::redactText(line);
+    CHECK(redacted.find("QA_ONLY_SIGNATURE") == std::string::npos);
+    CHECK(redacted.find("https://cdn.example/Movie.(2025).mkv?sig=***") != std::string::npos);
+    CHECK(redacted.find("(retrying)") != std::string::npos);
+    // A URI inside prose parentheses is still redacted whole.
+    const std::string paren = "retry (https://cdn.example/a.mkv?token=LEAK) now";
+    const std::string parenRedacted = media::redactText(paren);
+    CHECK(parenRedacted.find("LEAK") == std::string::npos);
+    CHECK(parenRedacted.find("token=***") != std::string::npos);
+}
