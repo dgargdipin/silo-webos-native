@@ -918,3 +918,21 @@ vendoring manifest/README (final review)`):
   the store. Silo and golden targets now register the text-entry/add-source
   sources they link (the inventory checker caught the duplicate registration
   immediately).
+- Wave 4 merged (host + cross green):
+  * I2: concrete MediaIoWorker - one demuxer+AVIO owned by one jthread for an
+    attempt's lifetime; open/probe/read/seek/conversion/close never touch the
+    caller thread; attempt identity on every command and packet; cancel
+    requests the shared stop source and wakes blocked producers; close is
+    acknowledged only after the demuxer actually closed (no caller join);
+    conversion failure is Failed, never pass-through; EndOfInput carries the
+    last pushed sequence and read == pushed+filtered+refused.
+  * W: StateWorker - one worker thread serializing durable mutations, bounded
+    non-blocking enqueue, copy-commit-on-success (a failed write leaves memory
+    and file untouched), completion dominates stale checkpoints, first-play
+    completion upserts, corrupt stores refuse mutation until reset, and
+    durability-uncertain is reported as such rather than Applied.
+  * ER: EtherPlaybackResolver - POST /api/v2/playback/start exactly per the
+    documented contract, and an answer is accepted only when it proves the same
+    media file, session, protocol 3 and device; remux/transcode-only answers are
+    Unavailable with the server's reason; releaseBinding stays nullopt unless the
+    server proves a concrete binding, so the UI cannot claim an exact release.
