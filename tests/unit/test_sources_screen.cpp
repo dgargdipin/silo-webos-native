@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -178,57 +179,96 @@ TEST_CASE("m3 sources screen scrolls every row of a long list into the window") 
     CHECK(screen.focusedIndex() == 0);
 }
 
-TEST_CASE("m3 sources screen labels unavailable sources and never opens them") {
-    TempModel tmp({"/nonexistent/silo-a.mkv", http(1), "/nonexistent/silo-b.mkv", http(3)}, 0);
-    REQUIRE(tmp.model.sources().size() == 4);
+TEST_CASE("m3 sources screen focuses unavailable rows and offers recovery actions") {
+    TempModel tmp({"/nonexistent/silo-a.mkv", http(1)}, 0);
+    REQUIRE(tmp.model.sources().size() == 2);
     REQUIRE_FALSE(tmp.model.sources()[0].available);
-    REQUIRE_FALSE(tmp.model.sources()[2].available);
 
     const ui::FrameTime t0{};
     ui::SourcesScreen screen(tmp.model, t0);
-    // The persisted selection is unavailable, so focus lands on the nearest
-    // openable row and the selection follows it.
-    CHECK(screen.focusedId() == "source-1");
-    CHECK(tmp.model.selectedIndex() == 1);
+    // The persisted selection is unavailable and still holds focus: the remote
+    // must be able to reach its recovery actions (Astra P1).
+    CHECK(screen.focusedId() == "source-0");
+    CHECK(screen.focusedIndex() == 0);
+    CHECK(tmp.model.selectedIndex() == 0);
 
     const ui::Element* unavailable = ui::findElement(screen.root(), "source-0");
     REQUIRE(unavailable != nullptr);
     CHECK(unavailable->visible);
-    CHECK_FALSE(unavailable->focusable);
+    CHECK(unavailable->focusable);
     CHECK(unavailable->text.find("unavailable") != std::string::npos);
     CHECK(ui::findElement(screen.root(), "source-1")->text == http(1));
 
-    // Up/Down skip the unavailable rows rather than parking on them.
+    // No row is skipped any more: Down and Up walk the whole list.
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
-    CHECK(screen.focusedIndex() == 3);
-    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.focusedIndex() == 1);
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedIndex() == 0);
 
+    // Enter on an unavailable row opens the recovery actions instead of the
+    // media.
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.recoveryIndex() == 0);
+    CHECK(screen.focusedId() == ui::SourcesScreen::kRetryId);
+    const ui::Element* retry = ui::findElement(screen.root(), ui::SourcesScreen::kRetryId);
+    REQUIRE(retry != nullptr);
+    CHECK(retry->visible);
+    CHECK(retry->rect.y + retry->rect.h <= 872); // inside the list window
+    CHECK(ui::findElement(screen.root(), ui::SourcesScreen::kRemoveId) != nullptr);
+
+    // Exactly one visible focus once the pose hand-off settles.
+    const ui::FrameTime settled = t0 + std::chrono::milliseconds(200);
+    CHECK(screen.pose("source-0", settled).scale < 1.01f);
+    CHECK(screen.pose(ui::SourcesScreen::kRetryId, settled).scale > 1.01f);
+
+    // The pair swaps inside the action set; Enter picks the focused action.
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == ui::SourcesScreen::kRemoveId);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::Remove);
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::Retry);
+
+    // Back closes the actions and returns focus to the row.
+    CHECK(screen.handleKey(ui::RemoteKey::Back, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.recoveryIndex() == -1);
+    CHECK(screen.focusedId() == "source-0");
+
+    // Available rows still open normally.
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::OpenSelected);
     REQUIRE(tmp.model.selected() != nullptr);
     CHECK(tmp.model.selected()->uri == http(1));
 }
 
-TEST_CASE("m3 sources screen with only unavailable sources has no openable focus") {
+TEST_CASE("m3 sources screen keeps a remote-only path out of a list of unavailable sources") {
     TempModel tmp({"/nonexistent/silo-a.mkv", "/nonexistent/silo-b.mkv"}, 1);
     const ui::FrameTime t0{};
     ui::SourcesScreen screen(tmp.model, t0);
 
-    // No openable source: focus still reaches the add row, so the screen is
-    // never a dead end.
-    CHECK(screen.focusedId() == ui::SourcesScreen::kAddRowId);
-    CHECK(screen.focusedIndex() == -1);
-    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::AddSource);
-    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
-    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
-    // Both rows still render, honestly labelled; no empty-state note.
+    // The persisted selection holds focus even when it is unavailable.
+    CHECK(screen.focusedId() == "source-1");
+    CHECK(screen.focusedIndex() == 1);
+    // Both rows render, honestly labelled and reachable.
     for (const char* id : {"source-0", "source-1"}) {
         const ui::Element* row = ui::findElement(screen.root(), id);
         REQUIRE(row != nullptr);
         CHECK(row->visible);
+        CHECK(row->focusable);
         CHECK(row->text.find("unavailable") != std::string::npos);
     }
     CHECK(ui::findElement(screen.root(), "sources-empty") == nullptr);
+
+    // Enter recovers instead of opening; Back and Up still reach every row
+    // and the add row, so the screen is never a dead end.
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.recoveryIndex() == 1);
+    CHECK(screen.handleKey(ui::RemoteKey::Back, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == "source-1");
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == "source-0");
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == ui::SourcesScreen::kAddRowId);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::AddSource);
 }
 
 TEST_CASE("m3 sources screen redacts credentials and query parameters") {

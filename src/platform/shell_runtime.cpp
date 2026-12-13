@@ -51,47 +51,85 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
 
 ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath)
     : shell_(now), sourcesPath_(std::move(sourcesPath)) {
+    // The model and the Sources screen always exist: with no durable path they
+    // are session-only (mutations report SessionOnly), never absent.
     if (!sourcesPath_.empty()) {
-        sourcesModel_.emplace();
         std::string error;
-        sourcesModel_->load(sourcesPath_, error); // missing file = empty list
-        sourcesScreen_ = std::make_unique<ui::SourcesScreen>(*sourcesModel_, now);
+        sourcesModel_.load(sourcesPath_, error); // missing file = empty list
         route_ = "sources";
     }
+    sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
 }
 
 const ui::Element& ShellRuntime::root() const {
     if (addScreen_) return addScreen_->root();
-    return sourcesScreen_ ? sourcesScreen_->root() : shell_.root();
+    return route_ == "sources" ? sourcesScreen_->root() : shell_.root();
 }
 
 const std::string& ShellRuntime::focusedId() const {
     if (addScreen_) return addScreen_->focusedId();
-    return sourcesScreen_ ? sourcesScreen_->focusedId() : shell_.focusedId();
+    return route_ == "sources" ? sourcesScreen_->focusedId() : shell_.focusedId();
 }
 
-bool ShellRuntime::addSource(const std::string& uri, std::string& error) {
-    if (!sourcesModel_) {
-        error = "sources route is not active";
-        return false;
+SourceResult ShellRuntime::addSource(const std::string& uri) {
+    media::SourcesModel next = sourcesModel_;
+    std::string error;
+    if (!next.add(uri, error)) return {SourceOutcome::Rejected, std::move(error)};
+    return commitSource(std::move(next), "Added for this session only (no durable state directory)");
+}
+
+SourceResult ShellRuntime::removeSource(const std::string& uri) {
+    media::SourcesModel next = sourcesModel_;
+    if (!next.remove(uri)) return {SourceOutcome::Rejected, "source is not registered"};
+    return commitSource(std::move(next),
+                        "Removed for this session only (no durable state directory)");
+}
+
+SourceResult ShellRuntime::commitSource(media::SourcesModel next,
+                                       const char* sessionOnlyStatus) {
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    if (sourcesPath_.empty()) {
+        sourcesModel_ = std::move(next);
+        sourcesScreen_->refresh(now);
+        sourcesScreen_->setStatus(sessionOnlyStatus);
+        return {SourceOutcome::SessionOnly, "session only: no durable state directory"};
     }
-    if (!sourcesModel_->add(uri, error)) return false;
-    if (!sourcesPath_.empty()) sourcesModel_->save(sourcesPath_, error); // best effort
-    if (sourcesScreen_) sourcesScreen_->refresh(std::chrono::steady_clock::now());
-    return true;
+    std::string error;
+    if (!next.save(sourcesPath_, error)) return {SourceOutcome::Rejected, std::move(error)};
+    sourcesModel_ = std::move(next); // the visible list moves only with the store
+    sourcesScreen_->refresh(now);
+    return {SourceOutcome::Applied, {}};
 }
 
-bool ShellRuntime::removeSource(const std::string& uri) {
-    if (!sourcesModel_ || !sourcesModel_->remove(uri)) return false;
-    std::string ignored;
-    if (!sourcesPath_.empty()) sourcesModel_->save(sourcesPath_, ignored);
-    if (sourcesScreen_) sourcesScreen_->refresh(std::chrono::steady_clock::now());
-    return true;
+SourceResult ShellRuntime::retrySources() {
+    if (sourcesPath_.empty())
+        return {SourceOutcome::Rejected, "session only: no stored sources to re-probe"};
+    media::SourcesModel reloaded;
+    std::string error;
+    if (!reloaded.load(sourcesPath_, error)) return {SourceOutcome::Rejected, std::move(error)};
+    sourcesModel_ = std::move(reloaded); // loading re-probes every source
+    sourcesScreen_->refresh(std::chrono::steady_clock::now());
+    return {SourceOutcome::Applied, {}};
 }
 
-void ShellRuntime::setSourceStatus(const std::string& text) {
-    if (sourcesScreen_) sourcesScreen_->setStatus(text);
+void ShellRuntime::settleRecovery() {
+    const int index = sourcesScreen_->recoveryIndex();
+    const auto& sources = sourcesModel_.sources();
+    if (index < 0 || index >= (int)sources.size()) {
+        sourcesScreen_->closeRecovery(std::chrono::steady_clock::now());
+        return;
+    }
+    if (sources[index].available) {
+        sourcesScreen_->closeRecovery(std::chrono::steady_clock::now());
+        sourcesScreen_->setStatus("");
+        return;
+    }
+    sourcesScreen_->setStatus("Still unavailable: retry again or remove it");
 }
+
+void ShellRuntime::setSourceStatus(const std::string& text) { sourcesScreen_->setStatus(text); }
+
+const std::string& ShellRuntime::sourceStatus() const { return sourcesScreen_->status(); }
 
 std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear) const {
     if (addScreen_) {
@@ -100,7 +138,7 @@ std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear)
         return ui::buildScreenPaint(addScreen_->root(), addScreen_->focusedId(),
                                     [](std::string_view) { return ui::FocusPose{}; }, clear);
     }
-    if (sourcesScreen_)
+    if (route_ == "sources")
         return ui::buildScreenPaint(
             sourcesScreen_->root(), sourcesScreen_->focusedId(),
             [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); }, clear);
@@ -144,13 +182,16 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
 }
 
 ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, std::string& error,
-                                                           std::uint64_t& routeGeneration) const {
+                                                           std::uint64_t& routeGeneration,
+                                                           bool* durable) const {
     std::lock_guard<std::mutex> lock(commandMutex_);
     routeGeneration = routeGeneration_;
+    if (durable) *durable = true;
     for (const CommandResult& r : completions_) {
         if (r.id != id) continue;
         error = r.error;
         routeGeneration = r.routeGeneration;
+        if (durable) *durable = r.durable;
         return r.state;
     }
     // Admitted but not finished yet: pending, never a claim of expiry.
@@ -163,11 +204,36 @@ ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, st
 }
 
 void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
-                                 std::uint64_t generation) {
+                                 std::uint64_t generation, bool durable) {
     std::lock_guard<std::mutex> lock(commandMutex_);
     constexpr std::size_t kMaxCompletions = 256;
-    completions_.push_back(CommandResult{id, state, std::move(error), generation});
+    completions_.push_back(CommandResult{id, state, std::move(error), generation, durable});
     while (completions_.size() > kMaxCompletions) completions_.pop_front();
+}
+
+void ShellRuntime::finishSourceCommand(std::uint64_t id, const SourceResult& result) {
+    switch (result.outcome) {
+        case SourceOutcome::Applied:
+            finishCommand(id, CommandResult::State::Applied, {}, routeGeneration_);
+            return;
+        case SourceOutcome::SessionOnly:
+            // The model applied and nothing durable was written: durable=false
+            // plus the reason carry that, never a bare "applied".
+            finishCommand(id, CommandResult::State::Applied, result.reason, routeGeneration_,
+                          false);
+            return;
+        case SourceOutcome::Rejected:
+            // The refusal is named on the screen, not only in the completion.
+            sourcesScreen_->setStatus(result.reason);
+            finishCommand(id, CommandResult::State::Rejected, result.reason, routeGeneration_);
+            return;
+    }
+}
+
+void ShellRuntime::enterRoute(std::string route) {
+    if (route_ == route) return;
+    route_ = std::move(route);
+    ++routeGeneration_; // queued work for the old screen must not run here
 }
 
 void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
@@ -181,42 +247,62 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
             if (addScreen_) {
                 const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
-                    std::string error;
-                    const bool saved = addSource(r.uri, error);
+                    const SourceResult outcome = addSource(r.uri);
                     addScreen_.reset();
-                    if (sourcesScreen_) sourcesScreen_->refresh(now);
-                    if (!saved && sourcesScreen_) sourcesScreen_->setStatus(error);
-                    finishCommand(cmd.id, saved ? CommandResult::State::Applied
-                                                : CommandResult::State::Rejected,
-                                  saved ? std::string() : error, routeGeneration_);
+                    enterRoute("sources");
+                    finishSourceCommand(cmd.id, outcome);
                     return;
                 }
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
                     addScreen_.reset();
-                    if (sourcesScreen_) sourcesScreen_->refresh(now);
-                    finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
-                    return;
+                    enterRoute("sources");
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
-            if (sourcesScreen_) {
-                const auto action = sourcesScreen_->handleKey(cmd.key, now);
-                if (action == ui::SourcesScreen::Action::Back) {
-                    sourcesScreen_.reset();
-                    route_ = "shell";
-                    // Back invalidates any open the same batch produced: a
-                    // pending attempt must never start after the user left.
-                    pendingOpen_.reset();
-                    ++routeGeneration_; // invalidates queued route work
-                } else if (action == ui::SourcesScreen::Action::AddSource) {
-                    addScreen_ = std::make_unique<ui::AddSourceScreen>();
-                } else if (action == ui::SourcesScreen::Action::OpenSelected) {
-                    // Open the focused row, never a stale model selection.
-                    const int focused = sourcesScreen_->focusedIndex();
-                    if (focused >= 0) sourcesModel_->select(focused);
-                    if (const media::MediaSource* selected = sourcesModel_->selected())
-                        pendingOpen_ = *selected;
+            if (route_ == "sources") {
+                switch (sourcesScreen_->handleKey(cmd.key, now)) {
+                    case ui::SourcesScreen::Action::Back:
+                        enterRoute("shell");
+                        // Back invalidates any open the same batch produced: a
+                        // pending attempt must never start after the user left.
+                        pendingOpen_.reset();
+                        break;
+                    case ui::SourcesScreen::Action::AddSource:
+                        addScreen_ = std::make_unique<ui::AddSourceScreen>();
+                        enterRoute("add-source");
+                        break;
+                    case ui::SourcesScreen::Action::OpenSelected: {
+                        // Open the focused row, never a stale model selection.
+                        const int focused = sourcesScreen_->focusedIndex();
+                        if (focused >= 0) sourcesModel_.select(focused);
+                        if (const media::MediaSource* selected = sourcesModel_.selected())
+                            pendingOpen_ = *selected;
+                        break;
+                    }
+                    case ui::SourcesScreen::Action::Retry: {
+                        const SourceResult outcome = retrySources();
+                        if (outcome.outcome != SourceOutcome::Rejected) settleRecovery();
+                        finishSourceCommand(cmd.id, outcome);
+                        return;
+                    }
+                    case ui::SourcesScreen::Action::Remove: {
+                        const int index = sourcesScreen_->recoveryIndex();
+                        if (index < 0 || index >= (int)sourcesModel_.sources().size()) {
+                            finishCommand(cmd.id, CommandResult::State::Rejected,
+                                          "no recovery row", routeGeneration_);
+                            return;
+                        }
+                        const SourceResult outcome =
+                            removeSource(sourcesModel_.sources()[index].uri);
+                        // The action set acted on a row that is now gone (or on
+                        // one that is still there): close it either way.
+                        sourcesScreen_->closeRecovery(now);
+                        finishSourceCommand(cmd.id, outcome);
+                        return;
+                    }
+                    case ui::SourcesScreen::Action::None:
+                        break;
                 }
             } else {
                 shell_.handleKey(cmd.key, now);
@@ -226,12 +312,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
         }
         case CommandOp::AddSource:
         case CommandOp::RemoveSource: {
-            std::string error;
-            const bool ok = cmd.op == CommandOp::AddSource ? addSource(cmd.uri, error)
-                                                           : removeSource(cmd.uri);
-            finishCommand(cmd.id, ok ? CommandResult::State::Applied
-                                     : CommandResult::State::Rejected,
-                          ok ? std::string() : error, routeGeneration_);
+            const SourceResult outcome = cmd.op == CommandOp::AddSource ? addSource(cmd.uri)
+                                                                       : removeSource(cmd.uri);
+            finishSourceCommand(cmd.id, outcome);
             return;
         }
     }

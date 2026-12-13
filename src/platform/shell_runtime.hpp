@@ -41,6 +41,17 @@ struct PlayerDiagnostics {
 std::string playerSnapshotJson(const player::PipelineStats& stats,
                                const PlayerDiagnostics& diagnostics);
 
+// Result of a source mutation, classified by what was actually stored.
+// Applied: written durably before the visible model changed. SessionOnly: the
+// runtime has no durable path, the model changed in memory only, and the status
+// line says so. Rejected: refused or the write failed, and the visible model is
+// unchanged.
+enum class SourceOutcome { Applied, SessionOnly, Rejected };
+struct SourceResult {
+    SourceOutcome outcome = SourceOutcome::Rejected;
+    std::string reason; // refusal/failure reason, or why nothing was stored
+};
+
 // Frame-owned shell session. enqueue() is the only cross-thread entry
 // (bounded FIFO); step() drains it on the frame thread.
 class ShellRuntime {
@@ -52,7 +63,9 @@ public:
     // Bounded per-frame command application (FIFO, remainder next frame).
     static constexpr int kMaxCommandsPerFrame = 16;
     // sourcesPath: when set, the Sources screen is the initial route (its
-    // model is loaded from that JSON file); otherwise the M2 shell runs.
+    // model is loaded from that JSON file and every mutation must be durable
+    // before it is Applied); when empty the M2 shell runs and the source model
+    // is session-only.
     explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "");
 
     // Cross-thread command submission (HTTP workers, physical remote). Every
@@ -61,11 +74,27 @@ public:
     // claim that the work happened.
     enum class CommandOp { Key, AddSource, RemoveSource };
     struct CommandResult {
-        enum class State { Idle, Pending, Applied, Rejected, Cancelled, Expired };
+        enum class State {
+            Idle,
+            Pending,
+            Applied,
+            // Applied in memory only: the runtime has no durable path. The
+            // completion of such a mutation is published as Applied with
+            // durable=false plus the reason; naming it "session-only" on the
+            // wire is the /commands vocabulary in the platform lane
+            // (debug_server + main), which maps durable=false to this state.
+            SessionOnly,
+            Rejected,
+            Cancelled,
+            Expired,
+        };
         std::uint64_t id = 0;
         State state = State::Idle;
         std::string error;
         std::uint64_t routeGeneration = 0;
+        // False only when the mutation applied in memory and nothing durable
+        // was written. Rejected and Cancelled commands changed nothing.
+        bool durable = true;
     };
     // Returns 0 with a reason when the queue is full or the payload is
     // invalid; otherwise the command id.
@@ -73,24 +102,33 @@ public:
                          std::string& error);
     // Pending until the frame thread applies it; then Applied, Rejected or
     // Cancelled (route changed). Ids outside the queue and the bounded
-    // completion retention report Expired.
+    // completion retention report Expired. durable (optional) reports whether
+    // the outcome is backed by durable storage.
     CommandResult::State completion(std::uint64_t id, std::string& error,
-                                    std::uint64_t& routeGeneration) const;
+                                    std::uint64_t& routeGeneration,
+                                    bool* durable = nullptr) const;
     bool enqueue(ui::RemoteKey key);
     void step(ui::FrameTime now);
     const ui::Shell& shell() const { return shell_; }
-    // Current route root/focus (shell fixture or Sources screen).
+    // Current route root/focus. The route ids are "shell", "sources" and
+    // "add-source" (the add screen is its own route).
     const ui::Element& root() const;
     const std::string& focusedId() const;
     const std::string& route() const { return route_; }
     // Ordered paint list for the active route (shell fixture or Sources).
     std::vector<ui::PaintRect> paint(ui::FrameTime now, ui::Rgb clear) const;
     // Source management for the debug API / tests: validates through
-    // SourcesModel, persists on success, and refreshes the screen.
-    bool addSource(const std::string& uri, std::string& error);
-    bool removeSource(const std::string& uri);
+    // SourcesModel and only then changes the visible list, so a mutation is
+    // never reported Applied when its write failed.
+    SourceResult addSource(const std::string& uri);
+    SourceResult removeSource(const std::string& uri);
+    // Recovery retry: re-probes the stored sources (availability comes from the
+    // filesystem), leaving the visible list untouched when the store cannot be
+    // re-read.
+    SourceResult retrySources();
     // Playback failures/status surface on the screen's own status line.
     void setSourceStatus(const std::string& text);
+    const std::string& sourceStatus() const;
     // An OpenSelected request from the Sources screen, consumed once by the
     // playback owner (main creates the PlayerSession; the runtime owns UI).
     std::optional<media::MediaSource> takePendingOpen();
@@ -102,7 +140,7 @@ private:
     ui::Shell shell_;
     std::string route_ = "shell";
     std::string sourcesPath_;
-    std::optional<media::SourcesModel> sourcesModel_;
+    media::SourcesModel sourcesModel_;
     std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
     // Add-source route, pushed from the Sources screen's fixed add row.
     std::unique_ptr<ui::AddSourceScreen> addScreen_;
@@ -116,8 +154,19 @@ private:
         std::uint64_t routeGeneration = 0;
     };
     void applyCommand(const Command& cmd, ui::FrameTime now);
+    // Visible route change: publishes the new id and invalidates work admitted
+    // for the previous screen.
+    void enterRoute(std::string route);
+    // Commits `next` only when it is durable; the visible model never diverges
+    // from what was stored. Session-only runtimes commit in memory and say so
+    // on the status line.
+    SourceResult commitSource(media::SourcesModel next, const char* sessionOnlyStatus);
+    // After a retry: close the recovery actions when the row is usable again,
+    // otherwise keep them (with the reason) reachable.
+    void settleRecovery();
+    void finishSourceCommand(std::uint64_t id, const SourceResult& result);
     void finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
-                       std::uint64_t generation);
+                       std::uint64_t generation, bool durable = true);
     // Single admission FIFO: guarded by commandMutex_, drained front-first by
     // step() so commands submitted mid-frame stay behind unapplied ones.
     mutable std::mutex commandMutex_;

@@ -281,14 +281,14 @@ TEST_CASE("m3 runtime adds and removes sources, persisting them") {
     {
         platform::ShellRuntime rt(t0, sourcesPath.string());
         CHECK(rt.focusedId() == ui::SourcesScreen::kAddRowId); // no sources yet
-        std::string error;
-        REQUIRE(rt.addSource(mediaPath.string(), error));
+        CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Applied);
         CHECK(rt.focusedId() == "source-0");
-        CHECK(rt.addSource(mediaPath.string(), error) == false); // duplicate refused
-        CHECK(rt.addSource("smb://nas/x.mkv", error) == false);   // unsupported scheme
-        REQUIRE(rt.addSource("http://host/b.mkv", error));
-        REQUIRE(rt.removeSource("http://host/b.mkv"));
-        CHECK(rt.removeSource("http://host/b.mkv") == false);
+        // Refused mutations are classified, never silently ignored.
+        CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Rejected);
+        CHECK(rt.addSource("smb://nas/x.mkv").outcome == platform::SourceOutcome::Rejected);
+        CHECK(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
+        CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
+        CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Rejected);
     }
     // Survives a restart: the JSON file holds the remaining source.
     platform::ShellRuntime reloaded(t0, sourcesPath.string());
@@ -605,6 +605,213 @@ TEST_CASE("m3 add source route types a url, persists it and returns to the list"
     rt.step(t0);
     CHECK(ui::findElement(rt.root(), "text-entry-value") == nullptr);
     CHECK_FALSE(fs::exists(sourcesPath));
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 a failed source save is rejected and leaves the visible model unchanged") {
+    namespace fs = std::filesystem;
+    // A store path whose parent directory does not exist: the write cannot land,
+    // so the mutation must never be reported applied (Astra P0.7).
+    const fs::path sourcesPath =
+        fs::temp_directory_path() / "silo-missing-parent" / "sources.json";
+    std::error_code ec;
+    fs::remove_all(sourcesPath.parent_path(), ec);
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.route() == "sources");
+    REQUIRE(ui::findElement(rt.root(), "sources-empty") != nullptr);
+
+    const platform::SourceResult direct = rt.addSource("http://host/x.mkv");
+    CHECK(direct.outcome == platform::SourceOutcome::Rejected);
+    CHECK_FALSE(direct.reason.empty());
+    CHECK(ui::findElement(rt.root(), "source-0") == nullptr); // model unchanged
+    CHECK(ui::findElement(rt.root(), "sources-empty") != nullptr);
+
+    std::string error;
+    std::uint64_t generation = 0;
+    bool durable = true;
+    const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
+                                       ui::RemoteKey::Enter, "http://host/y.mkv", error);
+    REQUIRE(id != 0);
+    rt.step(t0);
+    CHECK(rt.completion(id, error, generation, &durable) ==
+          platform::ShellRuntime::CommandResult::State::Rejected);
+    CHECK_FALSE(error.empty());
+    CHECK(ui::findElement(rt.root(), "source-0") == nullptr);
+    CHECK(ui::findElement(rt.root(), "sources-status")->text == error); // named on screen
+    CHECK_FALSE(fs::exists(sourcesPath));
+}
+
+TEST_CASE("m3 a runtime with no durable path reports source mutations session-only") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0); // no verified state directory
+    CHECK(rt.route() == "shell");
+
+    const platform::SourceResult added = rt.addSource("http://host/session.mkv");
+    CHECK(added.outcome == platform::SourceOutcome::SessionOnly);
+    CHECK(added.reason == "session only: no durable state directory");
+    CHECK(rt.sourceStatus() == "Added for this session only (no durable state directory)");
+
+    // The command completion says applied in memory, explicitly not durable.
+    std::string error;
+    std::uint64_t generation = 0;
+    bool durable = true;
+    const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
+                                       ui::RemoteKey::Enter, "http://host/two.mkv", error);
+    REQUIRE(id != 0);
+    rt.step(t0);
+    CHECK(rt.completion(id, error, generation, &durable) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK_FALSE(durable);
+    CHECK(error == "session only: no durable state directory");
+
+    const platform::SourceResult removed = rt.removeSource("http://host/two.mkv");
+    CHECK(removed.outcome == platform::SourceOutcome::SessionOnly);
+    CHECK(rt.sourceStatus() == "Removed for this session only (no durable state directory)");
+}
+
+TEST_CASE("m3 opening and closing the add-source screen bumps the route generation") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-route-generation.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    std::string error;
+    // An unknown id publishes the current generation without claiming progress.
+    auto generation = [&rt, &error] {
+        std::uint64_t value = 0;
+        CHECK(rt.completion(0, error, value) ==
+              platform::ShellRuntime::CommandResult::State::Expired);
+        return value;
+    };
+    const std::uint64_t onSources = generation();
+
+    // Up from the only row reaches the add row; Enter opens the add route.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK(rt.route() == "add-source"); // the route identifier follows the screen
+    CHECK(rt.snapshot(0, 0).route == "add-source");
+    const std::uint64_t onAddScreen = generation();
+    CHECK(onAddScreen > onSources);
+
+    // Closing the add screen returns to the list with another generation.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    rt.step(t0);
+    CHECK(rt.route() == "sources");
+    CHECK(generation() > onAddScreen);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 a command queued for the source list never acts on the add screen") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-stale-route.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    // Fill one frame's budget on the list, then queue the activation that opens
+    // the add screen, then a key that was meant for the list.
+    for (int i = 0; i < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
+        REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    std::string error;
+    const std::uint64_t stale =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Down, {}, error);
+    REQUIRE(stale != 0);
+    rt.step(t0); // the frame budget is spent on the Ups
+    rt.step(t0); // Enter opens the add screen and bumps the generation
+    CHECK(rt.route() == "add-source");
+    std::uint64_t generation = 0;
+    CHECK(rt.completion(stale, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Cancelled);
+    CHECK(error == "route changed");
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 an unavailable source is retried from the remote until it appears") {
+    namespace fs = std::filesystem;
+    const fs::path mediaPath = fs::temp_directory_path() / "silo-retry-media.mkv";
+    {
+        std::error_code ec;
+        fs::remove(mediaPath, ec);
+    }
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-retry-sources.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"" + mediaPath.string() +
+                                      "\"},{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.route() == "sources");
+    REQUIRE(rt.focusedId() == "source-0"); // unavailable, still focusable
+    REQUIRE_FALSE(rt.snapshot(0, 0).elements.empty());
+
+    // Enter opens the recovery actions instead of opening the media.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK(rt.focusedId() == ui::SourcesScreen::kRetryId);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+
+    // Retry while the file is missing: still unavailable, and it says so.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK(rt.focusedId() == ui::SourcesScreen::kRetryId);
+    CHECK(rt.sourceStatus().find("Still unavailable") != std::string::npos);
+
+    // The file appears; Retry now recovers the row and closes the actions.
+    std::ofstream(mediaPath) << "x";
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK(rt.focusedId() == "source-0");
+    CHECK(rt.sourceStatus().empty());
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    const auto open = rt.takePendingOpen();
+    REQUIRE(open.has_value());
+    CHECK(open->uri == mediaPath.string());
+    std::error_code ec;
+    fs::remove(mediaPath, ec);
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 an unavailable source is removed from the remote, durably") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-remove-recovery.json";
+    std::ofstream(sourcesPath) <<
+        "{\"version\":1,\"sources\":[{\"uri\":\"/nonexistent/silo-gone.mkv\"},"
+        "{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.focusedId() == "source-0");
+    REQUIRE_FALSE(rt.snapshot(0, 0).elements.empty());
+
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter)); // recovery actions
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kRetryId);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Down)); // Remove
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kRemoveId);
+    std::string error;
+    const std::uint64_t removeId =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {}, error);
+    REQUIRE(removeId != 0);
+    rt.step(t0);
+    std::uint64_t generation = 0;
+    bool durable = false;
+    CHECK(rt.completion(removeId, error, generation, &durable) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(durable);
+    CHECK(rt.focusedId() == "source-0"); // the remaining row took its place
+    CHECK(ui::findElement(rt.root(), "source-1") == nullptr);
+
+    // The removal is durable, not just visible.
+    media::SourcesModel reloaded;
+    REQUIRE(reloaded.load(sourcesPath.string(), error));
+    REQUIRE(reloaded.sources().size() == 1);
+    CHECK(reloaded.sources()[0].uri == "http://host/two.mkv");
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }

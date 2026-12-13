@@ -11,7 +11,8 @@ namespace {
 constexpr int kRowHeight = 72;
 constexpr int kRowGap = 8;
 // The add row sits above the scrolling window, so the list is one row taller
-// than the number of visible source rows.
+// than the number of visible source rows. The recovery action row takes the
+// last source row's slot, so the list keeps the same height either way.
 constexpr int kListHeight = kRowHeight + kRowGap +
     SourcesScreen::kVisibleRows * kRowHeight + (SourcesScreen::kVisibleRows - 1) * kRowGap;
 constexpr std::string_view kRowPrefix = "source-";
@@ -54,43 +55,47 @@ std::string sourceLabel(const media::MediaSource& source) {
     return out;
 }
 
-// Focus for `preferred`: the nearest available row at or after it, else the
-// first available one. Unavailable rows are never focusable.
-int availableRow(const std::vector<media::MediaSource>& sources, int preferred) {
-    for (int i = std::max(preferred, 0); i < (int)sources.size(); ++i)
-        if (sources[i].available) return i;
-    for (int i = 0; i < (int)sources.size(); ++i)
-        if (sources[i].available) return i;
-    return -1;
+// Row to land on: the selection, clamped into a non-empty list; -1 for the
+// empty list (focus then reaches the add row).
+int initialRow(const std::vector<media::MediaSource>& sources, int preferred) {
+    if (sources.empty()) return -1;
+    return std::clamp(preferred, 0, (int)sources.size() - 1);
 }
 
-// Next available row in the `delta` direction; -1 at the list edges.
-int stepRow(const std::vector<media::MediaSource>& sources, int from, int delta) {
-    for (int i = from + delta; i >= 0 && i < (int)sources.size(); i += delta)
-        if (sources[i].available) return i;
-    return -1;
-}
-
-// Window start that keeps `index` inside kVisibleRows, clamped to the list.
-int windowFor(int start, int index, int count) {
+// Window start that keeps `index` inside `rows` visible rows, clamped to the
+// list.
+int windowFor(int start, int index, int count, int rows) {
     if (index < 0) return 0;
     if (index < start) start = index;
-    if (index >= start + SourcesScreen::kVisibleRows) start = index - SourcesScreen::kVisibleRows + 1;
-    return std::clamp(start, 0, std::max(0, count - SourcesScreen::kVisibleRows));
+    if (index >= start + rows) start = index - rows + 1;
+    return std::clamp(start, 0, std::max(0, count - rows));
+}
+
+Element actionButton(std::string id, std::string text) {
+    Element e;
+    e.type = ElementType::Button;
+    e.id = std::move(id);
+    e.text = std::move(text);
+    e.focusable = true;
+    e.style.width = AxisSize{240};
+    e.style.height = AxisSize{kRowHeight};
+    return e;
 }
 
 } // namespace
 
 SourcesScreen::SourcesScreen(media::SourcesModel& model, FrameTime now) : model_(model) {
     (void)now;
-    build(availableRow(model_.sources(), model_.selectedIndex()));
+    build(initialRow(model_.sources(), model_.selectedIndex()));
     animator_.reset(focus_.focusedId());
 }
 
-void SourcesScreen::build(int focusIndex) {
+void SourcesScreen::build(int focusRow) {
     const auto& sources = model_.sources();
     const int count = (int)sources.size();
-    windowStart_ = windowFor(windowStart_, focusIndex, count);
+    const bool recovery = recoveryIndex_ >= 0 && recoveryIndex_ < count;
+    const int rows = recovery ? kVisibleRows - 1 : kVisibleRows;
+    windowStart_ = windowFor(windowStart_, recovery ? recoveryIndex_ : focusRow, count, rows);
 
     root_ = Element{};
     root_.id = "sources-root";
@@ -116,17 +121,19 @@ void SourcesScreen::build(int focusIndex) {
         list.children.push_back(std::move(add));
         graph_.landingOrder.push_back(std::string(kAddRowId));
     }
-    const int end = std::min(count, windowStart_ + kVisibleRows);
+    const int end = std::min(count, windowStart_ + rows);
     for (int i = windowStart_; i < end; ++i) {
         const std::string id = rowId(i);
         Element row;
         row.type = ElementType::Button;
         row.id = id;
         row.text = sourceLabel(sources[i]);
-        row.focusable = sources[i].available;
+        // Unavailable rows stay focusable: the remote must be able to reach
+        // their recovery actions (Astra P1).
+        row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
         list.children.push_back(std::move(row));
-        if (sources[i].available) graph_.landingOrder.push_back(id);
+        graph_.landingOrder.push_back(id);
     }
     if (sources.empty()) {
         Element empty;
@@ -136,12 +143,30 @@ void SourcesScreen::build(int focusIndex) {
         empty.style.height = AxisSize{48};
         list.children.push_back(std::move(empty));
     }
+    if (recovery) {
+        Element actions;
+        actions.id = "sources-recovery";
+        actions.style.flow = Flow::Row;
+        actions.style.gap = 24;
+        actions.style.height = AxisSize{kRowHeight};
+        actions.children.push_back(actionButton(std::string(kRetryId), "Retry"));
+        actions.children.push_back(actionButton(std::string(kRemoveId), "Remove"));
+        list.children.push_back(std::move(actions));
+        graph_.landingOrder.push_back(std::string(kRetryId));
+        graph_.landingOrder.push_back(std::string(kRemoveId));
+    }
     root_.children.push_back(std::move(list));
     root_.children.push_back(label("sources-status", status_, 32));
     solveLayout(root_, LayoutConstraints{1920, 1080});
 
-    if (focusIndex >= 0) {
-        focus_.restore(root_, graph_, rowId(focusIndex));
+    if (recovery) {
+        // The action set owns the only focus; the row it acts on keeps its
+        // unavailable marking but not the focus pose.
+        focus_.restore(root_, graph_,
+                       focus_.focusedId() == std::string(kRemoveId) ? kRemoveId : kRetryId);
+        model_.select(recoveryIndex_);
+    } else if (focusRow >= 0 && focusRow < count) {
+        focus_.restore(root_, graph_, rowId(focusRow));
         const int focused = focusedIndex();
         if (focused >= 0) model_.select(focused); // selection mirrors focus
     } else {
@@ -167,49 +192,91 @@ int SourcesScreen::focusedIndex() const {
 void SourcesScreen::refresh(FrameTime now) {
     (void)now;
     const auto& sources = model_.sources();
+    if (recoveryIndex_ >= (int)sources.size()) recoveryIndex_ = -1; // that row is gone
     const int keep = focusedIndex() >= 0 ? focusedIndex() : model_.selectedIndex();
-    build(availableRow(sources, keep));
+    build(initialRow(sources, keep));
+    animator_.reset(focus_.focusedId());
+}
+
+void SourcesScreen::closeRecovery(FrameTime now) {
+    (void)now;
+    if (recoveryIndex_ < 0) return;
+    const int row = recoveryIndex_;
+    recoveryIndex_ = -1;
+    build(initialRow(model_.sources(), row));
     animator_.reset(focus_.focusedId());
 }
 
 SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
+    if (recoveryIndex_ >= 0) return handleRecoveryKey(key, now);
+    const auto& sources = model_.sources();
     switch (key) {
         case RemoteKey::Up:
         case RemoteKey::Down: {
             if (focus_.focusedId() == kAddRowId) {
-                // Down leaves the add row for the first openable source.
-                const int first = availableRow(model_.sources(), 0);
-                if (key == RemoteKey::Down && first >= 0) {
-                    build(first);
+                // Down leaves the add row for the first source.
+                if (key == RemoteKey::Down && !sources.empty()) {
+                    build(0);
                     animator_.retarget(focus_.focusedId(), now);
                 }
                 return Action::None; // Up clamps on the add row
             }
-            const int next = stepRow(model_.sources(), focusedIndex(),
-                                     key == RemoteKey::Up ? -1 : 1);
-            if (next < 0) {
-                if (key == RemoteKey::Up) { // Up from the first source: add row
-                    build(availableRow(model_.sources(), model_.selectedIndex()));
-                    focus_.restore(root_, graph_, std::string(kAddRowId));
-                    animator_.retarget(focus_.focusedId(), now);
-                }
+            const int from = focusedIndex();
+            const int next = from + (key == RemoteKey::Up ? -1 : 1);
+            if (next < 0) { // Up from the first source: add row
+                build(from);
+                focus_.restore(root_, graph_, std::string(kAddRowId));
+                animator_.retarget(focus_.focusedId(), now);
                 return Action::None;
             }
+            if (next >= (int)sources.size()) return Action::None; // clamp at the end
             build(next);
             animator_.retarget(focus_.focusedId(), now);
             return Action::None;
         }
         case RemoteKey::Enter: {
             if (focus_.focusedId() == kAddRowId) return Action::AddSource;
-            const auto& sources = model_.sources();
             const int index = focusedIndex();
-            if (index < 0 || index >= (int)sources.size() || !sources[index].available)
-                return Action::None; // unavailable sources never open
+            if (index < 0 || index >= (int)sources.size()) return Action::None;
+            if (!sources[index].available) {
+                // Unavailable: recover it instead of opening the media.
+                recoveryIndex_ = index;
+                build(index);
+                animator_.retarget(focus_.focusedId(), now);
+                return Action::None;
+            }
             model_.select(index);
             return Action::OpenSelected;
         }
         case RemoteKey::Back:
             return Action::Back;
+        default:
+            return Action::None;
+    }
+}
+
+SourcesScreen::Action SourcesScreen::handleRecoveryKey(RemoteKey key, FrameTime now) {
+    switch (key) {
+        case RemoteKey::Up:
+        case RemoteKey::Down:
+        case RemoteKey::Left:
+        case RemoteKey::Right: {
+            const std::string next = focus_.focusedId() == std::string(kRetryId)
+                                          ? std::string(kRemoveId)
+                                          : std::string(kRetryId);
+            focus_.restore(root_, graph_, next);
+            animator_.retarget(focus_.focusedId(), now);
+            return Action::None;
+        }
+        case RemoteKey::Enter:
+            return focus_.focusedId() == std::string(kRemoveId) ? Action::Remove : Action::Retry;
+        case RemoteKey::Back: {
+            const int row = recoveryIndex_;
+            recoveryIndex_ = -1;
+            build(row);
+            animator_.retarget(focus_.focusedId(), now);
+            return Action::None;
+        }
         default:
             return Action::None;
     }
