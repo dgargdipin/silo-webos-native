@@ -976,3 +976,17 @@ vendoring manifest/README (final review)`):
     cancels/closes with a bounded ack wait.
   * F3: Home screen (settled hero, Continue Watching + Recently Added rails,
     bounded windows, honest empty states, Add source on cold launch).
+- Wave 7 merged (host + cross green): Ether settings route (remote-only
+  server URL + masked token, validated through ether::checkSettings), state
+  worker initialization/uncertainty repairs (a durable worker loads before any
+  mutation, an uncertain write adopts the landed state and blocks further
+  writes, oversized documents are refused before replacing a store), Ether
+  release quarantine (an unproven concrete release is Unverified with no
+  openable URI; capability denial, wrong attempt key, missing source, negative
+  start, inconsistent audio selection and protocol 2 are all rejected), and the
+  standalone-player QA script over the debug API.
+- RULING: the WK lane (worker attempt-component identity, close ownership)
+  timed out with its own new tests failing; the partial work was reverted
+  rather than shipped. The previous worker (all tests green) stays, and the
+  repair is re-queued as its own bounded lane. Shipping a half-fixed I/O owner
+  would have been worse than the defect it targeted.
