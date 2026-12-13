@@ -37,7 +37,7 @@ if(SILO_GIT_STAMPED)
   add_compile_definitions(SILO_GIT_STAMPED=1)
 endif()
 
-add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp
+add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp src/player/io_handoff.cpp
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
   src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/platform/qa_launch.cpp)
@@ -126,7 +126,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
-    src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp)
+    src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp)
   if(FFmpeg_FOUND)
     target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp src/player/subtitle_decoder.cpp tests/unit/test_demuxer.cpp tests/unit/test_subtitle_decoder.cpp tests/unit/test_bitstream.cpp src/player/audio_transcode.cpp tests/unit/test_audio_transcode.cpp src/media/player_session.cpp tests/unit/test_player_session.cpp tests/unit/test_playback_core.cpp src/player/playback_core.cpp)
     target_link_libraries(unit PRIVATE FFmpeg::avformat)
