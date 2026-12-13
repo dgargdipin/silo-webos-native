@@ -619,3 +619,12 @@ vendoring manifest/README (final review)`):
   same semantic handler. Key-mask requests are only sent when a runtime
   override file exists (protocol default 0xFFFFFFF8 otherwise); the
   temporary /tmp override was removed and the app relaunched.
+- TV session (desktop + owner present): physical remote CONFIRMED working
+  after the multi-seat fix (TV advertises 5 wl_seats; the LG remote keys
+  arrive on a later seat, seat global id 23 observed). Shell route shows the
+  widget tree, focus moves with the remote, Enter/LongPress/Back update the
+  status line. AAC audio CONFIRMED working on the 20s H.264+AAC clip after
+  the burst-feeding fix (earlier silence was the same starvation cause).
+  Fast media loop restored: the installed app dir is root-owned, so spike
+  files/fixtures stage in /tmp/silo-<app uid> (created/chmod 0777 by the app)
+  while debug API files stay in the app dir.

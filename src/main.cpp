@@ -1,5 +1,6 @@
 #include <chrono>
 #include <cstdlib>
+#include <unistd.h>
 #include <filesystem>
 #include <cstring>
 #include <fstream>
@@ -186,6 +187,24 @@ int main(int argc, char** argv) {
                                    ? dirEnv
                                    : "/media/developer/apps/usr/palm/applications/dev.ether.silowebos.native";
 
+    // Spike/media staging dir: the installed app dir can be root-owned and
+    // not writable by the app user, so fall back to /tmp/silo for spike
+    // files and fixtures (debug API files stay in appDir).
+    std::string spikeDir = appDir;
+    {
+        std::error_code ec;
+        if (access(appDir.c_str(), W_OK) != 0) {
+            // Per-uid: /tmp itself is writable but shared dirs may belong to
+            // another account (observed /tmp/silo owned by a different uid).
+            spikeDir = "/tmp/silo-" + std::to_string(getuid());
+            std::filesystem::create_directories(spikeDir, ec);
+            // The dev-mode shell runs as a different uid: allow it to stage
+            // media here (dir is ours, mode is the only gate).
+            std::filesystem::permissions(spikeDir, std::filesystem::perms::all,
+                                         std::filesystem::perm_options::replace, ec);
+        }
+    }
+
     // M1 spike mode: active only when spike.enabled + fixture.mkv sit
     // next to the binary in the app dir (packaged for on-TV spikes;
     // absent in normal hello runs). Single-threaded feeder in the
@@ -325,7 +344,8 @@ int main(int argc, char** argv) {
             return value && *value ? std::string(value) : std::string();
         };
         player::RunIdentity staged;
-        std::ifstream in(appDir + "/spike.identity.json", std::ios::binary);
+        std::ifstream in(spikeDir + "/spike.identity.json", std::ios::binary);
+        if (!in) in.open(appDir + "/spike.identity.json", std::ios::binary);
         if (in) {
             const std::string text((std::istreambuf_iterator<char>(in)),
                                    std::istreambuf_iterator<char>());
@@ -348,21 +368,21 @@ int main(int argc, char** argv) {
         // fixture file need not exist in that mode.
         std::string rangeUrl;
         {
-            std::ifstream modeFile(appDir + "/spike.mode");
+            std::ifstream modeFile(spikeDir + "/spike.mode");
             std::string m;
             if (modeFile && std::getline(modeFile, m)) {
                 while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
                 if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs" || m == "transcode" || m == "vfirst" || m == "noaudio" || m == "declonly" || m == "lateaudio") spike.mode = m;
             }
             if (spike.mode == "range") {
-                std::ifstream urlFile(appDir + "/spike.url");
+                std::ifstream urlFile(spikeDir + "/spike.url");
                 if (urlFile && std::getline(urlFile, rangeUrl)) {
                     while (!rangeUrl.empty() && (rangeUrl.back() == '\r' || rangeUrl.back() == '\n' || rangeUrl.back() == ' ')) rangeUrl.pop_back();
                 }
             }
         }
-        const std::string fixturePath = appDir + "/fixture.mkv";
-        const bool enabled = std::filesystem::exists(appDir + "/spike.enabled", ec) &&
+        const std::string fixturePath = spikeDir + "/fixture.mkv";
+        const bool enabled = std::filesystem::exists(spikeDir + "/spike.enabled", ec) &&
                              (std::filesystem::exists(fixturePath, ec) ||
                               (spike.mode == "range" && !rangeUrl.empty()));
         if (enabled) {
@@ -391,7 +411,7 @@ int main(int argc, char** argv) {
                     const bool conv = spike.converter.open(v->codecName, v->extradata);
                     {
                         std::error_code dec;
-                        spike.dvOff = std::filesystem::exists(appDir + "/spike.dvoff", dec);
+                        spike.dvOff = std::filesystem::exists(spikeDir + "/spike.dvoff", dec);
                         spike.converter.setStripDolbyVision(spike.dvOff);
                         if (spike.dvOff)
                             std::cout << "silo: DV off requested (base-layer route when compatible)" << std::endl;
@@ -445,7 +465,8 @@ int main(int argc, char** argv) {
                         }
                     }
                 } else if (!subsStream) {
-                    std::ifstream assFile(appDir + "/spike.ass");
+                    std::ifstream assFile(spikeDir + "/spike.ass");
+                if (!assFile) assFile.open(appDir + "/spike.ass");
                     if (assFile) {
                         std::string assData((std::istreambuf_iterator<char>(assFile)), std::istreambuf_iterator<char>());
                         auto* lib = ass_library_init();
