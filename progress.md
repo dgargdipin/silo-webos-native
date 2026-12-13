@@ -749,3 +749,22 @@ vendoring manifest/README (final review)`):
   root-owned app dir; the /tmp staging dir is chmod 0777 only when that
   gate exists, and 0755 otherwise. Production playback cannot be
   influenced by another uid dropping fixtures into the staging dir.
+- M3 remediation Wave E (storage lane): durable, honest state.
+  * `media::json_store`: one atomic writer (serialize+validate in memory,
+    O_EXCL|O_NOFOLLOW temp file 0600, short-write/EINTR handling, fsync,
+    checked close, renameat, directory fsync; post-rename fsync failure is
+    reported DurabilityUncertain, never success). Readers classify absent /
+    inaccessible / corrupt and cap document size.
+  * `media::state_directory`: private writable state dir in the documented
+    order (SILO_STATE_DIR override, platform data dir, /media/developer,
+    /media/internal, XDG/HOME on host), each candidate created, lstat-checked
+    (symlinks and foreign owners rejected), tightened to 0700 and proven
+    writable with a real probe. Nothing verified => explicit session-only
+    result, never a silent /tmp.
+  * LibraryStore: strict schema/range validation, a corrupt or
+    unsupported-schema store is flagged and refuses to save until an explicit
+    reset (never overwritten with an empty library), progress clamped against
+    the effective known duration.
+  * SourcesModel: same hardening plus a bounded source count.
+  * `media::redact`: URI/text redaction (userinfo stripped, query values
+    redacted, names kept) for logs, state and UI.
