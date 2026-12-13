@@ -543,8 +543,21 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
                 const FeedResult res = pipe_.feed(p);
                 if (res == FeedResult::Ok) {
                     out.attempt = FeedAttempt::Accepted;
-                    if (p.kind == StreamKind::Video) ++snap_.fedVideo;
-                    else ++snap_.fedAudio;
+                    if (p.kind == StreamKind::Video) {
+                        ++snap_.fedVideo;
+                        // The picture evidence this tail is judged against: the
+                        // newest video timestamp the pipeline was actually given.
+                        if (p.hasPts) {
+                            hasFedVideoPts_ = true;
+                            lastFedVideoPtsNs_ = p.ptsNs;
+                        }
+                    } else {
+                        ++snap_.fedAudio;
+                        // The picture is final: music that keeps arriving is
+                        // progress, and the watchdog still fails a tail that
+                        // stops arriving.
+                        if (audioTail_) tailProgressed_ = true;
+                    }
                 } else if (res == FeedResult::BufferFull) {
                     out.attempt = FeedAttempt::Refused;
                     ++snap_.refused;
@@ -745,6 +758,14 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                 if (nowNs >= firstFrameDeadlineNs_) fail("no first frame");
                 return;
             }
+            if (audioTail_) {
+                // The picture is final and the music is still arriving: only
+                // the tail can progress, and a tail that stops arriving is
+                // still a stall.
+                if (nowNs - lastProgressNs_ > cfg_.stallTimeoutNs)
+                    fail("audio tail stalled after the last video frame");
+                return;
+            }
             // Legitimate stops are phase changes (pause, drain, seek); here
             // playback is active and evidence must keep arriving.
             if (st.hasPresentationPts && regressing_ &&
@@ -806,7 +827,20 @@ void PlaybackCore::tick(int64_t nowNs) {
     if (!mayPump(st)) return;
 
     if (!drainFromIo(nowNs)) return;
+    // The last picture is not always the end of the media: once EndOfInput is
+    // observed, no video is left to submit and the picture presented everything
+    // it was given, the video stream cannot produce again. Gated on those three
+    // facts, so a mid-film freeze is still a stall.
+    audioTail_ = eofSeen_ && videoQ_.empty() &&
+                 (!pending_ || pending_->kind == StreamKind::Audio) &&
+                 (!hasFedVideoPts_ || (havePresentation_ && lastPresentationNs_ >= lastFedVideoPtsNs_));
+    sched_.setAudioTail(audioTail_);
     feedQueues(nowNs);
+    if (tailProgressed_) {
+        tailProgressed_ = false;
+        lastProgressNs_ = nowNs;
+        lastPresentationAdvanceNs_ = nowNs;
+    }
 
     // End of application work: every packet the producer pushed before EOF is
     // consumed (its watermark), the tail is handed to the pipeline, and the
@@ -897,9 +931,14 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     // returns), so stale keys are rejected at consumption time in drainFromIo
     // and a packet of the new segment is preserved.
     sched_.onSeek();
+    sched_.setAudioTail(false);
     videoQ_.clear();
     audioQ_.clear();
     pending_.reset();
+    // The new segment's picture has not been fed yet: a tail cannot be proven.
+    audioTail_ = false;
+    hasFedVideoPts_ = false;
+    tailProgressed_ = false;
     eofSeen_ = false;
     eofWatermark_ = 0;
     eosSent_ = false;

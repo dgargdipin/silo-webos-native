@@ -141,6 +141,11 @@ public:
     // set, eligibility ignores the horizon (queue caps and backoff still
     // bound the feed).
     void setPrerollEscape(bool on) { prerollEscape_ = on; }
+    // The video stream has ended: nothing is left to submit, so the picture
+    // clock is final and the audio that follows is paced by its own accepted
+    // end instead of being held back by the feed-ahead horizon. It never
+    // invents media: the clock only follows packets already accepted.
+    void setAudioTail(bool on) { audioTail_ = on; }
     void onAccepted(StreamKind kind, const Packet& pkt);
     void onBufferFull(StreamKind kind, int64_t nowNs);
 
@@ -225,6 +230,7 @@ private:
     bool presentationKnown_ = false;
     int64_t presentationPtsNs_ = 0;
     bool prerollEscape_ = false;
+    bool audioTail_ = false;
     bool baseKnown_ = false;
     int64_t basePtsNs_ = 0;
 };

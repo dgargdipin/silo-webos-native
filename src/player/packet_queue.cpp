@@ -112,11 +112,20 @@ int64_t FeedScheduler::clockNs() const {
     // A stale presentation sample must not hide a forward seek (base is
     // newer) nor block a backward seek (negative lead is harmless: it only
     // makes the stream more eligible, bounded by the queue caps).
+    int64_t clock = 0;
     if (baseKnown_ && presentationKnown_)
-        return basePtsNs_ > presentationPtsNs_ ? basePtsNs_ : presentationPtsNs_;
-    if (baseKnown_) return basePtsNs_;
-    if (presentationKnown_) return presentationPtsNs_;
-    return 0;
+        clock = basePtsNs_ > presentationPtsNs_ ? basePtsNs_ : presentationPtsNs_;
+    else if (baseKnown_)
+        clock = basePtsNs_;
+    else if (presentationKnown_)
+        clock = presentationPtsNs_;
+    // After the video ended the picture cannot advance again, so a horizon
+    // measured against it would hold back the music that legitimately follows.
+    // Only media already accepted moves this clock, so it cannot outrun the
+    // producer.
+    if (audioTail_ && audio_.hasAccepted && audio_.acceptedEndNs > clock)
+        clock = audio_.acceptedEndNs;
+    return clock;
 }
 
 int64_t FeedScheduler::leadNs(const Stream& s) const {

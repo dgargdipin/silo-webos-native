@@ -286,6 +286,12 @@ private:
     CoreSnapshot snap_;
     bool eofSeen_ = false;      // EndOfInput observed from the producer
     uint64_t eofWatermark_ = 0; // last sequence the producer pushed
+    // The final video packet was accepted and presented, and no more video can
+    // arrive: what follows is a legitimate audio tail, not a stalled picture.
+    bool audioTail_ = false;
+    bool hasFedVideoPts_ = false;
+    int64_t lastFedVideoPtsNs_ = 0;
+    bool tailProgressed_ = false;
     uint64_t lastSeq_ = 0;      // highest sequence popped from the producer
     bool eosSent_ = false;
     bool awaitingLanding_ = false; // seek issued, no qualified presentation yet

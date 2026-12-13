@@ -41,6 +41,9 @@ struct RecordingAdapter : player::PipelineAdapter {
     bool settleEos = true;
     bool errorOnEos = false;
     bool bufferFullForever = false;
+    // Audio is refused while the picture is accepted: a tail that never reaches
+    // the decoder, as opposed to one that is simply behind the picture.
+    bool refuseAudio = false;
     int feedFailAfter = -1;
     // Backpressure after N accepted packets: the producer never reaches EOF,
     // so the attempt stays Playing while callbacks keep arriving.
@@ -74,6 +77,8 @@ struct RecordingAdapter : player::PipelineAdapter {
     }
     player::FeedResult feed(const player::Packet& p) override {
         if (bufferFullForever) return player::FeedResult::BufferFull;
+        if (refuseAudio && p.kind == player::StreamKind::Audio)
+            return player::FeedResult::BufferFull;
         if (refuseAfterAccepted >= 0 && (int)fedKinds.size() >= refuseAfterAccepted)
             return player::FeedResult::BufferFull;
         if (feedFailAfter >= 0 && (int)fedKinds.size() >= feedFailAfter)
@@ -1515,4 +1520,80 @@ TEST_CASE("m3 core preroll_eof_cannot_bypass_startup") {
     CHECK(adapter.eosCalls == 0);
     CHECK(core.snapshot().error.find("playing") != std::string::npos);
     CHECK(ticks < 500);
+}
+
+namespace {
+
+// A clip whose music outlives its picture: 25 fps video to 3 s and 60 ms audio
+// packets to 5.04 s. No video timestamp can advance the feed horizon after the
+// final frame, so the audio tail is paced on its own accepted media.
+void scriptMusicTail(ScriptedMediaIo& io) {
+    for (int t = 0; t < 5040; t += 20) {
+        if (t < 3000 && t % 40 == 0) io.pushVideo(0, t * 1000000LL);
+        if (t % 60 == 0) io.pushAudio(1, t * 1000000LL);
+    }
+}
+
+} // namespace
+
+TEST_CASE("QA a two second music tail drains after the last video frame") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptMusicTail(io);
+
+    bool eof = false;
+    const int ticks = runUntil(core, clock, [&] {
+        if (!eof && io.packetCount() == 0) {
+            io.publishEndOfInput(io.lastSequence());
+            eof = true;
+        }
+        return core.snapshot().state == player::CoreState::Done ||
+               core.snapshot().state == player::CoreState::Failed;
+    }, 2000);
+
+    const player::CoreSnapshot& snap = core.snapshot();
+    REQUIRE(eof);
+    CAPTURE(snap.error);
+    CAPTURE(snap.presentationNs);
+    CAPTURE(snap.eosRequested);
+    CHECK(snap.fedVideo == 75);
+    CHECK(snap.fedAudio == 84); // the whole tail reached the adapter
+    CHECK(snap.state == player::CoreState::Done);
+    CHECK(adapter.eosCalls == 1); // completion from settled EOS, not a timeout
+    CHECK(ticks < 2000);
+}
+
+TEST_CASE("m3 core fails an audio tail that stops arriving after the last video frame") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.refuseAudio = true; // no audio packet ever reaches the decoder
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.stallTimeoutNs = 50000000; // 50 ms
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptMusicTail(io);
+    // The producer's watermark is reached long before the queues are: the tail
+    // is queued but never accepted.
+    io.publishEndOfInput(io.lastSequence());
+
+    const int ticks = runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 2000);
+
+    const player::CoreSnapshot& snap = core.snapshot();
+    REQUIRE(snap.state == player::CoreState::Failed);
+    CAPTURE(snap.error);
+    // Bounded, and named for the tail rather than the picture the viewer saw.
+    CHECK(ticks < 2000);
+    CHECK(snap.fedAudio == 0);
+    CHECK(snap.error.find("audio tail stalled") != std::string::npos);
+    CHECK(adapter.eosCalls == 0);
 }
