@@ -48,6 +48,8 @@ extern "C" {
 #include "ui/shell_paint.hpp"
 #ifdef SILO_HAVE_FFMPEG
 #include "media/library_store.hpp"
+#include "media/state_directory.hpp"
+#include "media/state_worker.hpp"
 #include "media/player_session.hpp"
 #include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
@@ -606,9 +608,16 @@ int main(int argc, char** argv) {
 
     // Route selection (M2): an explicit spike (spike.enabled + fixture)
     // keeps the legacy hello/spike route; a normal launch is the shell.
-    // M3: state (sources, resume) lives beside the staged media, not in the
-    // root-owned app dir.
-    const std::string sourcesPath = spikeDir + "/sources.json";
+    // Durable application state lives in a verified private directory. With no
+    // verified directory the app runs session-only and says so, instead of
+    // quietly writing into the shared QA staging dir.
+    const media::StateDirectory stateDir = media::resolveStateDirectory();
+    std::cout << "silo: state " << (stateDir.durable ? stateDir.path : std::string("session-only"))
+              << (stateDir.error.empty() ? std::string() : " (" + stateDir.error + ")")
+              << std::endl;
+    media::StateWorker stateWorker(stateDir);
+    const std::string sourcesPath =
+        stateDir.durable ? stateDir.path + "/" + media::StateWorker::kSourcesFile : std::string();
     std::unique_ptr<platform::ShellRuntime> shellRuntime;
 #ifdef TARGET_WEBOS
     if (!spike.active)
@@ -648,31 +657,46 @@ int main(int argc, char** argv) {
     bool sessionActive = false;
     int64_t lastProgressPersistNs = 0;
 
-    const std::string libraryPath = spikeDir + "/library.json";
-    media::LibraryStore library;
-    {
-        std::string libError;
-        if (!library.load(libraryPath, libError))
-            std::cout << "silo: " << libError << std::endl;
-    }
-    // Persistence is only ever driven by an observed presentation time.
-    auto saveLibrary = [&](const media::SessionSnapshot& snap, bool naturalEnd,
-                           const std::string& uri) {
+    // In-memory mirror of the committed library, refreshed from worker results
+    // on the frame thread; resume decisions read only this snapshot.
+    std::shared_ptr<const media::LibraryStore> library;
+    uint64_t progressRevision = 0;
+    stateWorker.load();
+    // Persistence goes through the state worker: observed progress only, one
+    // request per checkpoint, and the completion upserts the item so a first
+    // play that ends before any checkpoint is still recorded.
+    auto libraryFind = [&](const std::string& id) -> const media::LibraryEntry* {
+        return library ? library->find(id) : nullptr;
+    };
+    auto saveProgress = [&](const media::SessionSnapshot& snap, bool naturalEnd,
+                            const std::string& uri) {
         if (uri.empty() || !snap.hasPosition) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-        if (naturalEnd)
-            library.markWatched(uri, nowMs); // natural completion retires it
-        else
-            library.recordProgress(uri, "", uri, snap.positionNs, snap.durationNs, nowMs);
-        std::string saveError;
-        if (!library.save(libraryPath, saveError))
-            std::cout << "silo: " << saveError << std::endl;
+        ++progressRevision;
+        if (naturalEnd) {
+            media::CompletionUpdate update;
+            update.id = uri;
+            update.sourceUri = uri;
+            update.durationNs = snap.durationNs;
+            update.revision = progressRevision;
+            update.completedAtMs = nowMs;
+            stateWorker.complete(std::move(update));
+        } else {
+            media::ProgressUpdate update;
+            update.id = uri;
+            update.sourceUri = uri;
+            update.positionNs = snap.positionNs;
+            update.durationNs = snap.durationNs;
+            update.revision = progressRevision;
+            update.observedAtMs = nowMs;
+            stateWorker.checkpoint(std::move(update));
+        }
     };
     auto persistProgress = [&]() {
         if (!session) return;
-        saveLibrary(session->snapshot(), false, sessionUri);
+        saveProgress(session->snapshot(), false, sessionUri);
     };
 
     // The ONLY session teardown path: captures the outcome, unloads once,
@@ -687,7 +711,7 @@ int main(int argc, char** argv) {
         std::string stopError;
         const bool stopped = session->stop(stopError);
         // A teardown that did not happen must not retire the resume point.
-        saveLibrary(terminal, naturalEnd && stopped, uri);
+        saveProgress(terminal, naturalEnd && stopped, uri);
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
         session.reset();
         sessionDemux.close();
@@ -1136,7 +1160,7 @@ int main(int argc, char** argv) {
                     media::PlaybackRequest req;
                     req.source.uri = uri;
                     req.windowId = surface.exportedWindowId();
-                    if (const media::LibraryEntry* entry = library.find(uri)) {
+                    if (const media::LibraryEntry* entry = libraryFind(uri)) {
                         if (!entry->watched) req.startPositionNs = entry->positionNs;
                     }
                     std::string openError;
@@ -1218,6 +1242,19 @@ int main(int argc, char** argv) {
                               {"audioPassthrough", !route.audio.softwareOutput}};
                 sessionPlayerJson = j.dump(-1, ' ', false,
                                            nlohmann::json::error_handler_t::replace);
+            }
+            // Apply bounded state-worker results on the frame thread. The
+            // published library is the committed snapshot, never a guess.
+            for (int i = 0; i < 8; ++i) {
+                std::optional<media::StateResult> result = stateWorker.poll();
+                if (!result) break;
+                if (result->library) library = result->library;
+                if (result->outcome == media::StateOutcome::Failed ||
+                    result->outcome == media::StateOutcome::Uncertain ||
+                    result->outcome == media::StateOutcome::Rejected) {
+                    std::cout << "silo: state " << static_cast<int>(result->outcome)
+                              << ": " << result->error << std::endl;
+                }
             }
             shellRuntime->step(now);
             // While a direct-play session owns the video plane the shell must

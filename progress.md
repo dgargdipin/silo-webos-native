@@ -936,3 +936,11 @@ vendoring manifest/README (final review)`):
     media file, session, protocol 3 and device; remux/transcode-only answers are
     Unavailable with the server's reason; releaseBinding stays nullopt unless the
     server proves a concrete binding, so the UI cannot claim an exact release.
+- Production state is durable and asynchronous: main.cpp resolves a verified
+  private StateDirectory, runs a StateWorker, and no longer writes the QA
+  staging dir. Sources/CLI resume decisions read a committed in-memory
+  snapshot refreshed from worker results on the frame thread; progress is a
+  checkpoint of an observed position with a monotonic revision, natural end is
+  a completion upsert, and failed/uncertain/rejected writes are logged instead
+  of being reported as saved. With no verified directory the app runs
+  session-only and says so.
