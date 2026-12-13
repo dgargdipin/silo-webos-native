@@ -588,3 +588,14 @@ vendoring manifest/README (final review)`):
   Known blemish: quickstart's Claims were first submitted against the
   completed known-limitations job by mistake (page prose unaffected);
   reconcile on the next OpenWiki update.
+- M2 Task 9 host rehearsal: tools/tv_assert_shell.py drives a real
+  `silo --headless` process (temporary gate files, ephemeral port, bounded
+  startup, guaranteed child cleanup) through the documented remote walk:
+  cold launch -> Right -> clamped Right -> Enter -> LongPress -> Left ->
+  Down -> Up -> Back, asserting focus AND status text at each step,
+  parent IDs, stable logical rects, advancing frames, zero presentErrors,
+  settled screenshot focus probes at (96,136)/(310,136), 401 on every
+  endpoint without/with a wrong token, and 400 for an invalid key. It
+  records initial/settled JSON+PNG and a transcript, and is registered as
+  ctest m2_shell_qa. The TV-tunnel run and physical-remote equivalence are
+  deferred to the device batch (same assertions, --base-url).

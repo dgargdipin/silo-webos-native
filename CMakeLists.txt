@@ -163,6 +163,11 @@ if(NOT CMAKE_CROSSCOMPILING)
       "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe")
   endif()
 
+  add_test(NAME m2_shell_qa COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tools/tv_assert_shell.py
+    --binary $<TARGET_FILE:silo>
+    --out ${CMAKE_CURRENT_BINARY_DIR}/m2-qa)
+
   add_test(NAME m2_shell_goldens COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_shell_goldens.py
     --driver $<TARGET_FILE:silo_shell_golden>
