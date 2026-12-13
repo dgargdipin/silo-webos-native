@@ -852,3 +852,12 @@ vendoring manifest/README (final review)`):
   printable-ASCII coverage, UTF-8 text layout and the no-clear overlay paint
   are genuinely in the tree. Ledger claims must be checked against git, not
   against a lane report.
+- Ether foundation merged (ET + EA) with the transport contract unified.
+  Astra found ET and EA each declared their own ether::HttpRequest/
+  HttpResponse, which is an ODR violation (it segfaulted the test binary).
+  Now ether/http_client.hpp owns the single transport contract: request
+  carries ClientIdentity plus validated extraHeaders (CR/LF refused, never
+  split), the client sends X-Silo-Device-Name, and EA's EtherSession consumes
+  those types through an injected Transport. A join test compiles both public
+  headers together and drives a session through a client-shaped transport, so
+  the two can never silently diverge again.

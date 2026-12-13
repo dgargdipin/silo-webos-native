@@ -179,8 +179,10 @@ bool EtherSession::refreshCapabilities() {
         return false;
     }
     const HttpResponse response = getJson(kCapabilitiesPath);
-    if (response.status == 0) {
-        setStatus(SessionState::Failed, "capabilities request failed: " + response.error);
+    if (response.error != HttpError::Ok) {
+        setStatus(SessionState::Failed,
+                  std::string("capabilities request failed: ") + httpErrorName(response.error) +
+                      (response.detail.empty() ? std::string() : ": " + response.detail));
         return false;
     }
     if (response.status == 401) {
@@ -214,25 +216,30 @@ bool EtherSession::refreshCapabilities() {
 
 HttpResponse EtherSession::getJson(const std::string& path,
                                    const std::map<std::string, std::string>& headers) {
+    HttpResponse failed;
+    failed.error = HttpError::Transport;
     if (path.empty() || path.front() != '/') {
-        return {0, {}, "Ether route must be a server-relative path beginning with '/': " + redacted(path)};
+        failed.detail = "Ether route must be a server-relative path beginning with '/': " + redacted(path);
+        return failed;
     }
     if (base_.empty()) {
-        return {0, {}, "no base URL configured"};
+        failed.detail = "no base URL configured";
+        return failed;
     }
     if (!transport_) {
-        return {0, {}, "no transport injected"};
+        failed.detail = "no transport injected";
+        return failed;
     }
+    // The documented headers are expressed on the shared request identity; the
+    // extra per-call headers ride along as a JSON body-free GET only.
     HttpRequest request;
     request.method = "GET";
     request.url = base_ + path;
-    request.headers = documentedHeaders();
-    for (const auto& [name, value] : headers) {
-        request.headers[name] = value;
-    }
+    request.identity = identity();
+    request.extraHeaders = headers; // validated by the transport (no CRLF injection)
     HttpResponse response = transport_(request);
-    if (response.status == 0) {
-        response.error = redacted(response.error);
+    if (response.error != HttpError::Ok) {
+        response.detail = redacted(response.detail);
     } else if (response.status == 401) {
         // A dead credential is session state, whichever route reported it (§8).
         setStatus(SessionState::Expired, "HTTP 401 from " + redacted(path) + ": credential rejected");
@@ -302,6 +309,20 @@ std::map<std::string, std::string> EtherSession::documentedHeaders() const {
         headers["Accept-Language"] = settings_.language;
     }
     return headers;
+}
+
+ClientIdentity EtherSession::identity() const {
+    // One place maps the owner's settings onto the documented wire headers.
+    ClientIdentity id;
+    id.bearerToken = settings_.token; // the transport renders "Bearer <token>"
+    id.profileId = settings_.profileId;
+    id.client = settings_.clientName;
+    id.clientVersion = settings_.clientVersion;
+    id.deviceId = settings_.deviceId;
+    id.deviceName = settings_.deviceName;
+    id.devicePlatform = settings_.devicePlatform;
+    id.acceptLanguage = settings_.language;
+    return id;
 }
 
 } // namespace ether

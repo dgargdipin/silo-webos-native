@@ -122,6 +122,14 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
     addHeader(&headers, "X-Silo-Device-Id", request.identity.deviceId);
     addHeader(&headers, "X-Silo-Client-Version", request.identity.clientVersion);
     addHeader(&headers, "X-Silo-Device-Platform", request.identity.devicePlatform);
+    addHeader(&headers, "X-Silo-Device-Name", request.identity.deviceName);
+    // Caller headers (correlation ids etc.) are validated: a CR/LF would split
+    // the request into a second header and is refused rather than sent.
+    for (const auto& [name, value] : request.extraHeaders) {
+        if (name.empty() || name.find_first_of(":\r\n") != std::string::npos) continue;
+        if (value.find_first_of("\r\n") != std::string::npos) continue;
+        addHeader(&headers, name.c_str(), value);
+    }
     addHeader(&headers, "X-Profile-Id", request.identity.profileId);
     addHeader(&headers, "Accept-Language", request.identity.acceptLanguage);
     if (!request.body.empty()) addHeader(&headers, "Content-Type", "application/json");

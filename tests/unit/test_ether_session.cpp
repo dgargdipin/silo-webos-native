@@ -13,6 +13,22 @@ using json = nlohmann::json;
 
 // A fake transport: records the request it was handed and answers with
 // `answer`. Nothing here touches the network.
+ether::HttpResponse reply(int status, std::string body) {
+    ether::HttpResponse response;
+    response.status = status;
+    response.body = std::move(body);
+    return response;
+}
+
+ether::HttpResponse failed(const char* name, std::string detail) {
+    ether::HttpResponse response;
+    // Mirror the named HttpError without string parsing in production code.
+    response.error = std::string(name) == "Cancelled" ? ether::HttpError::Cancelled
+                                                      : ether::HttpError::Transport;
+    response.detail = std::move(detail);
+    return response;
+}
+
 struct FakeTransport {
     std::vector<ether::HttpRequest> requests;
     ether::HttpResponse answer;
@@ -53,8 +69,19 @@ std::string capabilitiesBody(std::vector<int> protocolVersions = {3}, bool allow
 }
 
 std::string header(const ether::HttpRequest& request, const char* name) {
-    const auto it = request.headers.find(name);
-    return it == request.headers.end() ? std::string() : it->second;
+    const ether::ClientIdentity& id = request.identity;
+    const std::string key(name);
+    if (key == "Authorization")
+        return id.bearerToken.empty() ? std::string() : "Bearer " + id.bearerToken;
+    if (key == "X-Silo-Client") return id.client;
+    if (key == "X-Silo-Device-Id") return id.deviceId;
+    if (key == "X-Silo-Client-Version") return id.clientVersion;
+    if (key == "X-Silo-Device-Platform") return id.devicePlatform;
+    if (key == "X-Profile-Id") return id.profileId;
+    if (key == "Accept-Language") return id.acceptLanguage;
+    if (key == "X-Silo-Device-Name") return id.deviceName;
+    const auto it = request.extraHeaders.find(key);
+    return it == request.extraHeaders.end() ? std::string() : it->second;
 }
 
 } // namespace
@@ -109,7 +136,7 @@ TEST_CASE("m4 ether settings validation") {
 
 TEST_CASE("m4 ether session starts Configured or Unconfigured") {
     FakeTransport fake;
-    fake.answer = {200, capabilitiesBody(), {}};
+    fake.answer = reply(200, capabilitiesBody());
 
     SUBCASE("default settings are Unconfigured with a reason") {
         ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); });
@@ -140,7 +167,7 @@ TEST_CASE("m4 ether session starts Configured or Unconfigured") {
 
 TEST_CASE("m4 ether capabilities handshake") {
     FakeTransport fake;
-    fake.answer = {200, capabilitiesBody(), {}};
+    fake.answer = reply(200, capabilitiesBody());
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -167,7 +194,7 @@ TEST_CASE("m4 ether capabilities handshake") {
 
 TEST_CASE("m4 ether handshake refuses an unsupported playback protocol") {
     FakeTransport fake;
-    fake.answer = {200, capabilitiesBody({2}), {}};
+    fake.answer = reply(200, capabilitiesBody({2}));
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -180,7 +207,7 @@ TEST_CASE("m4 ether handshake refuses an unsupported playback protocol") {
 
 TEST_CASE("m4 ether handshake refuses a server that cannot serve the original file") {
     FakeTransport fake;
-    fake.answer = {200, capabilitiesBody({3}, true, {"server_transcode_hls"}), {}};
+    fake.answer = reply(200, capabilitiesBody({3}, true, {"server_transcode_hls"}));
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -191,7 +218,7 @@ TEST_CASE("m4 ether handshake refuses a server that cannot serve the original fi
 
 TEST_CASE("m4 ether handshake maps a refused credential to Expired") {
     FakeTransport fake;
-    fake.answer = {401, "", {}};
+    fake.answer = reply(401, "");
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -205,7 +232,7 @@ TEST_CASE("m4 ether handshake maps a refused credential to Expired") {
 
 TEST_CASE("m4 ether handshake never sends an empty credential") {
     FakeTransport fake;
-    fake.answer = {200, capabilitiesBody(), {}};
+    fake.answer = reply(200, capabilitiesBody());
     ether::EtherSettings settings = goodSettings();
     settings.token.clear();
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); }, settings);
@@ -223,16 +250,15 @@ TEST_CASE("m4 ether handshake classifies transport, HTTP and contract failures")
                                 goodSettings());
 
     SUBCASE("the transport never reached the server") {
-        fake.answer = {0, "", "connect timed out"};
+        fake.answer = failed("Transport", "connect timed out");
         CHECK(session.refreshCapabilities() == false);
         CHECK(session.status().state == ether::SessionState::Failed);
         CHECK(session.status().reason.find("connect timed out") != std::string::npos);
     }
 
     SUBCASE("the server is unavailable") {
-        fake.answer = {503, R"({"type":"https://siloserver.org/docs/api/v2/problems/unavailable",)"
-                            R"("title":"Unavailable","status":503,"detail":"broker unavailable"})",
-                       {}};
+        fake.answer = reply(503, R"({"type":"https://siloserver.org/docs/api/v2/problems/unavailable",)"
+                                R"("title":"Unavailable","status":503,"detail":"broker unavailable"})");
         CHECK(session.refreshCapabilities() == false);
         CHECK(session.status().state == ether::SessionState::Failed);
         CHECK(session.status().reason.find("503") != std::string::npos);
@@ -240,14 +266,14 @@ TEST_CASE("m4 ether handshake classifies transport, HTTP and contract failures")
     }
 
     SUBCASE("the server reports playback not configured") {
-        fake.answer = {200, capabilitiesBody({3}, false), {}};
+        fake.answer = reply(200, capabilitiesBody({3}, false));
         CHECK(session.refreshCapabilities() == false);
         CHECK(session.status().state == ether::SessionState::Failed);
         CHECK(session.status().reason.find("not_configured") != std::string::npos);
     }
 
     SUBCASE("the body is not a capabilities document") {
-        fake.answer = {200, "not json", {}};
+        fake.answer = reply(200, "not json");
         CHECK(session.refreshCapabilities() == false);
         CHECK(session.status().state == ether::SessionState::Failed);
         CHECK(session.status().reason.find("malformed") != std::string::npos);
@@ -257,8 +283,9 @@ TEST_CASE("m4 ether handshake classifies transport, HTTP and contract failures")
 TEST_CASE("m4 ether session redacts the token everywhere") {
     FakeTransport fake;
     // A transport error is free text: it can echo the URL it tried.
-    fake.answer = {0, "",
-                   "failed: Bearer SECRET-TOKEN at https://ether.local/api/v2/stream/x?token=SECRET-TOKEN"};
+    fake.answer = failed("Transport",
+                         "failed: Bearer SECRET-TOKEN at "
+                         "https://ether.local/api/v2/stream/x?token=SECRET-TOKEN");
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -283,7 +310,7 @@ TEST_CASE("m4 ether session redacts the token everywhere") {
 
 TEST_CASE("m4 ether getJson is a transport passthrough") {
     FakeTransport fake;
-    fake.answer = {200, R"({"api_major":2})", {}};
+    fake.answer = reply(200, R"({"api_major":2})");
     ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
                                 goodSettings());
 
@@ -299,7 +326,8 @@ TEST_CASE("m4 ether getJson is a transport passthrough") {
     SUBCASE("an absolute URL is refused so the base URL cannot be bypassed") {
         const ether::HttpResponse refused = session.getJson("https://elsewhere/api/v2/system/info");
         CHECK(refused.status == 0);
-        CHECK(!refused.error.empty());
+        CHECK(refused.error != ether::HttpError::Ok);
+        CHECK(!refused.detail.empty());
         CHECK(fake.requests.size() == 1);
     }
 
@@ -311,7 +339,7 @@ TEST_CASE("m4 ether getJson is a transport passthrough") {
     }
 
     SUBCASE("a 401 on any route marks the credential Expired") {
-        fake.answer = {401, "", {}};
+        fake.answer = reply(401, "");
         CHECK(session.getJson("/api/v2/home/sections").status == 401);
         CHECK(session.status().state == ether::SessionState::Expired);
         CHECK(session.status().reason.find("401") != std::string::npos);

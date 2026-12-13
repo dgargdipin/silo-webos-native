@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ether/contract.hpp"
+#include "ether/http_client.hpp"
 
 // The Ether connection the owner enters on the TV: a base URL (docs/ether/api.md
 // §1), a bearer token, an optional profile id and the device headers of §2.
@@ -40,21 +41,9 @@ struct SettingsCheck {
 // trailing slash. The deployment's prefix is kept verbatim.
 SettingsCheck checkSettings(const EtherSettings& settings);
 
-struct HttpRequest {
-    std::string method;
-    std::string url; // absolute: normalized base URL + server-relative path
-    std::map<std::string, std::string> headers;
-};
-
-// status 0 means the request never reached the server; `error` then says why.
-struct HttpResponse {
-    int status = 0;
-    std::string body;
-    std::string error;
-};
-
-// Injected by the caller: no network code lives in this class, so tests pass a
-// fake and the state worker passes the real client.
+// The transport contract is owned by ether/http_client.hpp (one definition in
+// the tree). This class only injects it so tests use a fake and the state
+// worker passes the real client.
 using Transport = std::function<HttpResponse(const HttpRequest&)>;
 
 enum class SessionState {
@@ -116,6 +105,7 @@ public:
 private:
     void setStatus(SessionState state, std::string reason = {});
     std::map<std::string, std::string> documentedHeaders() const;
+    ClientIdentity identity() const;
 
     Transport transport_;
     EtherSettings settings_;

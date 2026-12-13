@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <stop_token>
 #include <string>
 
@@ -20,6 +21,7 @@ struct ClientIdentity {
     std::string devicePlatform; // X-Silo-Device-Platform
     std::string profileId;      // X-Profile-Id
     std::string acceptLanguage; // Accept-Language
+    std::string deviceName;     // X-Silo-Device-Name
 };
 
 enum class HttpError {
@@ -64,6 +66,9 @@ struct HttpRequest {
     std::string url;            // absolute http(s); media may carry ?token=
     std::string body;           // JSON for POST; empty otherwise
     ClientIdentity identity;
+    // Extra request headers (e.g. a caller correlation id). Values containing
+    // CR/LF are dropped by the client, never split into new headers.
+    std::map<std::string, std::string> extraHeaders;
 };
 
 struct HttpResponse {
