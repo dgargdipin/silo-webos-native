@@ -641,30 +641,39 @@ int main(int argc, char** argv) {
         if (!library.load(libraryPath, libError))
             std::cout << "silo: " << libError << std::endl;
     }
-    // Progress is only ever written from an observed presentation time.
-    auto persistProgress = [&](bool naturalEnd) {
-        if (!session || sessionUri.empty()) return;
-        const media::SessionSnapshot snap = session->snapshot();
+    // Persistence is only ever driven by an observed presentation time.
+    auto saveLibrary = [&](const media::SessionSnapshot& snap, bool naturalEnd,
+                           const std::string& uri) {
+        if (uri.empty() || !snap.hasPosition) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
-        if (snap.hasPosition) {
-            library.recordProgress(sessionUri, "", sessionUri, snap.positionNs, snap.durationNs,
-                                   nowMs);
-        }
-        if (naturalEnd) library.markWatched(sessionUri, nowMs);
+        if (naturalEnd)
+            library.markWatched(uri, nowMs); // natural completion retires it
+        else
+            library.recordProgress(uri, "", uri, snap.positionNs, snap.durationNs, nowMs);
         std::string saveError;
         if (!library.save(libraryPath, saveError))
             std::cout << "silo: " << saveError << std::endl;
     };
+    auto persistProgress = [&]() {
+        if (!session) return;
+        saveLibrary(session->snapshot(), false, sessionUri);
+    };
+
     // The ONLY session teardown path: captures the outcome, unloads once,
     // then destroys the attempt. Callers must not touch `session` after this.
     auto endSession = [&](const char* outcome, const std::string& status) {
         if (!session) return;
         const bool naturalEnd = std::string(outcome) == "naturalEnd";
-        persistProgress(naturalEnd);
+        // Natural completion is only committed after a successful unload:
+        // a teardown that did not happen must not retire the resume point.
+        const media::SessionSnapshot terminal = session->snapshot();
+        const std::string uri = sessionUri;
         std::string stopError;
         const bool stopped = session->stop(stopError);
+        // A teardown that did not happen must not retire the resume point.
+        saveLibrary(terminal, naturalEnd && stopped, uri);
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
         session.reset();
         sessionDemux.close();
@@ -1105,7 +1114,7 @@ int main(int argc, char** argv) {
                         shellRuntime->setSourceStatus("Pause refused");
                     } else {
                         shellRuntime->setSourceStatus("Paused");
-                        persistProgress(false); // a pause is a safe checkpoint
+                        persistProgress(); // a pause is a safe checkpoint
                     }
                 }
                 if (stopRequested.exchange(false)) {
@@ -1115,7 +1124,7 @@ int main(int argc, char** argv) {
                     // Periodic checkpoint from observed progress only.
                     if (monoNs - lastProgressPersistNs > 5000000000LL) {
                         lastProgressPersistNs = monoNs;
-                        if (session->snapshot().hasPosition) persistProgress(false);
+                        persistProgress();
                     }
                     // Capture the terminal snapshot BEFORE the only teardown
                     // transition: never dereference `session` after it.
