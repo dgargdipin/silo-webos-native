@@ -18,6 +18,10 @@ using ui::TextEntry;
 // that shape and on the documented key IDs, never on internal positions.
 constexpr int kGridRows = 3;
 
+// The two symbol layers, together with Lower/Upper, cover 0x20..0x7E.
+constexpr std::string_view kSymbols = "0123456789:/?&=.%_-+#@[]~";
+constexpr std::string_view kSymbols2 = " !\"$'()*,;<>\\^`{|}";
+
 const FrameTime kNow{};
 
 void press(TextEntry& entry, RemoteKey key) { entry.handleKey(key, kNow); }
@@ -126,9 +130,34 @@ TEST_CASE("m3 text entry preserves case and encoded characters") {
 
     activate(entry, "text-entry-key-symbols");
     CHECK(entry.layer() == TextEntry::Layer::Symbols);
-    for (char c : std::string("0123456789:/?&=.%_-+#@[]~")) CHECK(ui::findElement(entry.root(), keyId(c)) != nullptr);
+    for (char c : kSymbols) CHECK(ui::findElement(entry.root(), keyId(c)) != nullptr);
+    activate(entry, "text-entry-key-symbols");
+    CHECK(entry.layer() == TextEntry::Layer::Symbols2);
+    for (char c : kSymbols2) CHECK(ui::findElement(entry.root(), keyId(c)) != nullptr);
     activate(entry, "text-entry-key-symbols");
     CHECK(entry.layer() == TextEntry::Layer::Lower);
+}
+
+TEST_CASE("m3 text entry reaches every printable ascii character from the grid") {
+    std::string printable;
+    for (char c = 0x20; c <= 0x7E; ++c) printable += c;
+    TextEntry entry;
+    // typeText REQUIREs each activation: an unreachable key aborts the case.
+    typeText(entry, printable);
+    CHECK(entry.value() == printable);
+    CHECK(entry.cursor() == printable.size());
+    CHECK(lineText(entry, "text-entry-value") == printable + TextEntry::kCaretMark);
+}
+
+TEST_CASE("m3 text entry keeps signed url punctuation byte-for-byte") {
+    // Signed provider URLs carry the marks the single symbols layer dropped;
+    // the app cannot rebuild a signature by guessing an escape.
+    const std::string url =
+        "https://cdn.tb.example/dld/a.mkv?token=a!b$c'd(e)f*g,h;i&sig=%2F%2B";
+    TextEntry entry;
+    typeText(entry, url);
+    CHECK(entry.value() == url);
+    CHECK(entry.cursor() == url.size());
 }
 
 TEST_CASE("m3 text entry arrows move the key selection and the caret keys move the caret") {
@@ -226,9 +255,14 @@ TEST_CASE("m3 text entry grid has no focus traps") {
     CHECK(scan() == lower);
 
     activate(entry, "text-entry-key-symbols");
-    std::set<std::string> symbols = charIds("0123456789:/?&=.%_-+#@[]~");
+    std::set<std::string> symbols = charIds(kSymbols);
     symbols.insert(actions.begin(), actions.end());
     CHECK(scan() == symbols);
+
+    activate(entry, "text-entry-key-symbols");
+    std::set<std::string> symbols2 = charIds(kSymbols2);
+    symbols2.insert(actions.begin(), actions.end());
+    CHECK(scan() == symbols2);
 
     // Exactly one visible focus target, and it is a usable key.
     const ui::Element* focused = ui::findElement(entry.root(), entry.focusedId());
@@ -240,7 +274,7 @@ TEST_CASE("m3 text entry grid has no focus traps") {
                       [&](const ui::Element& e, const ui::Element*) {
                           if (e.focusable) ++focusable;
                       });
-    CHECK(focusable == static_cast<int>(symbols.size()));
+    CHECK(focusable == static_cast<int>(symbols2.size()));
 }
 
 TEST_CASE("m3 text entry bounds the buffer") {
@@ -250,6 +284,8 @@ TEST_CASE("m3 text entry bounds the buffer") {
     CHECK(typeChar(entry, 'b'));
     CHECK(entry.value() == at_bound); // refused, never truncated
     CHECK(entry.cursor() == TextEntry::kMaxLength);
+    CHECK(lineText(entry, "text-entry-value") == at_bound + TextEntry::kCaretMark);
+    CHECK_FALSE(entry.insertChar(' ')); // the bound holds for every printable
 
     // One free byte is usable; the next insert is refused again.
     TextEntry one_short(std::string(TextEntry::kMaxLength - 1, 'a'));
@@ -300,6 +336,22 @@ TEST_CASE("m3 text entry pure editing api drives value and caret without the gri
     CHECK(lineText(entry, "text-entry-value") == "|h");
 }
 
+TEST_CASE("m3 text entry rejects malformed utf-8 instead of storing it") {
+    CHECK(TextEntry("a\x80" "b").value().empty());   // lone continuation byte
+    CHECK(TextEntry("\xE2\x82").value().empty());     // truncated 3-byte sequence
+    CHECK(TextEntry("\xF0\x9F\x98").value().empty()); // truncated 4-byte sequence
+    CHECK(TextEntry("\xC0\xAF").value().empty());     // overlong encoding
+    CHECK(TextEntry("\xFF").value().empty());         // invalid lead byte
+    CHECK(TextEntry("a\x7F" "b").value().empty());   // DEL is not printable
+    CHECK(TextEntry("a\tb").value().empty());         // control character
+
+    // Well-formed multi-byte text still loads, and the editor never splits it.
+    CHECK(TextEntry("caf\xC3\xA9").value() == "caf\xC3\xA9");
+    TextEntry entry;
+    CHECK_FALSE(entry.insertChar(static_cast<char>(0x80)));
+    CHECK(entry.value().empty());
+}
+
 TEST_CASE("m3 text entry edits whole code points") {
     TextEntry entry("caf\xC3\xA9"); // "café": caret arithmetic is byte-based
     REQUIRE(entry.value() == "caf\xC3\xA9");
@@ -310,6 +362,24 @@ TEST_CASE("m3 text entry edits whole code points") {
     CHECK(entry.eraseForward());
     CHECK(entry.value() == "caf");
     CHECK(entry.cursor() == 3);
+
+    TextEntry wide("a\xE2\x82\xAC" "z"); // a€z: 1 + 3 + 1 bytes
+    CHECK(wide.cursor() == 5);
+    CHECK(wide.caretLeft());
+    CHECK(wide.cursor() == 4); // after the euro sign
+    CHECK(wide.caretLeft());
+    CHECK(wide.cursor() == 1); // before it, never inside
+    CHECK(wide.caretRight());
+    CHECK(wide.cursor() == 4);
+    CHECK(wide.eraseBackward()); // removes the whole code point
+    CHECK(wide.value() == "az");
+
+    TextEntry emoji("\xF0\x9F\x98\x80"); // 4-byte code point
+    CHECK(emoji.cursor() == 4);
+    CHECK(emoji.caretLeft());
+    CHECK(emoji.cursor() == 0);
+    CHECK(emoji.eraseForward());
+    CHECK(emoji.value().empty());
 }
 
 TEST_CASE("m3 text entry masked mode never exposes the value") {
@@ -337,6 +407,11 @@ TEST_CASE("m3 text entry masked mode never exposes the value") {
     CHECK(entry.takeSubmission() == sensitive);
     entry.setMasked(false);
     CHECK(lineText(entry, "text-entry-value") == "aB:|7");
+
+    // One '*' per code point, never one per byte.
+    TextEntry wide("\xE2\x82\xAC" "z");
+    wide.setMasked(true);
+    CHECK(lineText(wide, "text-entry-value") == "**" + std::string(1, TextEntry::kCaretMark));
 }
 
 TEST_CASE("m3 text entry cancel discards changes") {
@@ -364,6 +439,18 @@ TEST_CASE("m3 text entry cancel discards changes") {
     CHECK(edit.handleKey(RemoteKey::Back, kNow) == TextEntry::Result::Cancelled);
     CHECK(edit.value() == "http://keep");
     CHECK(edit.cursor() == edit.value().size());
+
+    // A moved caret, an error and masking do not survive the cancel either.
+    TextEntry caret("http://keep");
+    REQUIRE(caret.caretLeft());
+    caret.setMasked(true);
+    caret.setError("Scheme unsupported");
+    CHECK(caret.handleKey(RemoteKey::Back, kNow) == TextEntry::Result::Cancelled);
+    CHECK(caret.value() == "http://keep");
+    CHECK(caret.cursor() == caret.value().size());
+    CHECK_FALSE(caret.takeSubmission().has_value());
+    caret.setMasked(false);
+    CHECK(lineText(caret, "text-entry-value") == std::string("http://keep") + TextEntry::kCaretMark);
 }
 
 TEST_CASE("m3 text entry surfaces hint and error lines") {

@@ -89,6 +89,9 @@ exec docker run --rm ${DOCKER_ARGS:-} \
       set -eu
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
+      # G0 inventory: an unregistered source/test is dead code, not a pass.
+      python3 tools/check_test_inventory.py --self-test
+      python3 tools/check_test_inventory.py
       if [ -n "$VALGRIND" ]; then
         SUPP=''
         [ -f tools/valgrind.supp ] && SUPP='--suppressions=./tools/valgrind.supp'

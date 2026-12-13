@@ -19,7 +19,14 @@ int runHeadlessShell(const debugapi::Config& config) {
     // A valid snapshot exists before the listener starts (pollers must
     // never observe the default empty state).
     server.publishState(runtime.snapshot(0, 0));
-    server.setKeyHandler([&runtime](ui::RemoteKey key) { return runtime.enqueue(key); });
+    server.setKeySubmitHandler([&runtime](ui::RemoteKey key) {
+        debugapi::Server::CommandAck ack;
+        std::string error;
+        ack.id = runtime.submit(ShellRuntime::CommandOp::Key, key, {}, error);
+        ack.accepted = ack.id != 0;
+        ack.error = error;
+        return ack;
+    });
     server.setScreenshotProvider([&runtime, &frameNow](std::string& png) {
         // Same paint list the GLES backend draws on device; the host
         // reference rasterizes it deterministically.

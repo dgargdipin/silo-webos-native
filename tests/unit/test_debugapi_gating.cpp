@@ -158,10 +158,13 @@ TEST_CASE("debugapi: flag+token -> /state 200 with focusedElement; wrong token -
     std::mutex lastKeyMutex;
     debugapi::Server srv;
     srv.setStateProvider(&helloState);
-    srv.setKeyHandler([&](ui::RemoteKey k) {
+    srv.setKeySubmitHandler([&](ui::RemoteKey k) {
         std::lock_guard<std::mutex> lk(lastKeyMutex);
         lastKey = std::to_string(static_cast<int>(k));
-        return true;
+        debugapi::Server::CommandAck ack;
+        ack.accepted = true;
+        ack.id = 4;
+        return ack;
     });
     REQUIRE(srv.start(cfg));
     CHECK(srv.running());

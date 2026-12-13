@@ -132,7 +132,12 @@ TEST_CASE("m2 debug keys share the physical handler") {
     platform::ShellRuntime rt(t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
-    srv.setKeyHandler([&](ui::RemoteKey k) { return rt.enqueue(k); });
+    srv.setKeySubmitHandler([&rt](ui::RemoteKey k) {
+        debugapi::Server::CommandAck ack;
+        ack.id = rt.submit(platform::ShellRuntime::CommandOp::Key, k, {}, ack.error);
+        ack.accepted = ack.id != 0;
+        return ack;
+    });
     REQUIRE(srv.start(testConfig()));
     httplib::Client cli("127.0.0.1", srv.port());
     cli.set_default_headers({{"Authorization", "Bearer t"}});
@@ -140,7 +145,11 @@ TEST_CASE("m2 debug keys share the physical handler") {
     auto res = cli.Post("/input", R"({"key":"right"})", "application/json");
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK(json::parse(res->body) == json{{"ok", true}, {"key", "right"}});
+    const json admitted = json::parse(res->body);
+    CHECK(admitted.value("queued", false));
+    CHECK(admitted.value("id", 0) != 0); // pollable, not an execution claim
+    CHECK(admitted.value("key", "") == "right");
+    CHECK_FALSE(admitted.contains("ok"));
     CHECK(rt.shell().focusedId() == "shell-one"); // queued, not yet stepped
     rt.step(t0);
     CHECK(rt.shell().focusedId() == "shell-two");
@@ -180,7 +189,12 @@ TEST_CASE("m2 debug input is bounded") {
     platform::ShellRuntime rt(t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
-    srv.setKeyHandler([&](ui::RemoteKey k) { return rt.enqueue(k); });
+    srv.setKeySubmitHandler([&rt](ui::RemoteKey k) {
+        debugapi::Server::CommandAck ack;
+        ack.id = rt.submit(platform::ShellRuntime::CommandOp::Key, k, {}, ack.error);
+        ack.accepted = ack.id != 0;
+        return ack;
+    });
     REQUIRE(srv.start(testConfig()));
     httplib::Client cli("127.0.0.1", srv.port());
     cli.set_default_headers({{"Authorization", "Bearer t"}});

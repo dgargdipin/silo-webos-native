@@ -622,6 +622,19 @@ int main(int argc, char** argv) {
     std::atomic<bool> sessionPlaying{false};
     std::atomic<bool> stopRequested{false};
     std::atomic<bool> pauseRequested{false};
+    // Player-owned keys are applied through those atomic intents, not through
+    // the command FIFO (Q2/X2 unifies them). /input must not claim an
+    // execution it cannot report, so such an admission gets an id from its own
+    // range and /commands answers "rejected" with the reason instead of a
+    // success; the id range keeps it from colliding with ShellRuntime ids.
+    constexpr std::uint64_t kPlayerIntentIdBase = 1ull << 32;
+    std::uint64_t nextPlayerIntentId = kPlayerIntentIdBase;
+    std::mutex playerIntentMutex;
+    struct PlayerIntentResult {
+        std::uint64_t id = 0;
+        std::string state;
+    };
+    std::deque<PlayerIntentResult> playerIntentResults;
     std::string sessionUri;
     // Bounded wait for the exported video plane before Load; without it the
     // pipeline would submit successfully with no picture.
@@ -1012,10 +1025,28 @@ int main(int argc, char** argv) {
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
             return true;
         };
-        server.setKeyHandler(handleRemoteKey);
+        // Admission only: the frame thread applies and records the result, so
+        // an HTTP worker never touches the live UI or the store. In spike mode
+        // there is no command queue, so /input has no admission and refuses.
         if (shellRuntime) {
-            // Admission only: the frame thread applies and records the result,
-            // so an HTTP worker never touches the live UI or the store.
+            server.setKeySubmitHandler([&](ui::RemoteKey key) {
+                debugapi::Server::CommandAck ack;
+                if (sessionPlaying.load()) {
+                    // The player owns input: not queued by the FIFO, so report
+                    // the refusal through /commands instead of a success.
+                    std::lock_guard<std::mutex> lock(playerIntentMutex);
+                    ack.id = nextPlayerIntentId++;
+                    playerIntentResults.push_back({ack.id, "rejected"});
+                    while (playerIntentResults.size() > 64) playerIntentResults.pop_front();
+                    ack.accepted = true;
+                    return ack;
+                }
+                std::string error;
+                ack.id = shellRuntime->submit(platform::ShellRuntime::CommandOp::Key, key, {}, error);
+                ack.accepted = ack.id != 0;
+                ack.error = error;
+                return ack;
+            });
             server.setSourceHandler([rt = shellRuntime.get()](const std::string& uri, bool add) {
                 debugapi::Server::CommandAck ack;
                 std::string error;
@@ -1026,7 +1057,17 @@ int main(int argc, char** argv) {
                 ack.error = error;
                 return ack;
             });
-            server.setCommandLookup([rt = shellRuntime.get()](std::uint64_t id) -> std::string {
+            server.setCommandLookup([&, rt = shellRuntime.get()](std::uint64_t id) -> std::string {
+                {
+                    std::lock_guard<std::mutex> lock(playerIntentMutex);
+                    for (const PlayerIntentResult& result : playerIntentResults)
+                        if (result.id == id)
+                            return nlohmann::json{
+                                       {"id", id},
+                                       {"state", result.state},
+                                       {"error", "player owns input; use the player command path"}}
+                                .dump();
+                }
                 std::string error;
                 std::uint64_t generation = 0;
                 const auto state = rt->completion(id, error, generation);

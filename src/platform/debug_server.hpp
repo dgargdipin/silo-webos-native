@@ -99,18 +99,15 @@ public:
     // Frame-owned value publication (preferred over the provider above).
     void publishState(State state);
     void setScreenshotProvider(std::function<bool(std::string&)> fn) { screenshotProvider_ = std::move(fn); }
-    // POST /input or POST /sources admission: accepted means queued by the
-    // frame-owned handler, never applied. id is what GET /commands/{id}
-    // polls; error is a refusal reason (never the submitted payload).
+    // Returns the admission for POST /input: accepted means queued by the
+    // frame-owned handler, never applied. id is what GET /commands/{id} polls;
+    // error is a refusal reason (never the submitted payload).
     struct CommandAck {
         bool accepted = false;
         std::uint64_t id = 0;
         std::string error;
     };
-    // Returns true when the key was accepted (queued); false => /input 503.
-    // Legacy overload: the response stays {"ok":true,"key":...} with no id.
-    void setKeyHandler(std::function<bool(ui::RemoteKey)> fn) { keyHandler_ = std::move(fn); }
-    // ID-bearing /input admission (production wiring): response is
+    // The one /input admission function: response is
     // {"queued":true,"id":n,"key":...} so the caller can poll the result.
     void setKeySubmitHandler(std::function<CommandAck(ui::RemoteKey)> fn) {
         keySubmitHandler_ = std::move(fn);
@@ -178,7 +175,6 @@ private:
     std::mutex stateMutex_;
     State published_;
     std::function<bool(std::string&)> screenshotProvider_;
-    std::function<bool(ui::RemoteKey)> keyHandler_;
     std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
     std::function<std::string(std::uint64_t)> commandLookup_;

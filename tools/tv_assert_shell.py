@@ -196,7 +196,10 @@ def main() -> int:
             if key:
                 code, body = http(base, "/input", method="POST", body={"key": key})
                 check(code == 200, f"input {name} accepted")
-                check(json.loads(body) == {"ok": True, "key": key}, f"input {name} response")
+                admitted = json.loads(body)
+                check(admitted.get("queued") is True and admitted.get("id", 0) > 0
+                      and admitted.get("key") == key and "ok" not in admitted,
+                      f"input {name} response")
             def settled():
                 st = json.loads(http(base, "/state")[1])
                 # wait_for accepts a truthy value: only return once the

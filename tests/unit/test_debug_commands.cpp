@@ -94,6 +94,26 @@ TEST_CASE("debug commands: /input admission carries a queued id, never execution
     srv.stop();
 }
 
+TEST_CASE("debug commands: /input without an admission handler is refused, never legacy-ok") {
+    debugapi::Config cfg = testConfig();
+    debugapi::Server srv;
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    addAuth(cli);
+
+    // There used to be a second, boolean registration whose response was
+    // {"ok":true}. It is gone: no handler means 503 with a reason.
+    auto res = cli.Post("/input", R"({"key":"enter"})", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    const json refused = json::parse(res->body);
+    CHECK(refused.contains("error"));
+    CHECK_FALSE(refused.contains("ok"));
+    CHECK_FALSE(refused.contains("queued"));
+    CHECK_FALSE(refused.contains("executed"));
+    srv.stop();
+}
+
 TEST_CASE("debug commands: /sources is a 202 admission with strict body validation") {
     debugapi::Config cfg = testConfig();
     std::mutex mutex;

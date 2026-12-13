@@ -23,8 +23,10 @@ namespace ui {
 class TextEntry {
 public:
     enum class Result { None, Submitted, Cancelled };
-    // Case/symbol layers reachable from the grid's Shift and Sym keys.
-    enum class Layer { Lower, Upper, Symbols };
+    // Case/symbol layers reachable from the grid's Shift and Sym keys. Sym
+    // cycles Symbols -> Symbols2 -> Lower, so every printable ASCII
+    // character is reachable with the remote alone.
+    enum class Layer { Lower, Upper, Symbols, Symbols2 };
 
     static constexpr std::size_t kMaxLength = 2048;
     static constexpr int kColumns = 13; // characters per keyboard row

@@ -28,7 +28,9 @@ constexpr ActionKey kActionKeys[] = {
     {kKeyClear, "Clear"}, {kKeyShift, "Shift"}, {kKeySymbols, "Sym"},    {kKeyDone, "Done"},
 };
 
-// Full URL vocabulary: both letter cases, digits, then ":/?&=.%_-+#@[]~".
+// Printable ASCII, split into key layers whose union is 0x20..0x7E. A signed
+// URL must survive entry byte-for-byte, so no punctuation is missing and Sym
+// cycles Symbols -> Symbols2 rather than dropping marks.
 std::string_view layerCharacters(TextEntry::Layer layer) {
     switch (layer) {
         case TextEntry::Layer::Lower:
@@ -37,6 +39,8 @@ std::string_view layerCharacters(TextEntry::Layer layer) {
             return "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
         case TextEntry::Layer::Symbols:
             return "0123456789:/?&=.%_-+#@[]~";
+        case TextEntry::Layer::Symbols2:
+            return " !\"$'()*,;<>\\^`{|}";
     }
     return {};
 }
@@ -44,8 +48,10 @@ std::string_view layerCharacters(TextEntry::Layer layer) {
 std::string keyId(char c) { return std::string(kKeyPrefix) + c; }
 
 std::string_view keyLabel(std::string_view id) {
-    if (id.size() == kKeyPrefix.size() + 1 && id.substr(0, kKeyPrefix.size()) == kKeyPrefix)
-        return id.substr(kKeyPrefix.size());
+    if (id.size() == kKeyPrefix.size() + 1 && id.substr(0, kKeyPrefix.size()) == kKeyPrefix) {
+        const std::string_view c = id.substr(kKeyPrefix.size());
+        return c == " " ? std::string_view("Space") : c; // visible label for the blank key
+    }
     for (const ActionKey& key : kActionKeys)
         if (key.id == id) return key.label;
     return {};
@@ -198,7 +204,9 @@ void TextEntry::recordEdit() {
 void TextEntry::shiftCase() { setLayer(layer_ == Layer::Lower ? Layer::Upper : Layer::Lower); }
 
 void TextEntry::toggleSymbols() {
-    setLayer(layer_ == Layer::Symbols ? Layer::Lower : Layer::Symbols);
+    if (layer_ == Layer::Symbols) setLayer(Layer::Symbols2);
+    else if (layer_ == Layer::Symbols2) setLayer(Layer::Lower);
+    else setLayer(Layer::Symbols);
 }
 
 TextEntry::Result TextEntry::handleKey(RemoteKey key, FrameTime now) {

@@ -210,30 +210,24 @@ bool Server::start(const Config& cfg) {
             return;
         }
         // Acceptance means queued by the frame-owned handler, never applied.
-        if (keySubmitHandler_) {
-            const CommandAck ack = keySubmitHandler_(*parsed);
-            if (!ack.accepted || ack.id == 0) {
-                res.status = 503;
-                res.set_content(nlohmann::json{{"error", safeError(ack.error, "input not accepted")}}
-                                    .dump(),
-                                "application/json");
-                return;
-            }
-            recordAdmission(ack.id);
-            logLine("input: " + key); // key names only, never a payload
-            res.set_content(
-                nlohmann::json{{"queued", true}, {"id", ack.id}, {"key", key}}.dump(),
-                "application/json");
-            return;
-        }
-        // Legacy bool handler: same admission meaning, no id to poll.
-        if (!keyHandler_ || !keyHandler_(*parsed)) {
+        // There is exactly one admission function; without it /input refuses.
+        if (!keySubmitHandler_) {
             res.status = 503;
-            res.set_content("{\"error\":\"input not accepted\"}", "application/json");
+            res.set_content("{\"error\":\"input not admitted\"}", "application/json");
             return;
         }
-        logLine("input: " + key);
-        res.set_content(nlohmann::json{{"ok", true}, {"key", key}}.dump(), "application/json");
+        const CommandAck ack = keySubmitHandler_(*parsed);
+        if (!ack.accepted || ack.id == 0) {
+            res.status = 503;
+            res.set_content(nlohmann::json{{"error", safeError(ack.error, "input not accepted")}}
+                                .dump(),
+                            "application/json");
+            return;
+        }
+        recordAdmission(ack.id);
+        logLine("input: " + key); // key names only, never a payload
+        res.set_content(nlohmann::json{{"queued", true}, {"id", ack.id}, {"key", key}}.dump(),
+                        "application/json");
     });
 
     svr.Post("/sources", [this](const httplib::Request& req, httplib::Response& res) {
