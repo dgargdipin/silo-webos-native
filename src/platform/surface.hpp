@@ -20,7 +20,47 @@ inline constexpr uint8_t kClearR = 0x12;
 inline constexpr uint8_t kClearG = 0x34;
 inline constexpr uint8_t kClearB = 0x56;
 
+// Playback clears fully transparent so the exported video plane below this
+// EGL surface shows through. Wayland composites premultiplied alpha, so a
+// zero alpha must carry zero RGB.
+inline constexpr uint8_t kPlaybackClearR = 0x00;
+inline constexpr uint8_t kPlaybackClearG = 0x00;
+inline constexpr uint8_t kPlaybackClearB = 0x00;
+
 inline constexpr const char* kAppId = "dev.ether.silowebos.native";
+
+class GlesShellPainter;
+
+// Which paint path produced the back buffer.
+enum class FrameSource { Hello, Shell, Playback };
+
+// What a capture must redraw before reading the back buffer back.
+struct CaptureRedraw {
+    bool versionText = false;
+    std::vector<ui::PaintRect> paint;
+};
+
+// Capture replays the shell paint list and re-renders the hello frame.
+// Playback has nothing to redraw: the exported video plane cannot be
+// reproduced, and the version texture must never come back over it.
+inline CaptureRedraw captureRedraw(FrameSource source, std::span<const ui::PaintRect> shellPaint) {
+    switch (source) {
+        case FrameSource::Shell:
+            return {false, std::vector<ui::PaintRect>(shellPaint.begin(), shellPaint.end())};
+        case FrameSource::Playback: return {};
+        case FrameSource::Hello: break;
+    }
+    return {true, {}};
+}
+
+// GL clip-space bounds of a pixel rect on a frameW x frameH canvas (y down).
+struct ClipRect {
+    float x0, y0, x1, y1;
+};
+inline ClipRect clipRect(int x, int y, int w, int h, int frameW, int frameH) {
+    return {-1.0f + 2.0f * x / frameW, 1.0f - 2.0f * (y + h) / frameH,
+            -1.0f + 2.0f * (x + w) / frameW, 1.0f - 2.0f * y / frameH};
+}
 
 // Wayland surface + EGL/GLES2 context (hello frame, M0 Task 5).
 // Cross-compile only (TARGET_WEBOS): host builds skip the .cpp, this
@@ -35,6 +75,9 @@ public:
     // Production playback: transparent clear + overlay only. The hello/version
     // texture must never be composited over the exported video plane.
     bool renderFramePlayback();
+    // Playback composite with UI overlay rects between the video plane and the
+    // subtitle overlay (bounded entry for later HUD work).
+    bool renderFramePlayback(std::span<const ui::PaintRect> paint);
     void presentFrame(); // eglSwapBuffers + present timing
     // Render (no swap) and read back the frame as an in-memory PNG.
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
@@ -83,8 +126,8 @@ public:
 
 private:
     bool render(); // clear + text quad + overlay, no swap
-    bool renderInternal(bool drawVersionText);
-    void drawOverlayQuad(); // assumes the text program/blend are set up by caller
+    GlesShellPainter* shellPainter(); // lazily created device painter
+    void drawOverlayQuad(); // sets its own program, blend and vertex attribs
 
     int width_ = 1920;
     int height_ = 1080;
@@ -116,8 +159,8 @@ private:
     void* compositor_ = nullptr;
     void* exported_ = nullptr;
     void* shellPainter_ = nullptr; // GlesShellPainter* (device only)
-    std::vector<ui::PaintRect> lastPaint_;
-    bool hasLastPaint_ = false;
+    std::vector<ui::PaintRect> lastPaint_; // shell paint, replayed by capture
+    FrameSource frameSource_ = FrameSource::Hello;
     mutable std::mutex exportedMutex_;
     std::string exportedWindowId_;
     std::atomic<bool> exportedReady_{false};

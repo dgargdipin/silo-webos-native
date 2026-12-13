@@ -126,8 +126,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
-    src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp tests/unit/test_pipeline_contract.cpp src/ui/text_entry.cpp tests/unit/test_text_entry.cpp)
-  if(FFmpeg_FOUND)
+    src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp tests/unit/test_pipeline_contract.cpp src/ui/text_entry.cpp tests/unit/test_text_entry.cpp tests/unit/test_playback_capture.cpp))  if(FFmpeg_FOUND)
     target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp src/player/subtitle_decoder.cpp tests/unit/test_demuxer.cpp tests/unit/test_subtitle_decoder.cpp tests/unit/test_bitstream.cpp src/player/audio_transcode.cpp tests/unit/test_audio_transcode.cpp src/media/player_session.cpp tests/unit/test_player_session.cpp tests/unit/test_playback_core.cpp src/player/playback_core.cpp)
     target_link_libraries(unit PRIVATE FFmpeg::avformat)
     target_compile_definitions(unit PRIVATE SILO_HAVE_FFMPEG=1)
@@ -173,6 +172,18 @@ if(NOT CMAKE_CROSSCOMPILING)
       --actual ${CMAKE_CURRENT_BINARY_DIR}/m2-mesa-actual
       --mesa)
     set_tests_properties(m2_shell_mesa PROPERTIES ENVIRONMENT
+      "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe")
+    add_executable(silo_playback_golden tests/unit/playback_golden_driver.cpp
+      src/platform/mesa_context.cpp src/platform/gles_shell.cpp src/platform/frame_png.cpp)
+    target_include_directories(silo_playback_golden PRIVATE src third_party)
+    target_link_libraries(silo_playback_golden PRIVATE ${EGL_LIBRARY} ${GLESV2_LIBRARY})
+    target_compile_definitions(silo_playback_golden PRIVATE SILO_HAVE_MESA=1)
+    add_test(NAME v1_playback_mesa COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_playback_goldens.py
+      --driver $<TARGET_FILE:silo_playback_golden>
+      --actual ${CMAKE_CURRENT_BINARY_DIR}/v1-playback-actual
+      --mesa)
+    set_tests_properties(v1_playback_mesa PROPERTIES ENVIRONMENT
       "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe")
   endif()
 

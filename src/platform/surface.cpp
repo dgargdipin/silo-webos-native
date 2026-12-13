@@ -8,7 +8,6 @@
 
 #include "surface.hpp"
 
-#include "platform/frame_png.hpp"
 #include "platform/gles_shell.hpp"
 #include "ui/bitmap_font.hpp"
 
@@ -396,27 +395,13 @@ bool Surface::init(const std::string& versionText) {
     return true;
 }
 
-bool Surface::render() { return renderInternal(true); }
-
-bool Surface::renderInternal(bool drawVersionText) {
-    hasLastPaint_ = false;
+bool Surface::render() {
+    frameSource_ = FrameSource::Hello;
+    lastPaint_.clear();
     // Transparent clear: the exported video plane is composited BELOW this
     // EGL surface, so an opaque clear hides the picture entirely.
     glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    if (!drawVersionText) {
-        // Playback: the exported video plane shows through; only the
-        // subtitle/OSD overlay may draw on top.
-        if (program_) {
-            glEnable(GL_BLEND);
-            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
-            glUseProgram(program_);
-            glActiveTexture(GL_TEXTURE0);
-            drawOverlayQuad();
-            glDisable(GL_BLEND);
-        }
-        return true;
-    }
     if (!program_ || !textTexture_ || textW_ <= 0) return true;
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
@@ -442,42 +427,39 @@ bool Surface::renderInternal(bool drawVersionText) {
 }
 
 void Surface::drawOverlayQuad() {
-    if (!program_) return;
+    std::vector<uint8_t> px;
+    int ow = 0, oh = 0, ox = 0, oy = 0;
+    bool present = false;
+    {
+        std::lock_guard<std::mutex> lock(overlayMutex_);
+        present = overlayPresent_;
+        if (present) {
+            px = overlayPixels_;
+            ow = overlayW_; oh = overlayH_; ox = overlayX_; oy = overlayY_;
+        }
+    }
+    if (!program_ || !present || ow <= 0 || oh <= 0) return;
+    if (!overlayTexture_) glGenTextures(1, &overlayTexture_);
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, overlayTexture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+    const ClipRect q = clipRect(ox, oy, ow, oh, width_, height_);
+    const float verts[] = {q.x0, q.y0, q.x1, q.y0, q.x0, q.y1, q.x1, q.y1};
+    const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0};
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
-    {
-        std::vector<uint8_t> px;
-        int ow = 0, oh = 0, ox = 0, oy = 0;
-        bool present = false;
-        {
-            std::lock_guard<std::mutex> lock(overlayMutex_);
-            present = overlayPresent_;
-            if (present) {
-                px = overlayPixels_;
-                ow = overlayW_; oh = overlayH_; ox = overlayX_; oy = overlayY_;
-            }
-        }
-        if (present && ow > 0 && oh > 0) {
-            if (!overlayTexture_) glGenTextures(1, &overlayTexture_);
-            glBindTexture(GL_TEXTURE_2D, overlayTexture_);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-            const float ox0 = -1.0f + 2.0f * (float)ox / width_;
-            const float ox1 = -1.0f + 2.0f * (float)(ox + ow) / width_;
-            // GL y up: image top row at oy from top.
-            const float oy1 = 1.0f - 2.0f * (float)oy / height_;
-            const float oy0 = 1.0f - 2.0f * (float)(oy + oh) / height_;
-            const float overts[] = {ox0, oy0, ox1, oy0, ox0, oy1, ox1, oy1};
-            const float ouv[] = {0, 1, 1, 1, 0, 0, 1, 0};
-            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, overts);
-            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, ouv);
-            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-        }
-    }
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
 }
 
 bool Surface::renderFrame() {
@@ -488,10 +470,27 @@ bool Surface::renderFrame() {
     return ok;
 }
 
-bool Surface::renderFramePlayback() {
+bool Surface::renderFramePlayback() { return renderFramePlayback({}); }
+
+bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    const bool ok = renderInternal(false);
+    frameSource_ = FrameSource::Playback;
+    lastPaint_.clear(); // the shell paint no longer describes the back buffer
+    glClearColor(kPlaybackClearR / 255.0f, kPlaybackClearG / 255.0f,
+                 kPlaybackClearB / 255.0f, 0.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+    bool ok = true;
+    if (!paint.empty()) {
+        GlesShellPainter* painter = shellPainter();
+        ok = painter->init();
+        if (ok) {
+            glDisable(GL_DEPTH_TEST);
+            painter->draw(width_, height_, paint);
+        }
+    }
+    drawOverlayQuad(); // subtitle above the UI rects
+    glDisable(GL_BLEND);
     renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     return ok;
 }
@@ -499,15 +498,11 @@ bool Surface::renderFramePlayback() {
 bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
+    frameSource_ = FrameSource::Shell;
     lastPaint_.assign(paint.begin(), paint.end());
-    hasLastPaint_ = true;
     glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
-    auto* painter = static_cast<GlesShellPainter*>(shellPainter_);
-    if (!painter) {
-        painter = new GlesShellPainter();
-        shellPainter_ = painter;
-    }
+    GlesShellPainter* painter = shellPainter();
     const bool ok = painter->init();
     if (ok) {
         glDisable(GL_DEPTH_TEST);
@@ -519,6 +514,15 @@ bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
     }
     renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     return ok;
+}
+
+GlesShellPainter* Surface::shellPainter() {
+    auto* painter = static_cast<GlesShellPainter*>(shellPainter_);
+    if (!painter) {
+        painter = new GlesShellPainter();
+        shellPainter_ = painter;
+    }
+    return painter;
 }
 
 void Surface::presentFrame() {
@@ -556,21 +560,16 @@ void Surface::clearOverlay() {
 
 bool Surface::captureFramePNG(std::string& pngOut) {
     if (!eglDisplay_) return false;
-    if (hasLastPaint_) {
-        if (!renderFrame(lastPaint_)) return false;
-        return readGlesFramePng(width_, height_, pngOut);
+    // Playback is read from the frame already in the back buffer: main captures
+    // between render and present. Redrawing here would put the shell paint or
+    // the version texture back over the video plane.
+    const CaptureRedraw redraw = captureRedraw(frameSource_, lastPaint_);
+    if (redraw.versionText) {
+        render();
+    } else if (!redraw.paint.empty() && !renderFrame(redraw.paint)) {
+        return false;
     }
-    render();
-    glFinish();
-    std::vector<uint8_t> bottomUp((size_t)width_ * height_ * 4);
-    glReadPixels(0, 0, width_, height_, GL_RGBA, GL_UNSIGNED_BYTE, bottomUp.data());
-    if (glGetError() != GL_NO_ERROR) { logEgl("readPixels"); return false; }
-    std::vector<uint8_t> topDown(bottomUp.size());
-    size_t stride = (size_t)width_ * 4;
-    for (int y = 0; y < height_; ++y)
-        std::memcpy(&topDown[(size_t)y * stride], &bottomUp[(size_t)(height_ - 1 - y) * stride], stride);
-    pngOut = encodePng(topDown, width_, height_);
-    return true;
+    return readGlesFramePng(width_, height_, pngOut);
 }
 
 void Surface::setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler) {
