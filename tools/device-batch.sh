@@ -1,0 +1,58 @@
+#!/bin/sh
+# One device batch: package, install on the TV via the owner desktop, launch,
+# then run the standalone-player QA over the debug tunnel.
+#
+#   tools/device-batch.sh            # install the current build
+#   tools/device-batch.sh --no-install
+#
+# Refuses to claim anything it did not observe: every step prints what it saw,
+# and the QA script's exit status is the batch verdict.
+set -eu
+REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$REPO"
+
+DESKTOP=${SILO_DESKTOP:-dgarg@100.74.93.2}
+TV_IP=${SILO_TV_IP:-192.168.1.13}
+TOKEN=${SILO_DEBUG_TOKEN:-t6token}
+IPK=dev.ether.silowebos.native_0.1.0_arm.ipk
+
+say() { echo "device-batch: $*"; }
+
+say "waiting for the desktop ($DESKTOP)"
+i=0
+until ssh -o ConnectTimeout=8 -o BatchMode=yes "$DESKTOP" "cmd /c echo up" >/dev/null 2>&1; do
+  i=$((i + 1)); [ "$i" -gt 120 ] && { say "desktop did not come back"; exit 2; }
+  sleep 15
+done
+say "desktop up"
+
+if [ "${1:-}" != "--no-install" ]; then
+  [ -x build/silo ] || { say "no cross build (build/silo missing)"; exit 2; }
+  SDKROOT=${SDKROOT:-$HOME/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot}
+  rm -rf /tmp/silo-pkg && mkdir -p /tmp/silo-pkg/lib
+  cp build/silo appinfo.json package.json icon.png largeIcon.png /tmp/silo-pkg/
+  cp "$SDKROOT/arm-webos-linux-gnueabi/lib/libatomic.so.1" /tmp/silo-pkg/lib/
+  tools/package-ipk.sh >/tmp/silo-device-pkg.log 2>&1 || { say "packaging failed"; exit 2; }
+  say "package: $(sha256sum "$IPK" | cut -d' ' -f1)"
+  scp -o ConnectTimeout=10 -o BatchMode=yes "$IPK" "$DESKTOP:C:/Users/dgarg/Downloads/silo-new.ipk" >/dev/null 2>&1 \
+    || { say "copy to desktop failed"; exit 2; }
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$DESKTOP" \
+    "cmd /c ares-install -d tv C:\\Users\\dgarg\\Downloads\\silo-new.ipk" 2>&1 | tail -2
+  say "relaunching the app"
+  ssh -o ConnectTimeout=10 -o BatchMode=yes "$DESKTOP" \
+    "cmd /c ares-launch -d tv dev.ether.silowebos.native" 2>&1 | tail -1
+fi
+
+# Tunnel: local 1997 -> TV 9999 through the desktop.
+pkill -f "ssh .*-L 1997:$TV_IP:9999" 2>/dev/null || true
+ssh -o BatchMode=yes -o ExitOnForwardFailure=yes -N -L "1997:$TV_IP:9999" "$DESKTOP" >/tmp/silo-tunnel.log 2>&1 &
+TUNNEL=$!
+trap 'kill $TUNNEL 2>/dev/null || true' EXIT INT TERM
+sleep 6
+if ! curl -s -m 5 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:1997/state >/dev/null; then
+  say "debug API did not answer through the tunnel"; exit 2
+fi
+say "debug API up"
+say "running the standalone-player QA"
+python3 tools/tv_assert_player.py --base-url http://127.0.0.1:1997 --token "$TOKEN" "$@"
+say "batch verdict: $?"

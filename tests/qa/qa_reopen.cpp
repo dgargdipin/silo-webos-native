@@ -33,7 +33,7 @@ TEST_CASE("QA Back then Play opens a second movie on the shared media worker") {
         request.source.uri = path;
         std::string error;
         const bool admitted = session.open(request, error);
-        CAPTURE(path);
+        CAPTURE(request.source.uri);
         CAPTURE(previousAttempt);
         CAPTURE(session.snapshot().attempt);
         CAPTURE(error);
