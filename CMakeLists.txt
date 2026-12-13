@@ -60,6 +60,11 @@ if(CMAKE_SYSROOT)
   target_link_options(silo PRIVATE -static-libstdc++)
   find_package(Threads REQUIRED)
   target_link_libraries(silo PRIVATE Threads::Threads)
+else()
+  # Host shell (silo --headless): debug API + headless runtime.
+  target_sources(silo PRIVATE src/platform/debug_server.cpp src/platform/headless_shell.cpp)
+  find_package(Threads REQUIRED)
+  target_link_libraries(silo PRIVATE Threads::Threads)
 endif()
 
 # FFmpeg/libass static libs from tools/build-ffmpeg.sh (third_party/, not

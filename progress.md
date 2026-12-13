@@ -525,3 +525,12 @@ vendoring manifest/README (final review)`):
   ARM cross build. TV-only qualification (P5/P7/P8.1/P8.4/P10 panel mode,
   audible/synced audio, FEL contribution, forced-HDR10) remains deferred
   to the device batch.
+- M2 Task 4 remainder (2026-13): Wayland wl_seat/wl_keyboard listener (keymap fd
+  closed, OK hold tracker reset on enter/leave, keyboard released on
+  capability loss, process-lifetime globals for callbacks), pending events
+  dispatched after reads; one shared remote-key handler for the debug API and
+  the physical remote. Host `silo --headless` entry point added: same
+  ShellRuntime + debug API, gate files from SILO_DEBUG_DIR (default cwd),
+  SILO_DEBUG_PORT default 1997 (0 = ephemeral). Verified end to end on host:
+  route=shell, focus shell-one, POST /input right -> shell-two. Host and
+  cross builds green. TV gate for the physical remote remains deferred.

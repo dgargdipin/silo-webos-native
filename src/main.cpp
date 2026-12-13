@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <cstring>
 #include <fstream>
@@ -12,6 +13,8 @@
 #include <string>
 
 #include "version.hpp"
+#include "platform/debug_server.hpp"
+#include "platform/headless_shell.hpp"
 
 #ifdef SILO_HAVE_FFMPEG
 #define __STDC_CONSTANT_MACROS // FFmpeg headers require this in C++ (Kodi patch 002)
@@ -130,8 +133,21 @@ std::string hashRunningExecutable() { return hashFile("/proc/self/exe"); }
 } // namespace
 #endif
 
-int main() {
+int main(int argc, char** argv) {
     std::cout << "silo " << silo::version() << std::endl;
+#ifndef TARGET_WEBOS
+    if (argc > 1 && std::string(argv[1]) == "--headless") {
+        // Host shell: same runtime + debug API as the device, no GPU/TV.
+        const char* dirEnv = std::getenv("SILO_DEBUG_DIR");
+        const std::string dir = (dirEnv && *dirEnv) ? dirEnv : ".";
+        uint16_t port = 1997;
+        if (const char* portEnv = std::getenv("SILO_DEBUG_PORT"))
+            port = static_cast<uint16_t>(std::atoi(portEnv)); // 0 = ephemeral
+        const debugapi::Config cfg = debugapi::loadConfig(
+            dir + "/debugapi.enabled", dir + "/debugapi.token", dir + "/debugapi.lan", port);
+        return platform::runHeadlessShell(cfg);
+    }
+#endif
 #ifdef SILO_HAVE_FFMPEG
     std::cout << av_version_info() << std::endl;
     std::cout << "avformat " << avformat_version() << std::endl;
