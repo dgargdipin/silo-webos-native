@@ -646,3 +646,11 @@ vendoring manifest/README (final review)`):
   spec contents, fail-fast without pipeline work on a missing source,
   transport transitions, and unload failure. Next: Sources screen and
   persistence (LibraryStore).
+- M3.2 third slice: media::LibraryStore - JSON-backed resume/library state
+  (id -> title, source uri, position, duration, watched, updatedAt).
+  Progress is clamped to [0,duration], watched items retire from Continue
+  Watching by default, new sub-duration progress re-opens them, and a
+  corrupt file yields an explicit error plus an empty library instead of
+  silently dropping state. Host-tested round-trip, absence, corruption,
+  clamping and ordering. SQLite migration waits for the first real
+  open/play/stop flow.
