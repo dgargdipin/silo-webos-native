@@ -41,14 +41,14 @@ CH
 printf '1\n00:00:02,000 --> 00:00:06,000\n{\\an8}TOP CUE scene two\n\n2\n00:00:30,000 --> 00:00:34,000\nBOTTOM CUE thirty\n\n3\n00:01:05,000 --> 00:01:09,000\n{\\an8}TOP CUE at sixty five\n\n4\n00:01:40,000 --> 00:01:44,000\nBOTTOM CUE one forty\n' > /tmp/long.srt
 
 # 1. Chapters, plain AAC.
-"$FFMPEG_BIN" -y $V -f lavfi -i sine=frequency=440:duration=180:sample_rate=48000 \
+"$FFMPEG_BIN" -y -t 180 $V -f lavfi -i sine=frequency=440:duration=180:sample_rate=48000 \
   -f ffmetadata -i /tmp/chapters.txt \
   -map 0:v -map 1:a -map_metadata 2 -map_chapters 2 \
   -c:v libx264 -preset veryfast -b:v 200k -g 30 -pix_fmt yuv420p \
   -c:a aac -b:a 64k -ac 2 "$OUT/chapter-fixture.mkv" >/dev/null 2>&1
 
 # 2. Two distinguishable audio tracks.
-"$FFMPEG_BIN" -y $V -f lavfi -i sine=frequency=440:duration=60:sample_rate=48000 \
+"$FFMPEG_BIN" -y -t 60 $V -f lavfi -i sine=frequency=440:duration=60:sample_rate=48000 \
   -f lavfi -i sine=frequency=880:duration=60:sample_rate=48000 \
   -map 0:v -map 1:a -map 2:a \
   -c:v libx264 -preset veryfast -b:v 200k -g 30 -pix_fmt yuv420p \
@@ -56,7 +56,7 @@ printf '1\n00:00:02,000 --> 00:00:06,000\n{\\an8}TOP CUE scene two\n\n2\n00:00:3
   "$OUT/dual-audio.mkv" >/dev/null 2>&1
 
 # 3. The combined pressure fixture: two audio tracks, ASS cues, chapters.
-"$FFMPEG_BIN" -y $V -f lavfi -i sine=frequency=440:duration=120:sample_rate=48000 \
+"$FFMPEG_BIN" -y -t 120 $V -f lavfi -i sine=frequency=440:duration=120:sample_rate=48000 \
   -f lavfi -i sine=frequency=880:duration=120:sample_rate=48000 -i /tmp/long.srt \
   -f ffmetadata -i /tmp/chapters.txt \
   -map 0:v -map 1:a -map 2:a -map 3:s -map_metadata 4 -map_chapters 4 \
