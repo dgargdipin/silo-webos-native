@@ -1,9 +1,17 @@
 #include <doctest.h>
 
+#include <algorithm>
+#include <limits>
+#include <string>
+#include <vector>
+
 #include "platform/frame_png.hpp"
 #include "platform/software_frame.hpp"
+#include "ui/focus.hpp"
 #include "ui/layout.hpp"
 #include "ui/paint.hpp"
+#include "ui/shell_paint.hpp"
+#include "ui/text_layout.hpp"
 
 namespace {
 
@@ -16,6 +24,8 @@ ui::Element box(std::string id, ui::Rect rect, ui::Rgb color, bool visible = tru
     e.style.background = color;
     return e;
 }
+
+ui::FocusPose neutralPose(std::string_view) { return ui::FocusPose{}; }
 
 } // namespace
 
@@ -67,4 +77,75 @@ TEST_CASE("m2 frame png: valid signature, dimensions and chunk trailer") {
     // Invalid geometry or a short buffer yields nothing, never a bad PNG.
     CHECK(platform::encodePng(px, 0, 2).empty());
     CHECK(platform::encodePng({}, 2, 2).empty());
+}
+
+TEST_CASE("m3 paint: text entry takes colour and origin and clips") {
+    const ui::Rgb color{0x10, 0x20, 0x30};
+    const ui::Rect clip{0, 0, 40, 40};
+    std::vector<ui::PaintRect> paint;
+    ui::appendTextRects(paint, "lo", 12, 8, clip, color, 3);
+    REQUIRE(!paint.empty());
+    int minX = std::numeric_limits<int>::max();
+    int minY = std::numeric_limits<int>::max();
+    for (const ui::PaintRect& r : paint) {
+        CHECK(r.color == color);
+        CHECK(ui::intersect(r.rect, clip) == r.rect);
+        minX = std::min(minX, r.rect.x);
+        minY = std::min(minY, r.rect.y);
+    }
+    // The pen starts at the origin; 'l' has ink from its second column (index
+    // 1) on, so the leftmost run is one glyph column right of the origin.
+    CHECK(minY == 8);
+    CHECK(minX == 12 + 1 * ui::kDefaultTextScale);
+
+    // An unknown byte paints the replacement glyph instead of nothing.
+    std::vector<ui::PaintRect> replacement;
+    ui::appendTextRects(replacement, "\xFF", 0, 0, clip, color, 3);
+    CHECK(!replacement.empty());
+
+    // A disjoint or empty clip emits nothing.
+    std::vector<ui::PaintRect> none;
+    ui::appendTextRects(none, "lo", 12, 8, ui::Rect{100, 100, 10, 10}, color, 3);
+    CHECK(none.empty());
+    ui::appendTextRects(none, "lo", 12, 8, ui::Rect{0, 0, 0, 0}, color, 3);
+    CHECK(none.empty());
+}
+
+TEST_CASE("m3 overlay paint emits no full-canvas clear") {
+    ui::Element root;
+    root.id = "hud";
+    root.rect = ui::Rect{0, 0, 1920, 1080};
+    root.clip = root.rect;
+    root.visible = true;
+    ui::Element play = box("hud-play", ui::Rect{100, 900, 192, 72}, ui::Rgb{0, 0, 0});
+    play.clip = root.rect;
+    play.focusable = true;
+    play.text = "Play";
+    root.children.push_back(std::move(play));
+
+    const ui::Rgb clear{0x12, 0x34, 0x56};
+    const auto screen = ui::buildScreenPaint(root, "hud-play", neutralPose, clear);
+    REQUIRE(!screen.empty());
+    CHECK(screen.front().rect == ui::Rect{0, 0, 1920, 1080});
+    CHECK(screen.front().color == clear);
+
+    const auto overlay = ui::buildOverlayPaint(root, "hud-play", neutralPose);
+    REQUIRE(!overlay.empty());
+    // Same element rects without the canvas fill, so the video plane below
+    // stays visible instead of being painted over.
+    CHECK(overlay == std::vector<ui::PaintRect>(screen.begin() + 1, screen.end()));
+    for (const ui::PaintRect& r : overlay) {
+        CHECK(r.rect != ui::Rect{0, 0, 1920, 1080});
+        CHECK(r.color != clear);
+        CHECK(r.rect.w < 1920);
+        CHECK(r.rect.h < 1080);
+    }
+
+    // An empty tree paints nothing at all in overlay mode.
+    ui::Element empty;
+    empty.id = "empty";
+    empty.rect = root.rect;
+    empty.clip = root.clip;
+    empty.visible = true;
+    CHECK(ui::buildOverlayPaint(empty, "", neutralPose).empty());
 }
