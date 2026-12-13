@@ -114,7 +114,11 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
         return 0;
     }
     std::lock_guard<std::mutex> lock(commandMutex_);
-    if (commands_.size() >= kMaxQueued) {
+    // Back/LongPress (stop) keep reserved room above the ordinary cap; an
+    // already-admitted command is never rewritten to make space.
+    const bool reserved = op == CommandOp::Key && (key == ui::RemoteKey::Back ||
+                                                   key == ui::RemoteKey::LongPress);
+    if (commands_.size() >= (reserved ? kMaxQueued + kMaxQueuedBack : kMaxQueued)) {
         error = "command queue full";
         return 0;
     }
@@ -134,14 +138,19 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
 ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, std::string& error,
                                                            std::uint64_t& routeGeneration) const {
     std::lock_guard<std::mutex> lock(commandMutex_);
+    routeGeneration = routeGeneration_;
     for (const CommandResult& r : completions_) {
         if (r.id != id) continue;
         error = r.error;
         routeGeneration = r.routeGeneration;
         return r.state;
     }
+    // Admitted but not finished yet: pending, never a claim of expiry.
+    error.clear();
+    if (id != 0 && id == applyingId_) return CommandResult::State::Pending;
+    for (const Command& cmd : commands_)
+        if (cmd.id == id) return CommandResult::State::Pending;
     error = "unknown or expired command";
-    routeGeneration = routeGeneration_;
     return CommandResult::State::Expired;
 }
 
@@ -195,53 +204,25 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
 
 bool ShellRuntime::enqueue(ui::RemoteKey key) {
     std::string error;
-    if (submit(CommandOp::Key, key, {}, error) != 0) return true;
-    // Queue full: coalesce-admit Back/Stop so navigation can never wedge.
-    std::lock_guard<std::mutex> lock(commandMutex_);
-    if (key == ui::RemoteKey::Back && !commands_.empty()) {
-        commands_.back().key = ui::RemoteKey::Back;
-        return true;
-    }
-    return false;
+    return submit(CommandOp::Key, key, {}, error) != 0;
 }
 
-
 void ShellRuntime::step(ui::FrameTime now) {
-    std::deque<Command> batch;
-    {
-        std::lock_guard<std::mutex> lock(commandMutex_);
-        batch.swap(commands_);
-    }
-    // Bounded per-frame work: commands are applied in FIFO order, never while
-    // the queue mutex is held (callbacks may call back into the runtime).
-    int applied = 0;
-    std::deque<Command> deferred;
-    for (const Command& cmd : batch) {
-        if (applied >= kMaxCommandsPerFrame) {
-            deferred.push_back(cmd); // keep FIFO order for the next frame
-            continue;
+    // Bounded per-frame work. Each command leaves the queue under the mutex and
+    // is applied without it (callbacks may call back into the runtime); work
+    // submitted meanwhile lands behind the unapplied remainder, so FIFO holds.
+    for (int applied = 0; applied < kMaxCommandsPerFrame; ++applied) {
+        Command cmd;
+        {
+            std::lock_guard<std::mutex> lock(commandMutex_);
+            if (commands_.empty()) return;
+            cmd = std::move(commands_.front());
+            commands_.pop_front();
+            applyingId_ = cmd.id; // stays Pending until it finishes
         }
         applyCommand(cmd, now);
-        ++applied;
-    }
-    if (!deferred.empty()) {
         std::lock_guard<std::mutex> lock(commandMutex_);
-        // Commands submitted while this frame ran are newer: they stay behind.
-        commands_.insert(commands_.end(), deferred.begin(), deferred.end());
-    }
-    // Physical remote keys arrive on the frame thread already; keep that path
-    // dead simple and ordered with the command queue above.
-    std::deque<ui::RemoteKey> keys;
-    {
-        std::lock_guard<std::mutex> lock(queueMutex_);
-        keys.swap(queued_);
-    }
-    for (ui::RemoteKey key : keys) {
-        Command cmd;
-        cmd.op = CommandOp::Key;
-        cmd.key = key;
-        cmd.routeGeneration = routeGeneration_;
-        applyCommand(cmd, now);
+        applyingId_ = 0;
     }
 }
 

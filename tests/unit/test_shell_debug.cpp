@@ -1,9 +1,14 @@
 #include <doctest.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <httplib/httplib.h>
 #include <linux/input.h>
@@ -335,4 +340,204 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
     std::error_code ec;
     fs::remove(mediaPath, ec);
     fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 admitted command is pending until the frame thread applies it") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-pending-sources.json";
+    {
+        std::error_code ec;
+        fs::remove(sourcesPath, ec);
+    }
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    std::string error;
+    std::uint64_t generation = 0;
+    const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
+                                       ui::RemoteKey::Enter, "http://host/pending.mkv", error);
+    REQUIRE(id != 0);
+    CHECK(rt.completion(id, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Pending);
+    CHECK(error.empty()); // pending is not a failure claim
+    rt.step(t0);
+    CHECK(rt.completion(id, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 back is admitted above a saturated queue without rewriting admitted work") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-saturated-sources.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    CHECK(rt.route() == "sources");
+
+    std::string error;
+    std::uint64_t generation = 0;
+    std::vector<std::uint64_t> downIds;
+    for (std::size_t i = 0; i + 1 < platform::ShellRuntime::kMaxQueued; ++i) {
+        const std::uint64_t id =
+            rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Down, {}, error);
+        REQUIRE(id != 0);
+        downIds.push_back(id);
+    }
+    // The last ordinary slot holds the only command that opens a source.
+    const std::uint64_t openId = rt.submit(platform::ShellRuntime::CommandOp::Key,
+                                           ui::RemoteKey::Enter, {}, error);
+    REQUIRE(openId != 0);
+    CHECK(rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {}, error) == 0);
+    CHECK(error.find("full") != std::string::npos); // full queue is surfaced, not dropped
+    // Back still fits, and its reserved slot does not free ordinary room.
+    CHECK(rt.enqueue(ui::RemoteKey::Back));
+    CHECK_FALSE(rt.enqueue(ui::RemoteKey::Right));
+    for (std::uint64_t id : downIds)
+        CHECK(rt.completion(id, error, generation) ==
+              platform::ShellRuntime::CommandResult::State::Pending);
+
+    // The open command is applied as itself: the route is unchanged until the
+    // Back admitted behind it runs, and the open request is observable.
+    bool sawOpen = false;
+    for (int frame = 0; frame < 16 &&
+                        rt.completion(openId, error, generation) ==
+                            platform::ShellRuntime::CommandResult::State::Pending;
+         ++frame) {
+        rt.step(t0);
+        if (rt.takePendingOpen().has_value()) sawOpen = true;
+    }
+    CHECK(sawOpen);
+    CHECK(rt.completion(openId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "sources");
+    for (std::uint64_t id : downIds)
+        CHECK(rt.completion(id, error, generation) ==
+              platform::ShellRuntime::CommandResult::State::Applied);
+    rt.step(t0); // the reserved Back applies last, in admission order
+    CHECK(rt.route() == "shell");
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 route change cancels commands admitted before it") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-cancel-sources.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+
+    std::string error;
+    std::uint64_t generation = 0;
+    const std::uint64_t backId = rt.submit(platform::ShellRuntime::CommandOp::Key,
+                                           ui::RemoteKey::Back, {}, error);
+    REQUIRE(backId != 0);
+    const std::uint64_t staleId =
+        rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                  "http://host/late.mkv", error);
+    REQUIRE(staleId != 0);
+    std::uint64_t admittedGeneration = 0;
+    CHECK(rt.completion(staleId, error, admittedGeneration) ==
+          platform::ShellRuntime::CommandResult::State::Pending);
+    rt.step(t0);
+    CHECK(rt.route() == "shell");
+    CHECK(rt.completion(backId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.completion(staleId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Cancelled);
+    CHECK(error == "route changed");
+    CHECK(generation != admittedGeneration); // the new route generation is published
+    CHECK(ui::findElement(rt.root(), "source-0") == nullptr);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 unknown command ids expire instead of reporting pending") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    std::string error;
+    std::uint64_t generation = 0;
+    CHECK(rt.completion(0, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Expired);
+    CHECK_FALSE(error.empty());
+    CHECK(rt.completion(999999, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Expired);
+    const std::uint64_t id =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {}, error);
+    REQUIRE(id != 0);
+    rt.step(t0);
+    CHECK(rt.completion(id, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.completion(id + 1, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Expired);
+}
+
+TEST_CASE("m3 concurrent admission while stepping keeps FIFO and loses nothing") {
+    namespace fs = std::filesystem;
+    const ui::FrameTime t0{};
+    constexpr int kPerThread = 4;
+    constexpr int kThreads = 2;
+    for (int round = 0; round < 8; ++round) {
+        const fs::path sourcesPath = fs::temp_directory_path() /
+                                     ("silo-concurrent-sources-" + std::to_string(round) + ".json");
+        {
+            std::error_code ec;
+            fs::remove(sourcesPath, ec);
+        }
+        platform::ShellRuntime rt(t0, sourcesPath.string());
+        std::vector<std::uint64_t> ids[kThreads];
+        std::atomic<int> ready{0};
+        std::atomic<int> done{0};
+        std::atomic<bool> go{false};
+        auto submitter = [&](int thread) {
+            ids[thread].reserve(kPerThread);
+            ready.fetch_add(1);
+            while (!go.load()) {
+            }
+            for (int i = 0; i < kPerThread; ++i) {
+                std::string error;
+                ids[thread].push_back(rt.submit(
+                    platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                    "http://h" + std::to_string(thread) + "/" + std::to_string(i) + ".mkv", error));
+            }
+            done.fetch_add(1);
+        };
+        std::thread a(submitter, 0);
+        std::thread b(submitter, 1);
+        while (ready.load() < kThreads) {
+        }
+        go.store(true);
+        while (done.load() < kThreads) rt.step(t0); // frame thread races the submitters
+        a.join();
+        b.join();
+        for (int drain = 0; drain < 8; ++drain) rt.step(t0);
+
+        // Application order is the model order, so row order is FIFO evidence.
+        std::vector<std::string> rows;
+        for (int i = 0; i < kThreads * kPerThread; ++i) {
+            const ui::Element* row = ui::findElement(rt.root(), "source-" + std::to_string(i));
+            REQUIRE(row != nullptr);
+            rows.push_back(row->text);
+        }
+        CHECK(std::set<std::string>(rows.begin(), rows.end()).size() == kThreads * kPerThread);
+        std::string error;
+        std::uint64_t generation = 0;
+        for (int thread = 0; thread < kThreads; ++thread) {
+            REQUIRE(ids[thread].size() == kPerThread);
+            int previous = -1;
+            for (int i = 0; i < kPerThread; ++i) {
+                REQUIRE(ids[thread][i] != 0);
+                const std::string uri =
+                    "http://h" + std::to_string(thread) + "/" + std::to_string(i) + ".mkv";
+                const auto at = std::find(rows.begin(), rows.end(), uri);
+                REQUIRE(at != rows.end()); // no admitted command is lost
+                const int position = static_cast<int>(at - rows.begin());
+                CHECK(position > previous); // per-thread admission order is preserved
+                previous = position;
+                CHECK(rt.completion(ids[thread][i], error, generation) ==
+                      platform::ShellRuntime::CommandResult::State::Applied);
+            }
+        }
+        std::error_code ec;
+        fs::remove(sourcesPath, ec);
+    }
 }
