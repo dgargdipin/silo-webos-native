@@ -602,8 +602,25 @@ int main(int argc, char** argv) {
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
     auto buildState = [&surface, &spike, &shellRuntime]() -> debugapi::State {
-            if (shellRuntime)
-                return shellRuntime->snapshot(surface.frames(), surface.presentErrors());
+            if (shellRuntime) {
+                debugapi::State st = shellRuntime->snapshot(surface.frames(), surface.presentErrors());
+                try {
+                    auto pj = nlohmann::json::parse(st.player);
+                    pj["remote"] = {{"rawEvents", surface.rawKeyEvents()},
+                                    {"semanticEvents", surface.semanticKeyEvents()},
+                                    {"keyboardEnters", surface.keyboardEnters()},
+                                    {"keyboardLeaves", surface.keyboardLeaves()},
+                                    {"keyboardOtherSurface", surface.keyboardOtherSurface()},
+                                    {"seats", surface.seatCount()},
+                                    {"keyboards", surface.keyboardCount()},
+                                    {"lastKeySeat", surface.lastKeySeat()},
+                                    {"keyMask", surface.keyMaskUsed()},
+                                    {"keyboardPresent", surface.keyboardPresent()}};
+                    st.player = pj.dump();
+                } catch (...) {
+                }
+                return st;
+            }
             debugapi::State s;
             s.route = spike.active ? "spike" : "hello";
             s.focusedElement = "hello";

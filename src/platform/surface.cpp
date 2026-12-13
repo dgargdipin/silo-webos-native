@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <poll.h>
 #include <unordered_map>
 
@@ -87,49 +88,73 @@ unsigned buildShader(GLenum type, const char* src) {
     return s;
 }
 
+struct Globals;
+// One per advertised wl_seat: webOS exposes several seats and the remote is
+// not necessarily on the first one.
+struct SeatState {
+    Globals* globals = nullptr;
+    uint32_t globalId = 0;
+    wl_seat* seat = nullptr;
+    wl_keyboard* keyboard = nullptr;
+    uint32_t caps = 0;
+    bool removed = false;
+};
+
 struct Globals {
     wl_compositor* compositor = nullptr;
     wl_shell* shell = nullptr;
     wl_webos_shell* webosShell = nullptr;
     wl_webos_foreign* webosForeign = nullptr;
-    wl_seat* seat = nullptr;
-    wl_keyboard* keyboard = nullptr;
+    std::vector<SeatState*> seats;
     Surface* owner = nullptr;
 };
 
 void keyboardKeymap(void*, wl_keyboard*, uint32_t, int fd, uint32_t) {
     if (fd >= 0) close(fd); // we never read the keymap
 }
-void keyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface*, wl_array*) {
-    if (auto* g = static_cast<Globals*>(data); g->owner) g->owner->resetRemoteInput();
+void keyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*) {
+    auto* st = static_cast<SeatState*>(data);
+    if (st->globals->owner) {
+        st->globals->owner->onKeyboardEnter(surface);
+        st->globals->owner->resetRemoteInput();
+    }
 }
-void keyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface*) {
+void keyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface* surface) {
     // A held OK must not turn into an action after focus loss.
-    if (auto* g = static_cast<Globals*>(data); g->owner) g->owner->resetRemoteInput();
+    auto* st = static_cast<SeatState*>(data);
+    if (st->globals->owner) {
+        st->globals->owner->onKeyboardLeave(surface);
+        st->globals->owner->resetRemoteInput();
+    }
 }
 void keyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
-    auto* g = static_cast<Globals*>(data);
-    if (!g->owner) return;
-    g->owner->onEvdevKey(key, state == WL_KEYBOARD_KEY_STATE_PRESSED,
-                         std::chrono::steady_clock::now());
+    auto* st = static_cast<SeatState*>(data);
+    if (!st->globals->owner) return;
+    st->globals->owner->onEvdevKey(key, state == WL_KEYBOARD_KEY_STATE_PRESSED,
+                                   std::chrono::steady_clock::now(), st->globalId);
 }
 void keyboardModifiers(void*, wl_keyboard*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 void keyboardRepeatInfo(void*, wl_keyboard*, int32_t, int32_t) {}
 
 void seatCapabilities(void* data, wl_seat* seat, uint32_t caps) {
-    auto* g = static_cast<Globals*>(data);
+    auto* st = static_cast<SeatState*>(data);
+    st->caps = caps;
     const bool hasKeyboard = (caps & WL_SEAT_CAPABILITY_KEYBOARD) != 0;
     static const wl_keyboard_listener kbListener{keyboardKeymap, keyboardEnter, keyboardLeave,
                                                  keyboardKey, keyboardModifiers, keyboardRepeatInfo};
-    if (hasKeyboard && !g->keyboard) {
-        g->keyboard = wl_seat_get_keyboard(seat);
-        if (g->keyboard) wl_keyboard_add_listener(g->keyboard, &kbListener, g);
-    } else if (!hasKeyboard && g->keyboard) {
-        if (wl_keyboard_get_version(g->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
-            wl_keyboard_release(g->keyboard);
+    if (hasKeyboard && !st->keyboard) {
+        st->keyboard = wl_seat_get_keyboard(seat);
+        if (st->keyboard) {
+            wl_keyboard_add_listener(st->keyboard, &kbListener, st);
+            if (st->globals->owner) st->globals->owner->onSeatKeyboard(true);
+        }
+    } else if (!hasKeyboard && st->keyboard) {
+        if (wl_keyboard_get_version(st->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+            wl_keyboard_release(st->keyboard);
         else
-            wl_keyboard_destroy(g->keyboard);
-        g->keyboard = nullptr;
+            wl_keyboard_destroy(st->keyboard);
+        st->keyboard = nullptr;
+        if (st->globals->owner) st->globals->owner->onSeatKeyboard(false);
     }
 }
 void seatName(void*, wl_seat*, const char*) {}
@@ -153,11 +178,37 @@ void registryHandler(void* data, wl_registry* reg, uint32_t name, const char* if
         g->webosForeign = (wl_webos_foreign*)wl_registry_bind(reg, name, &wl_webos_foreign_interface, version < 1 ? version : (version > 2 ? 2 : version));
     else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
         static const wl_seat_listener seatListener{seatCapabilities, seatName};
-        g->seat = (wl_seat*)wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
-        wl_seat_add_listener(g->seat, &seatListener, g);
+        auto* st = new SeatState(); // process lifetime, like Globals
+        st->globals = g;
+        st->globalId = name;
+        st->seat = (wl_seat*)wl_registry_bind(reg, name, &wl_seat_interface, version < 5 ? version : 5);
+        wl_seat_add_listener(st->seat, &seatListener, st);
+        g->seats.push_back(st);
+        if (g->owner) g->owner->onSeatBound();
     }
 }
-void registryRemover(void*, wl_registry*, uint32_t) {}
+void registryRemover(void* data, wl_registry*, uint32_t name) {
+    auto* g = static_cast<Globals*>(data);
+    for (SeatState* st : g->seats) {
+        if (st->globalId != name || st->removed) continue;
+        if (st->keyboard) {
+            if (wl_keyboard_get_version(st->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+                wl_keyboard_release(st->keyboard);
+            else
+                wl_keyboard_destroy(st->keyboard);
+            st->keyboard = nullptr;
+            if (g->owner) g->owner->onSeatKeyboard(false);
+        }
+        if (st->seat) {
+            if (wl_seat_get_version(st->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+                wl_seat_release(st->seat);
+            else
+                wl_seat_destroy(st->seat);
+            st->seat = nullptr;
+        }
+        st->removed = true;
+    }
+}
 
 void onStateChanged(void*, wl_webos_shell_surface*, uint32_t state) {
     std::fprintf(stderr, "silo-surface: webos shell state %u\n", state);
@@ -248,6 +299,31 @@ bool Surface::init(const std::string& versionText) {
         wl_webos_shell_surface_set_property(ws, "displayAffinity", dispId);
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_GUIDE", "true");
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
+        // The default key mask omits keys. The protocol semantics are
+        // XOR-ish, so the mask is runtime-overridable via a hex file for
+        // A/B without reinstalling (absent = claim navigation/OK/Back).
+        uint32_t mask = 0xFFFFFFFFu; // sentinel: use the protocol default
+        {
+            const char* dir = std::getenv("SILO_DEBUG_DIR");
+            const std::string base = (dir && *dir)
+                                        ? std::string(dir)
+                                        : std::string("/media/developer/apps/usr/palm/applications/") + kAppId;
+            std::ifstream in(base + "/spike.keymask");
+            if (!in) in.open("/tmp/silo.keymask"); // app dir may be root-owned
+            std::string hex;
+            if (in && std::getline(in, hex)) {
+                try {
+                    mask = (uint32_t)std::stoul(hex, nullptr, 0); // accepts 0x...
+                } catch (const std::exception&) {
+                    mask = 0xFFFFFFFFu;
+                }
+            }
+        }
+        // Default 0xFFFFFFF8 is the protocol's; explicitly sending a value
+        // (even 0) is a request to change it, so only do so on override.
+        const bool haveOverride = mask != 0xFFFFFFFFu;
+        keyMaskUsed_ = haveOverride ? mask : 0xFFFFFFFFu;
+        if (haveOverride) wl_webos_shell_surface_set_key_mask(ws, mask);
         wl_webos_shell_surface_set_state(ws, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
     } else if (globals.shell) {
         wl_shell_surface* sh = wl_shell_get_shell_surface(globals.shell, surf);
@@ -479,9 +555,32 @@ void Surface::setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler) {
     remoteKeyHandler_ = std::move(handler);
 }
 
-void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now) {
+void Surface::onKeyboardEnter(void* wlSurface) {
+    if (wlSurface == wlSurface_)
+        keyboardEnters_++;
+    else
+        keyboardOtherSurface_++;
+}
+
+void Surface::onKeyboardLeave(void* wlSurface) {
+    if (wlSurface == wlSurface_) keyboardLeaves_++;
+}
+
+void Surface::onSeatKeyboard(bool present) {
+    if (present)
+        keyboardCount_++;
+    else if (keyboardCount_.load() > 0)
+        keyboardCount_--;
+}
+
+void Surface::onSeatBound() { seatCount_++; }
+
+void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId) {
+    rawKeyEvents_++;
+    lastKeySeat_ = seatId;
     const auto key = remoteInput_.onKey(evdevCode, pressed, now);
     if (!key) return;
+    semanticKeyEvents_++;
     std::function<void(ui::RemoteKey)> handler;
     {
         std::lock_guard<std::mutex> lock(keyMutex_);

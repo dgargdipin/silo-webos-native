@@ -39,8 +39,23 @@ public:
     void dispatchEvents(int timeoutMs); // pump Wayland events up to timeout
     // Wayland keyboard -> semantic keys (evdev codes, OK hold timing).
     void setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler);
-    void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now);
+    void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId = 0);
     void resetRemoteInput();
+    // Diagnostics for /state: what the compositor actually delivered.
+    void onKeyboardEnter(void* wlSurface);
+    void onKeyboardLeave(void* wlSurface);
+    void onSeatKeyboard(bool present);
+    void onSeatBound();
+    uint64_t rawKeyEvents() const { return rawKeyEvents_.load(); }
+    uint64_t semanticKeyEvents() const { return semanticKeyEvents_.load(); }
+    uint64_t keyboardEnters() const { return keyboardEnters_.load(); }
+    uint64_t keyboardLeaves() const { return keyboardLeaves_.load(); }
+    uint64_t keyboardOtherSurface() const { return keyboardOtherSurface_.load(); }
+    uint64_t seatCount() const { return seatCount_.load(); }
+    uint64_t keyboardCount() const { return keyboardCount_.load(); }
+    uint32_t lastKeySeat() const { return lastKeySeat_.load(); }
+    uint32_t keyMaskUsed() const { return keyMaskUsed_; } // 0xFFFFFFFF = protocol default
+    bool keyboardPresent() const { return keyboardCount_.load() > 0; }
     // M1 overlay: RGBA bitmap quad at pixel rect (GLES layer above the
     // exported video plane). Thread-safe setters; upload happens in render().
     void setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx);
@@ -74,6 +89,15 @@ private:
     RollingTiming renderTiming_;
     RollingTiming swapTiming_;
     platform::RemoteInput remoteInput_;
+    std::atomic<uint64_t> rawKeyEvents_{0};
+    std::atomic<uint64_t> semanticKeyEvents_{0};
+    std::atomic<uint64_t> keyboardEnters_{0};
+    std::atomic<uint64_t> keyboardLeaves_{0};
+    std::atomic<uint64_t> keyboardOtherSurface_{0};
+    uint32_t keyMaskUsed_ = 0;
+    std::atomic<uint64_t> seatCount_{0};
+    std::atomic<uint64_t> keyboardCount_{0};
+    std::atomic<uint32_t> lastKeySeat_{0};
     std::mutex keyMutex_;
     std::function<void(ui::RemoteKey)> remoteKeyHandler_;
 

@@ -609,3 +609,13 @@ vendoring manifest/README (final review)`):
   URL is never echoed in open errors (credentials/signatures). Tests:
   non-range refusal without URL leakage, mismatched Content-Range
   rejection, existing redirect/seek/404 cases. Host green.
+- Physical remote FIXED (2026-13): webOS advertises FIVE wl_seats; our code
+  kept one seat/keyboard and the LG remote delivers on a later seat
+  (observed seat global id 23). Per Astra's consult, the surface now binds
+  every advertised seat with an independent keyboard listener, tracks
+  per-seat state, releases on seat removal, and exposes seat/keyboard
+  counts, last key seat and enter/leave diagnostics in /state. Raw remote
+  events now arrive and focus moves; HTTP and physical input share the
+  same semantic handler. Key-mask requests are only sent when a runtime
+  override file exists (protocol default 0xFFFFFFF8 otherwise); the
+  temporary /tmp override was removed and the app relaunched.
