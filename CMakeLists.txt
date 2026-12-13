@@ -193,6 +193,35 @@ if(NOT CMAKE_CROSSCOMPILING)
     --binary $<TARGET_FILE:silo>
     --out ${CMAKE_CURRENT_BINARY_DIR}/m2-qa)
 
+  # QA adversarial tests: opt-in only (-DSILO_QA_TESTS=ON). They are allowed
+  # to fail by design (each failure is a finding), so they are never part of
+  # the default gate.
+  option(SILO_QA_TESTS "Build the adversarial QA test target (not part of ctest)" OFF)
+  if(SILO_QA_TESTS AND FFmpeg_FOUND)
+    file(GLOB SILO_QA_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/qa/*.cpp)
+    add_executable(qa_tests tests/unit/test_main.cpp ${SILO_QA_SOURCES}
+      src/player/packet_queue.cpp src/player/load_payload.cpp src/player/pipeline_adapter.cpp
+      src/player/playback_core.cpp src/player/demuxer.cpp src/player/bitstream.cpp
+      src/media/player_session.cpp src/media/source_resolver.cpp src/media/library_store.cpp
+      src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp
+      src/media/state_directory.cpp src/ether/contract.cpp src/ether/http_client.cpp
+      src/ether/session.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp
+      src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp
+      src/ui/sources_screen.cpp src/ui/add_source_screen.cpp src/platform/qa_launch.cpp)
+    target_include_directories(qa_tests PRIVATE src third_party third_party/doctest
+      ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(qa_tests PRIVATE FFmpeg::avformat)
+    target_compile_definitions(qa_tests PRIVATE SILO_HAVE_FFMPEG=1
+      SILO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    if(CURL_FOUND)
+      target_sources(qa_tests PRIVATE src/player/range_avio.cpp)
+      target_link_libraries(qa_tests PRIVATE CURL::libcurl)
+      target_compile_definitions(qa_tests PRIVATE SILO_HAVE_LIBCURL=1)
+    endif()
+    find_package(Threads REQUIRED)
+    target_link_libraries(qa_tests PRIVATE Threads::Threads)
+  endif()
+
   add_test(NAME m2_shell_goldens COMMAND ${Python3_EXECUTABLE}
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_shell_goldens.py
     --driver $<TARGET_FILE:silo_shell_golden>
