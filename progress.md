@@ -990,3 +990,16 @@ vendoring manifest/README (final review)`):
   rather than shipped. The previous worker (all tests green) stays, and the
   repair is re-queued as its own bounded lane. Shipping a half-fixed I/O owner
   would have been worse than the defect it targeted.
+- Astra review 02 fixes continued (wave 7): truthful HDR signalling states
+  (Pending/Accepted/Failed; no feed or Play while pending, deferred refusal
+  fails the attempt), Play reserved once per load generation, setup success
+  required before feeding, lossless audio families no longer rank below lossy,
+  DEFAULT disposition honoured and visual-impaired classified as audio
+  description, paused seek no longer traps the session, double stop cannot
+  claim a successful cleanup after a failed unload, short seeks cannot "land"
+  without moving, malformed DOVI refused. Runtime: a source mutation is Applied
+  only after a durable write (failed save -> Rejected, model untouched),
+  session-only is reported as its own state instead of a fake pending,
+  unavailable rows are recoverable (Retry/Remove), route generations are real.
+  Added the Ether settings route (server URL + masked token) and the standalone
+  player QA script.
