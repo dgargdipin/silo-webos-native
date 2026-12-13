@@ -45,6 +45,24 @@ struct DispatchFixture {
 
 } // namespace
 
+TEST_CASE("adapter contract: the measured JSON Feed reply is classified") {
+    // Measured on the TV: the firmware answers with a small JSON object. A
+    // strict bare-token classifier refused it and the session reported
+    // "pipeline refused a packet" with zero packets accepted.
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"Ok"})") == player::FeedResult::Ok);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"BufferFull"})") ==
+          player::FeedResult::BufferFull);
+    CHECK(player::classifyFeedResponse(" \n{\"returnValue\":\"Ok\"}\r\n ") ==
+          player::FeedResult::Ok);
+    // Unknown values, other keys and malformed documents stay errors.
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"NotOk"})") == player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":""})") == player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"other":"Ok"})") == player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":)") == player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse("{\"returnValue\":\"Ok\"") == player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse("") == player::FeedResult::Error);
+}
+
 TEST_CASE("adapter contract: exact Feed accept responses") {
     CHECK(reply("Ok") == FeedResult::Ok);
     CHECK(reply("BufferFull") == FeedResult::BufferFull);

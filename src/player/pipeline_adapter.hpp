@@ -1078,6 +1078,12 @@ inline FeedResult feedAdmission(SetupOutcome outcome) {
 // "OkHttp" or a firmware error text into an accepted packet. Padding around
 // the token is not a different status; every other reply is an error, never an
 // accepted packet.
+// The firmware answers Feed with a small JSON object, measured on device:
+//   {"returnValue":"Ok"}  /  {"returnValue":"BufferFull"}
+// (older builds replied with the bare token). Accept exactly the documented
+// value of a well-formed object, or the bare token; anything else - unknown
+// value, extra keys with an unknown value, truncated JSON, firmware error text
+// - is an Error, never a silent success.
 inline FeedResult classifyFeedResponse(std::string_view response) {
     constexpr std::string_view kPad = " \t\r\n";
     const size_t first = response.find_first_not_of(kPad);
@@ -1086,6 +1092,21 @@ inline FeedResult classifyFeedResponse(std::string_view response) {
         response.substr(first, response.find_last_not_of(kPad) - first + 1);
     if (token == "Ok") return FeedResult::Ok;
     if (token == "BufferFull") return FeedResult::BufferFull;
+    // Structured reply: a complete object, then the value of "returnValue".
+    // A truncated or unterminated document is refused, never half-read.
+    if (token.size() < 2 || token.front() != '{' || token.back() != '}')
+        return FeedResult::Error;
+    const size_t key = token.find("\"returnValue\"");
+    if (key == std::string_view::npos) return FeedResult::Error;
+    const size_t colon = token.find(':', key);
+    if (colon == std::string_view::npos) return FeedResult::Error;
+    const size_t open = token.find('"', colon);
+    if (open == std::string_view::npos) return FeedResult::Error;
+    const size_t close = token.find('"', open + 1);
+    if (close == std::string_view::npos) return FeedResult::Error;
+    const std::string_view value = token.substr(open + 1, close - open - 1);
+    if (value == "Ok") return FeedResult::Ok;
+    if (value == "BufferFull") return FeedResult::BufferFull;
     return FeedResult::Error;
 }
 

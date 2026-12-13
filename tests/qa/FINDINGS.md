@@ -22,8 +22,9 @@ Format per entry:
 - Scenario: Open `spike-long-aac.mkv` in PlayerSession, wait for a frame, pause, deliver PAUSED, seek to 1 s and press Play once per second for 30 simulated seconds.
 - Expected: Allow playback to resume and land the seek without reopening the movie.
 - Observed: `QA Play can resume a seek made while paused` logged `pipeline->plays() - plays := 0`, `session.snapshot().fedVideo - packets := 0`, `session.snapshot().hasLanding := false` and `session.snapshot().phase == media::SessionPhase::Seeking := true`. The session error stayed empty.
-- Risk: The viewer is stuck on pause with no explanation.
-- Status: fixed-in b214914
+- Regression at `f8b9fc0` after the original fix in `b214914`: the same test now logs `pipeline->plays() - plays := 1`, `session.snapshot().fedVideo - packets := 1`, `session.snapshot().hasLanding := true` and `session.snapshot().error := pipeline never observed playing after resume`. The adapter scripts PLAYING inside each Play call. The core compares a callback counter that this build's PipelineStats lacks.
+- Risk: The viewer can land the seek and still lose playback to a resume timeout.
+- Status: open
 
 ## F003 - A deferred HDR refusal still permits Feed and reports success
 - Scenario: Open `spike-hdr10.mp4` before LOADCOMPLETED. The host adapter queues HDR metadata, then uses the production callback dispatcher to record one failed setHdrInfo call followed by successful Play and PLAYING.
@@ -62,14 +63,14 @@ Harness maintenance at `bd75846` updated F002 and F003 in `qa_playback.cpp`. Bot
 - Expected: The second movie gets a fresh attempt and reaches its first frame without restarting the app.
 - Observed: `QA Back then Play opens a second movie on the shared media worker` logged `previousAttempt := 1`, `session.snapshot().attempt := 1` and `error := media open was refused for this attempt`. The second open returned `REQUIRE( false )`.
 - Risk: After leaving one movie the viewer cannot start the next one in that app session.
-- Status: open
+- Status: fixed-in 1a5133e
 
 ## F008 - Startup stalls when PLAYING depends on the first video packet
 - Scenario: Start a 1080p H.264 movie. The scripted adapter completes Load and accepts Play. It will deliver PLAYING after the first accepted video Feed. The producer acknowledges preparation and queues a keyframe at zero.
 - Expected: Feed the keyframe after Play acceptance, then report Playing on the actual callback.
 - Observed: `QA startup can reach PLAYING when the callback needs the first Feed` logged `clip.pipeline.plays() := 1`, `clip.io.packetCount() := 1`, `result.fedVideo := 0` and `result.error := pipeline never observed playing after Play`. No frame arrived.
 - Risk: The viewer waits through startup and gets an error on a pipeline with this callback ordering. The test does not establish a particular TV's callback order.
-- Status: open
+- Status: fixed-in 1a5133e
 
 ## F009 - Music after the last picture stalls playback instead of finishing
 - Scenario: Let a clip play to the end. Script 75 frames of 25 fps H.264 and 84 stereo Opus packets of 60 ms each. Video ends at 3 s and the music continues to 5.04 s. Publish EOF once the core has collected all packets.
@@ -100,3 +101,47 @@ Harness maintenance at `bd75846` updated F002 and F003 in `qa_playback.cpp`. Bot
 - Status: open
 
 Pass 2026-12-13T23:34:31+05:30 (bd75846) added second open, startup callback order, audio tail, repeat chapter jump, HLG colour and Ether stop. QA 5 passed, 8 failed, 0 skipped.
+
+## F013 - A one-minute Matroska chapter jump targets four seconds
+- Scenario: Select Act One after a minute of credits. Feed loadChapters the MKV time base 1/1000000000 and chapter starts 0 and 60000000000, then resolve the second entry through ChapterNavigation.
+- Expected: Display 0:01:00 and seek to 60000000000 ns.
+- Observed: `QA Matroska chapter selection skips the full minute of credits` logged `menu.entries()[1].label := 0:00:04 - Act One` and `CHECK( 4659767778 == 60000000000 )`.
+- Risk: The viewer jumps back into the credits, over 55 seconds before the selected scene.
+- Status: open
+
+## F014 - A fast seek discards the new keyframe as stale
+- Scenario: Start H.264 at zero with no old packets left in the handoff. Jump to 30 s. The scripted producer acknowledges segment 2 and queues its keyframe before the player finishes flushing. Tick for one simulated second.
+- Expected: Feed the new keyframe once and verify the landing from the resulting frame.
+- Observed: `QA a cached seek keeps the first keyframe of the new segment` logged `source.io.lastSequence() := 2`, `result.segment := 2`, `result.stale := 1` and `pipeline.stats().lastFedVideoPtsNs := 0`. Total video feeds gave `CHECK( 1 == 2 )` and hasLanding was false.
+- Risk: A fast producer can lose the picture needed to decode the new scene. Playback may have to wait for another keyframe.
+- Status: open
+
+## F015 - Add Source accepts an uppercase HTTP scheme that playback cannot open
+- Scenario: Open a loopback link to spike-hdr10.mp4 at /Movie.mp4?sig=Qa123. Change only http:// to HTTP://, press Down to Save and OK on Add Source, then give the submitted URL to MediaIoWorker.
+- Expected: Both spellings open the same movie with path and signature intact.
+- Observed: `QA uppercase HTTP links saved by the remote open like lowercase links` opened the lowercase control and confirmed the uppercase submission was classified as HTTP. The worker returned Failed instead of Opened, with `event.error := open failed: avformat_open_input failed: Protocol not found`.
+- Risk: A valid pasted link fails after the viewer has saved it.
+- Status: open
+
+## F016 - Embedded MP4 cover art blocks the movie
+- Scenario: Serve spike-hdr10.mp4 over loopback, then repeat with a one-pixel PNG embedded in the MP4 covr metadata. Both copies use a free box for padding. Video and audio bytes stay unchanged.
+- Expected: Route the same HDR10 video and audio. The attached picture is poster art.
+- Observed: `QA an MP4 cover image is not a second movie track` found a playable control. It logged `original.streams().size() := 2`, `decorated.streams().size() := 3`, `decorated.streams().back().codecName := png` and `plan.error := multiple video tracks are not supported`. The playable requirement returned false.
+- Risk: Adding artwork to a playable original prevents playback altogether.
+- Status: open
+
+## F017 - An unfinished replay stays watched when duration is unknown
+- Scenario: Finish a concert recording with no declared duration. Replay the same file the next day and leave at an observed 720 s. Record the new position with duration still unknown.
+- Expected: Offer the 12-minute checkpoint in Continue Watching without inventing a duration.
+- Observed: `QA an unfinished replay with unknown duration returns to Continue Watching` logged `entry->positionNs := 720000000000`, `entry->durationNs := 0` and `entry->watched := true`. The recent list gave `CHECK( 0 == 1 )` and checkpoint.has_value() returned false.
+- Risk: The viewer loses access to the saved resume point on a rewatch.
+- Status: open
+
+## F018 - Ether's accepted final position disappears from a stop reply
+- Scenario: Pause an Ether movie and exit. Parse a section 7 stopped response with stop_id qa-stop and an accepted sample of 1832.25 s, sequence 17, paused true. This tests the server reply independently of the outgoing DELETE in F012.
+- Expected: Keep the final position, sequence and pause state that Ether says it recorded.
+- Observed: `QA Ether preserves the accepted resume sample on a stopped reply` parsed the stop ID successfully and logged `reply.value.outcome := stopped`. Position gave `CHECK( 0 == 1832.25 )`, sequence gave `CHECK( 0 == 17 )` and isPaused gave `CHECK( false )`.
+- Risk: The client cannot distinguish the confirmed final sample from a stop without one. The server's stored progress was not tested.
+- Status: open
+
+Pass 2026-12-14T00:25:28+05:30 (f8b9fc0) added MKV chapter timing, cached seek, uppercase HTTP, MP4 cover art, unknown-duration replay and Ether stop acknowledgement. QA 6 passed, 13 failed, 0 skipped.

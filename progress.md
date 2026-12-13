@@ -1018,3 +1018,20 @@ vendoring manifest/README (final review)`):
     current/next/prev without wrap, keyframe-tolerant isCurrent, jumpTarget
     clamping) and ChapterMenu (focusable list overlay, current chapter marked,
     8-row scrolling window, Enter selects, Back closes).
+- DEVICE: first real playback through the production async path on the TV
+  (LG OLED, the installed IPK built from this tree). Evidence from the device
+  probe (sources -> add link -> Enter):
+    attempt 1: playing, firstFrame=true, fedV=30 fedA=87, frames=10,
+               observed position advancing, terminal at 1.933s, verified.
+    attempt 2: playing -> draining -> terminal 1.933s, distinct attempt id,
+               distinct retained terminal sample, no errors.
+  Two root causes were found and fixed on the way:
+  * Astra's ruling: feeding was gated on an observed PLAYING callback, which
+    this firmware only emits after elementary data - a circular startup
+    dependency. Feeding now starts on accepted Play (feedReady) while
+    playingObserved stays strictly callback evidence (A9/C9 lanes).
+  * The firmware's Feed reply is JSON ({"returnValue":"Ok"}), not the bare
+    token; the strict token classifier rejected it as an error and the session
+    failed with "pipeline refused a packet" after zero accepted packets. The
+    classifier now validates a complete object and its returnValue, and still
+    refuses unknown values, other keys and truncated documents.
