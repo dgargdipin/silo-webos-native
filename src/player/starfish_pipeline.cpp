@@ -388,7 +388,7 @@ public:
             return false;
         }
         bool ok = false;
-        guarded([&] { ok = (api->*fn)(codecName, optInfoJson); return ok; }, "changeAudioCodec");
+        guarded([&] { ok = (api.get()->*fn)(codecName, optInfoJson); return ok; }, "changeAudioCodec");
         return ok;
     }
 
