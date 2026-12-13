@@ -19,4 +19,7 @@ struct PaintCommand {
 // clip so a renderer never needs to know about clipping.
 std::vector<PaintCommand> buildPaintCommands(const Element& root);
 
+// Shell-facing name for the same record (see shell_paint.hpp).
+using PaintRect = PaintCommand;
+
 } // namespace ui

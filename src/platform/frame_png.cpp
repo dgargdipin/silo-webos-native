@@ -78,4 +78,8 @@ std::string encodePng(const std::vector<uint8_t>& rgbaTopDown, int w, int h) {
     return png;
 }
 
+std::string encodeFramePng(std::span<const uint8_t> rgbaTopDown, int w, int h) {
+    return encodePng(std::vector<uint8_t>(rgbaTopDown.begin(), rgbaTopDown.end()), w, h);
+}
+
 } // namespace platform

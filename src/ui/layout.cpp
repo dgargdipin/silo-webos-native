@@ -76,8 +76,10 @@ void layoutChildren(Element& parent, Rect content, Rect childClip, bool visible)
 
 void layoutNode(Element& e, Rect rect, Rect inheritedClip, bool inheritedVisible) {
     e.rect = rect;
-    e.clip = intersect(rect, inheritedClip);
-    e.visible = inheritedVisible && e.style.visible && !empty(e.clip);
+    // An element is clipped by its ancestors, not by its own border box
+    // (focus scale/lift must be allowed to paint outside its rect).
+    e.clip = inheritedClip;
+    e.visible = inheritedVisible && e.style.visible && !empty(intersect(e.rect, e.clip));
     const Rect content = deflate(rect, e.style.padding);
     const Rect childClip = e.style.clipChildren ? intersect(e.clip, content) : e.clip;
     layoutChildren(e, content, childClip, e.visible);

@@ -7,6 +7,7 @@
 #include "platform/shell_runtime.hpp"
 #include "platform/software_frame.hpp"
 #include "ui/paint.hpp"
+#include "ui/shell_paint.hpp"
 
 namespace platform {
 
@@ -19,11 +20,11 @@ int runHeadlessShell(const debugapi::Config& config) {
     server.publishState(runtime.snapshot(0, 0));
     server.setKeyHandler([&runtime](ui::RemoteKey key) { return runtime.enqueue(key); });
     server.setScreenshotProvider([&runtime](std::string& png) {
-        std::vector<ui::PaintCommand> cmds = ui::buildPaintCommands(runtime.shell().root());
-        // The device surface is transparent over the TV plane; the host
-        // reference frame composites onto an opaque black canvas.
-        cmds.insert(cmds.begin(), ui::PaintCommand{ui::Rect{0, 0, 1920, 1080}, ui::Rgb{0, 0, 0}});
-        png = encodePng(rasterizeFrame(cmds, 1920, 1080), 1920, 1080);
+        // Same paint list the GLES backend draws on device; the host
+        // reference rasterizes it deterministically.
+        const std::vector<ui::PaintRect> paint = ui::buildShellPaint(
+            runtime.shell(), std::chrono::steady_clock::now(), ui::Rgb{0x12, 0x34, 0x56});
+        png = encodeFramePng(rasterizeShell(1920, 1080, paint), 1920, 1080);
         return !png.empty();
     });
     if (!server.start(config)) return 2;
