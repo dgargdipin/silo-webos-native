@@ -293,21 +293,23 @@ _INVALID = object()
 
 
 def exact_int(value):
-    """An exact integer identity value: None when absent, _INVALID otherwise.
+    """An exact unsigned identity value: None when absent, _INVALID otherwise.
 
-    A typed identity is a whole number. A boolean is not one, and 2.8 is not
-    2 -- truncating a fractional id would let a corrupt counter settle a
-    different request. Integral JSON numbers (2.0) are accepted because they
-    denote exactly that integer.
+    A typed identity is a whole non-negative number. A boolean is not one,
+    and 2.8 is not 2 -- truncating a fractional id would let a corrupt
+    counter settle a different request. A negative id is corrupt too: these
+    fields are unsigned, so -1 must never alias a real request or generation.
+    Integral JSON numbers (2.0) are accepted because they denote exactly that
+    integer.
     """
     if value is None:
         return None
     if isinstance(value, bool):
         return _INVALID
     if isinstance(value, int):
-        return value
+        return value if value >= 0 else _INVALID
     if isinstance(value, float) and value.is_integer():
-        return int(value)
+        return int(value) if value >= 0 else _INVALID
     return _INVALID
 
 
@@ -1563,6 +1565,22 @@ def self_test():
         failures.append("a boolean pending generation must not satisfy --expect-eos")
     if eos_case(2, 2, 2, pending_generation=2)[0] != "ok":
         failures.append("a leftover exact pending generation must not veto --expect-eos")
+    # Every EOS identity is unsigned: a negative value is corrupt evidence,
+    # never a real request id or generation (reproduced ok with -1).
+    negative_cases = (
+        ("generation", eos_case(-1, 2, 2)),
+        ("eosRequested", eos_case(2, -1, 2)),
+        ("eosCompleted", eos_case(2, 2, -1)),
+        ("eosPending", eos_case(2, 2, 2, pending=-1)),
+        ("eosPendingGeneration", eos_case(2, 2, 2, pending_generation=-1)),
+        ("eosSettledRequest", eos_case(2, 2, 2, settled_generation=2,
+                                       settled_request=-1)),
+        ("eosSettledGeneration", eos_case(2, 2, 2, settled_generation=-1,
+                                          settled_request=2)),
+    )
+    for name, result in negative_cases:
+        if result[0] != "rejected-criteria":
+            failures.append("a negative %s must not satisfy --expect-eos" % name)
     # Previous EOS blocker: an explicit null is a claim of unknown identity,
     # not an absent legacy field -- it must never fall back to counters.
     if eos_case(2, 2, 2, explicit_null=("eosSettledGeneration",
