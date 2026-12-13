@@ -65,4 +65,11 @@ printf '1\n00:00:02,000 --> 00:00:06,000\n{\\an8}TOP CUE scene two\n\n2\n00:00:3
   -metadata:s:a:0 language=eng -metadata:s:a:1 language=fra \
   "$OUT/long-mixed.mkv" >/dev/null 2>&1
 
-ls -l "$OUT"/chapter-fixture.mkv "$OUT"/dual-audio.mkv "$OUT"/long-mixed.mkv
+# 4. A two second audio tail after the last picture (F009 evidence): 2 s of
+#    video, 4 s of audio, so the tail must drain rather than look like a stall.
+"$FFMPEG_BIN" -y -t 2 $V -f lavfi -i sine=frequency=440:duration=4:sample_rate=48000 \
+  -map 0:v -map 1:a \
+  -c:v libx264 -preset veryfast -b:v 200k -g 30 -pix_fmt yuv420p \
+  -c:a aac -b:a 64k -ac 2 "$OUT/audio-tail.mkv" >/dev/null 2>&1
+
+ls -l "$OUT"/chapter-fixture.mkv "$OUT"/dual-audio.mkv "$OUT"/long-mixed.mkv "$OUT"/audio-tail.mkv

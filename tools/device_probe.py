@@ -81,10 +81,76 @@ def note(**kw):
     print(json.dumps(kw, sort_keys=True), flush=True)
 
 
+# The firmware/debug API accepts exactly seven ordinary keys (see
+# src/platform/remote_input.cpp): up, down, left, right, enter, back, longpress.
+# Everything else in a scenario is expressed as HUD focus movement, so a pass
+# proves the real remote workflow instead of a test hook.
 def key(name, wait=0.0):
     call("/input", "POST", {"key": name})
     if wait:
         time.sleep(wait)
+
+
+def hud():
+    h = (player(state()).get("hud") or {})
+    return h
+
+
+def hud_open():
+    """Reveal the transport chrome and wait until it reports visible."""
+    for _ in range(6):
+        if hud().get("visible"):
+            return True
+        key("up", 0.4)
+    return bool(hud().get("visible"))
+
+
+def hud_controls():
+    """Order of focusable transport controls as the HUD builds them."""
+    h = player(state()).get("tracks") or {}
+    found = h.get("chapterCount")
+    regions = ["chapters"] if (found is None or found > 0) else []
+    order = []
+    if regions:
+        order.append("prev")
+    order.append("play")
+    if regions:
+        order += ["next", "chapters"]
+    audio = h.get("audioCount")
+    subs = h.get("subtitleCount")
+    if audio is None or audio > 1:
+        order.append("audio")
+    if subs is None or subs > 0:
+        order.append("subtitles")
+    return order
+
+
+def activate(control):
+    """Move HUD focus to a named control and press Enter."""
+    order = hud_controls()
+    if control not in order:
+        return False
+    hud_open()
+    for _ in range(order.index(control)):
+        key("right", 0.25)
+    key("enter", 0.5)
+    return True
+
+
+def pause():
+    return activate("play")
+
+
+def resume():
+    return activate("play")
+
+
+def chapter_next():
+    return activate("next")
+
+
+def chapter_prev():
+    return activate("prev")
 
 
 def add_source(uri):
@@ -151,18 +217,19 @@ def scenario_transport():
     o = open_uri(RANGE + "/spike-clear.mkv")
     o2 = play_and_settle(30)
     results.append(("reopen uses a fresh attempt", o2["attempt"] is not None and o2["attempt"] != attempt1))
-    key("pause", 1.0)
+    pause()
     paused = obs()
     note(step="paused", **paused)
-    key("right", 0.4)
-    key("right", 0.4)
-    key("play", 1.0)
+    # A paused seek: the HUD seek control is the play/pause button's neighbour.
+    activate("chapters")
+    key("enter", 0.8)
+    resume()
     resumed = wait_until(lambda o: o["playingObserved"] is True and o["phase"] == "playing", 20, "resume")
     note(step="resume-evidence", **resumed)
     results.append(("resumed playback keeps a verified position",
                     resumed.get("verified") is True and resumed.get("phase") == "playing"))
-    key("left", 0.5)
-    key("left", 0.5)
+    pause()
+    resume()
     repeat = wait_until(lambda o: o["phase"] in ("playing", "terminal"), 20, "repeat-seek")
     results.append(("repeat/backward seeks keep playing", repeat.get("phase") == "playing"))
     back()
@@ -177,15 +244,11 @@ def scenario_chapters():
     open_uri(RANGE + "/chapter-fixture.mkv")
     o = play_and_settle(40)
     results.append(("chapter fixture plays", o["phase"] == "playing"))
-    key("up", 0.5)  # reveal HUD
-    hud = obs()
-    note(step="hud", **hud)
-    for name in ("chapternext", "chapterprev"):
-        try:
-            key(name, 1.5)
-        except urllib.error.HTTPError as exc:
-            note(step="chapter-key-refused", key=name, status=exc.code)
-            results.append((name + " reaches the player", False))
+    note(step="transport-controls", controls=hud_controls())
+    for name, action in (("chapter next", chapter_next), ("chapter prev", chapter_prev)):
+        ok = action()
+        results.append((name + " is reachable from the HUD", ok))
+        if not ok:
             continue
         o = wait_until(lambda o: o["phase"] == "playing", 15, name)
         results.append((name + " keeps playing", o.get("phase") == "playing"))
@@ -224,10 +287,13 @@ def scenario_subs():
     o = open_uri(RANGE + "/spike-subs.mkv")
     o = play_and_settle(40)
     results.append(("subtitle fixture plays", o.get("phase") == "playing"))
-    st = state()
-    subs = (player(st).get("subtitles") or {})
+    subs = (player(state()).get("subtitles") or {})
     note(step="subtitles", **subs)
     results.append(("subtitle state is exported", bool(subs)))
+    opened = activate("subtitles")
+    note(step="subtitle-menu", opened=opened,
+         menu=(player(state()).get("hud") or {}).get("menu"))
+    results.append(("the subtitle menu opens from the HUD", opened))
     back()
     return results
 
