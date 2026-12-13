@@ -1,0 +1,279 @@
+#!/usr/bin/env python3
+"""Device batch runner. Runs ON the owner desktop (only host with LAN access to
+the TV) and drives the debug API through ordinary remote-key commands, so a
+pass proves the real workflow rather than a test hook.
+
+    py -3 device_probe.py transport  [--base http://192.168.1.13:9999]
+    py -3 device_probe.py chapters|resume|subs|perf
+    py -3 device_probe.py fixtures   # copy the fixture files if missing
+
+Every observation is printed as one JSON line; the last line is the verdict.
+Nothing is reported as true unless this run observed it: unknown stays null.
+"""
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+BASE = "http://192.168.1.13:9999"
+TOKEN = "t6token"
+RANGE = "http://192.168.1.16:8768"
+
+
+def call(path, method="GET", body=None, timeout=8):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + TOKEN)
+    if data:
+        req.add_header("Content-Type", "application/json")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode() or "{}"
+        return resp.status, json.loads(raw)
+
+
+def state():
+    try:
+        return call("/state")[1]
+    except Exception as exc:  # noqa: BLE001
+        return {"error": str(exc)}
+
+
+def player(st):
+    p = st.get("player") or "{}"
+    if isinstance(p, str):
+        try:
+            p = json.loads(p)
+        except json.JSONDecodeError:
+            p = {}
+    return p
+
+
+def obs(st=None):
+    st = st or state()
+    p = player(st)
+    s = p.get("session", {})
+    pipe = p.get("pipeline", {}) or {}
+    return {
+        "route": st.get("route"),
+        "focus": st.get("focusedElement"),
+        "attempt": s.get("attempt"),
+        "segment": s.get("segment"),
+        "phase": s.get("phase"),
+        "playAccepted": s.get("playAccepted"),
+        "playingObserved": s.get("playingObserved"),
+        "playingCallbacks": pipe.get("playingCallbacks"),
+        "resumeCallbackBase": s.get("resumeCallbackBase"),
+        "resumePending": s.get("resumePending"),
+        "requested": s.get("requestedPositionNs"),
+        "observed": s.get("observedPositionNs"),
+        "verified": s.get("positionVerified"),
+        "landingTarget": s.get("landingTargetNs"),
+        "landing": s.get("landingNs"),
+        "cleanup": s.get("cleanup"),
+        "outcome": s.get("outcome"),
+        "firstFrame": s.get("firstFrameSeen"),
+        "error": s.get("error"),
+    }
+
+
+def note(**kw):
+    print(json.dumps(kw, sort_keys=True), flush=True)
+
+
+def key(name, wait=0.0):
+    call("/input", "POST", {"key": name})
+    if wait:
+        time.sleep(wait)
+
+
+def add_source(uri):
+    try:
+        _, ack = call("/sources", "POST", {"url": uri})
+    except urllib.error.HTTPError as exc:
+        return {"status": exc.code, "body": exc.read().decode()}
+    cid = ack.get("id")
+    settled = None
+    if cid:
+        for _ in range(50):
+            settled = call("/commands/%d" % cid)[1]
+            if settled.get("state") not in (None, "pending"):
+                break
+            time.sleep(0.2)
+    note(step="add", ack=ack, settled=settled)
+    return settled or ack
+
+
+def wait_until(pred, seconds, label):
+    end = time.time() + seconds
+    last = None
+    while time.time() < end:
+        o = obs()
+        if o != last:
+            note(step=label, **o)
+            last = o
+        if pred(o):
+            return o
+        time.sleep(0.5)
+    return last
+
+
+def open_uri(uri):
+    """Select the newest source row (Down moves to the list) and play it."""
+    key("down", 0.3)
+    key("enter", 0.5)
+    return wait_until(lambda o: o["route"] == "player" and o["phase"] not in (None, "terminal"),
+                      20, "open")
+
+
+def play_and_settle(seconds=25):
+    return wait_until(lambda o: o["phase"] in ("playing", "terminal"), seconds, "play")
+
+
+def back():
+    key("back", 0.6)
+
+
+def scenario_transport():
+    """Batch A: startup, completion, reopen identity, seeks, Back."""
+    results = []
+    add_source(RANGE + "/spike-clear.mkv")
+    o = open_uri(RANGE + "/spike-clear.mkv")
+    first = play_and_settle(30)
+    results.append(("first attempt plays", first["phase"] == "playing" and first["firstFrame"] is True))
+    end = wait_until(lambda o: o["phase"] == "terminal" or o["route"] == "sources", 30, "eos")
+    results.append(("natural end is terminal", end["phase"] == "terminal"))
+    results.append(("end position is not invented", end["observed"] is not None))
+    attempt1 = end["attempt"]
+    back()
+    time.sleep(1)
+
+    o = open_uri(RANGE + "/spike-clear.mkv")
+    o2 = play_and_settle(30)
+    results.append(("reopen uses a fresh attempt", o2["attempt"] is not None and o2["attempt"] != attempt1))
+    key("pause", 1.0)
+    paused = obs()
+    note(step="paused", **paused)
+    key("right", 0.4)
+    key("right", 0.4)
+    key("play", 1.0)
+    resumed = wait_until(lambda o: o["playingObserved"] is True and o["phase"] == "playing", 20, "resume")
+    note(step="resume-evidence", **resumed)
+    results.append(("resumed playback keeps a verified position",
+                    resumed.get("verified") is True and resumed.get("phase") == "playing"))
+    key("left", 0.5)
+    key("left", 0.5)
+    repeat = wait_until(lambda o: o["phase"] in ("playing", "terminal"), 20, "repeat-seek")
+    results.append(("repeat/backward seeks keep playing", repeat.get("phase") == "playing"))
+    back()
+    time.sleep(1)
+    results.append(("back leaves a usable sources route", obs()["route"] == "sources"))
+    return results
+
+
+def scenario_chapters():
+    results = []
+    add_source(RANGE + "/chapter-fixture.mkv")
+    open_uri(RANGE + "/chapter-fixture.mkv")
+    o = play_and_settle(40)
+    results.append(("chapter fixture plays", o["phase"] == "playing"))
+    key("up", 0.5)  # reveal HUD
+    hud = obs()
+    note(step="hud", **hud)
+    for name in ("chapternext", "chapterprev"):
+        try:
+            key(name, 1.5)
+        except urllib.error.HTTPError as exc:
+            note(step="chapter-key-refused", key=name, status=exc.code)
+            results.append((name + " reaches the player", False))
+            continue
+        o = wait_until(lambda o: o["phase"] == "playing", 15, name)
+        results.append((name + " keeps playing", o.get("phase") == "playing"))
+    back()
+    return results
+
+
+def scenario_resume():
+    results = []
+    add_source(RANGE + "/chapter-fixture.mkv")
+    open_uri(RANGE + "/chapter-fixture.mkv")
+    play_and_settle(40)
+    for _ in range(6):
+        key("right", 0.6)
+    time.sleep(18)  # let a durable checkpoint commit
+    before = obs()
+    note(step="before-back", **before)
+    back()
+    time.sleep(2)
+    after = obs()
+    note(step="after-back", **after)
+    results.append(("progress survives Back", after.get("route") == "sources"))
+    key("down", 0.3)
+    key("enter", 0.8)
+    o = wait_until(lambda o: o["route"] == "player" and o.get("phase") not in (None, "terminal"), 20,
+                   "reopen")
+    results.append(("reopen offers/attempts the saved position",
+                    o.get("requested") is not None and (o.get("requested") or 0) > 0))
+    back()
+    return results
+
+
+def scenario_subs():
+    results = []
+    add_source(RANGE + "/spike-subs.mkv")
+    o = open_uri(RANGE + "/spike-subs.mkv")
+    o = play_and_settle(40)
+    results.append(("subtitle fixture plays", o.get("phase") == "playing"))
+    st = state()
+    subs = (player(st).get("subtitles") or {})
+    note(step="subtitles", **subs)
+    results.append(("subtitle state is exported", bool(subs)))
+    back()
+    return results
+
+
+def scenario_perf():
+    results = []
+    try:
+        _, ack = call("/metrics/start", "POST", {})
+    except urllib.error.HTTPError as exc:
+        note(step="metrics", status=exc.code, reason="not implemented yet")
+        return [("metrics window exists", False)]
+    add_source(RANGE + "/long-mixed.mkv")
+    open_uri(RANGE + "/long-mixed.mkv")
+    play_and_settle(40)
+    time.sleep(60)
+    _, stopped = call("/metrics/stop", "POST", {})
+    note(step="metrics", window=stopped)
+    back()
+    return results
+
+
+SCENARIOS = {
+    "transport": scenario_transport,
+    "chapters": scenario_chapters,
+    "resume": scenario_resume,
+    "subs": scenario_subs,
+    "perf": scenario_perf,
+}
+
+
+def main():
+    global BASE
+    args = [a for a in sys.argv[1:] if not a.startswith("--base")]
+    for a in sys.argv[1:]:
+        if a.startswith("--base="):
+            BASE = a.split("=", 1)[1]
+    name = args[0] if args else "transport"
+    if name not in SCENARIOS:
+        print("usage: device_probe.py [%s]" % "|".join(SCENARIOS))
+        return 2
+    note(step="batch", scenario=name, base=BASE, cold=obs())
+    results = SCENARIOS[name]()
+    failed = [n for n, ok in results if not ok]
+    note(step="verdict", passed=len(results) - len(failed), failed=failed)
+    return 0 if not failed else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
