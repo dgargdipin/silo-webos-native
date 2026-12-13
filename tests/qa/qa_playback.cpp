@@ -6,7 +6,20 @@
 #include <string>
 
 #include "media/player_session.hpp"
+#include "tests/support/scripted_media_io.hpp"
 #include "tests/support/scripted_pipeline.hpp"
+
+namespace {
+std::shared_ptr<player::OpenedMedia> probeFixture(const std::string& path) {
+    player::Demuxer demux;
+    std::string error;
+    REQUIRE_MESSAGE(demux.open(path, error), error);
+    auto inventory = std::make_shared<player::OpenedMedia>();
+    inventory->streams = demux.streams();
+    inventory->durationNs = demux.durationNs();
+    return inventory;
+}
+} // namespace
 
 /// A concert remux has a default lossless 24-bit PCM mix and a Dolby Digital
 /// compatibility track. The viewer presses Play without choosing the lossy mix.
@@ -52,19 +65,25 @@ TEST_CASE("QA Play can resume a seek made while paused") {
     behavior.framePerAcceptedVideo = true;
     auto adapter = std::make_unique<testsupport::ScriptedPipeline>(clock, behavior);
     auto* pipeline = adapter.get();
-    player::Demuxer demux;
-    media::PlayerSession session(demux, std::move(adapter));
+    testsupport::ScriptedMediaIo io;
+    media::PlayerSession session(io, std::move(adapter));
     media::PlaybackRequest request;
     request.source.uri = SILO_FIXTURE_DIR "/spike-long-aac.mkv";
+    io.inventory = probeFixture(request.source.uri);
     std::string error;
     REQUIRE_MESSAGE(session.open(request, error), error);
+    session.tick(clock.advance(20'000'000));
+    REQUIRE(io.selection.has_value());
+    io.pushVideo(io.selection->video, 0);
     for (int i = 0; i < 50 && !session.snapshot().firstFrameSeen; ++i)
         session.tick(clock.advance(20'000'000));
     REQUIRE(session.snapshot().firstFrameSeen);
     REQUIRE(session.pause());
     pipeline->schedule({clock.nowNs(), 1, player::CallbackEvent::Paused, 0, {}});
     REQUIRE(pipeline->deliverDue() == 1);
+    session.tick(clock.advance(20'000'000));
     REQUIRE(session.seekToNs(1'000'000'000));
+    io.pushVideo(io.selection->video, 1'000'000'000);
     const auto packets = session.snapshot().fedVideo;
     const auto plays = pipeline->plays();
     const auto resumed = [&] {
@@ -86,7 +105,7 @@ TEST_CASE("QA Play can resume a seek made while paused") {
 
 namespace {
 // Starfish queues setHdrInfo before LOADCOMPLETED. Use the actual callback
-// dispatcher to record the later ABI refusal and the independent Play result.
+// dispatcher to record the later ABI refusal and decide whether Play can run.
 struct DeferredHdr : player::PipelineAdapter {
     player::PipelineStats evidence;
     player::EosTracker eos;
@@ -106,6 +125,7 @@ struct DeferredHdr : player::PipelineAdapter {
     }
     bool setHdrInfo(const std::string& payload) override {
         pending = payload;
+        evidence.hdrState = player::HdrSignalling::Pending;
         return true;
     }
     void completeLoad() {
@@ -116,7 +136,7 @@ struct DeferredHdr : player::PipelineAdapter {
                                               "LOADCOMPLETED", 0, {}, 10);
         REQUIRE_FALSE(actions.wantHdr.empty());
         REQUIRE(dispatch.commitHdr(1, actions.wantHdr, true, false));
-        if (actions.wantPlay) {
+        if (actions.wantPlay && dispatch.admitPlay(1)) {
             REQUIRE(dispatch.commitPlay(1, true));
             dispatch.onEvent(1, CallbackEvent::Playing, 0, "PLAYING", 0, {}, 11);
         }
@@ -135,23 +155,25 @@ struct DeferredHdr : player::PipelineAdapter {
 } // namespace
 
 /// The viewer opens HDR10. Load completes asynchronously, and the TV refuses
-/// the queued HDR metadata even though it accepts the transport Play call.
+/// the queued HDR metadata before the transport can start.
 TEST_CASE("QA deferred HDR refusal stops playback before Feed") {
-    player::Demuxer demux;
+    testsupport::ScriptedMediaIo io;
+    io.inventory = probeFixture(SILO_FIXTURE_DIR "/spike-hdr10.mp4");
     std::string error;
-    REQUIRE_MESSAGE(demux.open(SILO_FIXTURE_DIR "/spike-hdr10.mp4", error), error);
     DeferredHdr adapter;
     testsupport::VirtualClock clock;
     player::CoreConfig config;
     config.clockNs = [&] { return clock.nowNs(); };
-    player::PlaybackCore core(demux, adapter, config);
+    player::PlaybackCore core(io, {1, 1}, io.inventory, adapter, config);
     REQUIRE_MESSAGE(core.start({}, error), error);
+    io.pushVideo(core.route().videoStreamIndex, 0);
     adapter.completeLoad();
     REQUIRE(adapter.evidence.hdrInfoSent == 1);
     REQUIRE(adapter.evidence.hdrInfoOk == 0);
     core.tick(clock.advance(16'000'000));
     CAPTURE(adapter.evidence.lastError);
     CAPTURE(core.snapshot().state == player::CoreState::Playing);
+    CHECK_FALSE(adapter.playOk);
     CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
     CHECK(adapter.feeds == 0);
     CHECK(core.snapshot().state == player::CoreState::Failed);
