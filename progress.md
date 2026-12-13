@@ -635,3 +635,14 @@ vendoring manifest/README (final review)`):
   surface at open), and resolution = first available SUPPORTED source in
   declared order, nullopt when none. Host-tested. PlayerSession,
   PlaybackRequest lifecycle and LibraryStore persistence follow.
+- M3.2 second slice: media::PlayerSession (host-tested with a fake
+  PipelineAdapter). It resolves the request source, opens local or HTTP
+  media, requires a supported video stream, selects exactly one audio
+  track by Kodi codec priority, builds the LoadSpec (codecs, size, fps,
+  resume pts), loads the pipeline, and exposes Ready/Playing/Paused/
+  Stopped/Failed snapshots. play/pause/seek/stop propagate backend
+  refusals instead of claiming success; seek does demux seek + flush +
+  arm; unload failure is reported. Tests cover stream selection and
+  spec contents, fail-fast without pipeline work on a missing source,
+  transport transitions, and unload failure. Next: Sources screen and
+  persistence (LibraryStore).
