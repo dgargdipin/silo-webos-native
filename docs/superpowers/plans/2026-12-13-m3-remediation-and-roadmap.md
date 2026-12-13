@@ -64,3 +64,20 @@ cross build green, TV batch evidence recorded, then an Astra review.
 
 Progress and rulings are recorded in `progress.md` (repo) with one line per
 wave; task detail lives in the commit message.
+
+## Fleet execution policy (host-limited)
+
+The build host is 2 cores / 4 GiB with a single Docker image. A 12-lane
+fan-out saturated it and the machine hung, so the fleet runs in batches:
+
+- at most **3 concurrent implementer lanes**, each in its own worktree;
+- `tools/host-build.sh` takes an exclusive `flock` and the container is
+  capped at 2 CPUs / 2 GiB, so builds serialize instead of thrashing;
+- the coordinator merges each finished lane (host + cross gate per merge)
+  and only then starts the next lane of the batch;
+- disk hygiene after every batch: remove merged worktrees and prune
+  Docker build cache; stale images/volumes are pruned when the disk
+  passes 75% usage.
+
+Batch order for wave 1: (Q1, H, X1) -> (R, B, T1) -> (I1, N, A) ->
+(V1, U, O).
