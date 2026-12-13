@@ -21,29 +21,49 @@ extern "C" {
 namespace player {
 namespace {
 constexpr int64_t kWindow = 256 * 1024;
+// One transfer's bounded sink + header facts. A Range-ignoring server is
+// aborted as soon as its 200 status line is seen (never buffered whole).
+struct HeaderSink {
+    std::string contentRange;
+    bool nonRange = false;
+};
+struct TransferSink {
+    std::vector<uint8_t> body;
+    const HeaderSink* headers = nullptr;
+    size_t cap = 0;
+    bool overflow = false;
+};
 size_t writeCb(void* p, size_t n, size_t m, void* u) {
-    auto* v = static_cast<std::vector<uint8_t>*>(u);
+    auto* s = static_cast<TransferSink*>(u);
+    const size_t bytes = n * m;
+    if (s->headers->nonRange || s->body.size() + bytes > s->cap) {
+        s->overflow = true;
+        return 0; // abort the transfer
+    }
     const auto* c = static_cast<const uint8_t*>(p);
-    v->insert(v->end(), c, c + n * m);
-    return n * m;
+    s->body.insert(s->body.end(), c, c + bytes);
+    return bytes;
 }
-struct HeaderSink { std::string contentRange; };
 size_t headerCb(void* p, size_t n, size_t m, void* u) {
     std::string line(static_cast<const char*>(p), n * m);
-    const std::string k = "content-range:";
     std::string low = line;
     for (auto& ch : low) ch = (char)std::tolower((unsigned char)ch);
-    if (low.rfind(k, 0) == 0) static_cast<HeaderSink*>(u)->contentRange = line.substr(k.size());
+    auto* hs = static_cast<HeaderSink*>(u);
+    if (low.rfind("http/", 0) == 0 && low.find(" 200") != std::string::npos) hs->nonRange = true;
+    const std::string k = "content-range:";
+    if (low.rfind(k, 0) == 0) hs->contentRange = line.substr(k.size());
     return n * m;
 }
-// Parse "bytes START-END/TOTAL" -> total (-1 if "*"/absent)
-int64_t parseTotal(const std::string& cr) {
-    auto slash = cr.find('/');
-    if (slash == std::string::npos) return -1;
-    std::string t = cr.substr(slash + 1);
-    t.erase(0, t.find_first_not_of(" \t\r\n"));
-    if (t.empty() || t[0] == '*') return -1;
-    return std::strtoll(t.c_str(), nullptr, 10);
+struct RangeInfo { int64_t start = -1, end = -1, total = -1; };
+// Parse "bytes START-END/TOTAL" (total -1 if "*"/absent).
+RangeInfo parseRange(const std::string& cr) {
+    RangeInfo info;
+    const auto bytes = cr.find("bytes");
+    if (bytes == std::string::npos) return info;
+    std::sscanf(cr.c_str() + bytes, "bytes %lld-%lld/%lld", (long long*)&info.start,
+                (long long*)&info.end, (long long*)&info.total);
+    if (cr.find("/*") != std::string::npos) info.total = -1;
+    return info;
 }
 } // namespace
 
@@ -51,8 +71,6 @@ struct RangeImpl {
     std::string url;
     std::vector<uint8_t> window;      // ranged mode
     int64_t windowPos = 0;            // file offset of window[0]
-    std::vector<uint8_t> memory;      // fallback: whole body
-    bool memoryMode = false;
     int64_t pos = 0;
     uint8_t* avioBuf = nullptr;
     int httpCode = 0;
@@ -63,11 +81,13 @@ struct RangeImpl {
 
 // One Range GET into `out`. Returns curl code; sets httpCode/total.
 static CURLcode fetch(RangeImpl* im, int64_t start, int64_t end,
-                      std::vector<uint8_t>& out, long& code, int64_t& total, std::string& errOut) {
+                      std::vector<uint8_t>& out, long& code, RangeInfo& info, std::string& errOut) {
     CURL* c = curl_easy_init();
     if (!c) return CURLE_FAILED_INIT;
-    std::vector<uint8_t> sink;
     HeaderSink hs;
+    TransferSink sink;
+    sink.headers = &hs;
+    sink.cap = (size_t)(end - start + 1);
     char range[64];
     std::snprintf(range, sizeof(range), "%lld-%lld", (long long)start, (long long)end);
     struct curl_slist* hdrs = curl_slist_append(nullptr, (std::string("Range: bytes=") + range).c_str());
@@ -85,51 +105,66 @@ static CURLcode fetch(RangeImpl* im, int64_t start, int64_t end,
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
-    // shortcut: CURLOPT_PROTOCOLS check omitted; URL comes from our own
-    // spike.url / app config, not untrusted input.
+    // Only plain HTTP(S), including after redirects.
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     CURLcode rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(c);
-    total = parseTotal(hs.contentRange);
-    out = std::move(sink);
-    if (rc != CURLE_OK)
-        errOut = errbuf.c_str();
+    info = parseRange(hs.contentRange);
+    out = std::move(sink.body);
+    if (hs.nonRange) {
+        errOut = "server ignored the Range request (HTTP 200): refusing an unbounded download";
+        return CURLE_WRITE_ERROR;
+    }
+    if (sink.overflow) {
+        errOut = "response exceeded the requested range window";
+        return CURLE_WRITE_ERROR;
+    }
+    if (rc != CURLE_OK) errOut = errbuf.c_str();
     return rc;
 }
 
 // Fill window at im->pos (ranged) or load memory fallback. 0 ok, <0 AVERROR.
 static int fillWindow(RangeImpl* im) {
-    if (im->memoryMode) return 0;
     const int64_t start = im->pos;
     int64_t end = start + kWindow - 1;
     if (im->size >= 0 && end >= im->size) end = im->size - 1;
     if (end < start) return AVERROR_EOF;
     std::vector<uint8_t> body;
     long code = 0;
-    int64_t total = -1;
+    RangeInfo info;
     std::string curlErr;
-    CURLcode rc = fetch(im, start, end, body, code, total, curlErr);
+    CURLcode rc = fetch(im, start, end, body, code, info, curlErr);
     im->httpCode = (int)code;
     if (rc != CURLE_OK) {
         im->lastError = "curl: " + curlErr + " (HTTP " + std::to_string(code) + ")";
         return AVERROR(EIO);
     }
-    if (code == 200) {
-        // Server ignored Range: download is the whole body -> memory fallback.
-        im->memory = std::move(body);
-        im->memoryMode = true;
-        im->ranged = false;
-        im->size = (int64_t)im->memory.size();
-        return 0;
-    }
     if (code != 206) {
         im->lastError = "HTTP " + std::to_string(code) + " for range " +
-                           std::to_string(start) + "-" + std::to_string(end);
+                        std::to_string(start) + "-" + std::to_string(end);
+        return AVERROR(EIO);
+    }
+    // Validate the returned range against the request: a server that lies
+    // about offsets would silently corrupt playback.
+    if (info.start != start) {
+        im->lastError = "Content-Range start " + std::to_string(info.start) +
+                        " != requested " + std::to_string(start);
+        return AVERROR(EIO);
+    }
+    if (info.end < info.start) {
+        im->lastError = "invalid Content-Range end";
+        return AVERROR(EIO);
+    }
+    if (info.end - info.start + 1 != (int64_t)body.size()) {
+        im->lastError = "Content-Range length mismatch (body " + std::to_string(body.size()) +
+                        ", range " + std::to_string(info.end - info.start + 1) + ")";
         return AVERROR(EIO);
     }
     im->ranged = true;
-    if (total >= 0) im->size = total;
+    if (info.total >= 0) im->size = info.total;
     im->window = std::move(body);
     im->windowPos = start;
     return 0;
@@ -137,20 +172,11 @@ static int fillWindow(RangeImpl* im) {
 
 static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
     RangeImpl* im = static_cast<RangeImpl*>(opaque);
-    if (im->memoryMode) {
-        if (im->pos >= (int64_t)im->memory.size()) return AVERROR_EOF;
-        int64_t avail = (int64_t)im->memory.size() - im->pos;
-        int n = (int)std::min<int64_t>(avail, bufSize);
-        std::memcpy(buf, im->memory.data() + im->pos, n);
-        im->pos += n;
-        return n;
-    }
     if (im->size >= 0 && im->pos >= im->size) return AVERROR_EOF;
     const int64_t inWin = im->pos - im->windowPos;
     if (inWin < 0 || inWin >= (int64_t)im->window.size()) {
         int rc = fillWindow(im);
         if (rc < 0) return rc;
-        if (im->memoryMode) return readPacket(opaque, buf, bufSize);
         if (im->window.empty()) return AVERROR_EOF;
     }
     const int64_t off = im->pos - im->windowPos;
@@ -190,7 +216,6 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
     impl_->url = url;
     impl_->lastError.clear(); impl_->httpCode = 0; impl_->size = -1; impl_->ranged = false;
     impl_->pos = 0; impl_->window.clear(); impl_->windowPos = 0;
-    impl_->memory.clear(); impl_->memoryMode = false;
     curl_global_init(CURL_GLOBAL_DEFAULT);
     impl_->avioBuf = (uint8_t*)av_malloc(64 * 1024);
     if (!impl_->avioBuf) { error = "range-avio: av_malloc failed"; return false; }
@@ -200,7 +225,8 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
     // Probe first window now so HTTP errors surface at open, not mid-read.
     impl_->pos = 0;
     if (fillWindow(impl_.get()) < 0) {
-        error = "range-avio open failed for " + url + ": " + impl_->lastError;
+        // URL may carry credentials/signature: never echo it.
+        error = "range-avio open failed: " + impl_->lastError;
         close();
         return false;
     }
@@ -226,7 +252,7 @@ void RangeAvio::close() {
     }
     if (impl_) {
         if (impl_->avioBuf) { av_free(impl_->avioBuf); impl_->avioBuf = nullptr; }
-        impl_->window.clear(); impl_->memory.clear(); impl_->memoryMode = false;
+        impl_->window.clear();
         impl_->pos = 0;
     }
     // curl_global_cleanup omitted: one-shot process, and global state

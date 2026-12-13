@@ -8,9 +8,10 @@ struct RangeImpl;
 // libcurl-backed AVIOContext for HTTP range reads (FFmpeg built
 // --disable-network, so no FFmpeg http protocol). 256KB readahead
 // window; seek outside the window resets it and refills via a new
-// Range request. Redirects followed. If a server ignores Range
-// (200 to a Range request), the whole body is downloaded into memory
-// and served from there (explicit fallback, not silent streaming).
+// Range request. Redirects are followed (HTTP/HTTPS only). Transfers are
+// bounded to the requested window; a server that ignores Range (200) is
+// refused with an actionable error instead of downloading the whole body,
+// and a 206 response is validated against the requested offsets.
 class RangeAvio {
 public:
     RangeAvio();
@@ -23,7 +24,7 @@ public:
     AVIOContext* context() { return ctx_; }
     int httpCode() const;
     const std::string& lastError() const;
-    bool ranged() const; // false = memory fallback
+    bool ranged() const; // true once a validated 206 window was served
     int64_t size() const;
 private:
     std::unique_ptr<RangeImpl> impl_;

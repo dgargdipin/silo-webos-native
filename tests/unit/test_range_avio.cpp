@@ -2,8 +2,8 @@
 #if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_LIBCURL)
 // Range-backed AVIO (M1 task 12). Tiny POSIX-socket HTTP server in a
 // thread: 206+Content-Range on /file.mkv, 307 /redir -> /file.mkv,
-// 200-only (Range-ignoring) /norange.mkv. Chosen non-range behavior:
-// full-download memory fallback in RangeAvio (asserted below).
+// 200-only (Range-ignoring) /norange.mkv: refused with an actionable
+// error (bounded transfer; no whole-body download).
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -107,6 +107,13 @@ struct Server {
             sendAll(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
             return;
         }
+        if (path == "/badrange.mkv") {
+            std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 5-8/" + total +
+                            "\r\nConnection: close\r\n\r\n";
+            sendAll(fd, h);
+            ::send(fd, data.data() + 5, 4, 0);
+            return;
+        }
         if (path == "/norange.mkv" || (!rangeHdr.rfind("bytes=", 0) && path == "/file.mkv" && rangeHdr.empty())) {
             std::string h = "HTTP/1.1 200 OK\r\nContent-Length: " + total + "\r\nConnection: close\r\n\r\n";
             sendAll(fd, h);
@@ -184,24 +191,27 @@ TEST_CASE("range-avio: redirect URL demux + seek") {
     CHECK(landed);
 }
 
-TEST_CASE("range-avio: non-range server falls back to full download") {
+TEST_CASE("range-avio: non-range server is refused with an actionable error") {
     Server srv;
     REQUIRE(srv.start());
     const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
     std::string err;
     player::Demuxer d;
-    // Chosen behavior (range_avio.hpp): 200-to-Range -> whole body in
-    // memory, demux still works including seek.
-    REQUIRE(d.openUrl(base + "/norange.mkv", err));
-    checkInventory(d);
-    CHECK(readAllMonotonic(d) > 0);
-    REQUIRE(d.seekToNs(1200000000LL));
-    bool landed = false;
-    player::Packet p;
-    for (int i = 0; i < 500 && d.readNext(p); ++i) {
-        if (p.kind == player::StreamKind::Video) { landed = p.ptsNs < 1500000000LL; break; }
-    }
-    CHECK(landed);
+    // A Range-ignoring server must never trigger an unbounded whole-body
+    // download; the failure names the reason.
+    CHECK_FALSE(d.openUrl(base + "/norange.mkv", err));
+    CHECK(err.find("Range") != std::string::npos);
+    CHECK(err.find("http") == std::string::npos); // no URL echo (may carry secrets)
+}
+
+TEST_CASE("range-avio: mismatched Content-Range is rejected") {
+    Server srv;
+    REQUIRE(srv.start());
+    const std::string base = "http://127.0.0.1:" + std::to_string(srv.port);
+    std::string err;
+    player::Demuxer d;
+    CHECK_FALSE(d.openUrl(base + "/badrange.mkv", err));
+    CHECK(err.find("Content-Range") != std::string::npos);
 }
 
 TEST_CASE("range-avio: HTTP 404 surfaces in error") {

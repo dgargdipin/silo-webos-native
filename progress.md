@@ -599,3 +599,13 @@ vendoring manifest/README (final review)`):
   records initial/settled JSON+PNG and a transcript, and is registered as
   ctest m2_shell_qa. The TV-tunnel run and physical-remote equivalence are
   deferred to the device batch (same assertions, --base-url).
+- M3.1 network boundary (host-tested): RangeAvio is bounded and strict.
+  The whole-body memory fallback is gone; a Range-ignoring server (HTTP
+  200) aborts the transfer as soon as the status line is seen and reports
+  "server ignored the Range request (HTTP 200): refusing an unbounded
+  download". Transfers are capped to the requested window, 206
+  Content-Range start/length are validated against the request (mismatch
+  is an error), only HTTP/HTTPS is allowed including redirects, and the
+  URL is never echoed in open errors (credentials/signatures). Tests:
+  non-range refusal without URL leakage, mismatched Content-Range
+  rejection, existing redirect/seek/404 cases. Host green.
