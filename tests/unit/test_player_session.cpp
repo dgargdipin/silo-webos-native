@@ -15,6 +15,7 @@ namespace {
 struct FakeAdapter : player::PipelineAdapter {
     int loads = 0, feeds = 0, unloads = 0, plays = 0, pauses = 0, flushes = 0, arms = 0;
     int eosCalls = 0;
+    uint64_t requests = 0;
     bool loadOk = true, playOk = true, pauseOk = true, unloadOk = true, flushOk = true;
     bool eosOk = true;
     int refuseNext = 0;
@@ -52,13 +53,30 @@ struct FakeAdapter : player::PipelineAdapter {
         st.loaded = false;
         return true;
     }
-    bool flush() override { ++flushes; return flushOk; }
+    bool flush() override {
+        // Like the real adapter: a flush starts a new segment generation and
+        // invalidates the old segment's presentation sample.
+        ++flushes;
+        if (!flushOk) return false;
+        st.hasPresentationPts = false;
+        st.presentationPtsNs = -1;
+        ++st.generation;
+        return true;
+    }
     bool play() override { ++plays; st.playingObserved = true; return playOk; }
     bool pause() override { ++pauses; return pauseOk; }
+    // EosTracker contract: reserve the request, then settle exactly that one.
     bool pushEos() override {
         ++eosCalls;
         if (!eosOk) return false;
+        st.eosRequested = ++requests;
+        st.eosPending = st.eosRequested;
+        st.eosPendingGeneration = st.generation;
         st.endOfStream += 1;
+        st.eosCompleted = st.eosRequested;
+        st.eosSettledRequest = st.eosRequested;
+        st.eosSettledGeneration = st.generation;
+        st.eosPending = 0;
         st.eosSettled = true;
         return true;
     }
@@ -207,4 +225,22 @@ TEST_CASE("m3 session backs off on BufferFull and fails on real refusal") {
     for (int i = 0; i < 10; ++i) { session.tick(now); now += 1000000; }
     CHECK(session.snapshot().state == media::SessionState::Failed);
     CHECK(session.snapshot().error.find("refused") != std::string::npos);
+}
+
+TEST_CASE("m3 session refuses an unplayable route without starting the pipeline") {
+    // spike-truehd.mkv carries a single TrueHD track with no pipeline route
+    // and no alternative: the session must refuse, not substitute or play.
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-truehd.mkv");
+    std::string error;
+    CHECK_FALSE(session.open(req, error));
+    CHECK(fake->loads == 0);
+    CHECK(session.snapshot().audioStream == -1);
+    CHECK(session.snapshot().disposition == player::RouteDisposition::Unsupported);
+    CHECK(session.snapshot().error.find("truehd") != std::string::npos);
+    CHECK(session.snapshot().state == media::SessionState::Failed);
 }

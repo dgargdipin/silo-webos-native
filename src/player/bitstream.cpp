@@ -226,8 +226,10 @@ bool AnnexBConverter::convert(const Packet& in, Packet& out) {
     }
     av_packet_free(&opkt);
     if (!any) return false;
-    if (codec_ == "hevc") { // webOS pipeline rejects HDR10+ SEI (Kodi parity)
-        *joined = stripHevcHdr10PlusSei(*joined);
+    if (codec_ == "hevc") {
+        // Metadata removal is opt-in: ordinary playback keeps HDR10+ SEI and
+        // DV RPU/EL NALs exactly as the file carries them.
+        if (stripHdr10_) *joined = stripHevcHdr10PlusSei(*joined);
         if (stripDv_) *joined = stripHevcDolbyVisionNals(*joined);
     }
     out = in;

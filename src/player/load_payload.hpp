@@ -37,6 +37,38 @@ struct LoadSpec {
 std::string buildLoadPayload(const LoadSpec& spec);
 std::string buildFeedPayload(const Packet& packet);
 std::string buildSetTimeToDecodePayload(int64_t ptsNs);
+
+// HDR/DV metadata observed on the demuxed video stream. Only fields the
+// container or decoder actually reported are set: a default is "unobserved",
+// never an inferred SDR declaration.
+struct HdrMetadata {
+    int colorPrimaries = 2; // AVCOL_PRI_UNSPECIFIED
+    int colorTransfer = 2;  // AVCOL_TRC_UNSPECIFIED (16 = PQ, 18 = HLG)
+    int colorSpace = 2;     // AVCOL_SPC_UNSPECIFIED
+    int colorRange = 0;     // AVCOL_RANGE_UNSPECIFIED (2 = JPEG/full)
+    // Mastering display (CTA-861.3) and content light, pre-scaled like the
+    // demuxer/Kodi SEI payload (primaries x50000, luminance x10000).
+    bool hasMasteringPrimaries = false;
+    bool hasMasteringLuminance = false;
+    int primX[3] = {0, 0, 0};
+    int primY[3] = {0, 0, 0};
+    int whiteX = 0, whiteY = 0;
+    int minLuminanceX10000 = 0, maxLuminanceX10000 = 0;
+    bool hasContentLight = false;
+    int maxCLL = 0, maxFALL = 0;
+    // Dolby Vision configuration: compatibility id < 0 means no parsed
+    // record (a bare dvhe/dvh1 tag is refused before this is ever used).
+    int dvCompatibilityId = -1;
+    bool dvBlPresent = false;
+    bool dvElPresent = false;
+    bool dvRpuPresent = false;
+};
+
+// Kodi setHdrInfo payload (MediaPipelineWebOS.cpp @ eb23114): the declared
+// hdrType plus the SEI/VUI fields the stream actually carries. Empty when the
+// stream declares neither an HDR transfer nor mastering metadata: there is
+// then nothing to tell the pipeline.
+std::string buildHdrInfoPayload(const HdrMetadata& hdr);
 // Kodi SetupAudio codec-specific options for the EFFECTIVE wire codec (not
 // the source): a software AC3 output must not retain AAC/DTS source options,
 // and DTS profile variants (DTSX/DTSE) keep dtsInfo. Empty when the wire

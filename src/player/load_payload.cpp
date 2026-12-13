@@ -249,4 +249,43 @@ std::string buildSetTimeToDecodePayload(int64_t ptsNs) {
     return payload.dump();
 }
 
+std::string buildHdrInfoPayload(const HdrMetadata& hdr) {
+    using nlohmann::json;
+    const std::string hdrType = hdr.colorTransfer == 16 ? "HDR10"
+                                : hdr.colorTransfer == 18 ? "HLG"
+                                                          : "none";
+    json sei;
+    if (hdr.hasMasteringPrimaries) {
+        // FFmpeg stores the primaries in gbr order; the wire order is the
+        // display order (Kodi sends it the same way).
+        sei["displayPrimariesX0"] = hdr.primX[1];
+        sei["displayPrimariesY0"] = hdr.primY[1];
+        sei["displayPrimariesX1"] = hdr.primX[2];
+        sei["displayPrimariesY1"] = hdr.primY[2];
+        sei["displayPrimariesX2"] = hdr.primX[0];
+        sei["displayPrimariesY2"] = hdr.primY[0];
+        sei["whitePointX"] = hdr.whiteX;
+        sei["whitePointY"] = hdr.whiteY;
+    }
+    if (hdr.hasMasteringLuminance) {
+        sei["minDisplayMasteringLuminance"] = hdr.minLuminanceX10000;
+        sei["maxDisplayMasteringLuminance"] = hdr.maxLuminanceX10000;
+    }
+    if (hdr.hasContentLight) {
+        sei["maxContentLightLevel"] = hdr.maxCLL;
+        sei["maxPicAverageLightLevel"] = hdr.maxFALL;
+    }
+    if (sei.empty() && hdrType == "none") return {};
+    json out;
+    out["hdrType"] = hdrType;
+    if (!sei.empty()) {
+        out["sei"] = sei;
+        out["vui"] = {{"transferCharacteristics", hdr.colorTransfer},
+                      {"colorPrimaries", hdr.colorPrimaries},
+                      {"matrixCoeffs", hdr.colorSpace},
+                      {"videoFullRangeFlag", hdr.colorRange == 2}};
+    }
+    return out.dump();
+}
+
 } // namespace player

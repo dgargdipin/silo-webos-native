@@ -1,6 +1,16 @@
 #include <doctest.h>
 #include "player/bitstream.hpp"
 
+#ifdef SILO_HAVE_FFMPEG
+#include <filesystem>
+
+#include "player/demuxer.hpp"
+
+#ifndef SILO_FIXTURE_DIR
+#define SILO_FIXTURE_DIR "tests/fixtures"
+#endif
+#endif
+
 // Synthetic Annex-B: VPS-like NAL (type 32) + SEI prefix NAL (type 39)
 // carrying one HDR10+ message (type 4, B5 00 3C 00 01...) + one other
 // message (type 1, "AB"), and a slice NAL (type 1). strip must drop only
@@ -75,3 +85,43 @@ TEST_CASE("stripHevcDolbyVisionNals: drops RPU(62)/EL(63), keeps base") {
     const std::string plain = nal({0x40, 0x01, 0xAA});
     CHECK(player::stripHevcDolbyVisionNals(plain) == plain);
 }
+
+#ifdef SILO_HAVE_FFMPEG
+TEST_CASE("annexb converter: HDR10+ SEI is preserved unless stripping is asked for") {
+    // The fixture carries a real HDR10+ SEI in its first access units; a
+    // plain conversion must not demote it to HDR10.
+    std::string path;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"),
+                                    std::string("/src/tests/fixtures")}) {
+        const std::string candidate = base + "/spike-hdr10plus.mp4";
+        if (std::filesystem::exists(candidate)) {
+            path = candidate;
+            break;
+        }
+    }
+    REQUIRE_FALSE(path.empty());
+    player::Demuxer demux;
+    std::string error;
+    REQUIRE(demux.open(path, error));
+    const player::StreamInfo* video = demux.findStream(player::StreamKind::Video);
+    REQUIRE(video != nullptr);
+    player::AnnexBConverter converter;
+    REQUIRE(converter.open(video->codecName, video->extradata));
+
+    bool found = false;
+    player::Packet packet;
+    for (int i = 0; i < 8 && !found && demux.readNext(packet); ++i) {
+        if (packet.kind != player::StreamKind::Video) continue;
+        player::Packet converted;
+        REQUIRE(converter.convert(packet, converted));
+        REQUIRE(converted.data != nullptr);
+        found = converted.data->find(std::string("\xB5\x00\x3C\x00\x01", 5)) != std::string::npos;
+        if (found) {
+            // The same bytes are what an explicit strip would remove, so the
+            // preservation above is real and not a fixture without the SEI.
+            CHECK(player::stripHevcHdr10PlusSei(*converted.data) != *converted.data);
+        }
+    }
+    CHECK(found);
+}
+#endif

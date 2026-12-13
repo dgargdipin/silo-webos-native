@@ -13,8 +13,9 @@ namespace player {
 // payloadType 4, country 0xB5 / provider 0x003C / code 0x0001) from an
 // HEVC Annex-B access unit. Adapted from Kodi CBitstreamConverter
 // SetRemoveHdr10Plus (GPL-2.0-or-later, xbmc/cores/VideoPlayer/
-// VideoPlayer|BitstreamConverter @ eb23114): webOS pipeline does not
-// support HDR10+; Kodi strips it and falls back to HDR10 via setHdrInfo.
+// VideoPlayer|BitstreamConverter @ eb23114), which enables it because the
+// webOS pipeline ignores HDR10+. Stripping is a quality demotion, so it is
+// opt-in only: normal playback preserves HDR10+.
 // Pure (no FFmpeg): returns input unchanged when no HDR10+ SEI present.
 std::string stripHevcHdr10PlusSei(const std::string& annexb);
 
@@ -40,6 +41,9 @@ public:
     bool active() const { return bsf_ != nullptr; }
     // Applied to HEVC output in convert() (DV-off fallback only).
     void setStripDolbyVision(bool on) { stripDv_ = on; }
+    // Applied to HEVC output in convert(). Off by default: HDR10+ is
+    // preserved unless a caller explicitly trades it away.
+    void setStripHdr10Plus(bool on) { stripHdr10_ = on; }
 
     // Converts one packet; output keeps input timestamps/flags, data is
     // the Annex-B bytes (all bsf output packets concatenated).
@@ -53,6 +57,7 @@ private:
     void* bsf_ = nullptr; // AVBSFContext* (opaque here)
     std::string codec_;
     bool stripDv_ = false;
+    bool stripHdr10_ = false;
     std::vector<uint8_t> extradata_;
 };
 

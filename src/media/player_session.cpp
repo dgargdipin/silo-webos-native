@@ -22,6 +22,8 @@ void PlayerSession::fail(const std::string& why) {
 }
 
 void PlayerSession::publish() {
+    snapshot_.disposition = route_.disposition;
+    snapshot_.audioCandidates = route_.audioCandidates;
     if (!core_) return;
     const player::CoreSnapshot& c = core_->snapshot();
     snapshot_.hasPosition = c.hasPresentation;
@@ -45,6 +47,11 @@ void PlayerSession::publish() {
 }
 
 bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
+    return openWithAudio(request, -1, error);
+}
+
+bool PlayerSession::openWithAudio(const PlaybackRequest& request, int audioStreamIndex,
+                                  std::string& error) {
     snapshot_ = SessionSnapshot{};
     const MediaSource source = SourceResolver::probe(request.source.uri);
     if (!SourceResolver::supported(source.type)) {
@@ -71,10 +78,26 @@ bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
         fail(error);
         return false;
     }
+    // The plan is decided before any pipeline call, so a disposition is
+    // reported without having started anything.
+    route_ = player::planPlaybackRoute(demux_, audioStreamIndex);
+    snapshot_.disposition = route_.disposition;
+    snapshot_.audioCandidates = route_.audioCandidates;
+    snapshot_.videoStream = route_.videoStreamIndex;
+    snapshot_.audioStream = route_.audio.streamIndex;
+    snapshot_.durationNs = route_.durationNs;
+    if (route_.disposition == player::RouteDisposition::AudioChoiceRequired) {
+        // Ready, not Failed, and zero pipeline calls: the viewer chooses.
+        snapshot_.state = SessionState::Ready;
+        snapshot_.error = route_.error;
+        error = route_.error;
+        return false;
+    }
     core_ = std::make_unique<player::PlaybackCore>(demux_, *pipeline_);
     player::PlaybackCore::StartSpec spec;
     spec.startNs = request.startPositionNs;
     spec.windowId = request.windowId;
+    spec.audioStreamIndex = audioStreamIndex;
     if (!core_->start(spec, error)) {
         fail(error);
         core_.reset();
@@ -82,9 +105,6 @@ bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
     }
     pipelineLoaded_ = true;
     route_ = core_->route();
-    snapshot_.videoStream = route_.videoStreamIndex;
-    snapshot_.audioStream = route_.audio.streamIndex;
-    snapshot_.durationNs = route_.durationNs;
     snapshot_.requestedPositionNs = spec.startNs;
     publish();
     return true;

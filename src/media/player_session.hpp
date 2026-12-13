@@ -18,6 +18,10 @@ struct SessionSnapshot {
     std::string error;
     int videoStream = -1;
     int audioStream = -1;
+    // Route decision the session stopped at. AudioChoiceRequired means the
+    // file was opened but nothing is playing: the viewer picks a candidate.
+    player::RouteDisposition disposition = player::RouteDisposition::Playable;
+    std::vector<player::AudioCandidate> audioCandidates;
     // Observed presentation only: hasPosition is false until the pipeline
     // reports one. requestedPositionNs is what the caller asked for.
     bool hasPosition = false;
@@ -40,6 +44,11 @@ public:
     PlayerSession& operator=(const PlayerSession&) = delete;
 
     bool open(const PlaybackRequest& request, std::string& error);
+    // Same open with an explicit audio track choice (the stream index of a
+    // candidate). Required when open() stopped at AudioChoiceRequired; the
+    // session never picks a track for the viewer.
+    bool openWithAudio(const PlaybackRequest& request, int audioStreamIndex,
+                       std::string& error);
     bool play();
     bool pause();
     bool seekToNs(int64_t targetNs);
