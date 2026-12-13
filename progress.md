@@ -830,3 +830,19 @@ vendoring manifest/README (final review)`):
     layout (decode with U+FFFD substitution, measure, wrap, ellipsize,
     clipped glyph runs), and a colour/origin text paint plus an overlay
     variant that emits no full-canvas clear.
+- Wave 2 batch E merged (host + cross green): Ether-first groundwork.
+  * EC: docs/ether/api.md is the cited Ether HTTP contract (every fact with
+    a file:line into ether-src), with 13 sanitized fixtures and typed, strict
+    parsers: malformed/missing/wrong-type/unsupported-version and
+    NotOriginalQuality all fail explicitly, so a remux-only or transcode-only
+    answer can never be mistaken for original playback.
+  * D: demuxer now proves the probe rewind (a failed seek fails open as
+    ProbeRewind instead of starting mid-file), classifies errors, supports
+    cancellation during open/probe/read/seek (also cancelling the range
+    stop source), and publishes language, title, disposition flags and a
+    derived stream role so commentary/accessibility tracks cannot outrank the
+    programme.
+  * L: one qualified audio route builder - profile-aware ranking (DTS-HD MA /
+    DTS:X / DTS-ES keep their wire profile and dtsInfo), explicit refusal
+    reasons instead of lossy substitution, and no route with unobserved
+    channels/sample rate.
