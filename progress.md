@@ -797,3 +797,20 @@ vendoring manifest/README (final review)`):
     CallbackDispatch/EosTracker/SeekSetup, with delayed/duplicate/missing
     callbacks, stale registration identity, a PacketLedger that pins exact
     packet conservation, and a VirtualClock on a realistic device epoch.
+- Wave 1 batch C merged (host + cross green):
+  * I1: Contract A frozen (player/media_io.hpp) plus a bounded, thread-safe
+    IoHandoff: separate video/audio lanes with per-stream packet and shared
+    byte budgets, an independent control channel that a saturated packet
+    lane cannot block, stale-attempt rejection, cancel that wakes blocked
+    producers, an EOF watermark that can never overtake in-flight media, and
+    acknowledged close keyed by attempt value.
+  * N: range reads are cancellable (stop token + progress callback) and
+    strict - 206 Content-Range validated with overflow safety, resource
+    identity (ETag/Last-Modified/total) compared on every refill and
+    classified on change, redirect hops cannot leak stale metadata, a
+    Range-ignoring 200 is refused, truncation/disconnect classified, and
+    every error string is redacted.
+  * A: adapter honesty - a Feed reply is an exact token (Ok / BufferFull),
+    anything else is an error with counters and text, and teardown is
+    single-invocation: no destructor unload after an explicit one, repeated
+    stop is a no-op, unproven unload is never success.
