@@ -46,7 +46,8 @@ add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_pay
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/home_screen.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
-  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp src/ui/chapter_menu.cpp src/ui/player_hud.cpp))target_include_directories(silo PRIVATE src third_party)
+  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp src/ui/player_hud.cpp)
+target_include_directories(silo PRIVATE src third_party)
 target_link_libraries(silo PRIVATE Freetype::Freetype)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
