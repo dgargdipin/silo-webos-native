@@ -4,6 +4,7 @@
 #include <string>
 
 #include "player/artifact_hash.hpp"
+#include "player/demuxer.hpp"
 #include "player/packet_queue.hpp"
 
 namespace player {
@@ -106,6 +107,24 @@ std::string audioRouteError(const AudioRoute& route);
 // Feed invariant: true only for an audio packet from the route's stream
 // while the route is attached.
 bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet);
+
+// A demuxed stream's qualified route, or the reason there is none. An
+// unsupported result is never a hint to substitute another track or a lossy
+// conversion: the original track either plays as-is or is refused.
+struct AudioRouteResult {
+    AudioRoute route;
+    bool supported = false;
+    std::string reason; // "" exactly when supported
+};
+
+// The single audio-route builder: initial selection, switching and the Load
+// payload all take their wire codec and codec options from here. DTS keeps
+// its profile-driven wire name (DTSX/DTSE) plus dtsInfo; a codec Starfish has
+// no name for is refused.
+AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream);
+// Priority rank of one demuxed audio stream (higher wins). Profile-aware:
+// DTS-HD MA/DTS:X arrive as plain "dts", and the Kodi table ranks profiles.
+int audioStreamPriority(const StreamInfo& stream);
 
 // /state.run identity fields as one JSON object: id plus, per artifact,
 // <name>Sha256 (observed on device), <name>Sha256Staged and <name>Sha256Match

@@ -361,6 +361,172 @@ TEST_CASE("audio options: built from the effective wire codec") {
     CHECK(player::audioOptInfoJson("MP3", 2, 48000, 0, true).empty());
 }
 
+namespace {
+player::StreamInfo audioStreamAt(int index, const std::string& codec, int profile, int channels,
+                                 int sampleRate, bool extradata = false) {
+    player::StreamInfo s;
+    s.index = index;
+    s.kind = player::StreamKind::Audio;
+    s.codecName = codec;
+    s.profile = profile;
+    s.channels = channels;
+    s.sampleRate = sampleRate;
+    if (extradata) s.extradata = {0x12, 0x10};
+    return s;
+}
+} // namespace
+
+TEST_CASE("audio route builder: the DTS family keeps its profile and dtsInfo") {
+    // FFmpeg profile values: 20 DTS, 30 DTS-ES, 60 DTS-HD MA, 61/62 DTS:X.
+    struct Case {
+        int profile;
+        const char* wire;
+    };
+    for (const Case& c : {Case{20, "DTS"}, Case{30, "DTSE"}, Case{60, "DTS"}, Case{61, "DTSX"},
+                          Case{62, "DTSX"}}) {
+        CAPTURE(c.profile);
+        const player::AudioRouteResult r =
+            player::buildNativeAudioRoute(audioStreamAt(2, "dts", c.profile, 6, 48000));
+        CHECK(r.supported);
+        CHECK(r.reason.empty());
+        CHECK(r.route.wireCodec == c.wire);
+        CHECK(r.route.sourceCodec == "dts");
+        CHECK(r.route.streamIndex == 2);
+        CHECK(r.route.attached());
+        CHECK_FALSE(r.route.softwareOutput);
+        const auto opt = nlohmann::json::parse(r.route.optInfoJson);
+        // Every DTS profile variant carries dtsInfo for the wire codec.
+        CHECK(opt["dtsInfo"]["channels"] == 6);
+        CHECK(opt["dtsInfo"]["frequency"].get<double>() == doctest::Approx(48.0));
+        CHECK(player::audioRouteError(r.route).empty());
+    }
+}
+
+TEST_CASE("audio route builder: the DTS profile, not the demuxed name, ranks the track") {
+    const int plain = player::audioStreamPriority(audioStreamAt(1, "dts", 20, 6, 48000));
+    const int es = player::audioStreamPriority(audioStreamAt(1, "dts", 30, 6, 48000));
+    const int hra = player::audioStreamPriority(audioStreamAt(1, "dts", 50, 6, 48000));
+    const int ma = player::audioStreamPriority(audioStreamAt(1, "dts", 60, 8, 48000));
+    const int x = player::audioStreamPriority(audioStreamAt(1, "dts", 61, 8, 48000));
+    const int xImax = player::audioStreamPriority(audioStreamAt(1, "dts", 62, 8, 48000));
+    CHECK(plain == player::audioCodecPriority("dts"));
+    CHECK(es == plain); // Kodi's table has no DTS-ES row
+    CHECK(ma == player::audioCodecPriority("dtshd_ma"));
+    CHECK(x == player::audioCodecPriority("dtshd_ma_x"));
+    CHECK(xImax == player::audioCodecPriority("dtshd_ma_x_imax"));
+    CHECK(hra > plain);
+    CHECK(ma > hra);
+    CHECK(x > ma);
+    CHECK(xImax > x);
+    // A lossless DTS track outranks the lossy original tracks of the same file.
+    CHECK(ma > player::audioStreamPriority(audioStreamAt(3, "aac", 1, 2, 48000)));
+}
+
+TEST_CASE("audio route builder: options describe the wire codec the route emits") {
+    auto opt = [](const player::AudioRouteResult& r) {
+        return nlohmann::json::parse(r.route.optInfoJson);
+    };
+    const player::AudioRouteResult aac =
+        player::buildNativeAudioRoute(audioStreamAt(4, "aac", 1, 2, 44100, true));
+    REQUIRE(aac.supported);
+    CHECK(aac.route.wireCodec == "AAC");
+    auto j = opt(aac);
+    CHECK(j["aacInfo"]["channels"] == 2);
+    CHECK(j["aacInfo"]["profile"] == 2); // Kodi sends FFmpeg profile + 1
+    CHECK(j["aacInfo"]["format"] == "raw");
+    CHECK(j["aacInfo"]["frequency"].get<double>() == doctest::Approx(44.1));
+    // No extradata => ADTS framing, as Kodi falls back to.
+    CHECK(opt(player::buildNativeAudioRoute(audioStreamAt(4, "aac", 1, 2, 44100)))["aacInfo"]
+              ["format"] == "adts");
+
+    const player::AudioRouteResult eac3 =
+        player::buildNativeAudioRoute(audioStreamAt(5, "eac3", 0, 6, 48000));
+    REQUIRE(eac3.supported);
+    CHECK(eac3.route.wireCodec == "AC3 PLUS");
+    j = opt(eac3);
+    CHECK(j["ac3PlusInfo"]["channels"] == 6);
+    CHECK(j["ac3PlusInfo"]["frequency"].get<double>() == doctest::Approx(48.0));
+
+    // Codecs without Kodi-specific options carry none.
+    const player::AudioRouteResult opus =
+        player::buildNativeAudioRoute(audioStreamAt(6, "opus", 0, 2, 48000));
+    REQUIRE(opus.supported);
+    CHECK(opus.route.wireCodec == "OPUS");
+    CHECK(opus.route.optInfoJson.empty());
+}
+
+TEST_CASE("audio route builder: no Starfish codec is refused, never substituted") {
+    // TrueHD and FLAC are lossless with no wire name in the Starfish map: the
+    // only honest outcome is a refusal naming the track.
+    for (const char* codec : {"truehd", "flac"}) {
+        CAPTURE(codec);
+        const player::AudioRouteResult r =
+            player::buildNativeAudioRoute(audioStreamAt(7, codec, 0, 8, 48000));
+        CHECK_FALSE(r.supported);
+        CHECK(r.reason.find(codec) != std::string::npos);
+        // The refusal still names the track it refused ...
+        CHECK(r.route.streamIndex == 7);
+        CHECK(r.route.sourceCodec == codec);
+        // ... and never invents a lossy wire codec for it.
+        CHECK(r.route.wireCodec.empty());
+        CHECK_FALSE(r.route.softwareOutput);
+        CHECK_FALSE(r.route.attached());
+    }
+    const player::AudioRouteResult unknown =
+        player::buildNativeAudioRoute(audioStreamAt(8, "wmapro", 0, 2, 48000));
+    CHECK_FALSE(unknown.supported);
+    CHECK(unknown.reason.find("wmapro") != std::string::npos);
+}
+
+TEST_CASE("audio route builder: a refusal states its own cause") {
+    player::StreamInfo video = audioStreamAt(1, "h264", 0, 0, 0);
+    video.kind = player::StreamKind::Video;
+    CHECK(player::buildNativeAudioRoute(video).reason == "stream is not audio");
+
+    CHECK(player::buildNativeAudioRoute(audioStreamAt(-1, "aac", 1, 2, 48000)).reason ==
+          "stream has no index");
+    CHECK(player::buildNativeAudioRoute(audioStreamAt(1, "", 0, 2, 48000)).reason ==
+          "stream has no source codec");
+    // Unobserved channels/frequency must not become declared 0 on the wire.
+    CHECK(player::buildNativeAudioRoute(audioStreamAt(1, "aac", 1, 0, 48000)).reason ==
+          "audio stream reports no channels or frequency");
+    CHECK(player::buildNativeAudioRoute(audioStreamAt(1, "aac", 1, 2, 0)).reason ==
+          "audio stream reports no channels or frequency");
+}
+
+TEST_CASE("audio route round-trips through the Load payload") {
+    // The route is the only source of the Load payload's audio codec and
+    // options: what the builder qualified is exactly what the pipeline gets.
+    for (const player::StreamInfo& stream :
+         {audioStreamAt(2, "dts", 61, 8, 48000), audioStreamAt(2, "dts", 20, 6, 48000),
+          audioStreamAt(3, "aac", 1, 2, 44100, true), audioStreamAt(4, "eac3", 0, 6, 48000)}) {
+        const player::AudioRouteResult r = player::buildNativeAudioRoute(stream);
+        REQUIRE(r.supported);
+        player::LoadSpec spec;
+        spec.videoCodec = "H265";
+        spec.audioCodec = r.route.wireCodec;
+        spec.needAudio = true;
+        spec.audioOptJson = r.route.optInfoJson;
+        const auto j = nlohmann::json::parse(player::buildLoadPayload(spec));
+        const auto& opt = j["args"][0]["option"];
+        const auto& contents = opt["externalStreamingInfo"]["contents"];
+        CAPTURE(stream.codecName);
+        CHECK(opt["needAudio"] == true);
+        CHECK(contents["codec"]["audio"] == r.route.wireCodec);
+        // DTS:X is declared as DTSX, never downgraded to the core DTS name.
+        if (stream.codecName == "dts" && stream.profile == 61)
+            CHECK(contents["codec"]["audio"] == "DTSX");
+        const auto routeOpt = nlohmann::json::parse(r.route.optInfoJson);
+        for (auto it = routeOpt.begin(); it != routeOpt.end(); ++it)
+            CHECK(contents.contains(it.key()));
+    }
+    // A refused route produces nothing to load.
+    const player::AudioRouteResult refused =
+        player::buildNativeAudioRoute(audioStreamAt(5, "truehd", 0, 8, 48000));
+    CHECK_FALSE(refused.supported);
+    CHECK_FALSE(refused.route.attached());
+}
+
 // Scheduler coverage lives here because this is the only test file this
 // change owns; the cases exercise src/player/packet_queue.{hpp,cpp}.
 namespace {

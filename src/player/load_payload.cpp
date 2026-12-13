@@ -91,6 +91,84 @@ bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet) {
 
 namespace {
 
+// FFmpeg libavcodec/defs.h DTS profile values (ABI constants, repeated here
+// so load_payload.hpp never pulls FFmpeg into host/UI builds).
+constexpr int kDtsProfileEs = 30;
+constexpr int kDtsProfileHdHra = 50;
+constexpr int kDtsProfileHdMa = 60;
+constexpr int kDtsProfileHdMaX = 61;
+constexpr int kDtsProfileHdMaXImax = 62;
+
+// Kodi ranks profiles, not codec names: DTS-HD MA and DTS:X are demuxed as
+// plain "dts", so the demuxed name alone would rank them as core DTS.
+std::string rankName(const StreamInfo& stream) {
+    if (stream.codecName != "dts") return stream.codecName;
+    switch (stream.profile) {
+        case kDtsProfileHdMaXImax: return "dtshd_ma_x_imax";
+        case kDtsProfileHdMaX: return "dtshd_ma_x";
+        case kDtsProfileHdMa: return "dtshd_ma";
+        case kDtsProfileHdHra: return "dtshd_hra";
+        default: return "dts";
+    }
+}
+
+// Kodi's DTS wire names (MediaPipelineWebOS.cpp @ eb23114 :940-948): only the
+// profiles with their own Starfish name get one; DTS-HD MA/HRA stay "DTS",
+// the family name the pipeline accepts.
+std::string nativeWireCodec(const StreamInfo& stream) {
+    if (stream.codecName != "dts") return pipelineCodecName(stream.codecName);
+    if (stream.profile == kDtsProfileHdMaX || stream.profile == kDtsProfileHdMaXImax)
+        return "DTSX";
+    if (stream.profile == kDtsProfileEs) return "DTSE";
+    return "DTS";
+}
+
+} // namespace
+
+int audioStreamPriority(const StreamInfo& stream) {
+    return audioCodecPriority(rankName(stream));
+}
+
+AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
+    AudioRouteResult result;
+    // Identity is recorded even when refused, so a refusal names its track.
+    result.route.streamIndex = stream.index;
+    result.route.sourceCodec = stream.codecName;
+    if (stream.kind != StreamKind::Audio) {
+        result.reason = "stream is not audio";
+        return result;
+    }
+    if (stream.index < 0) {
+        result.reason = "stream has no index";
+        return result;
+    }
+    if (stream.codecName.empty()) {
+        result.reason = "stream has no source codec";
+        return result;
+    }
+    const std::string wire = nativeWireCodec(stream);
+    if (wire.empty()) {
+        // No conversion happens here; another original track is the only
+        // alternative to this one.
+        result.reason = "no Starfish codec for audio codec: " + stream.codecName;
+        return result;
+    }
+    if (stream.channels <= 0 || stream.sampleRate <= 0) {
+        // Kodi's options would otherwise declare channels/frequency 0.
+        result.reason = "audio stream reports no channels or frequency";
+        return result;
+    }
+    result.route = makeAudioRoute(stream.index, stream.codecName,
+                                  audioOptInfoJson(wire, stream.channels, stream.sampleRate,
+                                                   stream.profile, !stream.extradata.empty()));
+    result.route.wireCodec = wire; // makeAudioRoute knows the source, not the profile
+    result.reason = audioRouteError(result.route);
+    result.supported = result.reason.empty();
+    return result;
+}
+
+namespace {
+
 // A declared hash is exactly 64 hex digits, lowercased; anything else is no
 // identity at all. Same rule the runner applies to what it stages.
 std::string normalizedSha256(const std::string& value) {
