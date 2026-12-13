@@ -145,6 +145,10 @@ AnnexBConverter::~AnnexBConverter() {
 }
 
 bool AnnexBConverter::open(const std::string& codecName, const std::vector<uint8_t>& extradata) {
+    // Any open() attempt drops the previous context first: on failure the
+    // converter is inactive and cannot pretend to have converted.
+    if (bsf_) av_bsf_free((AVBSFContext**)&bsf_);
+    lastGrowthBytes_ = -1;
     const char* bsfName = nullptr;
     int codecId = AV_CODEC_ID_NONE;
     if (codecName == "h264") {
@@ -184,17 +188,32 @@ bool AnnexBConverter::open(const std::string& codecName, const std::vector<uint8
 }
 
 bool AnnexBConverter::reset() {
-    if (bsf_) {
-        av_bsf_free((AVBSFContext**)&bsf_);
-        bsf_ = nullptr;
-    }
     if (codec_.empty()) return false;
+    // codec_/extradata_ alias the arguments; open() only assigns them on
+    // success, so the stored parameters survive a failed reopen.
     return open(codec_, extradata_);
 }
 
+namespace {
+
+// The bsf emits Annex-B, so converted output must open with a start code.
+// Without this check a packet the bsf could not parse (it says
+// "The input looks like it is Annex B already" when extradata is missing)
+// would pass through as AVCC and be reported as converted.
+bool startsAnnexB(const std::string& b) {
+    const auto* d = (const unsigned char*)b.data();
+    return (b.size() >= 4 && d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 1) ||
+           (b.size() >= 3 && d[0] == 0 && d[1] == 0 && d[2] == 1);
+}
+
+} // namespace
+
 bool AnnexBConverter::convert(const Packet& in, Packet& out) {
+    lastGrowthBytes_ = -1;
     AVBSFContext* ctx = (AVBSFContext*)bsf_;
-    if (!ctx || !in.data) return false;
+    // av_bsf_send_packet treats a NULL/0-size packet as an EOF flush that
+    // poisons the context, so empty input is rejected here explicitly.
+    if (!ctx || !in.data || in.size() == 0 || in.size() > (size_t)INT32_MAX) return false;
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return false;
     pkt->data = (uint8_t*)in.data->data();
@@ -225,13 +244,17 @@ bool AnnexBConverter::convert(const Packet& in, Packet& out) {
         av_packet_unref(opkt);
     }
     av_packet_free(&opkt);
-    if (!any) return false;
+    if (!any || !startsAnnexB(*joined)) return false;
     if (codec_ == "hevc") {
         // Metadata removal is opt-in: ordinary playback keeps HDR10+ SEI and
         // DV RPU/EL NALs exactly as the file carries them.
         if (stripHdr10_) *joined = stripHevcHdr10PlusSei(*joined);
         if (stripDv_) *joined = stripHevcDolbyVisionNals(*joined);
+        // A strip policy that leaves no NAL at all produced no elementary
+        // data; that is a failure, not an empty-but-converted packet.
+        if (joined->empty()) return false;
     }
+    lastGrowthBytes_ = (int64_t)joined->size() - (int64_t)in.size();
     out = in;
     out.data = std::shared_ptr<const std::string>(std::move(joined));
     return true;

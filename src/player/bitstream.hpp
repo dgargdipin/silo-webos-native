@@ -46,9 +46,21 @@ public:
     void setStripHdr10Plus(bool on) { stripHdr10_ = on; }
 
     // Converts one packet; output keeps input timestamps/flags, data is
-    // the Annex-B bytes (all bsf output packets concatenated).
+    // the Annex-B bytes (all bsf output packets concatenated). Fails when
+    // the bsf cannot parse the input or when its output is not Annex-B
+    // framed: the bsf passes a packet through unchanged when it has no
+    // usable extradata, and reporting that as converted would hand callers
+    // AVCC bytes as Annex-B. On failure `out` is untouched.
     bool convert(const Packet& in, Packet& out);
-    // Drop bsf state (call on seek/flush); reopens with stored params.
+    // Bytes the last successful convert() added (output minus input; a
+    // strip policy can make it negative). -1 before the first conversion,
+    // after a failed one, and after reset() — callers bound queue
+    // capacity with it instead of guessing the Annex-B overhead.
+    int64_t lastGrowthBytes() const { return lastGrowthBytes_; }
+    // Drop bsf state (call on seek/flush); reopens with the stored codec
+    // and extradata so conversion stays byte-identical across a reset.
+    // Returns false and leaves the converter inactive when it cannot be
+    // reopened: a stale filter must never keep running after a failed reset.
     bool reset();
 
 private:
@@ -59,6 +71,7 @@ private:
     bool stripDv_ = false;
     bool stripHdr10_ = false;
     std::vector<uint8_t> extradata_;
+    int64_t lastGrowthBytes_ = -1;
 };
 
 } // namespace player
