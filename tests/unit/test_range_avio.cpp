@@ -210,6 +210,29 @@ private:
             serveWindow("", total);
             return;
         }
+        if (path == "/redirlateswitch") {
+            // Same as /redirswitch, but the new target carries a validator
+            // that was never observed on the original one.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /file.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /late-etag.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path == "/late-etag.mkv") {
+            serveWindow("ETag: \"v2\"\r\n", total);
+            return;
+        }
+        if (path == "/redirsameetag") {
+            // The resolved path changes, but a held validator proves the bytes.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /cdn-a.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /cdn-b.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path == "/cdn-a.mkv" || path == "/cdn-b.mkv") {
+            serveWindow("ETag: \"same\"\r\n", total);
+            return;
+        }
         if (path == "/etagonce.mkv") {
             // ETag on the first response only: the later range loses the
             // identity proof.
@@ -707,6 +730,41 @@ TEST_CASE("range-avio: redirect to another resource fails the refill") {
     CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
     INFO(avio.lastError());
     CHECK(avio.lastError().find("effective resource") != std::string::npos);
+}
+
+TEST_CASE("range-avio: a late ETag on a different redirect target fails the refill") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    // The first window came from a resource without any validator; the seek
+    // lands on another resource whose brand-new ETag must not retroactively
+    // authorize the bytes already read from the first one.
+    REQUIRE(avio.open(srv.base() + "/redirlateswitch", err));
+    CHECK(avio.ranged());
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("effective resource") != std::string::npos);
+    CHECK(avio.lastError().find("no validator") != std::string::npos);
+}
+
+TEST_CASE("range-avio: a changed redirect path with a held validator keeps the refill") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/redirsameetag", err));
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == 1024);
+    INFO(avio.lastError());
+    CHECK(avio.lastError().empty());
 }
 
 TEST_CASE("range-avio: server-controlled header text is sanitized in diagnostics") {

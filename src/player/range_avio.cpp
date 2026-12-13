@@ -371,6 +371,31 @@ static int fillWindow(RangeImpl* im) {
                         " != Content-Range length " + std::to_string(rangeLen);
         return AVERROR(EIO);
     }
+    // Effective-resource continuity, checked before any validator from this
+    // response is adopted: origin must stay identical, and a changed path is
+    // only acceptable while a validator held from an earlier response proves
+    // the same bytes. A validator first seen on the new resource says nothing
+    // about the bytes already read, so it cannot authorize the change.
+    const std::string origin = urlOrigin(effective);
+    const std::string path = urlPath(effective);
+    // Userinfo/query values may carry credentials: the diagnostic shows the
+    // same redacted form used for any other URI.
+    const auto show = [](const std::string& url) { return shortField(media::redactUri(url)); };
+    if (!origin.empty()) {
+        if (im->origin.empty()) {
+            im->origin = origin;
+            im->path = path;
+        } else if (origin != im->origin) {
+            im->lastError = "effective resource changed across redirects: origin " +
+                            show(im->origin) + " -> " + show(origin);
+            return AVERROR(EIO);
+        } else if (path != im->path && im->etag.empty() && im->lastModified.empty()) {
+            im->lastError = "effective resource changed across redirects: path " +
+                            show(im->path) + " -> " + show(path) +
+                            " with no validator from the original resource";
+            return AVERROR(EIO);
+        }
+    }
     // Resource identity: a changed validator means the bytes behind the same
     // URL are different, so continuing would splice two resources. A
     // validator that first appears says nothing about earlier windows, but
@@ -389,21 +414,6 @@ static int fillWindow(RangeImpl* im) {
     };
     if (!checkIdentity(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
     if (!checkIdentity(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
-
-    // Effective-resource continuity: origin must stay identical, and a changed
-    // path is only acceptable while a held validator proves the same bytes.
-    const std::string origin = urlOrigin(effective);
-    const std::string path = urlPath(effective);
-    if (!origin.empty()) {
-        if (im->origin.empty()) {
-            im->origin = origin;
-            im->path = path;
-        } else if (origin != im->origin ||
-                   (path != im->path && im->etag.empty() && im->lastModified.empty())) {
-            im->lastError = "effective resource changed across redirects";
-            return AVERROR(EIO);
-        }
-    }
 
     im->ranged = true;
     if (info.total >= 0) im->size = info.total;
