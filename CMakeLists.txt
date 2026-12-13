@@ -39,6 +39,7 @@ endif()
 
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp src/player/io_handoff.cpp
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
+  src/ui/text_entry.cpp src/ui/add_source_screen.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
   src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp)
 target_include_directories(silo PRIVATE src third_party)
@@ -154,7 +155,8 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
-    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
+    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
+    src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)

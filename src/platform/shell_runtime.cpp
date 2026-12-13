@@ -61,10 +61,12 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath)
 }
 
 const ui::Element& ShellRuntime::root() const {
+    if (addScreen_) return addScreen_->root();
     return sourcesScreen_ ? sourcesScreen_->root() : shell_.root();
 }
 
 const std::string& ShellRuntime::focusedId() const {
+    if (addScreen_) return addScreen_->focusedId();
     return sourcesScreen_ ? sourcesScreen_->focusedId() : shell_.focusedId();
 }
 
@@ -92,6 +94,12 @@ void ShellRuntime::setSourceStatus(const std::string& text) {
 }
 
 std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear) const {
+    if (addScreen_) {
+        // The add screen owns its own focus visuals: paint the shared tree with
+        // no focus pose (its TextEntry already marks the caret).
+        return ui::buildScreenPaint(addScreen_->root(), addScreen_->focusedId(),
+                                    [](std::string_view) { return ui::FocusPose{}; }, clear);
+    }
     if (sourcesScreen_)
         return ui::buildScreenPaint(
             sourcesScreen_->root(), sourcesScreen_->focusedId(),
@@ -170,6 +178,28 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     }
     switch (cmd.op) {
         case CommandOp::Key: {
+            if (addScreen_) {
+                const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
+                if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
+                    std::string error;
+                    const bool saved = addSource(r.uri, error);
+                    addScreen_.reset();
+                    if (sourcesScreen_) sourcesScreen_->refresh(now);
+                    if (!saved && sourcesScreen_) sourcesScreen_->setStatus(error);
+                    finishCommand(cmd.id, saved ? CommandResult::State::Applied
+                                                : CommandResult::State::Rejected,
+                                  saved ? std::string() : error, routeGeneration_);
+                    return;
+                }
+                if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
+                    addScreen_.reset();
+                    if (sourcesScreen_) sourcesScreen_->refresh(now);
+                    finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                    return;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             if (sourcesScreen_) {
                 const auto action = sourcesScreen_->handleKey(cmd.key, now);
                 if (action == ui::SourcesScreen::Action::Back) {
@@ -179,6 +209,8 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     // pending attempt must never start after the user left.
                     pendingOpen_.reset();
                     ++routeGeneration_; // invalidates queued route work
+                } else if (action == ui::SourcesScreen::Action::AddSource) {
+                    addScreen_ = std::make_unique<ui::AddSourceScreen>();
                 } else if (action == ui::SourcesScreen::Action::OpenSelected) {
                     // Open the focused row, never a stale model selection.
                     const int focused = sourcesScreen_->focusedIndex();

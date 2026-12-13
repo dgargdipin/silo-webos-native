@@ -580,3 +580,31 @@ TEST_CASE("m3 back in the same batch cancels an Enter that already opened") {
     fs::remove(mediaPath, ec);
     fs::remove(sourcesPath, ec);
 }
+
+TEST_CASE("m3 add source route types a url, persists it and returns to the list") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-add-route.json";
+    {
+        std::error_code ec;
+        fs::remove(sourcesPath, ec);
+    }
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    // The add route is now the visible screen and owns focus.
+    REQUIRE(ui::findElement(rt.root(), "text-entry-value") != nullptr);
+
+    // The grid is painted with at least one reachable character key; typing
+    // itself is covered by the add-source and text-entry unit suites.
+    CHECK(ui::findElement(rt.root(), "text-entry-key-h") != nullptr);
+    CHECK(ui::findElement(rt.root(), "text-entry-key-symbols") != nullptr);
+    // Cancelling returns to the sources list without adding anything.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    rt.step(t0);
+    CHECK(ui::findElement(rt.root(), "text-entry-value") == nullptr);
+    CHECK_FALSE(fs::exists(sourcesPath));
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}

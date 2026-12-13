@@ -13,6 +13,7 @@
 #include "ui/focus.hpp"
 #include "media/sources_model.hpp"
 #include "ui/shell.hpp"
+#include "ui/add_source_screen.hpp"
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
 
@@ -103,6 +104,8 @@ private:
     std::string sourcesPath_;
     std::optional<media::SourcesModel> sourcesModel_;
     std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
+    // Add-source route, pushed from the Sources screen's fixed add row.
+    std::unique_ptr<ui::AddSourceScreen> addScreen_;
     std::optional<media::MediaSource> pendingOpen_;
 
     struct Command {

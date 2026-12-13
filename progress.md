@@ -910,3 +910,11 @@ vendoring manifest/README (final review)`):
     refused, chooseAudio() resolves the choice without reopening, and
     src/platform/playback_evidence.* publishes the retained, nullable /state
     evidence record including a terminal snapshot.
+- Add-source route wired end to end: the Sources screen's fixed "+ Add
+  source" row pushes ui::AddSourceScreen as its own route (root/focus/paint
+  all route-aware), the remote text grid consumes keys, Save submits through
+  the same frame-owned command path as the debug API (durable write decides
+  Applied vs Rejected), and Cancel/Back returns to the list without touching
+  the store. Silo and golden targets now register the text-entry/add-source
+  sources they link (the inventory checker caught the duplicate registration
+  immediately).
