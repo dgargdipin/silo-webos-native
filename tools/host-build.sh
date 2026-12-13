@@ -63,6 +63,7 @@ exec docker run --rm ${DOCKER_ARGS:-} \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e HOME=/tmp \
   -e BUILD_ARGS="${BUILD_ARGS:-}" -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
   -e VALGRIND="${VALGRIND:-}" -e LAUNCH_ARGS="$LAUNCH_ARGS" \
+  -e SILO_BUILD_DIR="${SILO_BUILD_DIR:-build-host}" \
   -e CCACHE_DIR=/ccache \
   -v "$REPO:/src" -v "$CCACHE_HOST_DIR:/ccache" -w /src \
   "$IMAGE" \
@@ -77,8 +78,8 @@ exec docker run --rm ${DOCKER_ARGS:-} \
       set -eu
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
-      cmake -S . -B build-host $LAUNCH_ARGS $BUILD_ARGS
-      cmake --build build-host --parallel "${SILO_BUILD_JOBS:-2}"
+      cmake -S . -B "${SILO_BUILD_DIR:-build-host}" $LAUNCH_ARGS $BUILD_ARGS
+      cmake --build "${SILO_BUILD_DIR:-build-host}" --parallel "${SILO_BUILD_JOBS:-2}"
       command -v ccache >/dev/null && ccache --show-stats | grep -E "Hits:|Misses:" || true
     '\'' sh
     if [ -n "$VALGRIND" ] && ! command -v valgrind >/dev/null 2>&1; then
@@ -91,8 +92,8 @@ exec docker run --rm ${DOCKER_ARGS:-} \
       if [ -n "$VALGRIND" ]; then
         SUPP=''
         [ -f tools/valgrind.supp ] && SUPP='--suppressions=./tools/valgrind.supp'
-        exec valgrind --leak-check=full --error-exitcode=99 $SUPP ./build-host/unit "$@"
+        exec valgrind --leak-check=full --error-exitcode=99 $SUPP "./${SILO_BUILD_DIR:-build-host}/unit" "$@"
       fi
-      ctest --test-dir build-host --output-on-failure "$@"
+      ctest --test-dir "${SILO_BUILD_DIR:-build-host}" --output-on-failure "$@"
     '\'' sh "$@"
   ' sh "$@"
