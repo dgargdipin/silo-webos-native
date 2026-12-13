@@ -1,0 +1,76 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:36289f6ab6167f27826def0b0478fa5070c4ed11906f92d522089e2d25994291",
+  "claims": [
+    {
+      "id": "claim_7aba782cf104480394503ec27ba502d0",
+      "statement": "Focus reconciliation lands on the first usable ID in the declared landing order; before any directional input an earlier newly usable target wins, and if the current target disappears focus falls back to the first usable landing ID or the empty string.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/focus.cpp#L31-L42",
+          "version": "repo-lines-v1:sha256:6cd597682afbba45ed65b1d2612044e43ebb08563bbe996ffb7804e2abce5a6c:eyJzZWxlY3RlZExpbmVDb3VudCI6MTIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImMwYmFhNjk0NzhiMTgxNjA1ZGQxZWIzZTRiMTBiZjMwNjk1NzI2OTA3MzUxYjQ4OWQzYTQyMTU5ZWNlMDVmNmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImNhNTc3Y2JjNmE4ZDY3MzE2ZmVmOWEwZDdmNTVkMzMxNzliOGY2ODg5ZDQxYWRlNzk5YmFjOGFjNzg0NjllZDUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjI2ODQ4N2YxMmI3YjFjOWMyNTQ3OGQxMWJkZWQ3NTUxMzE2NDNiZTQ1ZDVhZjhkMTIwMzdmNGQ5NDViYjkwYWMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_3c5089df930e4c70ae52acaadf122e5f",
+      "statement": "Focus movement follows explicit neighbor edges only; a missing edge, an absent target, a self edge or an unusable target clamps and focus stays put, while any directional input marks the current target as protected.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/focus.cpp#L43-L58",
+          "version": "repo-lines-v1:sha256:8ce31b34fcf4ee6295e0d4f31ccf684200bb3d26d37400f6f4486d6d6d33d96a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ5NjkyYjFjNTYzNTQ3ODY1YjFhYzYyOTA4NzAxMDQ3OWRlNjEzMjFiZjk2MTAyYzJhZWNkNDg1ZDM2YTJjNTYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjE5ZTc2MzU1Y2YxMTk5NDgwYzNmOTk4MzZiMTQ4NmM4NDFkODkxZmFhZDkwNGM2MDhlMDkzMDIyZDM3NTdhZWUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjcyMzFhMWVlYTYzNDY1ZGVjOTk1MzQ4Nzg5MTY2MWQ5YTU0MDExZTBjYTg1NzM2MjMwNGE4MjBlYTk0Y2VkYTIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_377bb1924eb6467bbbbdca21c6ec9520",
+      "statement": "Explicit focus restoration prefers the invoker ID when usable and otherwise uses the same ordered landing fallback.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/focus.cpp#L59-L66",
+          "version": "repo-lines-v1:sha256:f1d661f85ac3c5c1ebeeced311edf7505fa0acf07ac892d82b228be8c38d03a5:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzAwNmJjMDNjM2UyMWEyYmQwNjhlODkxNzk1NDViZjZkM2E1MmQxYWMyMjZmMDk1NzIwMjM4MTNlMDRjN2Q5NCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjRhNjY1OTBhNDZiNmM3MGI0Mzk3YWFmYTEwYzQzZTIwZGUwMWFhNDE4NDBjYzQ4ZTAxYTIxOGNhYjhmNTU0ZSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTFiZDA4MDQ0OGUzNTg0YTk4MzY5ZDZjMTkzYmViNTEzZWQ1OGQxYzgxNmRiYTg5Y2RmZWIyZDk2YWNiZGZjNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzA3NmU4NjMyZThjNWRlN2Y0N2ViMTQ4NGRiOGQzMmViZGRmN2I3YmI1ZWI4Y2JmNzEwOWMzOTM4ZWMzOGM5NyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_367e77d75e064c4cb0cd7d43fbc3d662",
+      "statement": "Focus easing interpolates from neutral (1,0,0) to focused (1.06,8,8) over 120 ms with a cubic-out curve, and retargeting samples the current pose first so a reversal is continuous.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/focus.cpp#L68-L71",
+          "version": "repo-lines-v1:sha256:c4e68ff0d6c4b19a1602d87e94246c3495c817bedd0af7dcbec1f31008080be6:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWFlY2E4MzQ4MGU4ODMxZjBlOGUwNzVlYmQyZTI5NzA4N2VkOTBhMDhhZWQ2YzIzMWNlNDA0YWViZmU1ZDVjNyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmNmMDE1MTJiMzUyNGE5NjQ3YTRlYjJlMDIyZjU3YTIwZTdlOTUwNDM3ZjQ0NDEwODZiYTRmMzJkODE2ZTE3ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZDZmZWU2YjNhNjVkZjlmYjZlMGYxNDQ0M2NjZmM3MzUxOGJhM2Q2ODkyNDNkNzgxYzg5ZWIxOGQzODJjM2UyNyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYjY2OTJjMjJmMzcxMTg0MjA1MTY0ZmRhODM4N2QyODcxMmQ5M2I3ZjdhMmQ2MmNiN2RlZTgyNjJjYzJhODlmMSJ9"
+        },
+        {
+          "resource": "repo://src/ui/focus.cpp#L8-L9",
+          "version": "repo-lines-v1:sha256:6e45682eaa2ffa2cf93d01ad7d1188fb813e387531df0ea6ed4a5a8dd10325f7:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZGIwMjVkNjU4NDAzMmRjMThhY2E3ZGM0NzYxNmJjYThlODUyZDUxNzRjYzA1ODJiOWY1NzVhYzhmNzE3NjM5NSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGYzNzZlZjE3ODllZjgzYjk1MjhhMzAxOWJlM2M0ZGE1OGU5ZjgzZjk4YzU5MzIyYjgyNDI2OWE2MjZmNDQyMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNGRiMWVmNTg2NGIxZGRiM2Q3OTAwMDhjNzVlZmIzY2I0Zjc1YzMxODYyZjNhOWNjZTU1YjU5YmJiMTMyMjEwYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzExNDkzODY5N2JmMzZhZDMxYWZiMzczYmQzZmM0MDI2ZWMzMGU0NGE4ZjVkNzI5NzIzYWVmNmYyNzcxNTAwMyJ9"
+        },
+        {
+          "resource": "repo://src/ui/focus.hpp#L47-L47",
+          "version": "repo-lines-v1:sha256:c68e019ef6e22396efdc3ae4c8dc6edd03a8c13de857cb1552f11b18a1344412:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYzY4ZTAxOWVmNmUyMjM5NmVmZGMzYWU0YzhkYzZlZGQwM2E4YzEzZGU4NTdjYjE1NTJmMTFiMThhMTM0NDQxMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzY4ZTAxOWVmNmUyMjM5NmVmZGMzYWU0YzhkYzZlZGQwM2E4YzEzZGU4NTdjYjE1NTJmMTFiMThhMTM0NDQxMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTU0NjRlZGE2ZmM0ZDBiZWY5YzY4MzYwN2ZkYzk2NGI1ZjM3OTYyY2E4ZDkwYTZhNWU1MTdiMGNhOTcyYjU1NyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNjFmZmEzZmMyOTUxNjk5OTEyMTRmZDA2OWJjMTE5YmYwOWU5YWExYzc2MGM3Nzc3NDExM2E0MmYzMGE5MTlhNyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_12e045e4f18c495bb2df22baf76ab43e",
+      "statement": "RemoteInput acts on arrow/back key-down, classifies OK on key-up as LongPress at 500 ms or more and Enter below it, ignores duplicate OK downs, and reset() clears the hold tracker so a release after focus loss does nothing.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/remote_input.cpp#L20-L33",
+          "version": "repo-lines-v1:sha256:db101a5b305e84a4084618abd51c39b045d91f55b62166abd41b55cc35010c6d:eyJzZWxlY3RlZExpbmVDb3VudCI6MTQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjEyYWJiMzYwNTMxOTE3ZDMxOTBjNDI2YzUyMmI2ZmUxNDg4YmQ4YjhhODQ3MTUwYjZiOTE1MjQ1MTZmZWRlMzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUwYTZmNjFlNzVlYWQ2ZTA1ZWUzMzczMTJhZGNiYzc4YmZhMWViYzg4NDMyMzFhNjhiNTczZWE0ZjAzNTdiZDIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjBiZTc5ZTFiNzkxNjI3ZjAyNWY2ZDYyNWFmNTc1ZmVkZDU5MGQ0NTNmZmRiNjBjYTE3NGYwOWI0ODExZTAyZTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk3ZTFjMDk0MmE4NjE4NmNmNWM1NGY5ZmYzYjFmMjc2ZGI1NGJmMjE4ZjVkNDcyYjE4ZTU1Y2M3NzE0MWFmM2EifQ"
+        },
+        {
+          "resource": "repo://src/platform/remote_input.cpp#L47-L49",
+          "version": "repo-lines-v1:sha256:8a0b500969063dc99b5323ae0b99e21b26ea96af63e527f389da5e95d4843032:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDhmMThhN2ZkODY0ZTIxYTBjMDg5ZjE0MGY0OWU5NmRiZTRiNGMxNmY0NDFmNjIzZTllNDhiMmExNTNjNjdlZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNmJkZDE5Mzk4OTExMDNiNjU1OGYzMDFkYjQ2YTYyNDY4ZDg2NDVhZjc2YmM5NTQzNDk1NjYwZTUxNTFiZmZjNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTllNzYzNTVjZjExOTk0ODBjM2Y5OTgzNmIxNDg2Yzg0MWQ4OTFmYWFkOTA0YzYwOGUwOTMwMjJkMzc1N2FlZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmQ3YjY3MWFjYmU0MTJmODNmMmZiNjY4ZmRmZjlkM2VjNjBmN2FjZTRjZTE1NWQ1OTdiOTg0NzljOGQxNjY3NCJ9"
+        },
+        {
+          "resource": "repo://src/platform/remote_input.hpp#L16-L23",
+          "version": "repo-lines-v1:sha256:6a93181815b000b2071145604be8df036318989ce0736cbc1b9fd4929a7e6464:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzFhNThlMGVjMDc2NmVlYWE0MjI0NDE3MDAyMDA3Mzg4Mzk1NDJjNWZjNGI3ZTIyN2E3ZTMzNjk3MDNjZDgxNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYWIzZDI1YThiZjFiZjI5YTM2YjU0YmY3NTRjNzNkYTBhNmIyYzQ5NGE3NTU0OTNjODc3MDc2MTkzOGY0NzZkMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMzVlMGRmOWEzODJhZDNmM2RhMjA0YWM5YmIzOGFjZjY2NjU2ZGVjYzgyNDVhOTg1YTdiYzgzMTAyMDlmYzdmYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNzgzYzVmNzdmYTAwMGIzZjhlZGNhNzE1OTY2MGYxM2EyNmY3ZmFlOGFiYjg1ZmUzYWU4NTExMTg5MTNmNWQxNCJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

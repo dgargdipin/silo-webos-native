@@ -1,0 +1,132 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:8492b6c9b70809533a32a77d86785ed575aab2fa6fd4fe5cf909afb5e38350f3",
+  "claims": [
+    {
+      "id": "claim_00687f2a63ab44bf9130daa5b33eb37c",
+      "statement": "Direct play means Silo consumes the original media source and performs playback locally without requiring server-side media conversion; server remux, server transcode and unavailable formats are classified separately.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L89-L103",
+          "version": "repo-lines-v1:sha256:b78ccfb2994d6ba4c096dc47ec324a2b7daef4c225524535c4478e14949dfdfb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg5YTgwZmJmNjU5YzRlMDQ2YjkxNGY3OGRlNTI0ODQ5NGZmMjlkMjRjZTJjOGVkYjFhOGExYjY1NGFiY2Y4OTMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIyYzAxOTkyNGIyODNmMzk1N2RiMGQ4ZmM1MTRmMjFmOWExZjFmMjllYzhkYzY2MWQyYTk1OWVlZWMxODBkMTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijg1MDJkYzkzMzY1ODYyZDhiNTE3Y2QzMDYzMzBjZWU2ZGJjNTBkNTQ1MWFhMDJlZmQ0ZjI3ZDdkYTNkMzlkNjUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBlYzM2ZTkwYTBmZjg3ZjRhNGVlZDQxNGU1MGJkMWY3YjdmNzAwYjUzODUzODE1NjEwZDlkMGFlNTMyNzQ2NTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_5b3c6af473be4a6fa898769452a3dcb1",
+      "statement": "The product direction forbids silently discarding a video enhancement layer, reducing resolution, converting lossless audio, or substituting a different version to manufacture a successful playback result.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L103-L103",
+          "version": "repo-lines-v1:sha256:b2c019924b283f3957db0d8fc514f21f9a1f1f29ec8dc661d2a959eeec180d19:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjJjMDE5OTI0YjI4M2YzOTU3ZGIwZDhmYzUxNGYyMWY5YTFmMWYyOWVjOGRjNjYxZDJhOTU5ZWVlYzE4MGQxOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYjJjMDE5OTI0YjI4M2YzOTU3ZGIwZDhmYzUxNGYyMWY5YTFmMWYyOWVjOGRjNjYxZDJhOTU5ZWVlYzE4MGQxOSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNTFmYmFjMjYyNDA2YTYyMmI4ZjNlZjBhNzM4YTMyM2QwZDdmOWQ4ZjU2OTAwMDU4OGE2ZTUwNTgwMTczODg2NyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMGVjMzZlOTBhMGZmODdmNGE0ZWVkNDE0ZTUwYmQxZjdiN2Y3MDBiNTM4NTM4MTU2MTBkOWQwYWU1MzI3NDY1MSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_fee8dcf56017418897385a05ac55dd7f",
+      "statement": "Source priorities put app-accessible local files, HTTP/HTTPS URLs and Ether original_http at P0, treat USB as a feasibility probe, and place SMB at P1 and DLNA/NFS/WebDAV at P2.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L105-L120",
+          "version": "repo-lines-v1:sha256:b20926b30e8864111b9fd55147aae3991f55388362b097af7a11b0fc382b6bcb:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY2YjBmOTI5YjZmNzhiMDFkYjA2M2JjMjZiMDE5ZDg4ZGJiMzdhY2Y1NDk5ODFlYzFiNWExNzQwNzVjOWUwNWYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI2ZGYwN2M5MDgxNWMyZGQ0NjdhYmIwZDg1NjQ5ZTg2YmMzYWJjY2Y3NjA5NTAzNDY1NTI2YjNjNGZmOWVhYTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImZlNmRkY2I1MmUxM2I5ZTIwMTIxODMwMDliMGYzMTJjNGRjNWZiNzhlOTExYzU0NjRmMWYxYzU0NDgxZjk2Y2QiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImY1OGZhZTA0N2ZhOTdkY2Q5YTdjOWE4NDVhNDUxZTVhMGQwZWRhOGU2M2UzODcyY2RmMzA1YzE3YWQzMzg2MTYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_ef214f49d2e44d2eb752737a24d96716",
+      "statement": "Ether is an optional source and service provider: a missing Ether account must never prevent independent playback.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L165-L166",
+          "version": "repo-lines-v1:sha256:a6ee3d65fd2026f203f396a0105945a84526d8fc3fe78c47781cf6e3741f886b:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWJiNzA4YWJiNzFmNDk3OTU0ZWVmZDFmNDE4NGU5NGI3MTQxMmQ1YTk2NGI3OGI3MDUxMTZhYjA5YTlhNDYwZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODQ0Y2MyMWU3M2YyMTUyNTY3MzFhN2FiNDBkMzI1Y2Y3MzMyMDg5ZjQxNTYyMmMzOWFmNGI4ZmE4MjY1ODQ4MCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMzk3YTdiMzc2YTBjYjhiN2VkYzVlMzc4ZjVmZWZlOTc0YTYzZWEwNWIxMjQ1MTMzNGEzMGVmY2FhYjkwMWNlMyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_e12b0287e2444f48b1f9f36377700044",
+      "statement": "The planned playback architecture is MediaSource -> MediaItem -> SourceResolver -> PlaybackRequest -> PlayerSession -> FFmpeg demux/AVIO -> Starfish, with a LibraryStore for persistence, introduced incrementally while Demuxer::open/openUrl are retained.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L122-L166",
+          "version": "repo-lines-v1:sha256:d7b6c816c5b66734eccf244cbd52d18cbbe9366e82721b023d07af79c8f52acb:eyJzZWxlY3RlZExpbmVDb3VudCI6NDUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijk5Yzc2ODAwMjJmZWUwYTczNWIzOGMxYWRiOTcxMjg1NTY3N2JkNWJiOWU2MzZmNjYyYzBlNmM3YzVlYTFjZDciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImY3ZTNlNzg4OGU0NGE2YzA5ZGNlMjVhMDA2MjkwMGEwNTkyMTVhYmE2ZDA2MWNkYWNiMWMzMjFiYTczODlmOGIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjM5N2E3YjM3NmEwY2I4YjdlZGM1ZTM3OGY1ZmVmZTk3NGE2M2VhMDViMTI0NTEzMzRhMzBlZmNhYWI5MDFjZTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_6fd96f065aef4471b89b0acec77a54be",
+      "statement": "player::Demuxer exposes open(path) and openUrl(url); source() returns the exact path or URL handed to FFmpeg for diagnostics, and sourceSha256() provides artifact identity from the opened source rather than a pathname.",
+      "evidence": [
+        {
+          "resource": "repo://src/player/demuxer.hpp#L139-L151",
+          "version": "repo-lines-v1:sha256:ec8882acd9bd01298a346ca0bccb0d51949720b663016d321b4f2cd5d8de26b3:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImJkNDdjNGExOGNiNzhkZDUwMWZmZmMwOGFhNjE3ZGQ0NDQwMzJjMzRkNzk2NzBjMDkzMDZhMDdhN2FhMzc2Y2EiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY0MDdhZjIzMWRiZmQxYTg5NDM3NTA1NTNhOGU1Y2M3OGMwZDcxYjljODZhMGUwMjBjZDQ2OGRiZjBhMzhkYTkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ5MTlhNjZjMGEwOWNiODEwNTE1M2IxMWM0NGRmMjhmZGVkMTA4MTg5NjA5OGI2NzA2NzZjOGYyZGVmZjI4YjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNmOGQ5OTgzZDY5NGM5ZjA1MTNlYWZiZjYwYWI2MDc2MDRkMDc1MWI4OGJhNDUyNWNhNzdhYzgzNzI0YjU0OTMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c608f4273d934969bab05819481db8d2",
+      "statement": "player::RangeAvio reads HTTP media through a 256 KiB range window, and when a server ignores Range and returns HTTP 200 it falls back to downloading the entire response body into memory.",
+      "evidence": [
+        {
+          "resource": "repo://src/player/range_avio.cpp#L102-L125",
+          "version": "repo-lines-v1:sha256:c4a883bd72a2a11936ccafe48cfa842627c5964aa4e83003f3953ac2abcaa729:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA4N2JmOWEwNjljYWU0ZmQ3ZTBjNmRkNTg1ODM5OGI0YjgzMmU0MGQwMzBmZWY2NjgyZTkyNzUxMzc0NzM0M2QiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQ4OTNmNDBlMzc4MWViODk2YzgyZDA0NmEwODA2N2ExMWUzNWNkZjJmMWRmYWYyNmZlYTkwYjhkYjY2NzY0MTMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjFhYWYyYTliZjU3NDcwMGZkZDhmNTZkZjAyZjg1MWI5MTQyODdkMTJmM2NjZjY4YjZjYzYyODk4OTE5MjY1ZjQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImNkZjE3MTA2YmIyNThmNTUzYTg0YjNmMDMyODQ1MDllOTU4YmQ0Y2EyYTQ4MmE1NTVjYjUyN2U5NDhkZmRiMWEifQ"
+        },
+        {
+          "resource": "repo://src/player/range_avio.cpp#L23-L23",
+          "version": "repo-lines-v1:sha256:bef2cd739b7c014cc44dadd433a98cb50de6b75272c9c54aa6c9ae1d0308d5b4:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYmVmMmNkNzM5YjdjMDE0Y2M0NGRhZGQ0MzNhOThjYjUwZGU2Yjc1MjcyYzljNTRhYTZjOWFlMWQwMzA4ZDViNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYmVmMmNkNzM5YjdjMDE0Y2M0NGRhZGQ0MzNhOThjYjUwZGU2Yjc1MjcyYzljNTRhYTZjOWFlMWQwMzA4ZDViNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjM0NDQ5ODc4NGMyODg1YzliNTRkOWZjODljNjVkNzE3MzYxYmMyZDQxMDgzZDFkYThlODkxY2Y4ODVmOWI4OSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiZWMyMTRkZWYxMDYzMTBkYTY0MjY3YjBmMGI1ZTAwOTE1ODAyZmNiMTJmNTlkODliMzlhODhkZDMyMGNmYjhiOSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_60684ff44568437c9006cc16fc0fae8a",
+      "statement": "The Starfish Load descriptor is a BUFFERSTREAM elementary-stream descriptor (mediaTransportType BUFFERSTREAM), never a media URL.",
+      "evidence": [
+        {
+          "resource": "repo://src/player/load_payload.cpp#L196-L196",
+          "version": "repo-lines-v1:sha256:899ee48c99bb52349bd1a8bdf57cbcae0ad83777773cef7ed6a286059f394c9f:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODk5ZWU0OGM5OWJiNTIzNDliZDFhOGJkZjU3Y2JjYWUwYWQ4Mzc3Nzc3M2NlZjdlZDZhMjg2MDU5ZjM5NGM5ZiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODk5ZWU0OGM5OWJiNTIzNDliZDFhOGJkZjU3Y2JjYWUwYWQ4Mzc3Nzc3M2NlZjdlZDZhMjg2MDU5ZjM5NGM5ZiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNzRlYmVjNzk3ODEyYjk0ZjZlYzIwNzUwMWJjMTkzM2E4YTU3NTY4ZjI2M2Q3ZmNkZmQ5MGVlN2VjZmI3OTg0ZSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTA3MjIxNmZjOWU4NDEzMGRiM2Y1ZGVjZjZhMmJiODRhZjgxZGYzYjU0Zjc0Yjk4NjM0MWJiOWMwMmZlMjA3OSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_c0df48d1b50e40e2b303773dd77cd84f",
+      "statement": "DolbyHdrInfo is emitted only when a Dolby Vision profile is known, carrying encryptionType, profileId and trackType (dual only when the enhancement layer is in the fed track).",
+      "evidence": [
+        {
+          "resource": "repo://src/player/load_payload.cpp#L178-L180",
+          "version": "repo-lines-v1:sha256:35b82ed954940e60c061e19f5fabc28b0ccb8e635fbdaca3ac71f29c7ab7fab4:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWQxZDE1YzZkYzA3Mjg2YjJkZWIwMmI0ZDI4MjFkZWQzMWU1NDEwY2ViMzI4NGE1MzdiZmEwNmY5YzAxN2YxZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTg0MzkwM2M3OWRhYTkzZDlmNmNjMDM5MDJhNDgzYjViZmRkMzQwMmYwNmNiNjc3OTJmMjg3YzZlMzFlYjJiYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMmU2ZjA5ZTMyM2M5ZmYwOTMzYzcxZGIzY2I5Y2I0YWE5Y2ExMTYwNzcyOGIyYmE2MTVlZTA5YzcwZGRkMDgzNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNDNmNjg5MDcxZDI2YjA0NTViNjZmM2U3MTViZjA1ZGUxOTUxZmI3ODk1ZWE1MTA3MjQwMzdhYzQ0NTgxMzhhMCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_46d077cdfd064b60b3cb6c0384a17928",
+      "statement": "The Starfish adapter implements Load, Feed, Play, EOS and seek, and performs no-restart audio codec changes by dynamically resolving the StarfishMediaAPIs changeAudioCodec member.",
+      "evidence": [
+        {
+          "resource": "repo://src/player/starfish_pipeline.cpp#L424-L424",
+          "version": "repo-lines-v1:sha256:10dcbe4f44caa4fe46eeed626a867017e2528e450a3e51ef7bf4892e48811840:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTBkY2JlNGY0NGNhYTRmZTQ2ZWVlZDYyNmE4NjcwMTdlMjUyOGU0NTBhM2U1MWVmN2JmNDg5MmU0ODgxMTg0MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMTBkY2JlNGY0NGNhYTRmZTQ2ZWVlZDYyNmE4NjcwMTdlMjUyOGU0NTBhM2U1MWVmN2JmNDg5MmU0ODgxMTg0MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNzU2ODUxMjliYjgyNTBlYmQxYmZmYTdiODQyZDBlY2NiMThhYTY1NTMwMmNmODMxZjE1Y2YwYmE5MGNmNjQ2NyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzg4ZDY3MzM2NjUyZjQ1MTcwOGExYWMzOTMwNjNlNDI1MDIwMGMwOTA1MWNjMmJiMTk1Mjc3MDQyYzQwZDM5OCJ9"
+        },
+        {
+          "resource": "repo://src/player/starfish_pipeline.cpp#L460-L484",
+          "version": "repo-lines-v1:sha256:df1a97fa34f889976fbb53dbd2ac5ec7e23295e1a7b0427d881becc5144981c1:eyJzZWxlY3RlZExpbmVDb3VudCI6MjUsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQzOWIxYmRkMzVlOTAzZjY2NjlhYmMxZTdhM2IzNWI2ZmE0MTI0MzhhNDQwMDVlNDRiODYwNTM4YzVjMzc3NzciLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUwYzg5M2FmMTM5NTk5NmMxMWU0NGEwODgyZDFmMzMxMjVlY2Y4ZWQzY2M4ZjhhZTA1ZjQ4NmE3ODlmYmFhOGUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImQ4MGVhYTY2ZTVlMzFjNjE1ODAyN2Q3NjQwYzdkYTRhMjNjNDhiNDM1NGQ1MWM1ZDk1YzExMDdkNDBhYTU2Y2YiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijc1Njg1MTI5YmI4MjUwZWJkMWJmZmE3Yjg0MmQwZWNjYjE4YWE2NTUzMDJjZjgzMWYxNWNmMGJhOTBjZjY0NjcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0498768710e54d8aaf72b58ea4ef5743",
+      "statement": "The device harness opens either a local fixture or a range URL, and the feed path enforces that only packets belonging to the active audio route reach the pipeline.",
+      "evidence": [
+        {
+          "resource": "repo://src/main.cpp#L1060-L1065",
+          "version": "repo-lines-v1:sha256:42749dcddfa6b7821ec4dd31fea76579e2920ed7c4447227757c8141201eeaa0:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjVjNTQwMTgwNGE4ZDhjYTdlN2E3NmUwM2FkYjllNzM3MDE3NGQxNmQyZmU4OGU0YTk4ZGQ5OTlmY2FiMzZlOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZjkzZTRkYmZjOWMzNzhjYzg0NzhmMTNiMDMxZmQxOTFkMTAzOWRhNmE5MGE1YjE1YmZlMTk5MDFkNmMxNmMyMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOWIyMjNlNTRlMTc4ZTRjZmQ4OTRiODA4NzAxNmNhYmEzZmE4ZmNjMTJmN2M5NDZlNjVlMzMwNGNhZjE5YmEzMSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYmM3ZThiZjA3NmY3YjFjNTgwN2RiNTg3NDE2OTg0ZWU1YTAxNDdlOWM4NzNkZjE1ZDQ3ZDg3YzE0YjgyMGUyNSJ9"
+        },
+        {
+          "resource": "repo://src/main.cpp#L371-L372",
+          "version": "repo-lines-v1:sha256:a06654f59911f4b2d9fae202042cdd022c8e0e20d208abc2d554d3c2bf947ba7:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNGFkMGNjNmI2ZTFjZDJiZmE5MTdjMzI1MGFhYWNmZDM4ZjgwN2M1MzkzYWE4ZGM2ZGEyMmNjMGVjMDlmOTMyNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZTM5NWYxZDJmMGU3YTAzYWY2MTYyZWUyZTI1MWM3MjQyM2JmMTUwODljYWZmYTVhOTNiNjAwZTY3ZTE2ZmVhOCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2FjYTg5NDNmYzhlOWRmZjFlYTQxNGQ4N2E5NzA1YjY3ODdiMTIzNGE5YmJkNzIxOWMwODdhNDQ2NGNiYjEyYyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmVmYmRkOGVmNDg0YzY2ODFjOTg3ZGFiMjI5OTM5OTk1ZGU2M2Y0YzQwZGQ1ODJlYTFiZTY2YmYwODYwNGYzZSJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

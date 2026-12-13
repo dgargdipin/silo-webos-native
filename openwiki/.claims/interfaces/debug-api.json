@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:82339bcf850441b4a05f2e5ceafd1016c74db48bd5e988d1ae2a16010d6a1db9",
+  "claims": [
+    {
+      "id": "claim_e6770af1eade408daf89c728de39ae05",
+      "statement": "The debug listener starts only when a flag file exists and the token is non-empty (fail closed), binds loopback unless the LAN flag is set with a token, and uses device port 9999 or host port 1997 (SILO_DEBUG_PORT override, 0 ephemeral).",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L65-L72",
+          "version": "repo-lines-v1:sha256:f1c1fa29d6610666263539b51440332190c03150d851bf835a02ce0ff9ed99ba:eyJzZWxlY3RlZExpbmVDb3VudCI6OCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNzgyNmQ2NTc0ZmZjMzEyYmRmM2YxMDdmYTVlZGIyNDgxZmYyMWQ1OTkxMTVlMDFiMTlhNDA4YTkxMTg2ZDJmYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMmQ1MzVmOTdhZDBkYTRhNWVkNzZhNWNlNzAzOTYyY2FjYWZkNWUyNzc2OWZhZjA5MTY5MjhjOTQ5YTczOTFiMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiY2E1NzdjYmM2YThkNjczMTZmZWY5YTBkN2Y1NWQzMzE3OWI4ZjY4ODlkNDFhZGU3OTliYWM4YWM3ODQ2OWVkNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmMxYTcwZWM2YmNhNzhmYjliNDZlNTE3NzUxMmE3YmYzNjRmYjVhMTc3MzU5MmQ4NDZlNDI4ZDhmY2M1ZGVjZCJ9"
+        },
+        {
+          "resource": "repo://src/platform/debug_server.hpp#L37-L47",
+          "version": "repo-lines-v1:sha256:76fa747d619a69c20bacc36733148664d68d0c5501e26bd7d76a6c49c641483f:eyJzZWxlY3RlZExpbmVDb3VudCI6MTEsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQwNThkYjJlMjAxMjJlOWU1NmEzZmQ2Nzg0NmM3MGFmZWI0YzFjZTFiZWFkZjI2MjdhYzhjNzE2ZGE5Y2E4ZjIiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjFlMTU1ZDAxYjRmMGYxNzRkMDU0NTcxZDljODFkNDUyNGNmMzJmMjFiZTRhZGExZjNhOTFkYTg0YmY4ZmQ3NDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY4YTE5MGU5OTMyNzIxYmFlMzU3ZmIzMzhmNGQ2YjkwYTgzMzljY2U4N2EyZGUzMjZkMDNjZjdhNjc3ZmQwOTQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjRhOThkMDhiZWNhOThiNjE5ZDQ3MDYzNTljYTE1N2YwNDVlMDcwMTJhN2NkYTg3ZjQ3ZmNlNTNkOTk0NzY0MGEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_bb751ee5dbc145f8b2c3a2707418a3f4",
+      "statement": "Token authentication runs as a pre-routing handler, so an unauthenticated request receives HTTP 401 before any endpoint is reached.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L117-L123",
+          "version": "repo-lines-v1:sha256:c9ceb4de06e659d9ce3cbc831e738f9c9ce78d5286903e55b38b107a2ebf59b5:eyJzZWxlY3RlZExpbmVDb3VudCI6NywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYjc4ZmYyNmEwNjljZWNjOGEwNmNiNTZjNWEzMDdiMzAxODk1YjViMzVlZjEyM2M0YzE5ZGUwNzA0MjgzZmU4ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNTljMTM1OTA2NjU2MzIzZDFjNWVhNDE2NTRlZTY2YWZiNTg1YWNkY2ZhZWFjYTEyMWQ1ZTMwYmYxOTNlZWRkNyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2YxZmE4YmY4NmNmNjdkMDIzYWRkNDJkYjFjY2UzZGIyNDNhN2E5YmZiMjFhN2I4ZjY2OGQ0ZWJiMGNjMTdkZiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTQwMjMwMmFmOGQ0NzU1NTcyYjE2Nzc0MmI2NTViNWNiMWYyM2IxOTcyNTk2NmY5ZWYyY2Y2MjU5OWY5MjMzOCJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_9c03121eb0ce473eb7c87d1f4ae76269",
+      "statement": "/state returns route, focusedElement, a preorder element array (type, id, text, rect, visible, parentId), a player JSON object, the last 50 log lines, and legacy state/width/height/frames/presentErrors fields.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L244-L276",
+          "version": "repo-lines-v1:sha256:1485715f4222e30bd85cb4c3a76b8004b9cd115bcb3257c8da1a7a1dc68c4dce:eyJzZWxlY3RlZExpbmVDb3VudCI6MzMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjVlNTU4ZjNlMjk2YzZhZjliN2UwMDJjZDhjMGUxMTFhNDgyZDhmMDY0N2UyMTk0ODIxOGZhZWU1ODg2OTI3OWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImQyYTllZGQzMDdmN2UxN2RmN2QyMDQyNjM4NWI2ZTc3ZDBiZTY0N2RiNjE4NTkzNzQ5ZjM1YjliNGE4ZDNmMTUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6Ijk3ZGZmYzcxNGQ3NDQyMDAyYTdiYzdhOTU4MzVkZTAxYzc2ZTcyNGUyYWJiZGIxOGY4M2JlNTEzZTdiMmQ5ZTMiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjljMTgwMjA4YjkzY2UwMzdiNzg3ZmUxNTk5OTAyYjVhYWJmNWE4NjhmMWIwMWNhOTQ1NGJjM2JlNmFmNTlhMGQifQ"
+        },
+        {
+          "resource": "repo://src/platform/debug_server.hpp#L51-L76",
+          "version": "repo-lines-v1:sha256:94afd7ee4cc90f372c120f09584fa5e0d22246d83b3b58b44dcea48c1e403d72:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijc5YTQxMWYyMjQ1YThhMzJmMTZkYTQzZjcxMjkzNDAwM2NjZjY1OTc1MGVjYmRlMjc5NTllNjQ4NDkxNGMwODEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6Ijg4MmRkNzAwOWIwNTJkY2QzZjBmMGI2NjY4ODgyZmJlYzg4NjE1NDgyOGNjMWQ0NDc0ZDMzMTA3Y2MzNjZjODgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRhOThkMDhiZWNhOThiNjE5ZDQ3MDYzNTljYTE1N2YwNDVlMDcwMTJhN2NkYTg3ZjQ3ZmNlNTNkOTk0NzY0MGEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQyYjljYTM3YTk5YWU1N2M0ZjQ0YWYyMDIwYmU0ZjY4OWM5ZDYwYWVmYTI2MmFhODFiMzQ3NGY3OTllYmEyOTQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_998afdd92df0425182db97f834a5685c",
+      "statement": "/screenshot serves a PNG via a generation-checked request to the EGL frame thread with a 2 second deadline, so a superseded or timed-out request never receives stale pixels; unserviced or failed capture returns 503.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L214-L237",
+          "version": "repo-lines-v1:sha256:7e62199097abcf0672fdb96490c4d50b7f040ee0ef386647378f6bc844177c64:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVhOGQ3MWNhNGJkOGRiZDliNWI2OTRkMzI2YzdkMTAwZTQ0MjcwMjExNjBjNDQxNTUxM2EzYzNiNmM5M2ZmYjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjQxMmNhMzQ1Y2NmNzViZjljMDgwNmJjZTY5NWJlOGRlODA4Yjc5OTg0MjUxYTdhNTRkMjAyY2Y2MTAxZGQ0NTEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjdlNDkzNTZiMjBjOTQxZGQ0YjRiM2M3ZTJhZGQ1OWYzZTQ4OGUyZDdiNmZmYWJlMWZlNjEwNjJjNjNjZGI3YzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQzNzVmNWU0MWEyYzQ1MDRhMGIyNmMwZGRlMGVjMDQ0OTM4NmY2OTk5NTE3ODllNDNjOTI3ZGM4NjFhZGVlNWUifQ"
+        },
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L23-L23",
+          "version": "repo-lines-v1:sha256:ff988101e1cb3af7fe9f6e79a73651b745f3dd508b605aee068fb4ffec510c4b:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmY5ODgxMDFlMWNiM2FmN2ZlOWY2ZTc5YTczNjUxYjc0NWYzZGQ1MDhiNjA1YWVlMDY4ZmI0ZmZlYzUxMGM0YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmY5ODgxMDFlMWNiM2FmN2ZlOWY2ZTc5YTczNjUxYjc0NWYzZGQ1MDhiNjA1YWVlMDY4ZmI0ZmZlYzUxMGM0YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjNlYzA5ZGY0ZTYyM2M4NTQyZmFhNzI3ZTAxYzBjNjg2NTRlODBjODM1Yjk1YTg2ZDNkNGE1OGRhM2Y3ZmE3NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTNjOWNlZGEzMGI4OWQ1M2U5NGQ5YzA1MDRhNjllNWIyMjViNWU4YTdhNWQzNmY2MzE1Yjg1OTMwZmM4ZTkxNiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_329441c559844e08b34f95c9ced3c52a",
+      "statement": "/input accepts up/down/left/right/enter/back/longpress with 200 when queued, 400 for malformed or unsupported keys, and 503 when no handler exists or the bounded queue is full; acceptance means queued, not executed.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L141-L163",
+          "version": "repo-lines-v1:sha256:79c6003311c113eb7bfa09d8e0cd7d312c59f6cfe13e12fc4b75127c9d06c06b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImUwMzRjZTliZjUzNjFmOWIzOWYwYWMyYzI4NGZmMGQ3Njg4M2Y3ZTI5YjhiOWFjNjUzYWI2MmM5NDRhMjJhOGUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjIyZDExY2FmNDNlOTdlZjM2OWU2YmVlZDFhMjY4YmQwNTgzOGYyOWI5ZGQyNTRiZjY5YmE2NDg4NDE0NzIzNGEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjQ1NmVmMmFmYzY3NjRhMTNmOTYzNmRlMjViOWJlZjhjMWNjMDVmNThkMWY3YTAwMzU5ODkwNWU1MjVlMGMxN2EiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImIwYmFlMTMyMWZmZjVmZGIwNTc5ZmQzNzVmYTVhOGNkMDk5NjVlYTRlMDJkOWM4MjAxZTNiOTgyMTVjMzVjZTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_4aa5f0317fc34c9f8a4e5d8fb3935eeb",
+      "statement": "Frame-owned state is published as an immutable value snapshot under a mutex, so HTTP worker threads never read live player containers.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L239-L242",
+          "version": "repo-lines-v1:sha256:1fa557ee8f61b44212a8235e54c5b8d7abfc29c20d8c109643012486ee02cb10:eyJzZWxlY3RlZExpbmVDb3VudCI6NCwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNDBlOWFkNDdjNGU5ZWU1Zjc4NjA0N2FhNzA0ZjcyY2NhMGVkYzdmYWEyNTg2ZTI1YzcxMjYzZWJlYzQzNmM1NyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNDEyY2EzNDVjY2Y3NWJmOWMwODA2YmNlNjk1YmU4ZGU4MDhiNzk5ODQyNTFhN2E1NGQyMDJjZjYxMDFkZDQ1MSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNWU5YTBhNzMxMzA5YTU3ZWE5MTY1MjZmZWQ4NjgyZTc0MTJmNTZhZmFmNTIwODZiZTA3NmU0MDQ0MjNmZGFmOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNGUyNTEyMjFjYzA2MTRiMWI4ODYyNGJmOGY5M2MyNWQ3MTMwOWY1YTc2MGEyMWE2ODQzYTYxZmQ1YjEzY2I2NCJ9"
+        },
+        {
+          "resource": "repo://src/platform/debug_server.hpp#L87-L87",
+          "version": "repo-lines-v1:sha256:876e3364ce6b5bf97999bca867770ec1fe425cb31c70a99f085f3d31e9e411cd:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODc2ZTMzNjRjZTZiNWJmOTc5OTliY2E4Njc3NzBlYzFmZTQyNWNiMzFjNzBhOTlmMDg1ZjNkMzFlOWU0MTFjZCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiODc2ZTMzNjRjZTZiNWJmOTc5OTliY2E4Njc3NzBlYzFmZTQyNWNiMzFjNzBhOTlmMDg1ZjNkMzFlOWU0MTFjZCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGNlYmI3MTQ0MzRjOWQzM2E5OGFhZjIzNDc5ZDQ3NDhhMzRmNmVlYWNiNGQ0NjQ4ZmE0YzY2OTUzM2UzOTBjNiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTVmMGQzM2RhOTlkMjRlMGM0YzY3YjU0YTlmYmZhMjBkNTgxMTQzZDI5NTA4YjRlMzNhNjEzZjA4YmI3NDQ4ZiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_fecaf6b262d4486cb54170b774705231",
+      "statement": "silo --headless starts the same shell runtime and debug server on the host without a GPU or TV, reading gate files from SILO_DEBUG_DIR (default cwd) and honoring SILO_DEBUG_PORT.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/headless_shell.cpp#L14-L40",
+          "version": "repo-lines-v1:sha256:f23a8e596b1aaa9ff2df45276c6e2cb51be2dfb82cdb2276254b339357a376d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVlOWQzNjg2ZTk0YWIzYWQyNTY0ZmFkODViYTA5MWYzOWE0MzMyNWI2MDc2YzI4YzY2NDdlYmRlZmQzYjRlNmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA5NzQxZTdiZjA5OWZkMDI4YmM2MTk5MGQzZmMxYjNjNzY3ZTQ0YjYwYjkyZTQzNzg4ZmRhN2U5YWVmYTM5NzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM2ZmNhYzZkM2EwZTk2MjU4ZGUxMzM1NmFjZjhkOTZjODQ3YjBlMWI1MWI5YWY0YmVhYjFkY2IxMjZhZmYwNmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyOWY3MDdlNmQ4ODJkMTVmNDI1MGM5YWViOTk4MWE4NWI3MDM2YzUzNWMwYTdlZWE1NGUyYTUzODM2YTJhYWQifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "pages": {
+    "/openwiki/architecture/direct-play.md": {
+      "pageVersion": "sha256:8492b6c9b70809533a32a77d86785ed575aab2fa6fd4fe5cf909afb5e38350f3",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/architecture/native-shell.md": {
+      "pageVersion": "sha256:ef5618ad7198bdcc3a1f64ed1879e1e1633bb14aa576a1f344aa43c2e8ad78b2",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/concepts/focus-rules.md": {
+      "pageVersion": "sha256:36289f6ab6167f27826def0b0478fa5070c4ed11906f92d522089e2d25994291",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/interfaces/debug-api.md": {
+      "pageVersion": "sha256:82339bcf850441b4a05f2e5ceafd1016c74db48bd5e988d1ae2a16010d6a1db9",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/quickstart.md": {
+      "pageVersion": "sha256:b60f6fac4f88a6374a8b2921f047337d44f5bbcdca906ea4775ce9a3603c3f83",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/status/known-limitations.md": {
+      "pageVersion": "sha256:a886eba5584a35ded1eb5163fc9d3679715c0ce70341c895afd1780ff70c83aa",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    },
+    "/openwiki/testing/test-rig.md": {
+      "pageVersion": "sha256:5bd4fdb73dd265d568867f759fc9d0fa3914dcdc7f3af8e13f26196888662e7b",
+      "completedBy": "pi",
+      "completedRunId": "c60dac1b-88b6-4593-88ab-7415e7660344",
+      "gitHead": "17235055d0fc916cbc1edb074948d991b275e21a",
+      "sourceFingerprint": "sha256:c8f6015f07d9d3c2ae9e95a3ba9a5949436d4c245edae1a4cf0b323b16b8c57a"
+    }
+  }
+}

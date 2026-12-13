@@ -1,0 +1,74 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:5bd4fdb73dd265d568867f759fc9d0fa3914dcdc7f3af8e13f26196888662e7b",
+  "claims": [
+    {
+      "id": "claim_b36ba8625137400d93533e37ec8e2101",
+      "statement": "The host build and test suite run inside Docker (silo-tools:m0 or a digest-pinned gcc:bookworm) with ccache, because the workstation has no host compiler; BUILD_ARGS and EXTRA_PACKAGES customize the run.",
+      "evidence": [
+        {
+          "resource": "repo://tools/host-build.sh#L1-L24",
+          "version": "repo-lines-v1:sha256:7724e3ddf23e0bc6366548fc43be4d57f253256c7663c5e5db3d02e5be64705b:eyJzZWxlY3RlZExpbmVDb3VudCI6MjQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4MDc2ZDNkMjhkMjFlMDIwMTJiMjBlYWY3ZGJmNzU0MDlhNjI3NzEzNDQzOTAyNWYyODJlMzY4ZTMzMDVhYmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjMyYzQ4NThlMjJjYzJjOTY3YjQyMTUwZmE1NTA1NjJhMmM4MzljMmNlYmNhYWI5MWNhYmRmNmY0ZGEwMjAwMjIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6Ijk5YjJlMGI3Mzk4NGFjNzU1ZDdmNmI1NDUxMTUyOTM5NzgwMjczYjM1ZjVjMGQwNmVlZGQzYmE5ZTFlM2IyOTEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_7c40bbf8b88a411fb9d7766841cd2ebe",
+      "statement": "The leak gate runs two phases - ASan+UBSan+LSan, then Valgrind with --leak-check=full --error-exitcode=99 - and exits non-zero on any finding, ending with LEAK GATE PASS only when clean.",
+      "evidence": [
+        {
+          "resource": "repo://tools/run-leak-gate.sh#L1-L34",
+          "version": "repo-lines-v1:sha256:f7923c444866e67c57521006593b1ae54530b35e37bac878eefcc652c0b32c16:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4MDc2ZDNkMjhkMjFlMDIwMTJiMjBlYWY3ZGJmNzU0MDlhNjI3NzEzNDQzOTAyNWYyODJlMzY4ZTMzMDVhYmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM4NWI3YmIyMjgxZjE1Y2VlZjc0MDRlOGFhZGJjNDQyYThiZmE1OWNlNGJhNTdlZjNiMzAxNzQ4ZmY0OGE4ZTYiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjowLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_87738bf7cf784aaea13b01f3319fd5b5",
+      "statement": "The golden harness runs the host driver to produce Home rects JSON and three shell frames on an explicit clock, compares rects structurally and decoded PNG pixels exactly, reports the first differing pixel and count, and never updates the expected baseline.",
+      "evidence": [
+        {
+          "resource": "repo://tests/unit/check_shell_goldens.py#L39-L128",
+          "version": "repo-lines-v1:sha256:aea83962f4cf38c44ec09a604c8cd2a7ca000a5728fa4907d24ee45384f053da:eyJzZWxlY3RlZExpbmVDb3VudCI6OTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYzZWM3NTNhMDlhZDkwZTI1ZGQ1NThkOTMxOGNhOTFhMzY4ZjZkNGEwNDc5NzBmNzNiYzY0N2MyOTg0NmUwYzkiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZjMDk0MWFlZjI5Yzk1ZGUyMmZhYTcxMTUyZTJkZGE4NGQxY2IyZmQyZmU2N2FmM2Y0ZWYwMGRlMTkxNTk5YWIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjhiODMzNjRhZTBmYzQ2M2Y4ZTg4YTRmN2M2ZGIzMDhhNDZjNDVmNzIyYTE2MzQyODZlZDAxNTk1OWMwZDdhOGQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjFmMjE3MTUwMzgzYzkyZjI0ZjEwNDY3ZTE1YTZkNGJiOWQ3NWE2MTU1YTBkNjlhNmE2NmIwZjgxYjA5M2Y5OWUifQ"
+        },
+        {
+          "resource": "repo://tests/unit/shell_golden_driver.cpp#L1-L10",
+          "version": "repo-lines-v1:sha256:17cb1959667a6bc4709112ac38cddcf53cd6492034087280e6feb9f7986424b7:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjczNmIzYjk5YjhhMWNlNjEzMWVkYjhiNWE0MTY3OTlkOGVlMjIzNDRiZWZjZGE5MjM5MDMxOWNlMDA3N2YxNmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImIwM2E0N2I4YjA5ZWE1NmM4MGE4ZTI5NzljYjQ5Yzk4YmU3ZTUxZGE3ODEzODBhM2ZhMWM2ZTc2NmVhMjQ1M2QiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImQzY2E0ZGI2ODYzZGRhZDIzMWRhOTQwNzc3YTA1OTFlNmJiMjg1ZDk1MmUzNTliZjI1YTRkZjVjMGYyNWFkMDcifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9280bcd27d9344c4ac23f6b8eb12ad1d",
+      "statement": "The Mesa llvmpipe check is opt-in (SILO_M2_MESA=ON) and compiles the same gles_shell.cpp used on device; it requires the llvmpipe renderer, exact alpha, RGB tolerance of 2 except at most 0.1% of pixels, exact focus probes, and the default build remains Mesa-free.",
+      "evidence": [
+        {
+          "resource": "repo://CMakeLists.txt#L149-L164",
+          "version": "repo-lines-v1:sha256:eb933ae504c9d28e01506b6705bb855563e281303d50fc58f1a40d4c90940cf7:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjI3NmExNzA1ZDJmZWI3NTI5Y2Y0YTUxZWE2NDU4N2E1Yzc2MTdhY2M5ZGExYzBjOWQwN2Y2ZjIyMzM3NGIwNzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE0ZmFjYmVmNTQzZDk3ZTBkYThlYjU5NDM5ZDc1M2MyNzIzOWU2OGIxNWVmMzEzNmVkOWZlZTYzMmRjNjlkMjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMzOGVjNDRhM2M4OTI3ZmIzNzdkZDc3MGJmNTFiYmRhNjBhNjQ4YzZlYmRlMmQyNzM3OGU5YjFhZjE3NmU1ZjYiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjBjNTQwY2I0MWJlNmY5NTYwNmFkY2NhNTBhZjRlOTI4YTU5ZTU0MWQ4MGZiMTFiZjY4MTk2NmM1NGRhMWYwZTkifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_9f5ec20f61844300a1b98c4c5aa6ed00",
+      "statement": "The device evidence runner identifies the executable the TV actually runs (hashing the IPK's packaged ELF or a named staged ELF) and the fixture artifact actually staged, treats a changed pinned artifact as input failure, and propagates the run identity.",
+      "evidence": [
+        {
+          "resource": "repo://tools/tv_run.py#L14-L19",
+          "version": "repo-lines-v1:sha256:bc1b99a8726993751ef318d99a75cc4c331fb5edfaa2fe8d3174f61e5366ee9a:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmY3NzU0MmVlMzUxNmM0MTBkMWVmMThmNzM3Yzg2ZTk5YWRlYTA4ZjdjNTE1Mjc3OWQxNmI4ODMyMzdhMDkzOCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOGFmMGIxY2RmNDc1MTUyMjU4MmZjMTc1M2UwNTI0MmYxZmM4NDdhMmYxMGVjZWY1ZjNiNDllNDgyYjNiYTg2OSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMzM1ZDQwODgyNGJlNTUwZjI3MzQwZTZhZmIwNWE1ODA5MmU0MWQ0OGNiYWNkMTk2MzY5Y2E0OTNkYmU3ZWU5NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTc4ZTg0N2NjZTJiNmM1ZjQ0NDM4YTdkYmJkZmZlZmZmNWI3YTUzZGNiYmMxNTQ4ZDBjMGNmYWVjOGFiNGY1YyJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_85a2d87a3c004d59a50a8cc258f739ad",
+      "statement": "Debug screenshots are captured from the rendered back buffer on the frame-owning thread with a two second deadline and generation isolation.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/debug_server.cpp#L23-L23",
+          "version": "repo-lines-v1:sha256:ff988101e1cb3af7fe9f6e79a73651b745f3dd508b605aee068fb4ffec510c4b:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZmY5ODgxMDFlMWNiM2FmN2ZlOWY2ZTc5YTczNjUxYjc0NWYzZGQ1MDhiNjA1YWVlMDY4ZmI0ZmZlYzUxMGM0YiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZmY5ODgxMDFlMWNiM2FmN2ZlOWY2ZTc5YTczNjUxYjc0NWYzZGQ1MDhiNjA1YWVlMDY4ZmI0ZmZlYzUxMGM0YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYjNlYzA5ZGY0ZTYyM2M4NTQyZmFhNzI3ZTAxYzBjNjg2NTRlODBjODM1Yjk1YTg2ZDNkNGE1OGRhM2Y3ZmE3NSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTNjOWNlZGEzMGI4OWQ1M2U5NGQ5YzA1MDRhNjllNWIyMjViNWU4YTdhNWQzNmY2MzE1Yjg1OTMwZmM4ZTkxNiJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

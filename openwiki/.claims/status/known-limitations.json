@@ -1,0 +1,30 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:a886eba5584a35ded1eb5163fc9d3679715c0ce70341c895afd1780ff70c83aa",
+  "claims": [
+    {
+      "id": "claim_ae39258df6c94dde89a7d7ad4c9260ed",
+      "statement": "AV1 DV-off is not implemented: the app fails explicitly with 'DV-off AV1 Dolby OBU strip not implemented' rather than feeding unstripped Dolby data.",
+      "evidence": [
+        {
+          "resource": "repo://src/main.cpp#L1170-L1170",
+          "version": "repo-lines-v1:sha256:0fba2d3e8043ccdc1f52f17b9ee00b59403375061c957f664ab426dba4f9cb12:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMGZiYTJkM2U4MDQzY2NkYzFmNTJmMTdiOWVlMDBiNTk0MDMzNzUwNjFjOTU3ZjY2NGFiNDI2ZGJhNGY5Y2IxMiIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMGZiYTJkM2U4MDQzY2NkYzFmNTJmMTdiOWVlMDBiNTk0MDMzNzUwNjFjOTU3ZjY2NGFiNDI2ZGJhNGY5Y2IxMiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiZjhlZWVkMWZmZjVlOWE0N2ZiYjYxZWFmMGVmYjhiNGNiMjhlNGQ0ZTczZjU3YzRmYzdhYmFmZTRlOTVmYmU0NCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMTY1Njg1ZjU1ZjQzNGUwOWExYjQyZTU3YWE1ZjMwMDAzYzMxMWU1MWQ5ZDMzZWZiNTcxZmU4NmY1NmQ4ZjA3YiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_a0a00e9a14ab42648a2aadc5fbe62e95",
+      "statement": "P7 DV-off is refused with 'P7 DV-off not verified; use native Dolby Vision' until the stripped HDR10 base can be verified.",
+      "evidence": [
+        {
+          "resource": "repo://src/main.cpp#L1176-L1176",
+          "version": "repo-lines-v1:sha256:9062b5b48f46b661aabaeb4d91c8c7abbbd90a8a08366c95c0787f815c037313:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOTA2MmI1YjQ4ZjQ2YjY2MWFhYmFlYjRkOTFjOGM3YWJiYmQ5MGE4YTA4MzY2Yzk1YzA3ODdmODE1YzAzNzMxMyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTA2MmI1YjQ4ZjQ2YjY2MWFhYmFlYjRkOTFjOGM3YWJiYmQ5MGE4YTA4MzY2Yzk1YzA3ODdmODE1YzAzNzMxMyIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOTAxOGU0ZjQ1Njg5OTgyZDMwMDlmZTRlZWI1NmM4ZDk3Zjc2NjJkOGY1MDI3NjRjNDVhZGM4MDAxNTkyYThjOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYTQ0N2Y0Yzk0MzAwNmIxZTAxMjE2NWUwYTk5MzYwYzdmMjRlMGQwNjgwZjQ2ZWUzZGRlNjI3M2UwZGQwMWNlNCJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

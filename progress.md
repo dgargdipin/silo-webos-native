@@ -581,3 +581,10 @@ vendoring manifest/README (final review)`):
   green (unit + m2_shell_goldens). Real bug found and fixed by the
   experiment: the painter's color-attribute offset advanced two vertices
   instead of two floats. Mesa wiring is opt-in only.
+- M2 Task 8 complete: OpenWiki initialized (7 canonical pages + generated
+  indexes: quickstart, architecture/native-shell, architecture/direct-play,
+  concepts/focus-rules, interfaces/debug-api, testing/test-rig,
+  status/known-limitations) with Claims and successful finish; search works.
+  Known blemish: quickstart's Claims were first submitted against the
+  completed known-limitations job by mistake (page prose unaffected);
+  reconcile on the next OpenWiki update.

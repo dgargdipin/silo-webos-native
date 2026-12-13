@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:b60f6fac4f88a6374a8b2921f047337d44f5bbcdca906ea4775ce9a3603c3f83",
+  "claims": [
+    {
+      "id": "claim_e4fcfda8a08b4f1b8d53d86c1ec218e3",
+      "statement": "Silo's vision is a premium remote-first webOS media app with three pillars in priority order: playback fidelity and reliability, effortless viewing, and source independence across local media, network libraries and Ether.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L13-L22",
+          "version": "repo-lines-v1:sha256:d17395e2a80728bf934d900f6367f0b4f4c0574349fdb2eaccc84e51349fdc87:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjU4MGVhNzU2MWYyYWM4ZWE5Nzc4NDBiYmE3YzA0ODBkYzhhZTc2MmRmNTM4MjFkNzNkMTNhZDAzODc0ZDg4OGEiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAxYmE0NzE5YzgwYjZmZTkxMWIwOTFhN2MwNTEyNGI2NGVlZWNlOTY0ZTA5YzA1OGVmOGY5ODA1ZGFjYTU0NmIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjUxZTY1NDQ0ZWIzYmE3ZjU5NjFlMzNlMGQyZDRhYzlhNmM1YmRiZGYyMTY1ZTRjZjNmYmRjODNlZTM0NDhiNzQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjIzZjA5MTA1MmUzNzJkZjcxMGFkN2RjMzI0MmIwZmRmNzU2ZTA3ZThlMzdjYmUyNDdiNjcwOWU1MGViZWZlZWYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_0514a571884f421aaebeb12863cb4621",
+      "statement": "The milestone sequence is M1 playback foundation, M2 native shell, M3 standalone direct player, M4 library and premium experience, M5 Ether and unified discovery, M6 playback depth, and M7 hardening and cutover.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L188-L204",
+          "version": "repo-lines-v1:sha256:51545d74b258adae6b42fd7c0644c255f79a3ce3f1c2dab2629e90c39d34ccbc:eyJzZWxlY3RlZExpbmVDb3VudCI6MTcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA4N2NlMzFkM2YyN2ZjZDFlNThmZTliYTFkYTcxMWRkMjE5NjhmYWE3MmQ2ZmYwMDAxNTkzYTdmY2QwMGU3OWUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhiMjRhMWRjZjVjZWFlODIzZjE1NDBmZGY5NTM1NDY3N2EwN2RkYmVhZjNjMDdhZjI5MjdjMzY0ODdmYzdhZjkiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjAwMWYyZWMxNzU5M2MxMDU0ZWI0NjM2N2Q4NDUzZWYyNGExNzNjZTk2YjcxMTdkOTFmOWE2OGQ0NGZlZjhiMDEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjU0MWMwNWE1NzE4ZWEwYTA0NmI4ODZjZjI1MTkxNThjYjJiZTZjY2U3OTAxZTlhMzhkNDQ0MGFjMDdmMWRkMzEifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_bd9db56c336a4967ba528c26e7484a94",
+      "statement": "Host builds and tests run through Docker via tools/host-build.sh because the workstation has no host compiler.",
+      "evidence": [
+        {
+          "resource": "repo://tools/host-build.sh#L1-L10",
+          "version": "repo-lines-v1:sha256:e48675106469ace9284b1d87cdc5f94783d8ab2e5238d20697e24fd443d6343a:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImE4MDc2ZDNkMjhkMjFlMDIwMTJiMjBlYWY3ZGJmNzU0MDlhNjI3NzEzNDQzOTAyNWYyODJlMzY4ZTMzMDVhYmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUyMjkzNjk0NWMwNDUyYzc2N2Y0NGU4YWM4OTY5ODkwYTZmYmE1YWY0NzY4YjdhMzg3NjUzY2UyZTdlZTE0YjMiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjowLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImUzYjBjNDQyOThmYzFjMTQ5YWZiZjRjODk5NmZiOTI0MjdhZTQxZTQ2NDliOTM0Y2E0OTU5OTFiNzg1MmI4NTUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImRjZGUwMjA3NzU1MjljODA3ZjRkNjI4ZWZhYmFkZDYwNGNiZmZmMDY1ZGY1NmMyZjc1M2E5NTBkZmJkMDNkYmMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_468f2c45f4c944ecb379c3f21cfc9243",
+      "statement": "silo --headless is the host entry point that runs the shell runtime and debug API without a GPU; SILO_DEBUG_DIR selects the gate-file directory and SILO_DEBUG_PORT the port (0 = ephemeral).",
+      "evidence": [
+        {
+          "resource": "repo://src/main.cpp#L140-L152",
+          "version": "repo-lines-v1:sha256:57cd2b09a18f8de9fd734f8675e2f21ea8b2d10bb08b3ee6e834cce744b6f5da:eyJzZWxlY3RlZExpbmVDb3VudCI6MTMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2Y2RhNWMwNzZmODM0MzFmMGExOWZiOGIxOTE1ZjYzOWQwNjZhMjA0MWY0NTZiN2ExZjM4YWRkOGNlNDA3MDYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlhMzQ5YmJkMWEyMTEwNGYwNTFlMzRiMmM4YTllNzBjYzdmYmI1MGJjMTlhNjc3ODFmMmExNDBjMzg2ZDk0MzgiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjI3ZGI5ODVlNDRmZWNmN2NmMTcwMjY5OWVjM2UwMzgxMmQ3NGNjMDE3YTAyM2ViZTcxZTUyM2Q3NGVjNTFlYzEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYxODU4YzI1MTk3NjJkN2Y5MjI2MzE1ODg5MjQ3ZTQ5MzgwZmI1ZjhhYTlhMzMyOTIxNDZjMjMzM2U2YWEzMmMifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_412b13cef2f248729da7edc48dc70903",
+      "statement": "The ARM build uses the webOS SDK CMake toolchain file and Ninja to produce build/silo (ELF32 ARM), and tools/package-ipk.sh packages a staging directory into the dev-mode IPK.",
+      "evidence": [
+        {
+          "resource": "repo://README.md#L41-L66",
+          "version": "repo-lines-v1:sha256:dab87d8db06efa9ced8647577b4b00f2be0044cdf95e0e7da05781469bef629e:eyJzZWxlY3RlZExpbmVDb3VudCI6MjYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjNlMDhiNTRhOTc0ZWEyYTA5YzcyYWViYWFmZjRkNmViNmFlZThjNWJiODA5NTUxYTg4ZjUxMTM2NDczYTQyMjAiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjhhNmU3NmFmNDM5ZjU0YWNmMTA5ZmE2NWE2NDY0MGZhNzNiNTY3ZDI0NWY4NDBhYTBhYjBhNTJiNzgxZjFjMjciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjRmZjdkMmViMGNlMjdhZWUwYTYwYTg4OTVhZTY4NDU4OTI1MjA1ZWI1MTJhNmVmNTA1ZjUzYWFkNGZmMjZhNDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImJmZTkwMjAyM2YzZmUxNzZiODZkYTQwMjk2YWY4ZWJlZDQ5YTI5NGJkMzVlZWZiMzQ4YWFjNWI1NDNlZTY4MDIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_79bcea24996d45db89fe3a325181a8f4",
+      "statement": "OpenWiki is the onboarding and architecture surface maintained from milestone M2 onward.",
+      "evidence": [
+        {
+          "resource": "repo://docs/superpowers/specs/2026-12-13-revised-product-direction.md#L221-L222",
+          "version": "repo-lines-v1:sha256:f3f6c4f3f44bd76a944eefe803f1c7b8b1161a8457483872e1e759620bfd6931:eyJzZWxlY3RlZExpbmVDb3VudCI6MiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiZDdkYTcwYzU2YWJmN2U0MGRkODAwZjRlZjY0YTg3ZGM1N2M4NDQ5YjNkOGY3NmI5OWUyOTg5ZTE3OTdhZDczYSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiYTQ3MTljODBiNmZlOTExYjA5MWE3YzA1MTI0YjY0ZWVlY2U5NjRlMDljMDU4ZWY4Zjk4MDVkYWNhNTQ2YiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOGM5MmUxNTRlNmFiYTJkNjJlNGMwMDc3NThiZGU3ZDYyOTIwODc4YmNhYmEwZmUwMjYyMmIxNDI3YmQzMDhlNSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmE3YmMxYTI1MmE0MGQ0NzJjYTVmYTQ4OWM0ODM5ZGQ0ZmY5M2Q0ZjdiY2E1YWUwNWI4MWIxN2U2MzMyMzhhYyJ9"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}

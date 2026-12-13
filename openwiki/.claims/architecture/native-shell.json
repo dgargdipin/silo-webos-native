@@ -1,0 +1,110 @@
+{
+  "schemaVersion": 1,
+  "pageVersion": "sha256:ef5618ad7198bdcc3a1f64ed1879e1e1633bb14aa576a1f344aa43c2e8ad78b2",
+  "claims": [
+    {
+      "id": "claim_85f8b5f88ef744e4819d126b78e3151a",
+      "statement": "The UI is a retained ui::Element tree: each element owns its children in insertion order, carries styles and solver outputs (rect, clip, effective visible), and is identified by a stable ID that is unique within a route.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/element.hpp#L39-L72",
+          "version": "repo-lines-v1:sha256:fb8231d32fdf543c80791e8aa619195257f59b94577a7509409e9b6d6d370455:eyJzZWxlY3RlZExpbmVDb3VudCI6MzQsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjM4Y2RmZmU2ZDllNTgxYzNhNWQ4MWJhNGFkNzNlYzlmODViZmNjZThjMzMzNjQ4MGQ2NzI5MjliMGIxZmRkNDQiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjYyOGU2MDY0MzkzMjU1NTRmZmQzOGM2MjU5ZTYzN2U4MjRmM2YwNjA0MTU3N2Q1YWViZDU5ZjAxY2QxNDI1MzciLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImU1N2QwMDRhM2U1YWNmMDJjYTgxMzEyOWZiZDVmYzkxYjVlY2ZlNTk3ZjJiYTVhODlmMWVlMGI4MTFiMWQ2MDkiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjNmNzMyODUzNTY0N2VmN2UxMGM1MGQyZWE2NWRjOTMyNDRmMWExNmU3NWY2NzhjMDJjMGU5MDQ5ZTU2MGRlZGYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c5ea95f5f1194322a9b86662319f9e81",
+      "statement": "solveLayout fills the root to the viewport and distributes positive main-axis remainder equally among flexible row/column children (remainder pixels to earlier children); effective visibility is inherited visibility AND local visibility AND a non-empty rect-clip intersection.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/layout.cpp#L52-L56",
+          "version": "repo-lines-v1:sha256:4608b7322dc221c5106cfa48f67359d68c4f17d302d693083f6f743b21016081:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiODBiY2ZlZWUxZDFjOTg5MTM1MDZlNTI2YTkzMDFkOGI0ZjJjZGFkZDI2YmI2YTVhOTNiMGU5MGE1OGY2NTYxYyIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiNjc4NjNjMWFkOTU5NjEzZTlmNWFlMjE2OGJhZmQ0YmFiY2Q0NGMzNDIyNTQ3NDNiNmUwOTYxNjQ2ZWE0OWUzYiIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiODJmZmQxNDllMmQ3YjViMjhiZDQ1YWRkNzc3NjRjM2U5NTU2MTUwZWY4NjFhYjUyMTNjZTkxYTNiZjNmMTNkMyIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiY2I1N2ZkZmY4YTliY2JlNzBiOTA0NTRhYzliZWI3ZjE3MTY5MWVmNGE0ODQyOGY1MzUwNWFlZDk2MTBjYTA2MiJ9"
+        },
+        {
+          "resource": "repo://src/ui/layout.cpp#L81-L85",
+          "version": "repo-lines-v1:sha256:94458ad18e4d33c871e9b0bc823de35dacbe9dc002d7504223e2e84056745768:eyJzZWxlY3RlZExpbmVDb3VudCI6NSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiY2FmODJkMDlmZmNkZmQyYTRlODNjMGQ4MGMyNmYwYjQ2YTQ1MzRkYWY3NzJjMTI5ZTAwNzFlMjljMGUxYTBkNCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiYzRjNmEyZGMwZDRjYTExNTJlMWQ2OWRlYjJjNjcxZTQ0ZDRlZDgxZjQ1YjBiM2UyNjkzNzdiNDliM2ExMTdmNCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiMTcxMzkyZDU3ZDlhNTJjMDgzMTRiZGE2YWFjYjY1Zjc1NTk1NWZjOGJjZDJkYmVmNmVjYWU3ZDU5NWMyMmZmZCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiYzBmZmQ1MzA3MjJhNGUxZjQzNmZiNzFjZTkwYWY5ZmQ0MGQ3OTUxNWQxYTg5OTUxOTc1ZmNmZDg2YjE1M2E0MyJ9"
+        },
+        {
+          "resource": "repo://src/ui/layout.hpp#L7-L22",
+          "version": "repo-lines-v1:sha256:6b91b46c63c84f15420a4e8aac8e188482b0ddfeff88324ef0d7e8738ab9d530:eyJzZWxlY3RlZExpbmVDb3VudCI6MTYsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImY2NDM4YTU2M2U2ZGNlZjNiOTJiYjNkZDM3ZWQzMzkzYjAzMWI0OWQ5MDM2NTdiYTdmNzEyOTk1ZTJkYmJiODUiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjUyYWYzYzNhYmJiNzVhOThhNTA3M2I0ODU1YmVhNjA2ZmI3YTAwMGU0NTU1MmQ1ZGZmZTE1MmZjZDgzY2YxMzIiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImJjYzJjMzRlMzM0MzFjZDFlY2FmZGY1ZjY5ZWUwMmI2OTM2ZTNjNWU1MTI4ZjJiZGQ3N2ExN2UxNTUzMDhmNDQiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjoyLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjZkZTVlMzVkMmNkZjBhZGQ4MjQ1MTljNDUxZTVkMzY1Yzg0MzJiNTU5MGZhNTc1OWYzMTIzZTU5MzMyMjhmNTIifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_c1efd968d156420b8f834f302c864d12",
+      "statement": "FocusGraph is a declared landing order plus explicit per-ID neighbor edges; FocusController owns the single focused ID and FocusAnimator eases poses over a supplied FrameTime using a 120 ms cubic-out curve.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/focus.hpp#L19-L50",
+          "version": "repo-lines-v1:sha256:55e879f25899d8416d1e263c36aa2bd54c15abdcac6fa0537f0dcd37a4998294:eyJzZWxlY3RlZExpbmVDb3VudCI6MzIsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZkMzA3YTYwMzc3ZjU1NzA5OTU2NmQxZjJhMDAzMzM5ZjRkMDZiMTVlYzFlNjFiOTg5YzQwNTI3NDg3MDllZmYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImM2ZTY1ZTUzNjkwMmZiZDllNmYwNTFmMWY5YjczNjYyY2JjZmM0NDIyNmQyMmY5ZjVjNjZjODJlMzYwYTEyNDUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImFmY2E5MzEyMGNlNWY2OTc4YjIyY2FiODI1YmEyYTI3YTRhZGE3OTViY2U5N2FkMmFjNzJmZmNjODI2ZGE1MzciLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjkzM2NiMjlmY2FmZTViNmUyYzg1ZDQwZjVhMjlmYzFjMmEyZjcxOWU4MmY5ZmJkMjI4M2Q2YTZkNmNiZWY4MGYifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_f6d1500d0c1344d3bfc90debaa983cd4",
+      "statement": "The M2 Shell is one route with a solved 1920x1080 tree, an explicit focus graph (One Right/Down, Two Left, Three Up), and key semantics where directions move focus, Enter/LongPress update status text, and Back restores shell-one.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/shell.cpp#L58-L63",
+          "version": "repo-lines-v1:sha256:ce524ec5b8c6a3799e13eada7a5fb4f798c5b8d2e74a7b27aae1e1ef0fedbf39:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiYTQyODcwMjU1MmY0NGNhYjFhNWIzYjAwNDhiMDMzNmJlMDE0MTBiYzgwNjdjNjFlMzA1Y2JlZDMwMGEwNzc0ZSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiZWZjMmNlODJlYmU2ZDExZmQ2YTcyODFjNTYwNGRjOWUyN2MzYjU4Y2Y4NzFhMjczZjZmZThlMTQyNzI0YTNhNSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiM2M2MGVhZTIxN2FlMzU3MDgxOTk5MmQ2Nzg1ODU2ZWNmOTRiMjZiOGZmNjY0Mzg5MWUxYTBlMWVmNTc5MTkzYSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmQ5MTdhYTMwODMxNzdiMDBjYTZiMzk5NTMwMWI5YmExYzc2NWMyZmJjOGYzNDljZDZhMjkwZDk1Nzc2ZDYyZSJ9"
+        },
+        {
+          "resource": "repo://src/ui/shell.cpp#L78-L100",
+          "version": "repo-lines-v1:sha256:d001d5482d41dcdc323a6226b96b793242d496e924e77e138ad2d194cfdec130:eyJzZWxlY3RlZExpbmVDb3VudCI6MjMsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjRmOTk2ZmZjYWRkYjEzODE1YjBiN2U0YTdkZTM3MThkNjU3OThjMTEzNDUwOTdkYWJiZmZkNTRiMTFkYWU2NmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6ImZlMzNlNmMwN2JkNGI4YjlkNzAxZTI4ZmI3ODBhNjZkNThmNTgzNjk5YmZkZWVmMTNiZmVlOTYxY2ZhNGMyODUiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjY2OGMzMTdjMTcxNjAzZjMwZmI3M2NjYTVmZjkzNDhmZTMzYjJkYTZlMjQ4MWVkNTU1YzJjY2VlODU2MTUzODgiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6ImYzYmE1Y2UwZTk4YjdiNjhiYTkzYzU3OWNjZDM2OTQ4ZGYzNTEyMWU4NGJiYjc4MzA4ODE1ODYxZWNkNzViNDQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_503bad7413954ac3b006bf97e255cf1e",
+      "statement": "The paint model is a flat ordered list of opaque rectangles: buildPaintCommands emits visible element fills clipped to each element's clip, and buildShellPaint prepends the canvas clear and adds focus-posed buttons with shadows and bitmap glyph runs.",
+      "evidence": [
+        {
+          "resource": "repo://src/ui/paint.hpp#L11-L20",
+          "version": "repo-lines-v1:sha256:f63901f2467fce0820286546ca2262f96b9f599ef62892e806b8da5fe18c730b:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlhNWJhZDc4YmRkODE5ODc3YmE2MWIwMzcwNWQwZTM4M2VmNTg4M2M4ZWE0MjBlZDE1OWE3YTk0ZDkxNTM0ZjYiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjlkYTM2YmQ0ZGQ5ZmY4ZjI0NGE1NWVmOTIxMmVhYzI3MDY3MjYwODllMzA1ZTNhZTgzNWRlZGNjN2UxMDM2YzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMwYTcyOTU3MjBhOTZjMWJhMWFlNGI0YTllZDQ2OGVmZmM3NmQzNzNiMGNkNTUzNzgyNjQ0YzY1Y2FkNGVkYzIiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjJlYjNkYjI5MjE5NjljNzNhMTQwNTNkYjgwMWQwOTMzMmE2Y2M0OTRjNWU4YjAzYzcxNzBkMzYzZjU4MmM1OTQifQ"
+        },
+        {
+          "resource": "repo://src/ui/shell_paint.hpp#L16-L16",
+          "version": "repo-lines-v1:sha256:9bb9dd1cf7b167e06f31efd45e16ad18362a5f032babf6123598ce9389a8c640:eyJzZWxlY3RlZExpbmVDb3VudCI6MSwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiOWJiOWRkMWNmN2IxNjdlMDZmMzFlZmQ0NWUxNmFkMTgzNjJhNWYwMzJiYWJmNjEyMzU5OGNlOTM4OWE4YzY0MCIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOWJiOWRkMWNmN2IxNjdlMDZmMzFlZmQ0NWUxNmFkMTgzNjJhNWYwMzJiYWJmNjEyMzU5OGNlOTM4OWE4YzY0MCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiYTMzZDIzMzkxYzZiYTE2MWQ4Yzg3MmNlMTAwZjQzMTdiZWE0MDczYTNjNzk5ZjJhM2FmNDFmNTVlNGMxNDk5MiIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjIsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNmRlNWUzNWQyY2RmMGFkZDgyNDUxOWM0NTFlNWQzNjVjODQzMmI1NTkwZmE1NzU5ZjMxMjNlNTkzMzIyOGY1MiJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_cf9819eaf137479d954c1f46aa570aaf",
+      "statement": "Surface separates rendering from presentation (renderFrame for the legacy pass, renderFrame(paint) for the shell, presentFrame for swap accounting) and captures a frame PNG from the already-rendered back buffer.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/surface.hpp#L33-L38",
+          "version": "repo-lines-v1:sha256:79cd684365d62bb7a505a4bb91912baca9c6397c25a2c46578a3165840c093c4:eyJzZWxlY3RlZExpbmVDb3VudCI6NiwiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiMTlmY2Y1MTY4NWExMDI1NWE2MzNjNzZmZDY5OGQ2YTA1ZDE2YTNiZjU0YjFlYjM2YTJjOWQ1Y2UxNGJhOTM3MSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiOTg4OWFmMzIxOWFlMTQxYWQ5NmU4YmZjMjFiMTY1MmIyMDkzOGQyMGZkZjcxMmY1NWY1NDk3MmViZjUwNWRjMSIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiNzZkZmY1M2E3ZWIwMWZkZTljNmU2OTYyMTgzOTE5NTU0MTUyMzAyMzZiOGNhZDRmMzNhNjliOTI3NjVhMzcwOSIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiNWI5MWY2YjIzZWMzMjM1ZWEzNTQzNDkyYTU4OWNiOWFjMDhjNjY4OWNjZjY0ZDg0OTQ3YTE4M2FlMjczYWI3NSJ9"
+        }
+      ]
+    },
+    {
+      "id": "claim_e8dbd14328314fc78d2d7905629799bf",
+      "statement": "The host headless shell runs the same ShellRuntime and debug server without EGL/Wayland, publishing a valid snapshot before the listener starts and servicing screenshot capture for the same frame sample it stepped.",
+      "evidence": [
+        {
+          "resource": "repo://src/platform/headless_shell.cpp#L14-L40",
+          "version": "repo-lines-v1:sha256:f23a8e596b1aaa9ff2df45276c6e2cb51be2dfb82cdb2276254b339357a376d4:eyJzZWxlY3RlZExpbmVDb3VudCI6MjcsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6ImVlOWQzNjg2ZTk0YWIzYWQyNTY0ZmFkODViYTA5MWYzOWE0MzMyNWI2MDc2YzI4YzY2NDdlYmRlZmQzYjRlNmMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjA5NzQxZTdiZjA5OWZkMDI4YmM2MTk5MGQzZmMxYjNjNzY3ZTQ0YjYwYjkyZTQzNzg4ZmRhN2U5YWVmYTM5NzEiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6ImM2ZmNhYzZkM2EwZTk2MjU4ZGUxMzM1NmFjZjhkOTZjODQ3YjBlMWI1MWI5YWY0YmVhYjFkY2IxMjZhZmYwNmEiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjYyOWY3MDdlNmQ4ODJkMTVmNDI1MGM5YWViOTk4MWE4NWI3MDM2YzUzNWMwYTdlZWE1NGUyYTUzODM2YTJhYWQifQ"
+        }
+      ]
+    },
+    {
+      "id": "claim_660fc1bd59114e40911740e5e849ab9e",
+      "statement": "A normal device launch runs the ShellRuntime shell route, while an explicit spike launch keeps the legacy hello/spike route, so route selection happens once at startup.",
+      "evidence": [
+        {
+          "resource": "repo://src/main.cpp#L593-L595",
+          "version": "repo-lines-v1:sha256:151959db16366e0f0a636f826cbae9f156883373be79d77b5fa9f6362963b02f:eyJzZWxlY3RlZExpbmVDb3VudCI6MywiZmlyc3RTZWxlY3RlZExpbmVIYXNoIjoiNWE2NWY2NWJkZTY5MjRiNWJiMGQyMjNiY2IzYTlhNDE4ZDVkM2EyM2NhMmZkYTNhMzhiMTNkNjNmNmZjMTdjOSIsImxhc3RTZWxlY3RlZExpbmVIYXNoIjoiMDFiNmE5YzgzZmRmZjgxYzA4YTliN2YyMjA2MGRkMjYxM2U0MTZhYTc4NDU4YjBmZDY2NGU5N2M2NzdiZjdmMCIsInByZWNlZGluZ0NvbnRleHRMaW5lQ291bnQiOjMsInByZWNlZGluZ0NvbnRleHRIYXNoIjoiOTBiZmFmYThkM2VhOGNjYWNjZDJjZTNhNTY0YjY2NjkxMDZjZmM3NTYxNTA0NTlmOWEzMThlNTc2YjYzYjRlOCIsImZvbGxvd2luZ0NvbnRleHRMaW5lQ291bnQiOjMsImZvbGxvd2luZ0NvbnRleHRIYXNoIjoiMmE3NjI3NmI5MWYyZWU5MDE5ZDlmYjNmYzFmMTE3OGIyYzI1N2M4YmFhMzQ4YWJlY2VhZWExNzE1ZGEzZDhjMiJ9"
+        },
+        {
+          "resource": "repo://src/main.cpp#L887-L896",
+          "version": "repo-lines-v1:sha256:3ac259cbb7ae09e051bb767c67116f42703168b75492f2d215e50cf4a1114ac7:eyJzZWxlY3RlZExpbmVDb3VudCI6MTAsImZpcnN0U2VsZWN0ZWRMaW5lSGFzaCI6IjAzODEwMmEwMjViNmNmZTdjYjNmZmViYzUwYWRjOGMzMDE0Y2RhZWQ5ZTllZDA1YWZiZjQ5ZTU0YzM2NDFiMzMiLCJsYXN0U2VsZWN0ZWRMaW5lSGFzaCI6IjY1MDVlZmRmNTliOGE2NDZkMzU2YWZkNDE4OGJkZWZiMDVjYjA5MTQyYzU4MDgwN2E4MDA0N2IzZmM2YWYxNjQiLCJwcmVjZWRpbmdDb250ZXh0TGluZUNvdW50IjozLCJwcmVjZWRpbmdDb250ZXh0SGFzaCI6IjMwOWMyYmM0N2EwZjUzZWFkNDU3N2QyZGRhYTAxMDhjYjgxMWZhNWE4MDVjNTA2NjJkOTA5Nzk3MDM2MmI2OGUiLCJmb2xsb3dpbmdDb250ZXh0TGluZUNvdW50IjozLCJmb2xsb3dpbmdDb250ZXh0SGFzaCI6IjQxOWE4N2Y5ZmEzMTFiNzU0NjM3MGQ3ZTU4Mzk2ZDdiY2U4ODA3N2M3NjlhNTJjZTFmNGI5MDUwZjRmMjFkZTYifQ"
+        }
+      ]
+    }
+  ],
+  "verification": {
+    "by": "openwiki/0.9.0",
+    "at": "2026-12-13T04:30:16.952Z"
+  }
+}
