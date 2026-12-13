@@ -168,6 +168,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     route_ = "shell";
                     ++routeGeneration_; // invalidates queued route work
                 } else if (action == ui::SourcesScreen::Action::OpenSelected) {
+                    // Open the focused row, never a stale model selection.
+                    const int focused = sourcesScreen_->focusedIndex();
+                    if (focused >= 0) sourcesModel_->select(focused);
                     if (const media::MediaSource* selected = sourcesModel_->selected())
                         pendingOpen_ = *selected;
                 }
