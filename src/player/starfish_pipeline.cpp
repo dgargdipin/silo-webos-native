@@ -165,6 +165,8 @@ public:
             eos_.reset(stats_.generation);
             eos_.setCallbackContext(loadContext);
             syncEosStats();
+            // A fresh Load arms a fresh teardown for the pipeline it installs.
+            teardown_.onLoad();
             // Retire the previous pipeline only after the new context is
             // current: its late callbacks are then rejected by the gate.
             retired = std::move(api_);
@@ -310,13 +312,14 @@ public:
         const std::string payload = buildFeedPayload(packet);
         std::string result;
         guarded([&] { result = api->Feed(payload.c_str()); return true; }, "Feed");
-        if (result.find("BufferFull") != std::string::npos) {
+        const FeedResult reply = classifyFeedResponse(result);
+        if (reply == FeedResult::BufferFull) {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedBufferFull++;
             stats_.lastEvent = "feed-buffer-full";
             return FeedResult::BufferFull;
         }
-        if (result.find("Ok") != std::string::npos) {
+        if (reply == FeedResult::Ok) {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedOk++;
             if (packet.kind == StreamKind::Video) {
@@ -336,41 +339,71 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedErrors++;
-            stats_.lastError = "feed result: " + result;
         }
+        // An unrecognized status is an error, never an accepted packet: it is
+        // recorded through the error statistics (errors/firstError) so a
+        // firmware reply nobody understands cannot look like progress.
+        recordError("feed result: " + result);
         std::fprintf(stderr, "silo-player: Feed error result=%s kind=%d pts=%lld\n",
                      result.c_str(), (int)packet.kind, (long long)packet.feedPtsNs());
         return FeedResult::Error;
     }
 
+    // Single-invocation, idempotent teardown (UnloadLifecycle): one Unload ABI
+    // call per Load, success only from an observed UNLOADCOMPLETED.
     bool unload(int timeoutMs, std::string& error) override {
         auto api = pinApi();
+        // No pipeline instance exists: nothing was installed and nothing can be
+        // torn down. api_ is only released by a Load, which arms a fresh
+        // teardown, so no teardown can be pending here either.
         if (!api) return true;
-        uint64_t before;
+        UnloadLifecycle::Action action = UnloadLifecycle::Action::Pending;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            before = stats_.unloadCompleted;
+            action = teardown_.begin();
+        }
+        // A repeat after an observed teardown is success without an ABI call,
+        // which is what keeps a destructor after an explicit unload from
+        // tearing the pipeline down twice.
+        if (action == UnloadLifecycle::Action::AlreadyComplete) return true;
+        if (action == UnloadLifecycle::Action::Pending) {
+            error = "unload pending: an earlier Unload never reported UNLOADCOMPLETED";
+            recordError(error);
+            return false;
         }
         bool ok = false;
         guarded([&] { ok = api->Unload(); return ok; }, "Unload");
-        if (!ok) {
+        bool refused = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (ok) {
+                // Count the ABI call that was made, even when the firmware
+                // already delivered UNLOADCOMPLETED from inside it.
+                stats_.unloads++;
+                teardown_.onAwaitingCompletion();
+            } else if (!teardown_.complete()) {
+                teardown_.onAbiRefused();
+                refused = true;
+            }
+            // The firmware may deliver UNLOADCOMPLETED from inside Unload():
+            // that completion is the teardown proof and outvotes the call's
+            // return value.
+            if (teardown_.complete()) return true;
+        }
+        if (refused) {
             error = "Starfish Unload failed";
             recordError(error);
             return false;
         }
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stats_.unloads++;
-        }
         std::unique_lock<std::mutex> lock(mutex_);
         const bool done = cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
-                                       [&] { return stats_.unloadCompleted > before; });
-        if (!done) {
-            error = "timeout waiting for UNLOADCOMPLETED";
-            // stats_ already locked by wait lock; set directly.
-            stats_.lastError = error;
-        }
-        return done;
+                                       [&] { return teardown_.complete(); });
+        if (!done) teardown_.onTimeout();
+        lock.unlock();
+        if (done) return true;
+        error = "timeout waiting for UNLOADCOMPLETED";
+        recordError(error);
+        return false;
     }
 
     bool flush() override {
@@ -745,6 +778,12 @@ private:
         const CallbackDispatch::Actions actions =
             dispatch.onEvent(callbackContext, event, type, callbackEventName(type), numValue, str, nowMs);
         if (actions.stale) return;
+        if (event == CallbackEvent::UnloadCompleted) {
+            // Teardown proof for this Load's registration (a stale one returned
+            // above): the unload() caller is released by the notify below.
+            std::lock_guard<std::mutex> lock(mutex_);
+            teardown_.onCompletionObserved();
+        }
         if (event == CallbackEvent::IntError || event == CallbackEvent::StrError) {
             std::fprintf(stderr, "silo-player: %s num=%lld str=%s\n",
                          event == CallbackEvent::IntError ? "INT_ERROR" : "STR_ERROR",
@@ -790,6 +829,7 @@ private:
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
     EosTracker eos_;        // guarded by mutex_
+    UnloadLifecycle teardown_; // guarded by mutex_
     // Per-Load callback registrations and their shared entry gate. The gate is
     // consulted by every trampoline before it touches this adapter, and an
     // unproven registration keeps it alive after the adapter is destroyed.

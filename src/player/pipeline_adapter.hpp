@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 #include "player/load_payload.hpp"
@@ -801,6 +802,86 @@ private:
 
 enum class FeedResult { Ok, BufferFull, Error };
 
+// The firmware answers Feed() with a status string. Only the documented
+// statuses are accepted: the previous substring match turned "NotOk",
+// "OkHttp" or a firmware error text into an accepted packet. Padding around
+// the token is not a different status; every other reply is an error, never an
+// accepted packet.
+inline FeedResult classifyFeedResponse(std::string_view response) {
+    constexpr std::string_view kPad = " \t\r\n";
+    const size_t first = response.find_first_not_of(kPad);
+    if (first == std::string_view::npos) return FeedResult::Error;
+    const std::string_view token =
+        response.substr(first, response.find_last_not_of(kPad) - first + 1);
+    if (token == "Ok") return FeedResult::Ok;
+    if (token == "BufferFull") return FeedResult::BufferFull;
+    return FeedResult::Error;
+}
+
+// Teardown bookkeeping: at most one Unload ABI call per Load, and an observed
+// UNLOADCOMPLETED is the only evidence that a teardown happened.
+//
+//  - the destructor used to call unload() again after an explicit successful
+//    unload: a clean run reported two Unload calls for one completion (tv_run
+//    rejects "two unloads/one completion") and tore down a pipeline that was
+//    already gone;
+//  - a repeat while the first call was still in flight could report success
+//    although nothing had observed the first teardown.
+//
+// A repeat after an observed completion is idempotent success without an ABI
+// call; a repeat while a teardown is in flight or unproven reports Pending, so
+// neither the destructor nor a second stop can turn an unobserved teardown
+// into success. Nothing here calls the ABI: the caller keeps the thread it
+// already uses and decides when to invoke Unload.
+class UnloadLifecycle {
+public:
+    // What a teardown caller must do: invoke the ABI now, treat the teardown as
+    // already done, or report the unresolved in-flight/unproven call.
+    enum class Action { InvokeAbi, AlreadyComplete, Pending };
+
+    // A Load arms a fresh teardown for the pipeline it installs.
+    void onLoad() { state_ = State::Idle; }
+
+    Action begin() {
+        switch (state_) {
+            case State::Idle:
+                state_ = State::Invoking;
+                return Action::InvokeAbi;
+            case State::Complete:
+                return Action::AlreadyComplete;
+            case State::Invoking:
+            case State::Awaiting:
+            case State::Unproven:
+                return Action::Pending;
+        }
+        return Action::Pending;
+    }
+
+    // The ABI call returned false or threw: nothing was torn down.
+    void onAbiRefused() {
+        if (state_ == State::Invoking) state_ = State::Unproven;
+    }
+    // The ABI call returned true; the caller bounds the wait for the completion.
+    void onAwaitingCompletion() {
+        if (state_ == State::Invoking) state_ = State::Awaiting;
+    }
+    // UNLOADCOMPLETED arrived for the current Load registration: the one
+    // positive teardown evidence. It wins from any state, because a late
+    // completion disproves an earlier timeout.
+    void onCompletionObserved() { state_ = State::Complete; }
+    // No completion within the caller's bound: the teardown is unproven and
+    // must not be re-invoked.
+    void onTimeout() {
+        if (state_ == State::Invoking || state_ == State::Awaiting) state_ = State::Unproven;
+    }
+
+    bool complete() const { return state_ == State::Complete; }
+
+private:
+    enum class State { Idle, Invoking, Awaiting, Complete, Unproven };
+    State state_ = State::Idle;
+};
+
 // Starfish BUFFERSTREAM pipeline boundary. The Starfish implementation
 // exists only on TARGET_WEBOS (src/player/starfish_pipeline.cpp);
 // host/tests use stats/payload code paths only.
@@ -809,7 +890,10 @@ public:
     virtual ~PipelineAdapter() = default;
     virtual bool load(const LoadSpec& spec, std::string& error) = 0;
     virtual FeedResult feed(const Packet& packet) = 0;
-    // Blocks up to timeoutMs for UNLOADCOMPLETED; false on timeout.
+    // Single-invocation teardown: at most one Unload ABI call per Load. True
+    // only from an observed UNLOADCOMPLETED; a repeat after one is a no-op
+    // success, and false is returned on refusal, timeout, or while an earlier
+    // call is still unresolved.
     virtual bool unload(int timeoutMs, std::string& error) = 0;
     virtual bool flush() = 0;
     virtual bool play() = 0;
