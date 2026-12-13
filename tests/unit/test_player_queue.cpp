@@ -1229,29 +1229,36 @@ player::CallbackDispatch::Actions dispatchEvent(DispatchFixture& f, uint64_t con
 
 TEST_CASE("callback registry: a final unload proves only its own registration") {
     player::CallbackRegistry registry;
-    auto* first = registry.add(1, nullptr);
-    auto* second = registry.add(2, nullptr);
+    const auto first = registry.add(1, nullptr);
+    const auto second = registry.add(2, nullptr);
     // The final unload's UNLOADCOMPLETED is delivered for the current Load.
-    player::CallbackRegistry::proveTeardown(*second);
+    auto secondRegistration = player::CallbackRegistry::acquire(second);
+    REQUIRE(secondRegistration != nullptr);
+    player::CallbackRegistry::proveTeardown(*secondRegistration);
     CHECK(registry.reclaimProven() == 1);
     CHECK(registry.size() == 1);
     CHECK(registry.unproven() == 1);
     // The earlier timed-out load's own late callback still proves it, and only
     // then is it reclaimed.
-    player::CallbackRegistry::proveTeardown(*first);
+    auto firstRegistration = player::CallbackRegistry::acquire(first);
+    REQUIRE(firstRegistration != nullptr);
+    player::CallbackRegistry::proveTeardown(*firstRegistration);
     CHECK(registry.reclaimProven() == 0);
     CHECK(registry.size() == 0);
+    CHECK(player::CallbackRegistry::acquire(first) == nullptr);
 }
 
 TEST_CASE("callback registry: a failed unload retains only unproven registrations") {
     const size_t baseline = player::CallbackRegistry::retainedSize();
-    player::CallbackRegistry::Registration* late = nullptr;
+    player::CallbackRegistry::Token lateToken = 0;
     {
         // The registry is destroyed before the late callbacks: in production
-        // only the firmware's raw context pointer survives the adapter.
+        // only the firmware's context token survives the adapter.
         player::CallbackRegistry registry;
-        auto* proven = registry.add(1, nullptr);
-        late = registry.add(2, nullptr);
+        const auto provenToken = registry.add(1, nullptr);
+        lateToken = registry.add(2, nullptr);
+        auto proven = player::CallbackRegistry::acquire(provenToken);
+        REQUIRE(proven != nullptr);
         player::CallbackRegistry::proveTeardown(*proven);
         // Failed final unload: nothing new is proven, but the earlier proof
         // still reclaims its registration instead of leaking every registration.
@@ -1261,9 +1268,9 @@ TEST_CASE("callback registry: a failed unload retains only unproven registration
     // Adapter destruction: the unproven registration outlives it (a late
     // callback may still dereference it) instead of being freed.
     CHECK(player::CallbackRegistry::retainedSize() == baseline + 1);
-    // A trampoline acquires shared ownership by the raw pointer the firmware
-    // holds before touching the registration.
-    auto acquired = player::CallbackRegistry::acquire(late);
+    // A trampoline acquires shared ownership by the token the firmware holds
+    // before touching the registration.
+    auto acquired = player::CallbackRegistry::acquire(lateToken);
     REQUIRE(acquired != nullptr);
     // A late non-teardown callback is rejected without reclaiming anything.
     player::CallbackRegistry::onDisabledCallback(*acquired, false);
@@ -1272,8 +1279,19 @@ TEST_CASE("callback registry: a failed unload retains only unproven registration
     // is reclaimed, so the production path does not leak.
     player::CallbackRegistry::onDisabledCallback(*acquired, true);
     CHECK(player::CallbackRegistry::retainedSize() == baseline);
-    // The synchronized lookup no longer hands out the reclaimed registration.
-    CHECK(player::CallbackRegistry::acquire(late) == nullptr);
+    // Release the shared ownership so the registration memory is free to be
+    // reused, then register another load.
+    acquired.reset();
+    player::CallbackRegistry reuseRegistry;
+    const auto freshToken = reuseRegistry.add(3, nullptr);
+    auto fresh = player::CallbackRegistry::acquire(freshToken);
+    REQUIRE(fresh != nullptr);
+    // The OLD token still resolves to null even if the allocator handed the
+    // new registration the same address: identity is the token, not the address.
+    CHECK(player::CallbackRegistry::acquire(lateToken) == nullptr);
+    CHECK(player::CallbackRegistry::acquire(freshToken).get() == fresh.get());
+    player::CallbackRegistry::proveTeardown(*fresh);
+    reuseRegistry.reclaimProven();
 }
 
 TEST_CASE("callback error: a retired registration cannot update current error statistics") {

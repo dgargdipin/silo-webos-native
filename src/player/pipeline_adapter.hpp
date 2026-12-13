@@ -164,12 +164,23 @@ private:
 // about an earlier timed-out one. Registrations are main-thread owned; a
 // trampoline acquires shared ownership through acquire() before touching one
 // (proof, and reclaim once the adapter is gone).
+//
+// The context handed to the firmware is a monotonic TOKEN, not the registration
+// address: a freed registration's address is reused by the next allocation, so
+// a delayed callback from an old Load would acquire a newer registration. A
+// token is never reused, so an old callback resolves to nothing.
 class CallbackRegistry {
 public:
+    // Opaque callback identity carried through the firmware's void* context.
+    // uintptr_t is the widest value that context can hold on the target
+    // (32-bit ARM webOS): a load takes seconds, so wrapping is unreachable.
+    using Token = uintptr_t;
+
     struct Registration {
         std::shared_ptr<CallbackGate> gate;
         uint64_t generation = 0;
         void* owner = nullptr; // opaque to the registry (the adapter)
+        Token token = 0;       // never reused; the firmware context value
         std::atomic<bool> teardownProven{false};
         bool abandoned = false; // guarded by Store::mutex
     };
@@ -185,28 +196,30 @@ public:
     // exactly as long as an unproven registration does.
     std::shared_ptr<CallbackGate> gate() const { return gate_; }
 
-    // Register the callback context of one successful Load.
-    Registration* add(uint64_t generation, void* owner) {
+    // Register the callback context of one successful Load; the returned
+    // token is what the firmware must hand back to the trampoline.
+    Token add(uint64_t generation, void* owner) {
         auto registration = std::make_shared<Registration>();
         registration->gate = gate_;
         registration->generation = generation;
         registration->owner = owner;
-        Registration* raw = registration.get();
         Store& shared = store();
         std::lock_guard<std::mutex> lock(shared.mutex);
-        shared.live.emplace(raw, registration);
+        registration->token = ++shared.nextToken;
+        const Token token = registration->token;
+        shared.live.emplace(token, registration);
         registrations_.push_back(std::move(registration));
-        return raw;
+        return token;
     }
 
     // From a trampoline: shared ownership of the registration the firmware's
-    // raw context pointer names, or null once it was reclaimed. Never
-    // dereference callback data before this returned a non-null owner: a
-    // concurrent late teardown may erase the registration at any time.
-    static std::shared_ptr<Registration> acquire(Registration* registration) {
+    // context token names, or null once it was reclaimed. Never dereference
+    // callback data before this returned a non-null owner: a concurrent late
+    // teardown may erase the registration at any time.
+    static std::shared_ptr<Registration> acquire(Token token) {
         Store& shared = store();
         std::lock_guard<std::mutex> lock(shared.mutex);
-        auto it = shared.live.find(registration);
+        auto it = shared.live.find(token);
         return it == shared.live.end() ? nullptr : it->second;
     }
 
@@ -228,7 +241,7 @@ public:
         Store& shared = store();
         std::lock_guard<std::mutex> lock(shared.mutex);
         registration.teardownProven.store(true);
-        if (registration.abandoned) shared.live.erase(&registration);
+        if (registration.abandoned) shared.live.erase(registration.token);
     }
 
     // Free every registration whose teardown is proven; unproven ones stay
@@ -241,7 +254,7 @@ public:
         size_t remaining = 0;
         for (auto it = registrations_.begin(); it != registrations_.end();) {
             if ((*it)->teardownProven.load()) {
-                shared.live.erase(it->get());
+                shared.live.erase((*it)->token);
                 it = registrations_.erase(it);
             } else {
                 ++it;
@@ -259,7 +272,7 @@ public:
         Store& shared = store();
         std::lock_guard<std::mutex> lock(shared.mutex);
         for (auto& registration : registrations_) {
-            if (registration->teardownProven.load()) shared.live.erase(registration.get());
+            if (registration->teardownProven.load()) shared.live.erase(registration->token);
             else registration->abandoned = true;
         }
         registrations_.clear();
@@ -284,13 +297,14 @@ public:
     }
 
 private:
-    // Shared ownership of every live registration, keyed by the raw pointer
-    // the firmware holds. Trampolines acquire from here under the mutex, so a
-    // concurrent late teardown erasing a retained registration cannot free it
-    // underneath a trampoline that is still copying its gate.
+    // Shared ownership of every live registration, keyed by the never-reused
+    // token the firmware holds. Trampolines acquire from here under the mutex,
+    // so a concurrent late teardown erasing a retained registration cannot
+    // free it underneath a trampoline that is still copying its gate.
     struct Store {
         std::mutex mutex;
-        std::unordered_map<Registration*, std::shared_ptr<Registration>> live;
+        Token nextToken = 0; // monotonic for the process lifetime
+        std::unordered_map<Token, std::shared_ptr<Registration>> live;
     };
     static Store& store() {
         // Process lifetime on purpose: firmware callbacks may still run while

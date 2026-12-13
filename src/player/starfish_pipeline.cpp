@@ -203,13 +203,15 @@ public:
         // teardown is proven: a callback from an older Load may still arrive
         // and must be identifiable as stale instead of settling the current
         // request.
-        auto* registration = callbackRegistry_.add(loadContext, this);
+        auto callbackToken = callbackRegistry_.add(loadContext, this);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
             // Acquire shared ownership through the synchronized registry lookup
             // BEFORE dereferencing: a concurrent late teardown may erase this
-            // registration, and the raw pointer would then be dangling.
+            // registration, and the raw pointer would then be dangling. The
+            // context is a never-reused token, so a delayed callback from an
+            // older Load cannot acquire a newer registration by address reuse.
             const auto registration = CallbackRegistry::acquire(
-                static_cast<CallbackRegistry::Registration*>(data));
+                reinterpret_cast<CallbackRegistry::Token>(data));
             if (!registration) return;
             // Keep the gate alive locally: a retained registration may
             // outlive the adapter, and leave() must complete on a live gate.
@@ -239,7 +241,7 @@ public:
             gate->leave();
         };
         bool loadOk = false;
-        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, registration); return loadOk; }, "Load");
+        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, reinterpret_cast<void*>(callbackToken)); return loadOk; }, "Load");
         if (!loadOk) {
             error = "Starfish Load failed (payload follows in log)";
             recordError(error);
