@@ -12,6 +12,7 @@
 #include "ui/shell.hpp"
 #include "ui/text_engine.hpp"
 #include "ui/text_layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 
@@ -74,5 +75,61 @@ ShellPaintList buildShellPaintList(const Shell& shell, FrameTime now, Rgb clear,
 ShellPaintList buildScreenPaintList(const Element& root, std::string_view focusedId,
                                     const PoseSource& pose, Rgb clear,
                                     const TextPaintOptions& options);
+
+// One glyph a textured painter draws straight from ui::TextEngine::atlas():
+// the atlas cell it samples (at 1:1, nearest filtering), the destination pixel
+// rect and the clip it obeys. A text run is N quads, never N per-pixel
+// rectangles.
+struct GlyphQuad {
+    Rect dest;
+    Rect clip;
+    Rect source; // cell rect inside the atlas sheet
+    Rgb color;
+    bool operator==(const GlyphQuad&) const = default;
+};
+
+// What one frame paints: opaque rectangles for fills and textured quads for
+// text. Both spans point into the FramePainter that produced them and stay
+// valid until its next beginFrame().
+struct UiFrame {
+    std::span<const PaintRect> rectangles;
+    std::span<const GlyphQuad> glyphs;
+};
+
+// Everything one append() walk needs: which element owns the lifted focus
+// pose, the pose source that animates it, the glyph source, and the clip and
+// text colour the whole subtree inherits.
+struct PaintContext {
+    std::string_view focusedId;
+    const PoseSource* pose = nullptr;   // null: neutral pose everywhere
+    const TextEngine* engine = nullptr; // null: M2 bitmap font, painted as rects
+    Rect clip{0, 0, theme::kCanvasWidth, theme::kCanvasHeight};
+    Rgb text = theme::kTextPrimary;
+};
+
+// Retained frame buffers: beginFrame() rewinds, append() fills, finish() lends
+// the result to the renderer. Capacity survives the frame, so a warm frame
+// allocates nothing and the caller never owns a buffer.
+class FramePainter {
+public:
+    void beginFrame();
+    // Paints `element` and its descendants: every visible fill as a rectangle,
+    // every text run as glyph quads from the engine's atlas (or as bitmap rects
+    // when the context carries no engine). No full-canvas clear is emitted, so
+    // an exported video plane stays visible around what a screen paints.
+    void append(const Element& element, const PaintContext& context);
+    UiFrame finish();
+
+    // A failed or unloaded engine is reported here rather than painting a
+    // silently textless frame.
+    bool textOk() const { return textOk_; }
+    const std::string& textError() const { return textError_; }
+
+private:
+    std::vector<PaintRect> rectangles_;
+    std::vector<GlyphQuad> glyphs_;
+    bool textOk_ = true;
+    std::string textError_;
+};
 
 } // namespace ui

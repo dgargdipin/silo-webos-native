@@ -6,23 +6,25 @@
 #include <vector>
 
 #include "ui/layout.hpp"
+#include "ui/shell_paint.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
 
-constexpr int kCanvasWidth = 1920;
-constexpr int kCanvasHeight = 1080;
-constexpr int kSafeX = 120;
+constexpr int kCanvasWidth = theme::kCanvasWidth;
+constexpr int kCanvasHeight = theme::kCanvasHeight;
+constexpr int kSafeX = theme::kSafeMargin;
 // The panel hugs the bottom of the frame: the top of the canvas keeps the
 // video unobstructed.
 constexpr int kPanelTop = 700;
 constexpr int kPanelBottom = 60;
-constexpr int kPanelPadding = 24;
-constexpr int kPanelGap = 12;
-constexpr int kTitleHeight = 40;
-constexpr int kChapterHeight = 28;
-constexpr int kTimelineHeight = 32;
-constexpr int kTimelineGap = 16;
+constexpr int kPanelPadding = theme::kSpaceLg;
+constexpr int kPanelGap = theme::kSpaceSm;
+constexpr int kTitleHeight = theme::kTextTitle;
+constexpr int kChapterHeight = theme::kTextBody;
+constexpr int kTimelineHeight = theme::kTextClock;
+constexpr int kTimelineGap = theme::kSpaceMd;
 constexpr int kTimelineLabelWidth = 160;
 // The labels are fixed, so the track keeps the exact remainder the solver
 // would hand it; the progress fill needs that number before layout runs.
@@ -32,9 +34,9 @@ constexpr int kTrackWidth =
 constexpr int kTransportHeight = 56;
 constexpr int kButtonWidth = 150;
 constexpr int kChaptersButtonWidth = 170;
-constexpr Rgb kPanelColor{18, 18, 22};
-constexpr Rgb kTrackColor{44, 44, 50};
-constexpr Rgb kProgressColor{0x5A, 0x9F, 0xD4};
+constexpr Rgb kPanelColor = theme::kSurface;
+constexpr Rgb kTrackColor = theme::kTrack;
+constexpr Rgb kProgressColor = theme::kProgress;
 
 constexpr std::string_view kRootId = "player-hud-root";
 constexpr std::string_view kPanelId = "player-hud-panel";
@@ -43,6 +45,17 @@ constexpr std::string_view kPlayId = "player-hud-play";
 constexpr std::string_view kPrevId = "player-hud-chapter-prev";
 constexpr std::string_view kNextId = "player-hud-chapter-next";
 constexpr std::string_view kChaptersId = "player-hud-chapters";
+constexpr std::string_view kElapsedId = "player-hud-elapsed";
+constexpr std::string_view kDurationId = "player-hud-duration";
+constexpr std::string_view kProgressId = "player-hud-progress";
+
+// A timeline exists only from values the session observed: an unknown
+// position or duration, or a position outside the duration, draws nothing.
+bool timelineKnown(const HudPlaybackState& state) {
+    if (!state.positionNs || !state.durationNs) return false;
+    return *state.durationNs > 0 && *state.positionNs >= 0 &&
+           *state.positionNs <= *state.durationNs;
+}
 
 Element label(std::string id, std::string text, int height) {
     Element e;
@@ -66,40 +79,38 @@ Element button(std::string_view id, std::string text, int width, int height) {
 
 } // namespace
 
-PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
-    : model_(std::move(model)), lastActivity_(now) {
+PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now) : lastActivity_(now) {
+    state_.title = std::move(model.title);
+    state_.positionNs = model.positionNs;
+    state_.durationNs = model.durationNs;
+    state_.paused = model.paused;
+    state_.chapterName = std::move(model.chapterName);
+    if (model.chapters)
+        chapters_ = std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters));
     build();
     // The initial focus is lifted like any other, so exactly one control reads
     // as focused from the first painted frame.
     animator_.retarget(focus_.focusedId(), now);
 }
 
-bool PlayerHud::hasTimeline() const {
-    if (!model_.positionNs || !model_.durationNs) return false;
-    // A position outside the duration is an inconsistent snapshot: drawing it
-    // would claim bounds nobody observed.
-    return *model_.durationNs > 0 && *model_.positionNs >= 0 &&
-           *model_.positionNs <= *model_.durationNs;
-}
+bool PlayerHud::hasTimeline() const { return timelineKnown(state_); }
 
-bool PlayerHud::hasChapters() const {
-    return model_.chapters && !model_.chapters->empty();
-}
+bool PlayerHud::hasChapters() const { return chapters_ && !chapters_->empty(); }
 
 int PlayerHud::chapterIndex() const {
-    if (!hasChapters() || !model_.positionNs) return -1;
-    return model_.chapters->currentIndex(*model_.positionNs);
+    if (!hasChapters() || !state_.positionNs) return -1;
+    return chapters_->currentIndex(*state_.positionNs);
 }
 
 std::string PlayerHud::chapterLabel() const {
-    if (!model_.chapterName.empty()) return model_.chapterName;
+    if (!state_.chapterName.empty()) return state_.chapterName;
     const int index = chapterIndex();
     if (index < 0) return {};
-    return player::chapterTimestampLabel(model_.chapters->entries()[index].startNs);
+    return player::chapterTimestampLabel(chapters_->entries()[index].startNs);
 }
 
 int PlayerHud::progressWidth() const {
-    const double fraction = double(*model_.positionNs) / double(*model_.durationNs);
+    const double fraction = double(*state_.positionNs) / double(*state_.durationNs);
     return int(std::lround(std::clamp(fraction, 0.0, 1.0) * kTrackWidth));
 }
 
@@ -119,7 +130,7 @@ void PlayerHud::build() {
     panel.style.gap = kPanelGap;
     panel.style.padding = Insets{kPanelPadding, kPanelPadding, kPanelPadding, kPanelPadding};
     panel.style.background = kPanelColor;
-    panel.children.push_back(label("player-hud-title", model_.title, kTitleHeight));
+    panel.children.push_back(label("player-hud-title", state_.title, kTitleHeight));
     if (!chapter.empty())
         panel.children.push_back(label("player-hud-chapter", chapter, kChapterHeight));
 
@@ -130,29 +141,32 @@ void PlayerHud::build() {
     if (chapters) transport.push_back(std::string(kNextId));
     if (chapters) transport.push_back(std::string(kChaptersId));
 
+    progressPx_ = 0;
     if (timeline) {
+        progressPx_ = progressWidth();
+        elapsedSecond_ = *state_.positionNs / 1'000'000'000LL;
         Element row;
         row.id = "player-hud-timeline";
         row.style.flow = Flow::Row;
         row.style.gap = kTimelineGap;
         row.style.height = AxisSize{kTimelineHeight};
         row.children.push_back(
-            label("player-hud-elapsed", player::chapterTimestampLabel(*model_.positionNs),
+            label(std::string(kElapsedId), player::chapterTimestampLabel(*state_.positionNs),
                   kTimelineHeight));
 
         Element track = button(kTrackId, {}, kTrackWidth, kTimelineHeight);
         track.style.background = kTrackColor;
         Element fill;
-        fill.id = "player-hud-progress";
-        fill.style.width = AxisSize{progressWidth()};
+        fill.id = std::string(kProgressId);
+        fill.style.width = AxisSize{progressPx_};
         fill.style.height = AxisSize{kTimelineHeight};
         fill.style.background = kProgressColor;
         track.children.push_back(std::move(fill));
         row.children.push_back(std::move(track));
 
-        row.children.push_back(label("player-hud-duration",
-                                     player::chapterTimestampLabel(*model_.durationNs),
-                                     kTimelineHeight));
+        row.children.push_back(
+            label(std::string(kDurationId), player::chapterTimestampLabel(*state_.durationNs),
+                  kTimelineHeight));
         panel.children.push_back(std::move(row));
     }
 
@@ -163,7 +177,7 @@ void PlayerHud::build() {
     bar.style.height = AxisSize{kTransportHeight};
     for (const std::string& id : transport) {
         if (id == kPlayId) {
-            bar.children.push_back(button(kPlayId, model_.paused ? "Play" : "Pause", kButtonWidth,
+            bar.children.push_back(button(kPlayId, state_.paused ? "Play" : "Pause", kButtonWidth,
                                           kTransportHeight));
         } else if (id == kPrevId) {
             bar.children.push_back(button(kPrevId, "< Prev", kButtonWidth, kTransportHeight));
@@ -202,9 +216,106 @@ void PlayerHud::build() {
     focus_.restore(root_, graph_, focus_.focusedId());
 }
 
+void PlayerHud::rebuild(FrameTime now) {
+    const std::string previous = focus_.focusedId();
+    build();
+    // A control that disappeared (an unknown duration drops the timeline, an
+    // empty chapter list drops its buttons) moves focus; animate that move.
+    if (focus_.focusedId() != previous) animator_.retarget(focus_.focusedId(), now);
+}
+
+bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
+    if (state.title != state_.title || state.paused != state_.paused) return true;
+    if (timelineKnown(state) != hasTimeline()) return true;
+    if (state.chapterName != state_.chapterName) return true;
+    if (!state.chapterName.empty()) return false;
+    // The fallback chapter label is the current chapter's timestamp, so a
+    // boundary crossing changes a drawn label even when nothing else did.
+    const int index = hasChapters() && state.positionNs ? chapters_->currentIndex(*state.positionNs)
+                                                        : -1;
+    return index != chapterIndex();
+}
+
+void PlayerHud::updateClockLabels() {
+    if (!hasTimeline()) return;
+    const std::int64_t second = *state_.positionNs / 1'000'000'000LL;
+    if (second != elapsedSecond_) {
+        elapsedSecond_ = second;
+        if (Element* elapsed = findElement(root_, kElapsedId))
+            elapsed->text = player::chapterTimestampLabel(*state_.positionNs);
+    }
+    // The duration is fixed for one attempt, but a later observation can
+    // correct it: the label follows without rebuilding the tree.
+    if (Element* duration = findElement(root_, kDurationId)) {
+        const std::string label = player::chapterTimestampLabel(*state_.durationNs);
+        if (duration->text != label) duration->text = label;
+    }
+}
+
+void PlayerHud::updateProgress() {
+    if (!hasTimeline()) return;
+    const int width = progressWidth();
+    if (width == progressPx_) return;
+    progressPx_ = width;
+    if (Element* fill = findElement(root_, kProgressId)) fill->style.width = AxisSize{width};
+    // Geometry only: the tree and the focus graph are untouched, so this is a
+    // re-solve of the same elements, not a rebuild.
+    solveLayout(root_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
+}
+
+void PlayerHud::setChapters(std::shared_ptr<const player::ChapterNavigation> chapters) {
+    if (chapters == chapters_) return;
+    const bool sameList = chapters && chapters_ && chapters->entries() == chapters_->entries();
+    chapters_ = std::move(chapters);
+    if (sameList) return; // a new owner for the same list moves nothing
+    // The controls a chapter list carries appear or disappear: rebuild, and
+    // land focus without an animation from a clock this call does not have.
+    build();
+    animator_.reset(focus_.focusedId());
+    if (!hasChapters()) menu_.reset();
+}
+
+void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
+    if (structuralChange(state)) {
+        state_ = state;
+        rebuild(now);
+    } else {
+        state_.positionNs = state.positionNs;
+        state_.durationNs = state.durationNs;
+        updateClockLabels();
+        updateProgress();
+    }
+    if (menu_) {
+        if (hasChapters())
+            menu_->setCurrentIndex(chapterIndex());
+        else
+            menu_.reset(); // chapters vanished under an open overlay
+    }
+    // An open overlay counts as activity the viewer is looking at.
+    if (visible_ && !menu_ && now - lastActivity_ >= kAutoHideDelay) visible_ = false;
+}
+
+void PlayerHud::update(PlayerHudModel model, FrameTime now) {
+    setChapters(model.chapters
+                    ? std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters))
+                    : nullptr);
+    HudPlaybackState state;
+    state.title = std::move(model.title);
+    state.positionNs = model.positionNs;
+    state.durationNs = model.durationNs;
+    state.paused = model.paused;
+    state.chapterName = std::move(model.chapterName);
+    updatePlayback(state, now);
+}
+
+void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) const {
+    if (!visible_) return; // hidden chrome contributes no geometry at all
+    painter.append(root_, context);
+}
+
 void PlayerHud::openChapterMenu() {
     if (!hasChapters()) return;
-    menu_.emplace(*model_.chapters, chapterIndex());
+    menu_.emplace(*chapters_, chapterIndex());
 }
 
 PlayerHud::Result PlayerHud::activate() {
@@ -212,9 +323,8 @@ PlayerHud::Result PlayerHud::activate() {
     if (id == kPlayId) return {Result::Kind::TogglePause, 0};
     if (id == kPrevId) return chapterIndex() > 0 ? Result{Result::Kind::PrevChapter, 0} : Result{};
     if (id == kNextId)
-        return chapterIndex() + 1 < model_.chapters->count()
-                   ? Result{Result::Kind::NextChapter, 0}
-                   : Result{};
+        return chapterIndex() + 1 < chapters_->count() ? Result{Result::Kind::NextChapter, 0}
+                                                       : Result{};
     if (id == kChaptersId) {
         openChapterMenu();
         // Never report an overlay that did not open.
@@ -228,29 +338,12 @@ PlayerHud::Result PlayerHud::activate() {
 
 PlayerHud::Result PlayerHud::seekRelative(bool forward) const {
     if (!hasTimeline()) return {};
-    const std::int64_t position = *model_.positionNs;
-    const std::int64_t duration = *model_.durationNs;
+    const std::int64_t position = *state_.positionNs;
+    const std::int64_t duration = *state_.durationNs;
     const std::int64_t raw = forward ? position + kSeekStepNs : position - kSeekStepNs;
     const std::int64_t target = std::clamp<std::int64_t>(raw, 0, duration);
     if (target == position) return {};
     return {Result::Kind::SeekRelative, target - position};
-}
-
-void PlayerHud::update(PlayerHudModel model, FrameTime now) {
-    model_ = std::move(model);
-    if (menu_) {
-        if (hasChapters())
-            menu_->setCurrentIndex(chapterIndex());
-        else
-            menu_.reset(); // chapters vanished under an open overlay
-    }
-    const std::string previous = focus_.focusedId();
-    build();
-    // A control that disappeared (an unknown duration drops the timeline, an
-    // empty chapter list drops its buttons) moves focus; animate that move.
-    if (focus_.focusedId() != previous) animator_.retarget(focus_.focusedId(), now);
-    // An open overlay counts as activity the viewer is looking at.
-    if (visible_ && !menu_ && now - lastActivity_ >= kAutoHideDelay) visible_ = false;
 }
 
 PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
@@ -260,8 +353,7 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
         switch (menu_->handleKey(key, now)) {
             case ChapterMenu::Action::Selected: {
                 const int index = menu_->focusedIndex();
-                const std::int64_t start =
-                    model_.chapters ? model_.chapters->jumpTarget(index) : -1;
+                const std::int64_t start = chapters_ ? chapters_->jumpTarget(index) : -1;
                 menu_.reset();
                 if (start < 0) return {};
                 return {Result::Kind::SeekTo, start};

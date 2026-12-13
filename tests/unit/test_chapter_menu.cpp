@@ -248,3 +248,39 @@ TEST_CASE("ChapterMenu: a HUD selection seeks to the selected chapter's start") 
     CHECK(result.positionNs == 120 * kSecond);
     CHECK(hud.chapterMenu() == nullptr);
 }
+
+// The marker is where playback is, focus is where the viewer is: one moves
+// without the other.
+TEST_CASE("ChapterMenu: chapter list updates its marker without moving focus") {
+    const auto chapters = numberedChapters(6);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/1);
+    CHECK(menu.focusedIndex() == 1);
+    REQUIRE(marked(row(menu, 1)));
+
+    for (int index : {4, 2, 5, 0}) {
+        menu.setCurrentIndex(index);
+        CHECK(menu.focusedIndex() == 1); // focus stays on the row the viewer chose
+        CHECK(menu.currentIndex() == index);
+        CHECK(markedCount(menu, 6) == 1);
+        CHECK(marked(row(menu, index)));
+    }
+
+    // Scrolling with focus moves the window, never the mark.
+    const auto longList = numberedChapters(20);
+    ui::ChapterMenu scrolling(longList, /*currentIndex=*/4);
+    for (int i = 0; i < 8; ++i) scrolling.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(scrolling.focusedIndex() == 12);
+    CHECK(scrolling.windowStart() == 5);
+    CHECK(scrolling.currentIndex() == 4);
+    CHECK(ui::findElement(scrolling.root(), rowId(4)) == nullptr); // the mark scrolled out
+
+    for (int i = 0; i < 8; ++i) scrolling.handleKey(ui::RemoteKey::Up, frameAt(0));
+    CHECK(scrolling.focusedIndex() == 4);
+    CHECK(scrolling.windowStart() == 4); // the window followed focus back
+    CHECK(marked(row(scrolling, 4)));
+    int marks = 0;
+    for (int i = scrolling.windowStart(); i < scrolling.windowStart() + ui::ChapterMenu::kVisibleRows;
+         ++i)
+        if (marked(row(scrolling, i))) ++marks;
+    CHECK(marks == 1);
+}

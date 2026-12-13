@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -14,9 +15,12 @@
 
 namespace ui {
 
-// One immutable playback snapshot for the HUD. An unknown position or duration
-// is nullopt, never 0: the timeline and its numbers are drawn only from values
-// the session actually observed.
+class FramePainter;
+struct PaintContext;
+
+// Full snapshot of one playback attempt, for opening the HUD or replacing
+// everything at once. An unknown position or duration is nullopt, never 0: the
+// timeline and its numbers are drawn only from values the session observed.
 struct PlayerHudModel {
     std::string title;
     std::optional<std::int64_t> positionNs;
@@ -30,10 +34,27 @@ struct PlayerHudModel {
     std::string chapterName;
 };
 
+// The facts one frame draws, as the caller already holds them. Chapters arrive
+// through setChapters() instead, so a per-frame update never copies the list.
+// A null position or duration stays nullopt and shows no timeline at all.
+struct HudPlaybackState {
+    std::string title;
+    std::optional<std::int64_t> positionNs;
+    std::optional<std::int64_t> durationNs;
+    bool paused = false;
+    std::string chapterName;
+};
+
 // Playback overlay: title, current chapter, timeline and transport. It owns no
 // playback and performs no seek: the caller carries the returned result through
 // the ordinary session path. Nothing is painted on the root, so the frame stays
-// visible around the panel; the caller paints root() only while visible().
+// visible around the panel; the caller paints it through appendTo(), which
+// emits nothing at all while the chrome is hidden.
+//
+// Retained, not rebuilt per frame: the element tree is rebuilt only when the
+// structure or a drawn label changes, the clock labels are rewritten in place
+// when their digits change, and the progress bar only re-solves its width. A
+// warm update allocates nothing.
 class PlayerHud {
 public:
     struct Result {
@@ -73,6 +94,21 @@ public:
     // unchanged snapshot still auto-hides.
     void update(PlayerHudModel model, FrameTime now);
 
+    // Per-frame form: applies the observed facts, rewrites the clock labels only
+    // when their digits change, moves the progress bar in place, and hides the
+    // chrome on the idle deadline. Rebuilds the tree only on a structural change
+    // (timeline appearing, a chapter boundary crossing, title or play state).
+    void updatePlayback(const HudPlaybackState& state, FrameTime now);
+
+    // The attempt's chapter list; null when the container has none. One shared
+    // list, so a per-frame update never copies it. A list with the same entries
+    // is not a change and moves no focus.
+    void setChapters(std::shared_ptr<const player::ChapterNavigation> chapters);
+
+    // Appends what the chrome contributes to a frame: nothing while hidden, and
+    // never a per-pixel expansion of text.
+    void appendTo(FramePainter& painter, const PaintContext& context) const;
+
     // Hidden: Enter reveals, Back leaves playback. Revealed: Up/Down move
     // between controls, Left/Right seek on the timeline and move focus
     // elsewhere, Enter activates the focused control (on the timeline it
@@ -89,14 +125,21 @@ private:
     Result activate();
     Result seekRelative(bool forward) const;
     void build();
+    void rebuild(FrameTime now);
+    bool structuralChange(const HudPlaybackState& state) const;
+    void updateClockLabels();
+    void updateProgress();
 
-    PlayerHudModel model_;
+    HudPlaybackState state_;
+    std::shared_ptr<const player::ChapterNavigation> chapters_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;
     FocusAnimator animator_;
     std::optional<ChapterMenu> menu_;
     FrameTime lastActivity_{};
+    std::int64_t elapsedSecond_ = -1;
+    int progressPx_ = -1;
     bool visible_ = true;
 };
 

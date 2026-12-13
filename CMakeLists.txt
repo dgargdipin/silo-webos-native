@@ -46,7 +46,7 @@ add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_pay
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/home_screen.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
-  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp src/ui/player_hud.cpp src/platform/application.cpp)
+  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp src/ui/player_hud.cpp src/platform/application.cpp src/ui/glyph_atlas.cpp)
 target_include_directories(silo PRIVATE src third_party)
 target_link_libraries(silo PRIVATE Freetype::Freetype)
 
@@ -55,7 +55,7 @@ target_link_libraries(silo PRIVATE Freetype::Freetype)
 # real libs at runtime, R10); host builds keep the version-print demo.
 if(CMAKE_SYSROOT)
   target_sources(silo PRIVATE src/platform/surface.cpp src/platform/debug_server.cpp
-    src/platform/gles_shell.cpp src/player/starfish_pipeline.cpp)
+    src/platform/gles_shell.cpp src/platform/gles_text.cpp src/player/starfish_pipeline.cpp)
   find_library(SILO_PLAYERAPIS_LIBRARY NAMES playerAPIs REQUIRED)
   find_library(SILO_PF_LIBRARY NAMES pf-1.0 REQUIRED)
   target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY} ${SILO_PF_LIBRARY} luna-service2 dl)
@@ -130,7 +130,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
     tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp tests/unit/test_library_store.cpp tests/unit/test_sources_model.cpp tests/unit/test_sources_screen.cpp tests/unit/test_redact.cpp tests/unit/test_state_directory.cpp tests/unit/test_state_worker.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/ui/sources_screen.cpp
-    src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp tests/unit/test_text_engine.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
+    src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp tests/unit/test_glyph_atlas.cpp tests/unit/test_text_engine.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/platform/application.cpp tests/unit/test_application.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
@@ -163,7 +163,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
-    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/sources_screen.cpp
+    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp src/ui/sources_screen.cpp
     src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
@@ -173,7 +173,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   if(SILO_M2_MESA AND NOT CMAKE_CROSSCOMPILING)
     find_library(EGL_LIBRARY NAMES EGL REQUIRED)
     find_library(GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
-    target_sources(silo_shell_golden PRIVATE src/platform/mesa_context.cpp src/platform/gles_shell.cpp)
+    target_sources(silo_shell_golden PRIVATE src/platform/mesa_context.cpp src/platform/gles_shell.cpp src/platform/gles_text.cpp)
     target_link_libraries(silo_shell_golden PRIVATE ${EGL_LIBRARY} ${GLESV2_LIBRARY})
     target_compile_definitions(silo_shell_golden PRIVATE SILO_HAVE_MESA=1)
     add_test(NAME m2_shell_mesa COMMAND ${Python3_EXECUTABLE}
@@ -216,7 +216,7 @@ if(NOT CMAKE_CROSSCOMPILING)
       src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp
       src/media/state_directory.cpp src/ether/contract.cpp src/ether/http_client.cpp
       src/ether/session.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp
-      src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp
+      src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp
       src/ui/sources_screen.cpp src/ui/add_source_screen.cpp src/platform/qa_launch.cpp)
     target_include_directories(qa_tests PRIVATE src third_party third_party/doctest
       ${CMAKE_CURRENT_SOURCE_DIR})

@@ -1,8 +1,13 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -10,6 +15,31 @@
 
 #include "player/chapter_navigation.hpp"
 #include "ui/player_hud.hpp"
+#include "ui/shell_paint.hpp"
+
+// Every heap allocation in this binary is counted, so a "warm frame allocates
+// nothing" claim is measured rather than asserted. Replacing the global
+// operators is the only way to see a class's own std::string and container
+// traffic without instrumenting the class under test.
+namespace {
+std::atomic<std::size_t> g_allocations{0};
+std::size_t allocations() { return g_allocations.load(std::memory_order_relaxed); }
+} // namespace
+
+void* operator new(std::size_t size) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+void* operator new[](std::size_t size) {
+    g_allocations.fetch_add(1, std::memory_order_relaxed);
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace std::chrono_literals;
 
@@ -337,4 +367,129 @@ TEST_CASE("PlayerHud: the timeline is only as long as the observed position") {
     REQUIRE(fill != nullptr);
     CHECK(fill->rect.w == track->rect.w / 2);
     CHECK(fill->visible);
+}
+
+TEST_CASE("PlayerHud: warm HUD updates allocate zero times") {
+    PlayerHudModel model = playing("Movie", 60 * kSecond, 600 * kSecond);
+    PlayerHud hud(model, kStart);
+
+    // One snapshot reused across frames, the way a player hands over facts:
+    // only the observed fields move.
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.durationNs = 600 * kSecond;
+
+    // Warm the tree: the first update may build whatever it needs.
+    for (int second = 60; second < 66; ++second) {
+        state.positionNs = second * kSecond;
+        hud.updatePlayback(state, frameAt(second * 1000));
+    }
+
+    const std::size_t before = allocations();
+    for (int second = 66; second < 130; ++second) {
+        state.positionNs = second * kSecond;
+        hud.updatePlayback(state, frameAt(second * 1000));
+        // Three frames inside the same second: nothing but the pose changes.
+        hud.updatePlayback(state, frameAt(second * 1000 + 16));
+        hud.updatePlayback(state, frameAt(second * 1000 + 33));
+    }
+    CHECK(allocations() == before);
+    // The dirty path still did its work: the clock and the bar moved.
+    REQUIRE(element(hud, "player-hud-elapsed") != nullptr);
+    CHECK(element(hud, "player-hud-elapsed")->text == "0:02:09");
+    REQUIRE(element(hud, "player-hud-progress") != nullptr);
+    CHECK(element(hud, "player-hud-progress")->rect.w > 0);
+}
+
+TEST_CASE("PlayerHud: a hidden HUD emits no geometry") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    ui::FramePainter painter;
+    ui::PaintContext context;
+    context.focusedId = hud.focusedId();
+    const ui::PoseSource pose = [&hud](std::string_view id) { return hud.pose(id, kStart); };
+    context.pose = &pose;
+
+    painter.beginFrame();
+    hud.appendTo(painter, context);
+    CHECK_FALSE(painter.finish().rectangles.empty());
+
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.visible());
+    painter.beginFrame();
+    hud.appendTo(painter, context);
+    const ui::UiFrame hidden = painter.finish();
+    CHECK(hidden.rectangles.empty());
+    CHECK(hidden.glyphs.empty());
+}
+
+TEST_CASE("PlayerHud: the clock label is rewritten in place and only when the second changes") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    const ui::Element* elapsed = element(hud, "player-hud-elapsed");
+    REQUIRE(elapsed != nullptr);
+    CHECK(elapsed->text == "0:01:00");
+
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.durationNs = 600 * kSecond;
+
+    // Sub-second movement leaves the drawn digits alone.
+    state.positionNs = 60 * kSecond + 400'000'000LL;
+    hud.updatePlayback(state, frameAt(0));
+    CHECK(element(hud, "player-hud-elapsed")->text == "0:01:00");
+
+    state.positionNs = 64 * kSecond;
+    hud.updatePlayback(state, frameAt(1000));
+    CHECK(element(hud, "player-hud-elapsed")->text == "0:01:04");
+    CHECK(element(hud, "player-hud-duration")->text == "0:10:00");
+
+    // The bar moved in place: the same element, a new width in the same track.
+    const ui::Element* fill = element(hud, "player-hud-progress");
+    const ui::Element* track = element(hud, "player-hud-track");
+    REQUIRE(fill != nullptr);
+    REQUIRE(track != nullptr);
+    CHECK(fill->rect.w == (64 * track->rect.w) / 600);
+}
+
+TEST_CASE("PlayerHud: a playback update that loses the duration drops the whole timeline") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    REQUIRE(element(hud, "player-hud-track") != nullptr);
+    REQUIRE(element(hud, "player-hud-elapsed") != nullptr);
+
+    // The session stops reporting a duration: the timeline goes, and no 0:00
+    // is invented in its place.
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.positionNs = 60 * kSecond;
+    state.durationNs = std::nullopt;
+    hud.updatePlayback(state, frameAt(1000));
+    CHECK(element(hud, "player-hud-track") == nullptr);
+    CHECK(element(hud, "player-hud-elapsed") == nullptr);
+    CHECK(element(hud, "player-hud-duration") == nullptr);
+
+    // No timeline means no relative seek either.
+    focusControl(hud, "player-hud-play");
+    CHECK(press(hud, RemoteKey::Right).kind != Kind::SeekRelative);
+}
+
+TEST_CASE("PlayerHud: a chapter list handed over once moves no focus") {
+    PlayerHudModel model = playing("Movie", 65 * kSecond, 300 * kSecond);
+    PlayerHud hud(model, kStart);
+    CHECK(element(hud, "player-hud-chapters") == nullptr);
+    const std::string landing = hud.focusedId();
+
+    auto chapters = std::make_shared<const player::ChapterNavigation>(numberedChapters(3));
+    hud.setChapters(chapters);
+    REQUIRE(element(hud, "player-hud-chapters") != nullptr);
+    CHECK(hud.focusedId() == landing); // the new controls do not steal focus
+
+    // The same list is not a change, whichever owner it arrives with.
+    const ui::Element* play = element(hud, "player-hud-play");
+    REQUIRE(play != nullptr);
+    hud.setChapters(chapters);
+    hud.setChapters(std::make_shared<const player::ChapterNavigation>(numberedChapters(3)));
+    CHECK(element(hud, "player-hud-play")->text == play->text);
+    CHECK(hud.focusedId() == landing);
+
+    hud.setChapters(nullptr);
+    CHECK(element(hud, "player-hud-chapters") == nullptr);
 }

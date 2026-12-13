@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -213,4 +214,117 @@ TEST_CASE("ft text: shell paint exposes coverage layers for GLES") {
     CHECK_FALSE(failed.textOk);
     CHECK(!failed.textError.empty());
     CHECK(failed.textLayers.empty());
+}
+
+TEST_CASE("ft text: unchanged frames perform zero FreeType rasterizations") {
+    ui::TextEngine& engine = engine20();
+    REQUIRE(engine.ready());
+    const ui::RenderedText first = engine.renderUtf8("Silo 1080p", 0, {});
+    REQUIRE(first.ok);
+    const std::size_t warm = engine.rasterizations();
+
+    const ui::RenderedText second = engine.renderUtf8("Silo 1080p", 0, {});
+    REQUIRE(second.ok);
+    CHECK(engine.rasterizations() == warm); // the atlas answered, FreeType did not
+    CHECK(second.coverage.pixels == first.coverage.pixels);
+
+    // Measuring is a cache read too: it never rasterizes anything.
+    const ui::TextMetrics measured = engine.measureUtf8("Silo 1080p");
+    CHECK(measured.width == first.coverage.width);
+    CHECK(engine.rasterizations() == warm);
+}
+
+TEST_CASE("ft text: clock digit changes reuse warmed glyphs") {
+    ui::TextEngine engine;
+    engine.setPixelSize(20);
+    REQUIRE(engine.setFontFile(kFontPath));
+    const std::size_t prewarmed = engine.rasterizations();
+    REQUIRE(prewarmed > 0); // loading a face puts the common alphabet in the atlas
+
+    // Every timeline digit, the ':' between them and the '.' some labels use.
+    for (const char* clock : {"0:00:00", "0:00:01", "1:23:45", "9:59:59", "10:00:00", "0.5"}) {
+        const ui::RenderedText rendered = engine.renderUtf8(clock, 0, {});
+        REQUIRE(rendered.ok);
+        CHECK(hasInk(rendered.coverage));
+    }
+    CHECK(engine.rasterizations() == prewarmed);
+}
+
+TEST_CASE("ft text: one uncached glyph rasterizes once, then never again") {
+    ui::TextEngine engine;
+    engine.setPixelSize(20);
+    REQUIRE(engine.setFontFile(kFontPath));
+    const std::size_t prewarmed = engine.rasterizations();
+
+    // Two Cyrillic letters outside the prewarmed alphabet: exactly one
+    // rasterization each, and none on the second frame.
+    REQUIRE(engine.renderUtf8("\xD0\x9F\xD0\xA0", 0, {}).ok);
+    CHECK(engine.rasterizations() == prewarmed + 2);
+    REQUIRE(engine.renderUtf8("\xD0\x9F\xD0\xA0", 0, {}).ok);
+    CHECK(engine.rasterizations() == prewarmed + 2);
+}
+
+TEST_CASE("ft text: the frame painter emits glyph quads, not per-pixel text rects") {
+    ui::Shell shell{ui::FrameTime{}};
+    const ui::FrameTime settled = ui::FrameTime{} + std::chrono::milliseconds(120);
+    ui::TextEngine& engine = engine20();
+    REQUIRE(engine.ready());
+    const ui::PoseSource pose = [&shell, settled](std::string_view id) {
+        return shell.pose(id, settled);
+    };
+
+    ui::FramePainter painter;
+    ui::PaintContext bitmap;
+    bitmap.focusedId = shell.focusedId();
+    bitmap.pose = &pose;
+    painter.beginFrame();
+    painter.append(shell.root(), bitmap);
+    CHECK(painter.textOk());
+    const std::size_t bitmapRects = painter.finish().rectangles.size();
+    CHECK(painter.finish().glyphs.empty());
+
+    ui::PaintContext glyphs = bitmap;
+    glyphs.engine = &engine;
+    painter.beginFrame();
+    painter.append(shell.root(), glyphs);
+    const ui::UiFrame frame = painter.finish();
+    CHECK(painter.textOk());
+    CHECK(painter.textError().empty());
+    REQUIRE(!frame.glyphs.empty());
+    // Text is a quad per glyph, so the rect list lost every text run.
+    CHECK(frame.rectangles.size() < bitmapRects);
+
+    const ui::CoverageSurface& sheet = engine.atlas().sheet();
+    REQUIRE(sheet.width > 0);
+    for (const ui::GlyphQuad& quad : frame.glyphs) {
+        CHECK(quad.dest.w == quad.source.w); // 1:1 sampling of the cached cell
+        CHECK(quad.dest.h == quad.source.h);
+        CHECK(quad.source.x >= 0);
+        CHECK(quad.source.y >= 0);
+        CHECK(quad.source.x + quad.source.w <= sheet.width);
+        CHECK(quad.source.y + quad.source.h <= sheet.height);
+        const ui::Rect visible = ui::intersect(quad.dest, quad.clip);
+        CHECK(visible.w > 0);
+        CHECK(visible.h > 0);
+    }
+
+    // A repeated frame reuses the same buffers and rasterizes nothing.
+    const std::size_t warm = engine.rasterizations();
+    painter.beginFrame();
+    painter.append(shell.root(), glyphs);
+    const ui::UiFrame repeated = painter.finish();
+    CHECK(repeated.rectangles.size() == frame.rectangles.size());
+    CHECK(repeated.glyphs.size() == frame.glyphs.size());
+    CHECK(repeated.rectangles.data() == frame.rectangles.data());
+    CHECK(repeated.glyphs.data() == frame.glyphs.data());
+    CHECK(engine.rasterizations() == warm);
+
+    // An unloaded engine is reported, never painted as a silent blank frame.
+    ui::TextEngine unloaded;
+    ui::PaintContext failed = bitmap;
+    failed.engine = &unloaded;
+    painter.beginFrame();
+    painter.append(shell.root(), failed);
+    CHECK_FALSE(painter.textOk());
+    CHECK(!painter.textError().empty());
 }

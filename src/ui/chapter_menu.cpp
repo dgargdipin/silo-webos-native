@@ -3,12 +3,13 @@
 #include <algorithm>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
 
 constexpr int kRowHeight = 64;
-constexpr int kRowGap = 8;
+constexpr int kRowGap = theme::kSpaceXs;
 // Rows scroll under a fixed-height window, so a long list never grows the
 // overlay past the panel.
 constexpr int kListHeight =
@@ -64,9 +65,10 @@ void ChapterMenu::build(int focusRow) {
     Element panel;
     panel.id = "chapter-menu-panel";
     panel.style.flow = Flow::Column;
-    panel.style.gap = 16;
-    panel.style.padding = Insets{32, 32, 32, 32};
-    panel.style.background = Rgb{18, 18, 22};
+    panel.style.gap = theme::kSpaceMd;
+    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
+                                 theme::kSpaceXl};
+    panel.style.background = theme::kSurface;
     panel.children.push_back(label("chapter-menu-title", "Chapters", 48));
 
     Element list;

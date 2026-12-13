@@ -31,12 +31,27 @@ std::vector<std::string> splitLines(std::string_view text) {
     }
 }
 
-} // namespace
-
-std::uint8_t CoverageSurface::at(int x, int y) const {
-    if (x < 0 || y < 0 || x >= width || y >= height) return 0;
-    return pixels[(std::size_t)y * (std::size_t)stride + (std::size_t)x];
+// Copies one cached glyph into the run at an integer pen position. Overlapping
+// outlines take the maximum, not a sum, so coverage never brightens past full
+// ink.
+void blitGlyph(CoverageSurface& dst, const CoverageSurface& sheet, const GlyphCell& cell, int x,
+               int y) {
+    for (int row = 0; row < cell.h; ++row) {
+        const int dy = y + row;
+        if (dy < 0 || dy >= dst.height) continue;
+        const std::uint8_t* src = sheet.pixels.data() +
+                                  (std::size_t)(cell.y + row) * (std::size_t)sheet.stride +
+                                  (std::size_t)cell.x;
+        std::uint8_t* out = dst.pixels.data() + (std::size_t)dy * (std::size_t)dst.stride;
+        for (int col = 0; col < cell.w; ++col) {
+            const int dx = x + col;
+            if (dx < 0 || dx >= dst.width) continue;
+            out[dx] = std::max(out[dx], src[col]);
+        }
+    }
 }
+
+} // namespace
 
 TextEngine::TextEngine() { initLibrary(); }
 
@@ -114,6 +129,7 @@ bool TextEngine::loadFace(const std::string& path) {
         unload();
         return false;
     }
+    resetCache();
     error_.clear();
     return true;
 }
@@ -130,16 +146,76 @@ bool TextEngine::applySize() {
 
 void TextEngine::setPixelSize(int px) {
     pixelSize_ = std::max(px, 1);
-    if (face_ != nullptr && !applySize()) unload();
+    if (face_ == nullptr) return;
+    if (!applySize()) {
+        unload();
+        return;
+    }
+    resetCache();
 }
 
 void TextEngine::setDpi(int dpi) {
     dpi_ = std::max(dpi, 1);
-    if (face_ != nullptr && !applySize()) unload();
+    if (face_ == nullptr) return;
+    if (!applySize()) {
+        unload();
+        return;
+    }
+    resetCache();
 }
+
+void TextEngine::resetCache() {
+    // Cells rasterized at another size, or from another face, are unusable:
+    // drop them and put the common UI alphabet back in.
+    atlas_.clear();
+    if (face_ != nullptr) prewarm(kPrewarmCharacters);
+}
+
+void TextEngine::prewarm(std::string_view text) {
+    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint);
+}
+
+TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint) const {
+    GlyphLookup lookup;
+    if (face_ == nullptr) return lookup;
+    const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
+    lookup.missing = index == 0;
+    const GlyphKey key{face_, pixelSize_, index};
+    if (const GlyphCell* cached = atlas_.find(key)) {
+        lookup.cell = cached;
+        return lookup;
+    }
+    if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) {
+        lookup.error = "FT_Load_Char failed for U+" + std::to_string((unsigned)codepoint);
+        return lookup;
+    }
+    if (FT_Render_Glyph(face_->glyph, FT_RENDER_MODE_NORMAL) != 0) {
+        lookup.error = "FT_Render_Glyph failed for U+" + std::to_string((unsigned)codepoint);
+        return lookup;
+    }
+    ++rasterizations_;
+    const FT_GlyphSlot slot = face_->glyph;
+    const FT_Bitmap& bitmap = slot->bitmap;
+    if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) {
+        lookup.error = "unsupported glyph pixel mode " + std::to_string(bitmap.pixel_mode);
+        return lookup;
+    }
+    lookup.cell = atlas_.insert(key, (int)bitmap.width, (int)bitmap.rows, slot->bitmap_left,
+                                slot->bitmap_top, wholePixels(slot->advance.x), bitmap.buffer,
+                                (int)bitmap.pitch);
+    if (lookup.cell == nullptr)
+        lookup.error = "glyph U+" + std::to_string((unsigned)codepoint) +
+                       " is larger than an atlas cell";
+    return lookup;
+}
+
+const GlyphCell* TextEngine::glyph(char32_t codepoint) const { return lookupGlyph(codepoint).cell; }
 
 int TextEngine::glyphAdvance(char32_t codepoint) const {
     if (face_ == nullptr) return 0;
+    const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
+    if (const GlyphCell* cached = atlas_.find(GlyphKey{face_, pixelSize_, index}))
+        return cached->advance;
     if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) return 0;
     return wholePixels(face_->glyph->advance.x);
 }
@@ -203,43 +279,16 @@ RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderF
         const int baseline = (int)line * m.lineHeight + m.ascent;
         int penX = 0;
         for (char32_t cp : decodeUtf8(lines[line])) {
-            if (FT_Get_Char_Index(face_, cp) == 0) ++out.missingGlyphs;
-            if (FT_Load_Char(face_, cp, kLoadFlags) != 0) {
+            const GlyphLookup lookup = lookupGlyph(cp);
+            if (lookup.cell == nullptr) {
                 out.ok = false;
-                out.error = "FT_Load_Char failed for U+" + std::to_string((unsigned)cp);
+                out.error = lookup.error;
                 return out;
             }
-            if (FT_Render_Glyph(face_->glyph, FT_RENDER_MODE_NORMAL) != 0) {
-                out.ok = false;
-                out.error = "FT_Render_Glyph failed for U+" + std::to_string((unsigned)cp);
-                return out;
-            }
-            const FT_GlyphSlot slot = face_->glyph;
-            const FT_Bitmap& bitmap = slot->bitmap;
-            if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) {
-                out.ok = false;
-                out.error = "unsupported glyph pixel mode " + std::to_string(bitmap.pixel_mode);
-                return out;
-            }
-            const int originX = penX + slot->bitmap_left;
-            const int originY = baseline - slot->bitmap_top;
-            for (unsigned row = 0; row < bitmap.rows; ++row) {
-                const int y = originY + (int)row;
-                if (y < 0 || y >= out.coverage.height) continue;
-                const unsigned char* src =
-                    bitmap.buffer + (std::ptrdiff_t)row * (std::ptrdiff_t)bitmap.pitch;
-                for (unsigned col = 0; col < bitmap.width; ++col) {
-                    const int x = originX + (int)col;
-                    if (x < 0 || x >= out.coverage.width) continue;
-                    std::uint8_t& dst =
-                        out.coverage.pixels[(std::size_t)y * (std::size_t)out.coverage.stride +
-                                            (std::size_t)x];
-                    // Union of coverage, not a sum: overlapping outlines must
-                    // not brighten past full ink.
-                    dst = std::max(dst, (std::uint8_t)src[col]);
-                }
-            }
-            penX += wholePixels(slot->advance.x);
+            if (lookup.missing) ++out.missingGlyphs;
+            blitGlyph(out.coverage, atlas_.sheet(), *lookup.cell, penX + lookup.cell->bearingX,
+                      baseline - lookup.cell->bearingY);
+            penX += lookup.cell->advance;
         }
     }
     return out;
