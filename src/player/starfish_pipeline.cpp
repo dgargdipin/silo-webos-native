@@ -29,6 +29,14 @@
 namespace player {
 namespace {
 
+// Monotonic milliseconds for the ordered startup trace: the same clock the
+// callback records use, so feed and callback facts share one timeline.
+int64_t monotonicNowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 CallbackEvent callbackEvent(int type) {
     switch (type) {
         case PF_EVENT_TYPE_FRAMEREADY: return CallbackEvent::FrameReady;
@@ -143,12 +151,10 @@ public:
             // Reset BEFORE Load: a synchronous LOADCOMPLETED callback may
             // set readiness during the call; resetting after would erase it.
             std::lock_guard<std::mutex> lock(mutex_);
-            pendingHdr_.clear();
             // A reload must not inherit readiness: the previous unload may have
             // timed out, and its late UNLOADCOMPLETED is now rejected by the
             // context gate, so nothing else would clear it.
             stats_.loaded = false;
-            stats_.playing = false;
             stats_.playingObserved = false;
             stats_.hasPresentationPts = false;
             stats_.presentationPtsNs = -1;
@@ -156,12 +162,27 @@ public:
             playFailed_ = false;
             stats_.startupFailed = false;
             stats_.playAccepted = false;
-            // A new Load has reserved no Play and declared no HDR metadata yet;
-            // start() submits the signalling call after this.
+            // The replaced pipeline's transport permission is not this Load's:
+            // closed until this load's own Play is accepted.
+            onTransportTeardown(stats_);
+            stats_.unloading = false;
+            stats_.setupFailed = false;
+            // A new Load has reserved no Play; start() submits the signalling
+            // call after this unless the load transaction carried it.
             stats_.playRequests = 0;
             stats_.playDuplicates = 0;
-            stats_.hdrState = HdrSignalling::NotRequested;
+            stats_.playCalls = 0;
+            stats_.initialPlayPending = false;
+            // Audio may not be fed before this load's video setup applies.
+            stats_.videoSetup = spec.videoCodec.empty() ? VideoSetupGate::NotRequired
+                                                        : VideoSetupGate::Pending;
+            stats_.startup.clear();
             stats_.generation++;
+            // The required HDR declaration is established BEFORE the Load ABI:
+            // an inline LOADCOMPLETED can arrive from inside Load() and must
+            // not admit Play before the adapter knows signalling is required.
+            declareHdrBeforeLoad(stats_, pendingHdr_, spec.hdrInfoJson);
+            publishFeedReadiness(stats_);
             loadContext = stats_.generation;
             // New load generation: no pending or settled EOS may survive.
             // reset() keeps cumulative evidence and fences a callback still in
@@ -275,7 +296,6 @@ public:
         pendingStart_ = true;
         seek_.onLoad(); // a new Load has no pending seek fence
         pendingSeg_ = false;
-        setupFailed_ = false;
         return true;
     }
 
@@ -288,13 +308,15 @@ public:
             return FeedResult::Error;
         }
         {
-            // Kodi feeds only once the pipeline is playing. Retain the
-            // packet (BufferFull semantics) until Play() succeeded; a
-            // rejected Play, or a startup/seek setup that never applied, is
+            // Feed admission is the adapter's one readiness fact: this Load's
+            // Play was ACCEPTED and the transport permits data. A PLAYING
+            // callback is observation and never authorizes a feed -- firmware
+            // that reports it only after elementary data is submitted would
+            // otherwise deadlock startup. A refused Play or a rejected setup is
             // terminal for this Load.
             std::lock_guard<std::mutex> lock(mutex_);
-            if (playFailed_ || setupFailed_) return FeedResult::Error;
-            if (!(playOk_ && stats_.playing)) return FeedResult::BufferFull;
+            if (stats_.startupFailed || stats_.setupFailed) return FeedResult::Error;
+            if (!stats_.feedReady) return FeedResult::BufferFull;
         }
         if (packet.kind == StreamKind::Video) {
             const SeekSetup::Action action = seek_.onVideoFeed();
@@ -323,16 +345,51 @@ public:
             if (admission != FeedResult::Ok) {
                 if (admission == FeedResult::Error) {
                     std::lock_guard<std::mutex> lock(mutex_);
-                    setupFailed_ = true;
+                    stats_.setupFailed = true;
                     stats_.feedErrors++;
+                    publishFeedReadiness(stats_);
                 }
                 return admission;
             }
+        }
+        if (packet.kind == StreamKind::Audio) {
+            // Dependent audio waits for the video segment setup: the scheduler
+            // can offer audio while video is absent or backed off, and audio fed
+            // before setTimeToDecode -> sendSegmentEvent applied would start a
+            // segment the decoder has no timing for.
+            FeedResult admission = FeedResult::Ok;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                admission = audioFeedAdmission(stats_.videoSetup);
+                if (admission != FeedResult::Ok) {
+                    // Retained, not refused: the head is the same packet on the
+                    // next attempt.
+                    stats_.feedBufferFull++;
+                    stats_.lastEvent = "audio-awaiting-video-setup";
+                }
+            }
+            if (admission != FeedResult::Ok) return admission;
+        }
+        const bool video = packet.kind == StreamKind::Video;
+        {
+            // Stamped BEFORE the ABI: a Feed that never returns must still be
+            // visible as an attempt without a response.
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stats_.startup.firstFeedPending(video, false))
+                stats_.startup.recordFirstFeed(
+                    monotonicNowMs(), stats_.generation, video, false,
+                    "pts=" + std::to_string((long long)packet.feedPtsNs()));
         }
         const std::string payload = buildFeedPayload(packet);
         std::string result;
         guarded([&] { result = api->Feed(payload.c_str()); return true; }, "Feed");
         const FeedResult reply = classifyFeedResponse(result);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stats_.startup.firstFeedResponsePending(video))
+                stats_.startup.recordFirstFeedResponse(monotonicNowMs(), stats_.generation, video,
+                                                       result);
+        }
         if (reply == FeedResult::BufferFull) {
             std::lock_guard<std::mutex> lock(mutex_);
             stats_.feedBufferFull++;
@@ -354,6 +411,10 @@ public:
                 stats_.lastFedAudioPtsNs = packet.feedPtsNs();
                 stats_.hasLastFedAudioPts = true;
             }
+            if (stats_.startup.firstFeedPending(video, true))
+                stats_.startup.recordFirstFeed(
+                    monotonicNowMs(), stats_.generation, video, true,
+                    "pts=" + std::to_string((long long)packet.feedPtsNs()));
             return FeedResult::Ok;
         }
         {
@@ -381,6 +442,12 @@ public:
         {
             std::lock_guard<std::mutex> lock(mutex_);
             action = teardown_.begin();
+            if (action == UnloadLifecycle::Action::InvokeAbi) {
+                // Teardown started: no feed is admitted from here on.
+                stats_.unloading = true;
+                publishFeedReadiness(stats_);
+                stats_.startup.record(monotonicNowMs(), stats_.generation, "unloadRequested");
+            }
         }
         // A repeat after an observed teardown is success without an ABI call,
         // which is what keeps a destructor after an explicit unload from
@@ -440,9 +507,12 @@ public:
         // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
         pendingSeg_ = false;
-        setupFailed_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            // The seek re-arms the segment setup: a startup setup refusal does
+            // not survive it.
+            stats_.setupFailed = false;
+            publishFeedReadiness(stats_);
             // A flush starts a new segment generation: fence every older
             // EOS callback so it cannot settle a request made after this.
             stats_.generation++;
@@ -460,10 +530,18 @@ public:
     bool play() override {
         auto api = pinApi();
         if (!api) return false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.playCalls++;
+            stats_.startup.record(monotonicNowMs(), stats_.generation, "playCall", "resume");
+        }
         bool ok = false;
         guarded([&] { ok = api->Play(); return ok; }, "Play");
         std::lock_guard<std::mutex> lock(mutex_);
-        stats_.playAccepted = ok;
+        // A paused transport reopens ONLY through an accepted resume Play.
+        onResumePlayReturn(stats_, ok);
+        stats_.startup.record(monotonicNowMs(), stats_.generation, "playReturn",
+                             ok ? "resume ok" : "resume refused");
         return ok;
     }
 
@@ -472,7 +550,12 @@ public:
         if (!api) return false;
         bool ok = false;
         guarded([&] { ok = api->Pause(); return ok; }, "Pause");
-        return ok;
+        if (!ok) return false;
+        std::lock_guard<std::mutex> lock(mutex_);
+        // A paused pipeline takes no elementary data.
+        onTransportPause(stats_);
+        stats_.startup.record(monotonicNowMs(), stats_.generation, "pauseAccepted");
+        return true;
     }
 
     bool pushEos() override {
@@ -656,11 +739,17 @@ private:
             seek_.onRetryResult(pendingSegTtdOk_, r == SegResult::Ok);
         std::lock_guard<std::mutex> lock(mutex_);
         if (outcome == SetupOutcome::Applied) {
+            // The decoder setup applied (startup or seek): dependent audio may
+            // follow it.
+            stats_.videoSetup = VideoSetupGate::Applied;
+            publishFeedReadiness(stats_);
             // A deferred STARTUP segment is not a seek: keep the counters
             // honest about which sequence actually completed.
             if (pendingSegIsStart_) {
                 stats_.startSegmentAccepted++;
                 stats_.lastEvent = "start-applied";
+                stats_.startup.record(monotonicNowMs(), stats_.generation, "startSequenceRetry",
+                                     "applied");
             } else if (pendingSegTtdOk_) {
                 stats_.seekOkCount++;
                 stats_.lastEvent = "seek-applied";
@@ -673,6 +762,13 @@ private:
                          (long long)pendingSegPts_, (int)pendingSegIsStart_);
         } else {
             // Startup and seek share this deferred retry.
+            if (pendingSegIsStart_) {
+                stats_.setupFailed = true;
+                stats_.videoSetup = VideoSetupGate::Failed;
+                publishFeedReadiness(stats_);
+                stats_.startup.record(monotonicNowMs(), stats_.generation, "startSequenceRetry",
+                                     "failed");
+            }
             stats_.lastError = pendingSegTtdOk_ ? "sendSegmentEvent failed on setup retry"
                                                 : "setTimeToDecode failed on setup retry";
             if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
@@ -751,8 +847,17 @@ private:
         const SetupOutcome outcome =
             classifySetup(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
+        stats_.startup.record(monotonicNowMs(), stats_.generation, "setTimeToDecode",
+                             ttd ? "ok" : "failed");
+        stats_.startup.record(monotonicNowMs(), stats_.generation, "sendSegmentEvent",
+                             seg == SegResult::Ok ? "ok"
+                             : seg == SegResult::NullPipeline ? "deferred"
+                                                              : "failed");
         if (outcome == SetupOutcome::Applied) {
             stats_.startSegmentAccepted++;
+            // The video segment setup applied: dependent audio may follow.
+            stats_.videoSetup = VideoSetupGate::Applied;
+            publishFeedReadiness(stats_);
             stats_.lastEvent = "start-applied";
         } else if (outcome == SetupOutcome::Deferred) {
             pendingSeg_ = true;
@@ -761,6 +866,9 @@ private:
             pendingSegIsStart_ = true;
             stats_.lastEvent = "start-deferred";
         } else {
+            stats_.setupFailed = true;
+            stats_.videoSetup = VideoSetupGate::Failed;
+            publishFeedReadiness(stats_);
             stats_.lastError = ttd ? "sendSegmentEvent failed during startup"
                                    : "setTimeToDecode failed during startup";
             if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
@@ -782,6 +890,14 @@ private:
             classifySetup(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
+        // A seek applies the same decoder setup the first feed needs, so the
+        // audio barrier follows its outcome too.
+        if (outcome == SetupOutcome::Applied) {
+            stats_.videoSetup = VideoSetupGate::Applied;
+        } else if (outcome == SetupOutcome::Failed) {
+            stats_.videoSetup = VideoSetupGate::Failed;
+        }
+        publishFeedReadiness(stats_);
         if (seg == SegResult::Ok) {
             if (ttd) {
                 stats_.seekOkCount++;
@@ -812,9 +928,7 @@ private:
         // must never reach the JSON serializer as invalid UTF-8.
         const std::string str = sanitizeUtf8(strValue ? strValue : "", 160);
         const CallbackEvent event = callbackEvent(type);
-        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::steady_clock::now().time_since_epoch())
-                                  .count();
+        const int64_t nowMs = monotonicNowMs();
         CallbackDispatch dispatch(CallbackDispatch::State{
             mutex_, stats_, eos_, seek_, frameGap_, eventSeq_, playOk_, playFailed_, pendingHdr_});
         const CallbackDispatch::Actions actions =
@@ -848,10 +962,18 @@ private:
         }
         // The deferred HDR dispatch above ran first: Play is admitted only once
         // the signalling call was accepted, never while it is pending or after
-        // it was refused.
-        if (actions.wantPlay && dispatch.admitPlay(callbackContext)) {
+        // it was refused. A reservation whose HDR resolution was deferred keeps
+        // it, so this callback (a duplicate LOADCOMPLETED) dispatches that Play
+        // instead of the attempt silently losing its only one. A PLAYING
+        // callback that arrived inside Play() cannot authorize anything here.
+        if (dispatch.admitPlay(callbackContext)) {
             const auto api = pinCurrentApi(callbackContext);
-            if (api) {
+            if (!api) {
+                // No pipeline is pinned for this registration: hand the
+                // reservation back rather than consuming it undispatched.
+                dispatch.deferPlay(callbackContext);
+            } else {
+                dispatch.beginPlay(callbackContext);
                 bool ok = false;
                 guarded([&] { ok = api->Play(); return ok; }, "Play", callbackContext);
                 dispatch.commitPlay(callbackContext, ok);
@@ -869,7 +991,6 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
-    bool setupFailed_ = false; // main-thread only (feed path): a rejected setup refuses further feeds
     bool playOk_ = false;     // guarded by mutex_
     bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;

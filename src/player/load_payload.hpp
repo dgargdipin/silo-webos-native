@@ -33,6 +33,12 @@ struct LoadSpec {
     int dolbyProfile = 0; // >0 => contents.DolbyHdrInfo (Kodi @ eb23114 :622)
     bool dolbyDualTrack = false;
     bool dolbyEncrypted = false;
+    // The route's required setHdrInfo() declaration, when it has one. It is
+    // carried by the Load transaction so the adapter can establish Pending
+    // BEFORE the Load ABI call: a synchronous LOADCOMPLETED can arrive from
+    // inside Load(), and Play must not be admitted before the adapter knows
+    // signalling is required. Not part of the Load payload.
+    std::string hdrInfoJson;
 };
 
 std::string buildLoadPayload(const LoadSpec& spec);

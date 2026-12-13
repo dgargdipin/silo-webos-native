@@ -28,6 +28,11 @@ enum class HdrSignalling { NotRequested, Pending, Accepted, Failed };
 inline bool hdrSignallingBlocks(HdrSignalling state) { return state == HdrSignalling::Pending; }
 // The refusal is terminal for the attempt, before any packet is fed.
 inline bool hdrSignallingFailed(HdrSignalling state) { return state == HdrSignalling::Failed; }
+// The route's declaration is resolved: nothing was declared, or the firmware
+// accepted the declaration.
+inline bool hdrSignallingReady(HdrSignalling state) {
+    return state == HdrSignalling::NotRequested || state == HdrSignalling::Accepted;
+}
 inline const char* hdrSignallingName(HdrSignalling state) {
     switch (state) {
         case HdrSignalling::NotRequested: return "notRequested";
@@ -37,6 +42,112 @@ inline const char* hdrSignallingName(HdrSignalling state) {
     }
     return "notRequested";
 }
+
+// First-feed setup barrier (audit A9 §1). The scheduler may choose audio while
+// video is absent or backed off, so audio must not reach the pipeline before
+// the video segment setup (setTimeToDecode -> sendSegmentEvent) applied:
+// feeding it there starts a segment the decoder has no timing for.
+enum class VideoSetupGate {
+    NotRequired, // the Load declared no video stream: nothing to wait for
+    Pending,     // video setup has not applied yet
+    Applied,     // the startup sequence applied: dependent audio may follow
+    Failed,      // the decoder refused setup: audio is refused too, never fed
+};
+inline const char* videoSetupGateName(VideoSetupGate gate) {
+    switch (gate) {
+        case VideoSetupGate::NotRequired: return "notRequired";
+        case VideoSetupGate::Pending: return "pending";
+        case VideoSetupGate::Applied: return "applied";
+        case VideoSetupGate::Failed: return "failed";
+    }
+    return "notRequired";
+}
+
+// Ordered startup evidence (audit A9 §1 item 6). Every startup fact is
+// recorded in the order it happened with the pipeline generation and a
+// monotonic millisecond timestamp, so "pipeline never observed playing after
+// Play" is answered by ordered facts (which ABI call crossed the boundary,
+// and when) instead of inferred counters. Bounded: the oldest entry is
+// dropped, and the per-stream first feed facts are recorded once per Load.
+class StartupTrace {
+public:
+    static constexpr size_t kMaxEntries = 24;
+
+    struct Event {
+        uint64_t seq = 0;
+        int64_t timestampMs = 0;
+        uint64_t generation = 0;
+        std::string name;
+        std::string detail;
+    };
+
+    // A new Load starts a new attempt: no ordering from the previous one
+    // survives, and the first-feed facts are armed again.
+    void clear() {
+        entries_.clear();
+        seq_ = 0;
+        firstAttempt_[0] = firstAttempt_[1] = false;
+        firstAccept_[0] = firstAccept_[1] = false;
+        firstResponse_[0] = firstResponse_[1] = false;
+    }
+    void record(int64_t nowMs, uint64_t generation, std::string name,
+                std::string detail = std::string()) {
+        Event event;
+        event.seq = ++seq_;
+        event.timestampMs = nowMs;
+        event.generation = generation;
+        event.name = std::move(name);
+        event.detail = std::move(detail);
+        entries_.push_back(std::move(event));
+        while (entries_.size() > kMaxEntries) entries_.pop_front();
+    }
+    // Whether the stream's first feed attempt / acceptance / reply still needs
+    // recording, so the hot feed path builds its detail string only once.
+    bool firstFeedPending(bool video, bool accepted) const {
+        const size_t i = video ? 0 : 1;
+        return accepted ? !firstAccept_[i] : !firstAttempt_[i];
+    }
+    bool firstFeedResponsePending(bool video) const {
+        return !firstResponse_[video ? 0 : 1];
+    }
+    // First feed attempt and first accepted feed of a stream. A later packet of
+    // the same stream is not a startup fact and would only evict the ordering
+    // that matters.
+    void recordFirstFeed(int64_t nowMs, uint64_t generation, bool video, bool accepted,
+                         std::string detail) {
+        const size_t i = video ? 0 : 1;
+        if (accepted) {
+            if (firstAccept_[i]) return;
+            firstAccept_[i] = true;
+            firstAttempt_[i] = true;
+            record(nowMs, generation,
+                   video ? "firstVideoFeedAccepted" : "firstAudioFeedAccepted", std::move(detail));
+            return;
+        }
+        if (firstAttempt_[i]) return;
+        firstAttempt_[i] = true;
+        record(nowMs, generation, video ? "firstVideoFeedAttempt" : "firstAudioFeedAttempt",
+               std::move(detail));
+    }
+    // The first raw Feed reply per stream: the reply that decided the attempt's
+    // first packet ("BufferFull" here means the packet was retained, not fed).
+    void recordFirstFeedResponse(int64_t nowMs, uint64_t generation, bool video,
+                                 std::string response) {
+        const size_t i = video ? 0 : 1;
+        if (firstResponse_[i]) return;
+        firstResponse_[i] = true;
+        record(nowMs, generation, video ? "firstVideoFeedResponse" : "firstAudioFeedResponse",
+               std::move(response));
+    }
+    const std::deque<Event>& entries() const { return entries_; }
+
+private:
+    std::deque<Event> entries_;
+    uint64_t seq_ = 0;
+    bool firstAttempt_[2] = {false, false};
+    bool firstAccept_[2] = {false, false};
+    bool firstResponse_[2] = {false, false};
+};
 
 // One bounded callback event for the typed schema group (memo §5): the
 // flat recentEvents strings stay for compatibility, these carry the
@@ -95,6 +206,26 @@ struct PipelineStats {
     std::string lastEvent;
     std::string lastError;
     std::string firstError; // first recorded error survives later overwrites
+    // Transport permission for elementary data (audit A9). Play acceptance
+    // authorizes bounded decoder input; a PLAYING callback does not. Closed by
+    // pause, teardown, failure and a replaced Load; reopened only by an
+    // accepted resume Play.
+    bool transportAllowsFeed = false;
+    // The single readiness fact for decoder input: this Load admitted Play, the
+    // transport permits feed, the route's HDR declaration is resolved and
+    // nothing terminal happened. Never derived from callback observation.
+    bool feedReady = false;
+    // The first video setup (setTimeToDecode -> sendSegmentEvent) was refused:
+    // terminal for the attempt, no packet is fed afterwards.
+    bool setupFailed = false;
+    bool unloading = false; // teardown started: no feed is admitted
+    VideoSetupGate videoSetup = VideoSetupGate::NotRequired;
+    // A Play is reserved for this Load and not dispatched yet. An HDR-deferred
+    // resolution keeps it, so a later callback dispatches that Play instead of
+    // the attempt silently losing its only one.
+    bool initialPlayPending = false;
+    uint64_t playCalls = 0; // Play ABI invocations (initial Play and resume)
+    StartupTrace startup;   // ordered startup facts of the current attempt
     bool loaded = false;
     bool startupFailed = false; // Play() was rejected for this Load
     bool playAccepted = false;  // Play() itself succeeded for this Load
@@ -118,8 +249,65 @@ struct PipelineStats {
     // Last raw Starfish callbacks (bounded), for on-TV debugging.
     std::deque<std::string> recentEvents;
     std::deque<PipelineEvent> recentEventRecords;
+    // The old name for transportAllowsFeed, kept for readers that have not
+    // migrated (the spike loop's admission checks loaded && playing). It is NOT
+    // callback observation: delete it once its last reader consumes
+    // transportAllowsFeed/feedReady.
     bool playing = false;
 };
+
+// Publish the derived readiness fact from the facts above. The caller holds the
+// lock that guards the stats (the adapter's stats mutex), so this is where the
+// one answer to "may this pipeline take data" is computed.
+inline void publishFeedReadiness(PipelineStats& stats) {
+    stats.feedReady = stats.loaded && stats.playAccepted && stats.transportAllowsFeed &&
+                      hdrSignallingReady(stats.hdrState) && !stats.startupFailed &&
+                      !stats.setupFailed && !stats.unloading;
+    stats.playing = stats.transportAllowsFeed;
+}
+
+// Transport transitions: every writer of the feed permission goes through one
+// of these, under the stats lock. None of them is reached from a callback that
+// only reports observation.
+// The initial Play ABI call returned: acceptance opens the transport for this
+// Load, a refusal is terminal.
+inline void onInitialPlayReturn(PipelineStats& stats, bool accepted) {
+    stats.playAccepted = accepted;
+    stats.startupFailed = !accepted;
+    stats.initialPlayPending = false;
+    stats.transportAllowsFeed = accepted;
+    publishFeedReadiness(stats);
+}
+// A resume Play ABI call returned: only its acceptance reopens a paused
+// transport.
+inline void onResumePlayReturn(PipelineStats& stats, bool accepted) {
+    stats.playAccepted = accepted;
+    stats.transportAllowsFeed = accepted;
+    publishFeedReadiness(stats);
+}
+inline void onTransportPause(PipelineStats& stats) {
+    stats.transportAllowsFeed = false;
+    publishFeedReadiness(stats);
+}
+inline void onTransportTeardown(PipelineStats& stats) {
+    stats.transportAllowsFeed = false;
+    publishFeedReadiness(stats);
+}
+// The route's required HDR declaration is established (Pending) BEFORE the Load
+// ABI: a synchronous LOADCOMPLETED can arrive from inside Load() and must not
+// admit Play before the adapter knows signalling is required. Must run under
+// the stats lock.
+inline void declareHdrBeforeLoad(PipelineStats& stats, std::string& pendingHdr,
+                                 const std::string& payload) {
+    pendingHdr.clear();
+    if (payload.empty()) {
+        stats.hdrState = HdrSignalling::NotRequested;
+    } else {
+        pendingHdr = payload;
+        stats.hdrState = HdrSignalling::Pending;
+    }
+    publishFeedReadiness(stats);
+}
 
 // JSON for debug /state.player (nlohmann, defined in pipeline_adapter.cpp).
 // Never throws on invalid UTF-8 in recorded callback text (replaced).
@@ -673,11 +861,25 @@ public:
                     int64_t nowMs);
 
     // Admit the Play that follows a LOADCOMPLETED, after the deferred HDR
-    // dispatch ran: Pending means the payload was only stored (Play would
-    // start an unsignalled picture) and Failed means the firmware refused it.
-    // Returns false, changing nothing, when the Load registration is no longer
-    // current.
+    // dispatch ran. A true return reserves this callback's dispatch of the
+    // generation's single initial Play; the reservation is KEPT (false return)
+    // while HDR signalling is Pending -- the firmware only stored the payload --
+    // or after it failed, so a later accepted resolution still dispatches that
+    // Play instead of the attempt losing it. False also when no Play is
+    // reserved, or the reservation was already dispatched: a duplicate
+    // LOADCOMPLETED must not produce a second Play. Returns false, changing
+    // nothing, when the Load registration is no longer current.
     bool admitPlay(uint64_t callbackContext);
+
+    // The admitted Play is about to cross the ABI: count the invocation and
+    // record it in the ordered startup trace, before the unlocked call. The
+    // caller invokes the ABI and then commitPlay().
+    void beginPlay(uint64_t callbackContext);
+
+    // The admitted Play could not be invoked (no pipeline was pinned for this
+    // registration): hand the reservation back so a later callback dispatches
+    // it instead of the attempt silently losing its only Play.
+    bool deferPlay(uint64_t callbackContext);
 
     // Commit the result of an unlocked Play(). Returns false (and changes
     // nothing) when the callback's Load registration is no longer current;
@@ -846,6 +1048,18 @@ private:
 };
 
 enum class FeedResult { Ok, BufferFull, Error };
+
+// Audio admission for the first-feed setup barrier: retained while the video
+// setup is still pending, refused when it failed, free once it applied.
+inline FeedResult audioFeedAdmission(VideoSetupGate gate) {
+    switch (gate) {
+        case VideoSetupGate::NotRequired:
+        case VideoSetupGate::Applied: return FeedResult::Ok;
+        case VideoSetupGate::Pending: return FeedResult::BufferFull;
+        case VideoSetupGate::Failed: return FeedResult::Error;
+    }
+    return FeedResult::BufferFull;
+}
 
 // Feed admission for a setup outcome: only an applied sequence lets the packet
 // through; a deferred one retains it (BufferFull) and a rejected one refuses it

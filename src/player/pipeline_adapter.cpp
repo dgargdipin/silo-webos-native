@@ -1,9 +1,20 @@
 #include "player/pipeline_adapter.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <nlohmann/json.hpp>
 
 namespace player {
+
+namespace {
+
+int64_t monotonicMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+} // namespace
 
 std::string sanitizeUtf8(const char* data, size_t size, size_t maxBytes) {
     static constexpr char kReplacement[] = "\xEF\xBF\xBD"; // U+FFFD (3 bytes)
@@ -121,14 +132,21 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
             state_.stats.loaded = true;
             if (state_.stats.playRequests > 0) {
                 // A duplicate LOADCOMPLETED before the first Play committed:
-                // this generation already reserved its single Play.
+                // this generation already reserved its single Play. It still
+                // retries a Play whose HDR resolution was deferred, and still
+                // resolves a parked HDR payload.
                 state_.stats.playDuplicates++;
+                actions.wantPlay = state_.stats.initialPlayPending;
                 state_.stats.lastEvent = "loadCompleted-duplicate";
+                state_.stats.startup.record(nowMs, state_.stats.generation, "loadCompleted",
+                                           actions.wantPlay ? "playRetried" : "duplicate");
             } else {
                 state_.stats.playRequests++;
-                state_.stats.playing = false;
+                state_.stats.initialPlayPending = true;
                 actions.wantPlay = true;
                 state_.stats.lastEvent = "loadCompleted";
+                state_.stats.startup.record(nowMs, state_.stats.generation, "loadCompleted",
+                                           "playReserved");
             }
             actions.notify = true;
             // A duplicate is still the callback that resolves a parked HDR
@@ -142,7 +160,10 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
         case CallbackEvent::UnloadCompleted:
             state_.stats.unloadCompleted++;
             state_.stats.loaded = false;
-            state_.stats.playing = false;
+            // The pipeline is gone: no reservation survives it, and the
+            // transport can never reopen for this Load.
+            state_.stats.initialPlayPending = false;
+            onTransportTeardown(state_.stats);
             // Deliberately keep settled EOS evidence: unload is the normal
             // end of a run and the runner asserts on it. An unsettled request
             // is fenced (not settled) so its late callback cannot settle the
@@ -152,6 +173,7 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
             state_.eos.quiesceTeardown();
             publishEosStats(state_.stats, state_.eos);
             state_.stats.lastEvent = "unloadCompleted";
+            state_.stats.startup.record(nowMs, state_.stats.generation, "unloadCompleted");
             actions.notify = true;
             break;
         case CallbackEvent::EndOfStream:
@@ -164,19 +186,20 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
             actions.notify = true;
             break;
         case CallbackEvent::Playing:
-            // The TV can report PLAYING before Play() returns; the Feed gate
-            // stays closed until the call itself succeeds. The observation is
-            // latched independently: evidence the pipeline reached PLAYING,
-            // not that Play() was accepted.
+            // Observation, never permission. The TV can report PLAYING before
+            // Play() returns, and firmware that reports it only after
+            // elementary data was submitted must not gate the first feed:
+            // feedReady decides that, from Play acceptance.
             state_.stats.playingObserved = true;
-            if (state_.playOk) {
-                state_.stats.playing = true;
-                state_.stats.lastEvent = "playing";
-            }
+            state_.stats.lastEvent = "playingObserved";
+            state_.stats.startup.record(nowMs, state_.stats.generation, "playingCallback");
             break;
         case CallbackEvent::Paused:
-            state_.stats.playing = false;
+            // A paused pipeline takes no elementary data: the transport closes
+            // and only an accepted resume Play reopens it.
+            onTransportPause(state_.stats);
             state_.stats.lastEvent = "paused";
+            state_.stats.startup.record(nowMs, state_.stats.generation, "pausedCallback");
             break;
         case CallbackEvent::BufferFull:
             state_.stats.bufferFullEvents++;
@@ -198,6 +221,8 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
         case CallbackEvent::Other:
             break;
     }
+    // One place derives the readiness fact from the facts the event changed.
+    publishFeedReadiness(state_.stats);
     return actions;
 }
 
@@ -207,11 +232,45 @@ bool CallbackDispatch::admitPlay(uint64_t callbackContext) {
         state_.stats.staleCallbacks++;
         return false;
     }
+    // No Play is reserved, or the one reservation was already dispatched: a
+    // duplicate LOADCOMPLETED (or any later callback) must not produce a
+    // second Play.
+    if (!state_.stats.initialPlayPending) return false;
     // The deferred HDR dispatch of this same LOADCOMPLETED ran first: Pending
-    // here means the firmware only stored the payload, Failed that it refused
-    // it. Neither may start the pipeline.
-    return !hdrSignallingBlocks(state_.stats.hdrState) &&
-           !hdrSignallingFailed(state_.stats.hdrState);
+    // here means the firmware only stored the payload (starting a picture
+    // nobody declared), Failed that it refused it. The reservation is KEPT in
+    // both cases so an accepted resolution still dispatches this Play.
+    if (!hdrSignallingReady(state_.stats.hdrState)) {
+        state_.stats.lastEvent = "play-deferred";
+        state_.stats.startup.record(
+            monotonicMs(), state_.stats.generation, "playDeferred",
+            std::string("hdr=") + hdrSignallingName(state_.stats.hdrState));
+        return false;
+    }
+    // Reserve this dispatch under the callback mutex: two callbacks racing the
+    // same reservation cannot both invoke Play.
+    state_.stats.initialPlayPending = false;
+    return true;
+}
+
+void CallbackDispatch::beginPlay(uint64_t callbackContext) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (!state_.eos.acceptsContext(callbackContext)) return;
+    state_.stats.playCalls++;
+    // The call is stamped BEFORE the ABI invocation: a Play that never returns
+    // must still be visible as a call without a return.
+    state_.stats.startup.record(monotonicMs(), state_.stats.generation, "playCall", "initial");
+}
+
+bool CallbackDispatch::deferPlay(uint64_t callbackContext) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (!state_.eos.acceptsContext(callbackContext)) return false;
+    if (state_.stats.playAccepted) return false;
+    state_.stats.initialPlayPending = true;
+    state_.stats.lastEvent = "play-unpinned";
+    state_.stats.startup.record(monotonicMs(), state_.stats.generation, "playDeferred",
+                               "no pipeline pinned");
+    return true;
 }
 
 bool CallbackDispatch::commitPlay(uint64_t callbackContext, bool ok) {
@@ -225,12 +284,13 @@ bool CallbackDispatch::commitPlay(uint64_t callbackContext, bool ok) {
     }
     state_.playOk = ok;
     state_.playFailed = !ok;
-    state_.stats.startupFailed = !ok;
-    state_.stats.playAccepted = ok;
-    if (ok) {
-        state_.stats.playing = true;
-        state_.stats.lastEvent = "playing";
-    }
+    // Acceptance authorizes bounded decoder input for this Load. The PLAYING
+    // callback only reports that the pipeline reached PLAYING; it never
+    // authorizes anything.
+    onInitialPlayReturn(state_.stats, ok);
+    state_.stats.lastEvent = ok ? "play-accepted" : "play-refused";
+    state_.stats.startup.record(monotonicMs(), state_.stats.generation, "playReturn",
+                               ok ? "ok" : "refused");
     return true;
 }
 
@@ -245,6 +305,9 @@ bool CallbackDispatch::commitHdr(uint64_t callbackContext, const std::string& pa
         state_.pendingHdr = payload;
         state_.stats.hdrState = HdrSignalling::Pending;
         state_.stats.lastError = "setHdrInfo failed: api null (deferred)";
+        publishFeedReadiness(state_.stats);
+        state_.stats.startup.record(monotonicMs(), state_.stats.generation, "hdrState",
+                                   hdrSignallingName(state_.stats.hdrState));
         return true;
     }
     state_.stats.hdrInfoSent++;
@@ -256,6 +319,9 @@ bool CallbackDispatch::commitHdr(uint64_t callbackContext, const std::string& pa
         state_.stats.hdrState = HdrSignalling::Failed;
         state_.stats.lastError = "setHdrInfo failed";
     }
+    publishFeedReadiness(state_.stats);
+    state_.stats.startup.record(monotonicMs(), state_.stats.generation, "hdrState",
+                               hdrSignallingName(state_.stats.hdrState));
     return true;
 }
 
@@ -303,6 +369,13 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["startupFailed"] = s.startupFailed;
     j["playAccepted"] = s.playAccepted;
     j["playingObserved"] = s.playingObserved;
+    j["transportAllowsFeed"] = s.transportAllowsFeed;
+    j["feedReady"] = s.feedReady;
+    j["setupFailed"] = s.setupFailed;
+    j["unloading"] = s.unloading;
+    j["videoSetup"] = videoSetupGateName(s.videoSetup);
+    j["initialPlayPending"] = s.initialPlayPending;
+    j["playCalls"] = s.playCalls;
     j["eosSettled"] = s.eosSettled;
     j["eosRearmBlocked"] = s.eosRearmBlocked;
     j["eosHardFenced"] = s.eosHardFenced;
@@ -329,6 +402,15 @@ std::string pipelineStatsJson(const PipelineStats& s) {
                            {"text", e.text}});
     }
     j["recentEventRecords"] = std::move(records);
+    json startup = json::array();
+    for (const StartupTrace::Event& e : s.startup.entries()) {
+        startup.push_back({{"seq", e.seq},
+                           {"timestampMs", e.timestampMs},
+                           {"generation", e.generation},
+                           {"name", e.name},
+                           {"detail", e.detail}});
+    }
+    j["startupTrace"] = std::move(startup);
     j["playing"] = s.playing;
     // Callback text is untrusted: replace invalid UTF-8 instead of throwing
     // on the frame thread (a truncated firmware string must not kill playback).
