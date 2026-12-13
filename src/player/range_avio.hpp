@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <memory>
+#include <stop_token>
 #include <string>
 struct AVIOContext;
 namespace player {
@@ -8,16 +9,29 @@ struct RangeImpl;
 // libcurl-backed AVIOContext for HTTP range reads (FFmpeg built
 // --disable-network, so no FFmpeg http protocol). 256KB readahead
 // window; seek outside the window resets it and refills via a new
-// Range request. Redirects are followed (HTTP/HTTPS only). Transfers are
-// bounded to the requested window; a server that ignores Range (200) is
-// refused with an actionable error instead of downloading the whole body,
-// and a 206 response is validated against the requested offsets.
+// Range request. Redirects are followed (HTTP/HTTPS only, at most 10
+// hops). Strict: a 200 for a ranged request, a malformed or inconsistent
+// Content-Range, a changed ETag/Last-Modified/total, or a truncated body
+// fails with a classified error instead of corrupting the stream; every
+// transfer stays bounded to the requested window. Error strings never
+// echo the URL (it may carry credentials/signatures).
+// Cancellation: setStopToken() aborts the probe and in-flight transfers
+// promptly; reads then fail with AVERROR_EXIT and cancelled() stays true,
+// so a caller can tell cancellation from EOF (AVERROR_EOF) and a fault.
+// On-device DNS resolution through the webOS resolver is qualified
+// separately; the host tests only cover loopback HTTP.
 class RangeAvio {
 public:
     RangeAvio();
     ~RangeAvio();
     RangeAvio(const RangeAvio&) = delete;
     RangeAvio& operator=(const RangeAvio&) = delete;
+    // Applies to the probe and every later transfer, including one already
+    // in flight. Call before open()/reads (assigning the token is not
+    // synchronized); signal cancellation through the owning stop_source,
+    // which is thread-safe. A token that is already requested keeps every
+    // later transfer cancelled (a cancelled attempt cannot be resumed).
+    void setStopToken(std::stop_token stop);
     bool open(const std::string& url, std::string& error);
     void close();
     void releaseContext(); // AVIOContext ownership transferred (FFmpeg owns/frees it)
@@ -25,6 +39,7 @@ public:
     int httpCode() const;
     const std::string& lastError() const;
     bool ranged() const; // true once a validated 206 window was served
+    bool cancelled() const;
     int64_t size() const;
 private:
     std::unique_ptr<RangeImpl> impl_;

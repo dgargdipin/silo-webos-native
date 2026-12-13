@@ -7,64 +7,154 @@ extern "C" {
 #include <libavutil/mem.h>
 }
 #include <curl/curl.h>
-#include <cctype>
 #include <algorithm>
-#include <cstdlib>
+#include <cctype>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #ifndef ENOSUP
 #define ENOSUP ENOTSUP
 #endif
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#include "media/redact.hpp"
 
 namespace player {
 namespace {
+
 constexpr int64_t kWindow = 256 * 1024;
-// One transfer's bounded sink + header facts. A Range-ignoring server is
-// aborted as soon as its 200 status line is seen (never buffered whole).
-struct HeaderSink {
+constexpr long kMaxRedirects = 10;
+constexpr int64_t kMaxErrorField = 64;
+
+// Per-response facts, reset on every status line so a redirect hop cannot
+// leak its Content-Range/validators into the final response.
+struct ResponseMeta {
+    int status = 0;
     std::string contentRange;
-    bool nonRange = false;
+    std::string etag;
+    std::string lastModified;
+    int64_t contentLength = -1;
 };
+
 struct TransferSink {
     std::vector<uint8_t> body;
-    const HeaderSink* headers = nullptr;
+    const ResponseMeta* meta = nullptr;
+    std::stop_token stop;
     size_t cap = 0;
     bool overflow = false;
 };
+
+enum class FetchOutcome { Ok, Cancelled, Refused, Overflow, Transport };
+
+struct RangeInfo {
+    int64_t start = -1;
+    int64_t end = -1;
+    int64_t total = -1; // -1 when the response used "*"
+    bool ok = false;
+};
+
 size_t writeCb(void* p, size_t n, size_t m, void* u) {
     auto* s = static_cast<TransferSink*>(u);
+    if (s->stop.stop_requested()) return 0;      // abort: cancellation
+    if (s->meta->status == 200) return 0;        // abort: whole-body response
     const size_t bytes = n * m;
-    if (s->headers->nonRange || s->body.size() + bytes > s->cap) {
+    if (bytes > s->cap - s->body.size()) {
         s->overflow = true;
-        return 0; // abort the transfer
+        return 0; // abort: server sent more than the requested window
     }
     const auto* c = static_cast<const uint8_t*>(p);
     s->body.insert(s->body.end(), c, c + bytes);
     return bytes;
 }
-size_t headerCb(void* p, size_t n, size_t m, void* u) {
-    std::string line(static_cast<const char*>(p), n * m);
+
+int xferinfoCb(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return static_cast<const std::stop_token*>(u)->stop_requested() ? 1 : 0;
+}
+
+int64_t parseLength(const std::string& v) {
+    int64_t n = 0;
+    for (char ch : v) {
+        if (ch < '0' || ch > '9') return -1;
+        if (n > (std::numeric_limits<int64_t>::max() - (ch - '0')) / 10) return -1;
+        n = n * 10 + (ch - '0');
+    }
+    return n;
+}
+
+size_t headerCb(char* p, size_t n, size_t m, void* u) {
+    auto* hs = static_cast<ResponseMeta*>(u);
+    const std::string line(p, n * m);
     std::string low = line;
     for (auto& ch : low) ch = (char)std::tolower((unsigned char)ch);
-    auto* hs = static_cast<HeaderSink*>(u);
-    if (low.rfind("http/", 0) == 0 && low.find(" 200") != std::string::npos) hs->nonRange = true;
-    const std::string k = "content-range:";
-    if (low.rfind(k, 0) == 0) hs->contentRange = line.substr(k.size());
+    if (low.rfind("http/", 0) == 0) {
+        // New response (redirect hop or final): drop the previous response's
+        // metadata so only the final hop is validated.
+        *hs = ResponseMeta{};
+        const auto sp = low.find(' ');
+        if (sp != std::string::npos) hs->status = (int)parseLength(low.substr(sp + 1, 3));
+        return n * m;
+    }
+    const auto value = [&](const char* key) {
+        std::string v = line.substr(std::strlen(key));
+        while (!v.empty() && (v.back() == '\r' || v.back() == '\n' || v.back() == ' ')) v.pop_back();
+        while (!v.empty() && v.front() == ' ') v.erase(v.begin());
+        return v;
+    };
+    if (low.rfind("content-range:", 0) == 0) hs->contentRange = value("content-range:");
+    else if (low.rfind("etag:", 0) == 0) hs->etag = value("etag:");
+    else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
+    else if (low.rfind("content-length:", 0) == 0) hs->contentLength = parseLength(value("content-length:"));
     return n * m;
 }
-struct RangeInfo { int64_t start = -1, end = -1, total = -1; };
-// Parse "bytes START-END/TOTAL" (total -1 if "*"/absent).
-RangeInfo parseRange(const std::string& cr) {
+
+// Overflow-safe electronic-grade parse of "bytes START-END/TOTAL|*".
+bool parseDigits(const char*& p, const char* end, int64_t& out) {
+    if (p >= end || !std::isdigit((unsigned char)*p)) return false;
+    int64_t v = 0;
+    while (p < end && std::isdigit((unsigned char)*p)) {
+        const int d = *p - '0';
+        if (v > (std::numeric_limits<int64_t>::max() - d) / 10) return false;
+        v = v * 10 + d;
+        ++p;
+    }
+    out = v;
+    return true;
+}
+
+RangeInfo parseContentRange(const std::string& cr) {
     RangeInfo info;
-    const auto bytes = cr.find("bytes");
-    if (bytes == std::string::npos) return info;
-    std::sscanf(cr.c_str() + bytes, "bytes %lld-%lld/%lld", (long long*)&info.start,
-                (long long*)&info.end, (long long*)&info.total);
-    if (cr.find("/*") != std::string::npos) info.total = -1;
+    const char* p = cr.c_str();
+    const char* end = p + cr.size();
+    for (char want : std::string_view("bytes")) {
+        if (p >= end || std::tolower((unsigned char)*p) != want) return info;
+        ++p;
+    }
+    if (p >= end || *p != ' ') return info;
+    ++p;
+    if (!parseDigits(p, end, info.start)) return info;
+    if (p >= end || *p != '-') return info;
+    ++p;
+    if (!parseDigits(p, end, info.end)) return info;
+    if (p >= end || *p != '/') return info;
+    ++p;
+    if (p < end && *p == '*') {
+        ++p;
+    } else if (!parseDigits(p, end, info.total)) {
+        return info;
+    }
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\r')) ++p;
+    info.ok = p == end && info.end >= info.start;
     return info;
 }
+
+std::string shortField(const std::string& v) {
+    if (v.size() <= (size_t)kMaxErrorField) return v;
+    return v.substr(0, (size_t)kMaxErrorField) + "...";
+}
+
 } // namespace
 
 struct RangeImpl {
@@ -74,19 +164,32 @@ struct RangeImpl {
     int64_t pos = 0;
     uint8_t* avioBuf = nullptr;
     int httpCode = 0;
-    int64_t size = -1;
+    int64_t size = -1;                // total from a validated Content-Range
     bool ranged = false;
+    bool cancelled = false;
+    std::stop_token stop;
+    std::string etag;                 // resource identity from the first window
+    std::string lastModified;
     std::string lastError;
 };
 
-// One Range GET into `out`. Returns curl code; sets httpCode/total.
-static CURLcode fetch(RangeImpl* im, int64_t start, int64_t end,
-                      std::vector<uint8_t>& out, long& code, RangeInfo& info, std::string& errOut) {
+// One Range GET into `body`. Returns the classified outcome; `detail` names
+// the transport failure for a non-Ok result.
+static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
+                          std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
+                          std::string& detail) {
+    if (im->stop.stop_requested()) {
+        im->cancelled = true;
+        return FetchOutcome::Cancelled;
+    }
     CURL* c = curl_easy_init();
-    if (!c) return CURLE_FAILED_INIT;
-    HeaderSink hs;
+    if (!c) {
+        detail = "curl_easy_init failed";
+        return FetchOutcome::Transport;
+    }
     TransferSink sink;
-    sink.headers = &hs;
+    sink.meta = &meta;
+    sink.stop = im->stop;
     sink.cap = (size_t)(end - start + 1);
     char range[64];
     std::snprintf(range, sizeof(range), "%lld-%lld", (long long)start, (long long)end);
@@ -97,9 +200,12 @@ static CURLcode fetch(RangeImpl* im, int64_t start, int64_t end,
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
     curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &hs);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &meta);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xferinfoCb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &sink.stop);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
-    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 10L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, kMaxRedirects);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
@@ -108,61 +214,133 @@ static CURLcode fetch(RangeImpl* im, int64_t start, int64_t end,
     // Only plain HTTP(S), including after redirects.
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-    CURLcode rc = curl_easy_perform(c);
-    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    const CURLcode rc = curl_easy_perform(c);
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
     curl_slist_free_all(hdrs);
     curl_easy_cleanup(c);
-    info = parseRange(hs.contentRange);
-    out = std::move(sink.body);
-    if (hs.nonRange) {
-        errOut = "server ignored the Range request (HTTP 200): refusing an unbounded download";
-        return CURLE_WRITE_ERROR;
+    body = std::move(sink.body);
+    if (sink.stop.stop_requested() || rc == CURLE_ABORTED_BY_CALLBACK) {
+        im->cancelled = true;
+        return FetchOutcome::Cancelled;
+    }
+    if (meta.status == 200 || http == 200) {
+        detail = "server ignored the Range request (HTTP 200): refusing an unbounded download";
+        return FetchOutcome::Refused;
     }
     if (sink.overflow) {
-        errOut = "response exceeded the requested range window";
-        return CURLE_WRITE_ERROR;
+        detail = "response exceeded the requested range window";
+        return FetchOutcome::Overflow;
     }
-    if (rc != CURLE_OK) errOut = errbuf.c_str();
-    return rc;
+    if (rc != CURLE_OK) {
+        const bool cut = rc == CURLE_PARTIAL_FILE || rc == CURLE_GOT_NOTHING || rc == CURLE_RECV_ERROR;
+        detail = std::string(cut ? "truncated or disconnected: " : "curl: ") + media::redactText(errbuf);
+        return FetchOutcome::Transport;
+    }
+    return FetchOutcome::Ok;
 }
 
-// Fill window at im->pos (ranged) or load memory fallback. 0 ok, <0 AVERROR.
+// Fill the window at im->pos. 0 ok, <0 AVERROR (AVERROR_EXIT when cancelled).
 static int fillWindow(RangeImpl* im) {
+    if (im->stop.stop_requested()) {
+        im->cancelled = true;
+        im->lastError = "cancelled";
+        return AVERROR_EXIT;
+    }
     const int64_t start = im->pos;
     int64_t end = start + kWindow - 1;
     if (im->size >= 0 && end >= im->size) end = im->size - 1;
     if (end < start) return AVERROR_EOF;
+
     std::vector<uint8_t> body;
-    long code = 0;
-    RangeInfo info;
-    std::string curlErr;
-    CURLcode rc = fetch(im, start, end, body, code, info, curlErr);
-    im->httpCode = (int)code;
-    if (rc != CURLE_OK) {
-        im->lastError = "curl: " + curlErr + " (HTTP " + std::to_string(code) + ")";
-        return AVERROR(EIO);
+    long http = 0;
+    ResponseMeta meta;
+    std::string detail;
+    const FetchOutcome outcome = fetch(im, start, end, body, http, meta, detail);
+    im->httpCode = (int)http;
+    switch (outcome) {
+        case FetchOutcome::Cancelled:
+            im->lastError = "cancelled";
+            return AVERROR_EXIT;
+        case FetchOutcome::Refused:
+        case FetchOutcome::Overflow:
+            im->lastError = detail;
+            return AVERROR(EIO);
+        case FetchOutcome::Transport:
+            im->lastError = detail + " (HTTP " + std::to_string(http) + ")";
+            return AVERROR(EIO);
+        case FetchOutcome::Ok:
+            break;
     }
-    if (code != 206) {
-        im->lastError = "HTTP " + std::to_string(code) + " for range " +
+    if (http != 206) {
+        im->lastError = "HTTP " + std::to_string(http) + " for range " +
                         std::to_string(start) + "-" + std::to_string(end);
         return AVERROR(EIO);
     }
     // Validate the returned range against the request: a server that lies
     // about offsets would silently corrupt playback.
+    const RangeInfo info = parseContentRange(meta.contentRange);
+    if (!info.ok) {
+        im->lastError = "malformed Content-Range \"" + shortField(meta.contentRange) + "\"";
+        return AVERROR(EIO);
+    }
     if (info.start != start) {
         im->lastError = "Content-Range start " + std::to_string(info.start) +
                         " != requested " + std::to_string(start);
         return AVERROR(EIO);
     }
-    if (info.end < info.start) {
-        im->lastError = "invalid Content-Range end";
+    if (info.end > end) {
+        im->lastError = "Content-Range end " + std::to_string(info.end) +
+                        " beyond requested window end " + std::to_string(end);
         return AVERROR(EIO);
     }
-    if (info.end - info.start + 1 != (int64_t)body.size()) {
-        im->lastError = "Content-Range length mismatch (body " + std::to_string(body.size()) +
-                        ", range " + std::to_string(info.end - info.start + 1) + ")";
+    if (info.total >= 0) {
+        if (info.end >= info.total) {
+            im->lastError = "Content-Range end " + std::to_string(info.end) +
+                            " past total " + std::to_string(info.total);
+            return AVERROR(EIO);
+        }
+        if (im->size >= 0 && info.total != im->size) {
+            im->lastError = "resource total changed mid-stream (" + std::to_string(im->size) +
+                            " -> " + std::to_string(info.total) + ")";
+            return AVERROR(EIO);
+        }
+    }
+    // A server may only shorten the window at EOF, never arbitrarily.
+    const int64_t windowEnd = (info.total >= 0 && end >= info.total) ? info.total - 1 : end;
+    if (info.end != windowEnd) {
+        im->lastError = "Content-Range end " + std::to_string(info.end) +
+                        " != requested window end " + std::to_string(windowEnd);
         return AVERROR(EIO);
     }
+    const int64_t rangeLen = info.end - info.start + 1;
+    if ((int64_t)body.size() != rangeLen) {
+        im->lastError = body.size() < (size_t)rangeLen
+                            ? "truncated body: " + std::to_string(body.size()) + " of " +
+                                  std::to_string(rangeLen) + " range bytes"
+                            : "body larger than the validated Content-Range";
+        return AVERROR(EIO);
+    }
+    if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
+        im->lastError = "Content-Length " + std::to_string(meta.contentLength) +
+                        " != Content-Range length " + std::to_string(rangeLen);
+        return AVERROR(EIO);
+    }
+    // Resource identity: a changed validator means the bytes behind the same
+    // URL are different, so continuing would splice two resources.
+    const auto checkIdentity = [&](const std::string& got, std::string& held, const char* name) {
+        if (got.empty()) return true;
+        if (held.empty()) {
+            held = got;
+            return true;
+        }
+        if (got == held) return true;
+        im->lastError = std::string("resource changed mid-stream: ") + name + " " +
+                        shortField(held) + " -> " + shortField(got);
+        return false;
+    };
+    if (!checkIdentity(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
+    if (!checkIdentity(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
+
     im->ranged = true;
     if (info.total >= 0) im->size = info.total;
     im->window = std::move(body);
@@ -172,6 +350,12 @@ static int fillWindow(RangeImpl* im) {
 
 static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
     RangeImpl* im = static_cast<RangeImpl*>(opaque);
+    // No stale success after cancellation, even from an already buffered window.
+    if (im->cancelled || im->stop.stop_requested()) {
+        im->cancelled = true;
+        im->lastError = "cancelled";
+        return AVERROR_EXIT;
+    }
     if (im->size >= 0 && im->pos >= im->size) return AVERROR_EOF;
     const int64_t inWin = im->pos - im->windowPos;
     if (inWin < 0 || inWin >= (int64_t)im->window.size()) {
@@ -211,11 +395,14 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
 RangeAvio::RangeAvio() : impl_(std::make_unique<RangeImpl>()) {}
 RangeAvio::~RangeAvio() { close(); }
 
+void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
+
 bool RangeAvio::open(const std::string& url, std::string& error) {
     close();
     impl_->url = url;
     impl_->lastError.clear(); impl_->httpCode = 0; impl_->size = -1; impl_->ranged = false;
     impl_->pos = 0; impl_->window.clear(); impl_->windowPos = 0;
+    impl_->cancelled = false; impl_->etag.clear(); impl_->lastModified.clear();
     curl_global_init(CURL_GLOBAL_DEFAULT);
     impl_->avioBuf = (uint8_t*)av_malloc(64 * 1024);
     if (!impl_->avioBuf) { error = "range-avio: av_malloc failed"; return false; }
@@ -226,7 +413,8 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
     impl_->pos = 0;
     if (fillWindow(impl_.get()) < 0) {
         // URL may carry credentials/signature: never echo it.
-        error = "range-avio open failed: " + impl_->lastError;
+        error = impl_->cancelled ? "range-avio open cancelled"
+                                 : "range-avio open failed: " + impl_->lastError;
         close();
         return false;
     }
@@ -237,6 +425,7 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
 int RangeAvio::httpCode() const { return impl_ ? impl_->httpCode : 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return impl_ ? impl_->lastError : kEmpty; }
 bool RangeAvio::ranged() const { return impl_ && impl_->ranged; }
+bool RangeAvio::cancelled() const { return impl_ && impl_->cancelled; }
 int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
 
 void RangeAvio::releaseContext() { ctx_ = nullptr; }
@@ -264,12 +453,14 @@ void RangeAvio::close() {
 namespace player {
 RangeAvio::RangeAvio() : impl_(nullptr) {}
 RangeAvio::~RangeAvio() {}
+void RangeAvio::setStopToken(std::stop_token) {}
 bool RangeAvio::open(const std::string&, std::string& error) { error = "range-avio: libcurl not linked"; return false; }
 void RangeAvio::close() {}
 void RangeAvio::releaseContext() {}
 int RangeAvio::httpCode() const { return 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return kEmpty; }
 bool RangeAvio::ranged() const { return false; }
+bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }
 } // namespace player
 #endif // SILO_HAVE_LIBCURL
