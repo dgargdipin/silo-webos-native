@@ -29,16 +29,61 @@
 namespace player {
 namespace {
 
+CallbackEvent callbackEvent(int type) {
+    switch (type) {
+        case PF_EVENT_TYPE_FRAMEREADY: return CallbackEvent::FrameReady;
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED: return CallbackEvent::LoadCompleted;
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED: return CallbackEvent::UnloadCompleted;
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM: return CallbackEvent::EndOfStream;
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING: return CallbackEvent::Playing;
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED: return CallbackEvent::Paused;
+        case PF_EVENT_TYPE_STR_BUFFERFULL: return CallbackEvent::BufferFull;
+        case PF_EVENT_TYPE_DROPPED_FRAME: return CallbackEvent::DroppedFrame;
+        case PF_EVENT_TYPE_INT_ERROR: return CallbackEvent::IntError;
+        case PF_EVENT_TYPE_STR_ERROR: return CallbackEvent::StrError;
+        default: return CallbackEvent::Other;
+    }
+}
+
+const char* callbackEventName(int type) {
+    switch (callbackEvent(type)) {
+        case CallbackEvent::FrameReady: return "FRAMEREADY";
+        case CallbackEvent::LoadCompleted: return "LOADCOMPLETED";
+        case CallbackEvent::UnloadCompleted: return "UNLOADCOMPLETED";
+        case CallbackEvent::EndOfStream: return "ENDOFSTREAM";
+        case CallbackEvent::Playing: return "PLAYING";
+        case CallbackEvent::Paused: return "PAUSED";
+        case CallbackEvent::BufferFull: return "BUFFERFULL";
+        case CallbackEvent::DroppedFrame: return "DROPPED_FRAME";
+        case CallbackEvent::IntError: return "INT_ERROR";
+        case CallbackEvent::StrError: return "STR_ERROR";
+        case CallbackEvent::Other: return "OTHER";
+    }
+    return "OTHER";
+}
+
 class StarfishPipeline final : public PipelineAdapter {
 public:
     ~StarfishPipeline() override {
+        bool quiescent = true;
         const auto api = pinApi();
         if (api) {
             std::string err;
-            unload(300, err);
+            quiescent = unload(300, err);
         }
+        // Callbacks dereference this adapter: stop new entries, then wait for
+        // the ones already running (one may be blocked in Play()/setHdrInfo).
+        callbackGate_->disable();
+        callbackGate_->drain();
         std::lock_guard<std::mutex> lock(mutex_);
         api_.reset();
+        if (!quiescent) {
+            // Firmware never proved teardown (unload failed or timed out): a
+            // late trampoline may still arrive. Keep its context alive so it
+            // only ever touches the disabled gate, never freed memory.
+            for (auto& context : callbackContexts_) (void)context.release();
+            callbackContexts_.clear();
+        }
     }
 
     // The TV libraries throw C++ exceptions across the ABI (observed:
@@ -69,19 +114,7 @@ public:
     }
 
     // mutex_ held: publish the EOS bookkeeping counters.
-    void syncEosStats() {
-        stats_.eosSettled = eos_.settled();
-        stats_.eosRearmBlocked = !eos_.quiescent() || eos_.settled();
-        stats_.eosHardFenced = eos_.hardFenced();
-        stats_.eosRequested = eos_.requested();
-        stats_.eosCompleted = eos_.completed();
-        stats_.eosPending = eos_.pending();
-        stats_.eosPendingGeneration = eos_.pendingGeneration();
-        stats_.eosSettledRequest = eos_.completed();
-        stats_.eosSettledGeneration = eos_.completedGeneration();
-        stats_.eosCallbacks = eos_.callbacks();
-        stats_.eosStaleRejected = eos_.staleRejected();
-    }
+    void syncEosStats() { publishEosStats(stats_, eos_); }
 
     bool load(const LoadSpec& spec, std::string& error) override {
         uint64_t loadContext = 0;
@@ -91,6 +124,10 @@ public:
             // set readiness during the call; resetting after would erase it.
             std::lock_guard<std::mutex> lock(mutex_);
             pendingHdr_.clear();
+            // A reload must not inherit readiness: the previous unload may have
+            // timed out, and its late UNLOADCOMPLETED is now rejected by the
+            // context gate, so nothing else would clear it.
+            stats_.loaded = false;
             stats_.playing = false;
             stats_.playingObserved = false;
             stats_.hasPresentationPts = false;
@@ -145,11 +182,21 @@ public:
         // One callback registration per Load, kept alive for the pipeline's
         // lifetime: a callback from an older Load may still arrive and must be
         // identifiable as stale instead of settling the current request.
-        callbackContexts_.push_back(std::make_unique<CallbackContext>(CallbackContext{this, loadContext}));
+        callbackContexts_.push_back(std::make_unique<CallbackContext>(
+            CallbackContext{callbackGate_, this, loadContext}));
         CallbackContext* context = callbackContexts_.back().get();
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
             auto* ctx = static_cast<CallbackContext*>(data);
-            ctx->pipeline->onEvent(type, numValue, strValue, ctx->generation);
+            // The gate lives outside the adapter: it can be checked even while
+            // the adapter is being destroyed, and drain() keeps the adapter
+            // alive until this callback leaves.
+            if (!ctx->gate->enter()) return;
+            try {
+                ctx->pipeline->onEvent(type, numValue, strValue, ctx->generation);
+            } catch (...) {
+                // Never unwind into the firmware ABI.
+            }
+            ctx->gate->leave();
         };
         bool loadOk = false;
         guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, context); return loadOk; }, "Load");
@@ -445,6 +492,16 @@ private:
         return api_;
     }
 
+    // Pin the API only while the callback's Load registration is current: an
+    // old callback must not drive the pipeline a reload installed. The pin and
+    // the context check happen under the same lock, so a reload cannot slip
+    // between them.
+    std::shared_ptr<StarfishMediaAPIs> pinCurrentApi(uint64_t callbackContext) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!eos_.acceptsContext(callbackContext)) return nullptr;
+        return api_;
+    }
+
     // Distinct failure reasons (null api/player/pipeline vs exception)
     // to stderr + stats. NullPipeline is deferrable (retry on next
     // video feed once LOADCOMPLETED was seen); other failures are final.
@@ -633,180 +690,43 @@ private:
         // Firmware text is untrusted and may be truncated mid-sequence: it
         // must never reach the JSON serializer as invalid UTF-8.
         const std::string str = sanitizeUtf8(strValue ? strValue : "", 160);
-        bool notify = false;
-        bool wantPlay = false;
-        std::string wantHdr;
-        std::shared_ptr<StarfishMediaAPIs> api;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            // The registration context identifies the Load that produced this
-            // callback. Reject a stale one BEFORE any event is processed: an
-            // old UNLOADCOMPLETED would otherwise clear a pending EOS and
-            // satisfy unload() with a previous pipeline's teardown.
-            if (!eos_.acceptsContext(callbackContext)) {
-                stats_.staleCallbacks++;
-                return;
-            }
-            // Pin under the same lock that guards api_: a concurrent load()
-            // replacement cannot destroy the pipeline while this callback runs.
-            api = api_;
-            {
-                // Raw callback trail: names where known, numbers always.
-                const char* name = type == PF_EVENT_TYPE_FRAMEREADY ? "FRAMEREADY"
-                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED ? "LOADCOMPLETED"
-                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED ? "UNLOADCOMPLETED"
-                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING ? "PLAYING"
-                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED ? "PAUSED"
-                    : type == PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM ? "ENDOFSTREAM"
-                    : type == PF_EVENT_TYPE_STR_BUFFERFULL ? "BUFFERFULL"
-                    : type == PF_EVENT_TYPE_DROPPED_FRAME ? "DROPPED_FRAME"
-                    : type == PF_EVENT_TYPE_INT_ERROR ? "INT_ERROR"
-                    : type == PF_EVENT_TYPE_STR_ERROR ? "STR_ERROR" : "OTHER";
-                std::string ev = std::string(name) + "(" + std::to_string(type) + ") num=" +
-                                 std::to_string((long long)numValue);
-                if (!str.empty()) ev += " str=" + str;
-                stats_.recentEvents.push_back(std::move(ev));
-                while (stats_.recentEvents.size() > 40) stats_.recentEvents.pop_front();
-                PipelineEvent rec;
-                rec.seq = ++eventSeq_;
-                rec.timestampMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                      std::chrono::steady_clock::now().time_since_epoch())
-                                      .count();
-                rec.generation = stats_.generation;
-                rec.type = name;
-                rec.numValue = numValue;
-                rec.text = str;
-                stats_.recentEventRecords.push_back(std::move(rec));
-                while (stats_.recentEventRecords.size() > 40) stats_.recentEventRecords.pop_front();
-            }
-            switch (type) {
-                case PF_EVENT_TYPE_FRAMEREADY:
-                    // Timestamp the callback here, where it arrives: sampling
-                    // the counter from the frame loop measures observation
-                    // latency, not the pipeline's callback gap.
-                    frameGap_.observe(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                          std::chrono::steady_clock::now().time_since_epoch())
-                                          .count());
-                    stats_.maxCallbackGapMs = frameGap_.maxGapMs();
-                    // A late FRAMEREADY from the old segment must not republish
-                    // a presentation while the seek setup is unconfirmed:
-                    // flush() invalidated it and only a confirmed seek sequence
-                    // opens the fence. A rejected callback is not progress
-                    // either (it is counted separately).
-                    if (seek_.fenced()) {
-                        stats_.lastEvent = "frameReady-fenced";
-                        stats_.fencedFrames++;
-                    } else {
-                        stats_.presentationPtsNs = numValue;
-                        stats_.hasPresentationPts = true;
-                        stats_.lastEvent = "frameReady";
-                        stats_.frameReady++;
-                        // A new-segment frame is positive ordering evidence
-                        // that a fenced EOS callback cannot still arrive.
-                        eos_.quiesceSegment();
-                        syncEosStats();
-                    }
-                    notify = true;
-                    break;
-                case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED:
-                    stats_.loadCompleted++;
-                    stats_.loaded = true;
-                    if (!playOk_) { // a duplicate callback must not unlatch Play
-                        stats_.playing = false;
-                        wantPlay = true;
-                    }
-                    stats_.lastEvent = "loadCompleted";
-                    notify = true;
-                    if (!pendingHdr_.empty()) {
-                        wantHdr = pendingHdr_;
-                        pendingHdr_.clear();
-                    }
-                    break;
-                case PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED:
-                    stats_.unloadCompleted++;
-                    stats_.loaded = false;
-                    stats_.playing = false;
-                    // Deliberately keep settled EOS evidence: unload is the
-                    // normal end of a run and the runner asserts on it. An
-                    // unsettled request is fenced (not settled) so its late
-                    // callback cannot settle the next run's request; unload is
-                    // also the one proof that no callback can remain.
-                    if (eos_.pending() != 0) eos_.reset(stats_.generation);
-                    eos_.quiesceTeardown();
-                    syncEosStats();
-                    stats_.lastEvent = "unloadCompleted";
-                    notify = true;
-                    break;
-                case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM:
-                    stats_.endOfStream++;
-                    // The firmware event carries no request id: EosTracker
-                    // settles only the request reserved before the ABI call,
-                    // exactly once. The per-Load context rejects a callback
-                    // from an older Load by identity; a callback after
-                    // flush/load with no pending request is rejected too. (A
-                    // callback racing between reservation and ABI return
-                    // cannot be told apart without an id.)
-                    eos_.onCallbackFrom(callbackContext);
-                    syncEosStats();
-                    stats_.lastEvent = "endOfStream";
-                    notify = true;
-                    break;
-                case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING:
-                    // The TV can report PLAYING before Play() returns; the
-                    // Feed gate stays closed until the call itself succeeds.
-                    // The observation itself is latched independently: it is
-                    // evidence the pipeline reached PLAYING, not that Play()
-                    // was accepted.
-                    stats_.playingObserved = true;
-                    if (playOk_) {
-                        stats_.playing = true;
-                        stats_.lastEvent = "playing";
-                    }
-                    break;
-                case PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED:
-                    stats_.playing = false;
-                    stats_.lastEvent = "paused";
-                    break;
-                case PF_EVENT_TYPE_STR_BUFFERFULL:
-                    stats_.bufferFullEvents++;
-                    stats_.lastEvent = "bufferFull";
-                    break;
-                case PF_EVENT_TYPE_DROPPED_FRAME:
-                    stats_.droppedFrames += (uint64_t)numValue;
-                    break;
-                case PF_EVENT_TYPE_INT_ERROR:
-                    stats_.errors++;
-                    stats_.lastError = "INT_ERROR " + str;
-                    if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
-                    std::fprintf(stderr, "silo-player: INT_ERROR num=%lld str=%s\n",
-                                 (long long)numValue, str.c_str());
-                    break;
-                case PF_EVENT_TYPE_STR_ERROR:
-                    stats_.errors++;
-                    stats_.lastError = "STR_ERROR " + str;
-                    if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
-                    std::fprintf(stderr, "silo-player: STR_ERROR num=%lld str=%s\n",
-                                 (long long)numValue, str.c_str());
-                    break;
-                default:
-                    break;
-            }
+        const CallbackEvent event = callbackEvent(type);
+        const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  std::chrono::steady_clock::now().time_since_epoch())
+                                  .count();
+        CallbackDispatch dispatch(CallbackDispatch::State{
+            mutex_, stats_, eos_, seek_, frameGap_, eventSeq_, playOk_, playFailed_, pendingHdr_});
+        const CallbackDispatch::Actions actions =
+            dispatch.onEvent(callbackContext, event, type, callbackEventName(type), numValue, str, nowMs);
+        if (actions.stale) return;
+        if (event == CallbackEvent::IntError || event == CallbackEvent::StrError) {
+            std::fprintf(stderr, "silo-player: %s num=%lld str=%s\n",
+                         event == CallbackEvent::IntError ? "INT_ERROR" : "STR_ERROR",
+                         (long long)numValue, str.c_str());
         }
-        if (!wantHdr.empty() && api) fireHdrPayload(api.get(), wantHdr);
-        if (wantPlay && api) {
+        if (!actions.wantHdr.empty()) {
+            const auto api = pinCurrentApi(callbackContext);
             bool ok = false;
-            guarded([&] { ok = api->Play(); return ok; }, "Play");
-            std::lock_guard<std::mutex> lock(mutex_);
-            playOk_ = ok;
-            playFailed_ = !ok;
-            stats_.startupFailed = !ok;
-            stats_.playAccepted = ok;
-            if (ok) {
-                stats_.playing = true;
-                stats_.lastEvent = "playing";
+            if (api) {
+                guarded([&] { ok = api->setHdrInfo(actions.wantHdr.c_str()); return ok; }, "setHdrInfo");
+            }
+            // The callback may have blocked while a newer Load registered:
+            // commitHdr re-checks the context under the lock before touching
+            // the newer load's state.
+            if (dispatch.commitHdr(callbackContext, actions.wantHdr, api != nullptr, ok)) {
+                std::fprintf(stderr, "silo-player: setHdrInfo %s ok=%d\n",
+                             api ? "sent" : "deferred", (int)ok);
             }
         }
-        if (notify) cv_.notify_all();
+        if (actions.wantPlay) {
+            const auto api = pinCurrentApi(callbackContext);
+            if (api) {
+                bool ok = false;
+                guarded([&] { ok = api->Play(); return ok; }, "Play");
+                dispatch.commitPlay(callbackContext, ok);
+            }
+        }
+        if (actions.notify) cv_.notify_all();
     }
 
     mutable std::mutex mutex_;
@@ -823,9 +743,13 @@ private:
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
     EosTracker eos_;        // guarded by mutex_
+    // Shared with every callback context (and outliving the adapter when
+    // teardown could not be proven): callbacks check it before touching this.
+    std::shared_ptr<CallbackGate> callbackGate_ = std::make_shared<CallbackGate>();
     // Per-Load callback registration contexts, never freed while old
     // callbacks may arrive (main thread appends; callbacks read their own).
     struct CallbackContext {
+        std::shared_ptr<CallbackGate> gate;
         StarfishPipeline* pipeline;
         uint64_t generation;
     };

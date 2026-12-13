@@ -56,6 +56,174 @@ std::string sanitizeUtf8(const char* data, size_t size, size_t maxBytes) {
     return out;
 }
 
+CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, CallbackEvent event,
+                                                    int rawType, const char* rawName,
+                                                    int64_t numValue, const std::string& text,
+                                                    int64_t nowMs) {
+    Actions actions;
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (!state_.eos.acceptsContext(callbackContext)) {
+        state_.stats.staleCallbacks++;
+        actions.stale = true;
+        return actions;
+    }
+    {
+        // Raw callback trail: names where known, numbers always.
+        std::string ev = std::string(rawName) + "(" + std::to_string(rawType) + ") num=" +
+                         std::to_string((long long)numValue);
+        if (!text.empty()) ev += " str=" + text;
+        state_.stats.recentEvents.push_back(std::move(ev));
+        while (state_.stats.recentEvents.size() > 40) state_.stats.recentEvents.pop_front();
+        PipelineEvent rec;
+        rec.seq = ++state_.eventSeq;
+        rec.timestampMs = nowMs;
+        rec.generation = state_.stats.generation;
+        rec.type = rawName;
+        rec.numValue = numValue;
+        rec.text = text;
+        state_.stats.recentEventRecords.push_back(std::move(rec));
+        while (state_.stats.recentEventRecords.size() > 40)
+            state_.stats.recentEventRecords.pop_front();
+    }
+    switch (event) {
+        case CallbackEvent::FrameReady:
+            // Timestamp the callback here, where it arrives: sampling the
+            // counter from the frame loop measures observation latency.
+            state_.frameGap.observe(nowMs);
+            state_.stats.maxCallbackGapMs = state_.frameGap.maxGapMs();
+            if (state_.seek.fenced()) {
+                state_.stats.lastEvent = "frameReady-fenced";
+                state_.stats.fencedFrames++;
+            } else {
+                state_.stats.presentationPtsNs = numValue;
+                state_.stats.hasPresentationPts = true;
+                state_.stats.lastEvent = "frameReady";
+                state_.stats.frameReady++;
+                // A new-segment frame is positive ordering evidence that a
+                // fenced EOS callback cannot still arrive.
+                state_.eos.quiesceSegment();
+                publishEosStats(state_.stats, state_.eos);
+            }
+            actions.notify = true;
+            break;
+        case CallbackEvent::LoadCompleted:
+            state_.stats.loadCompleted++;
+            state_.stats.loaded = true;
+            if (!state_.playOk) { // a duplicate callback must not unlatch Play
+                state_.stats.playing = false;
+                actions.wantPlay = true;
+            }
+            state_.stats.lastEvent = "loadCompleted";
+            actions.notify = true;
+            if (!state_.pendingHdr.empty()) {
+                actions.wantHdr = state_.pendingHdr;
+                state_.pendingHdr.clear();
+            }
+            break;
+        case CallbackEvent::UnloadCompleted:
+            state_.stats.unloadCompleted++;
+            state_.stats.loaded = false;
+            state_.stats.playing = false;
+            // Deliberately keep settled EOS evidence: unload is the normal
+            // end of a run and the runner asserts on it. An unsettled request
+            // is fenced (not settled) so its late callback cannot settle the
+            // next run's request; unload is also the one proof that no
+            // callback can remain.
+            if (state_.eos.pending() != 0) state_.eos.reset(state_.stats.generation);
+            state_.eos.quiesceTeardown();
+            publishEosStats(state_.stats, state_.eos);
+            state_.stats.lastEvent = "unloadCompleted";
+            actions.notify = true;
+            break;
+        case CallbackEvent::EndOfStream:
+            state_.stats.endOfStream++;
+            // The firmware event carries no request id: EosTracker settles
+            // only the request reserved before the ABI call, exactly once.
+            state_.eos.onCallbackFrom(callbackContext);
+            publishEosStats(state_.stats, state_.eos);
+            state_.stats.lastEvent = "endOfStream";
+            actions.notify = true;
+            break;
+        case CallbackEvent::Playing:
+            // The TV can report PLAYING before Play() returns; the Feed gate
+            // stays closed until the call itself succeeds. The observation is
+            // latched independently: evidence the pipeline reached PLAYING,
+            // not that Play() was accepted.
+            state_.stats.playingObserved = true;
+            if (state_.playOk) {
+                state_.stats.playing = true;
+                state_.stats.lastEvent = "playing";
+            }
+            break;
+        case CallbackEvent::Paused:
+            state_.stats.playing = false;
+            state_.stats.lastEvent = "paused";
+            break;
+        case CallbackEvent::BufferFull:
+            state_.stats.bufferFullEvents++;
+            state_.stats.lastEvent = "bufferFull";
+            break;
+        case CallbackEvent::DroppedFrame:
+            state_.stats.droppedFrames += (uint64_t)numValue;
+            break;
+        case CallbackEvent::IntError:
+            state_.stats.errors++;
+            state_.stats.lastError = "INT_ERROR " + text;
+            if (state_.stats.firstError.empty()) state_.stats.firstError = state_.stats.lastError;
+            break;
+        case CallbackEvent::StrError:
+            state_.stats.errors++;
+            state_.stats.lastError = "STR_ERROR " + text;
+            if (state_.stats.firstError.empty()) state_.stats.firstError = state_.stats.lastError;
+            break;
+        case CallbackEvent::Other:
+            break;
+    }
+    return actions;
+}
+
+bool CallbackDispatch::commitPlay(uint64_t callbackContext, bool ok) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    // The callback may have blocked in Play() while a newer Load registered:
+    // its result belongs to the retired pipeline and must not overwrite the
+    // newer load's readiness.
+    if (!state_.eos.acceptsContext(callbackContext)) {
+        state_.stats.staleCallbacks++;
+        return false;
+    }
+    state_.playOk = ok;
+    state_.playFailed = !ok;
+    state_.stats.startupFailed = !ok;
+    state_.stats.playAccepted = ok;
+    if (ok) {
+        state_.stats.playing = true;
+        state_.stats.lastEvent = "playing";
+    }
+    return true;
+}
+
+bool CallbackDispatch::commitHdr(uint64_t callbackContext, const std::string& payload,
+                                 bool apiPresent, bool ok) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (!state_.eos.acceptsContext(callbackContext)) {
+        state_.stats.staleCallbacks++;
+        return false;
+    }
+    if (!apiPresent) {
+        state_.pendingHdr = payload;
+        state_.stats.lastError = "setHdrInfo failed: api null (deferred)";
+        return true;
+    }
+    state_.stats.hdrInfoSent++;
+    if (ok) {
+        state_.stats.hdrInfoOk++;
+        state_.stats.lastEvent = "hdrInfo-ok";
+    } else {
+        state_.stats.lastError = "setHdrInfo failed";
+    }
+    return true;
+}
+
 std::string pipelineStatsJson(const PipelineStats& s) {
     using nlohmann::json;
     json j;

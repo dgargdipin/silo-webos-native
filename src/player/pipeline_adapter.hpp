@@ -1,9 +1,11 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <memory>
 #include <deque>
+#include <mutex>
 #include <string>
 
 #include "player/load_payload.hpp"
@@ -112,6 +114,45 @@ private:
     int64_t lastMs_ = 0;
     int64_t maxMs_ = 0;
     bool hasLast_ = false;
+};
+
+// Callback entry gate. Firmware callbacks dereference the adapter, so
+// destruction must stop new entries and then wait for the callbacks that
+// already entered (one may be blocked in Play()/setHdrInfo). The gate is
+// shared with the callback contexts: a trampoline can check it without
+// touching the adapter that is being destroyed.
+class CallbackGate {
+public:
+    // True when the callback may run; a true return must be paired with
+    // leave(). False once disable() was called (no leave() needed).
+    bool enter() {
+        active_.fetch_add(1);
+        if (!enabled_.load()) {
+            leave();
+            return false;
+        }
+        return true;
+    }
+    void leave() {
+        if (active_.fetch_sub(1) == 1) {
+            std::lock_guard<std::mutex> lock(drainedMutex_);
+            drainedCv_.notify_all();
+        }
+    }
+    // No callback may enter after this. Entered callbacks are unaffected.
+    void disable() { enabled_.store(false); }
+    // Blocks until every entered callback left. Call only after disable().
+    void drain() {
+        std::unique_lock<std::mutex> lock(drainedMutex_);
+        drainedCv_.wait(lock, [&] { return active_.load() == 0; });
+    }
+    uint64_t active() const { return active_.load(); }
+
+private:
+    std::atomic<bool> enabled_{true};
+    std::atomic<uint64_t> active_{0};
+    std::mutex drainedMutex_;
+    std::condition_variable drainedCv_;
 };
 
 // Bounded, valid-UTF-8 copy of untrusted firmware/callback text: invalid
@@ -296,6 +337,22 @@ private:
     bool teardownProven_ = false; // UNLOADCOMPLETED proved no callback remains
 };
 
+// Publish the EOS bookkeeping into the stats snapshot. The caller holds the
+// lock that guards both objects (the adapter's stats mutex).
+inline void publishEosStats(PipelineStats& stats, const EosTracker& eos) {
+    stats.eosSettled = eos.settled();
+    stats.eosRearmBlocked = !eos.quiescent() || eos.settled();
+    stats.eosHardFenced = eos.hardFenced();
+    stats.eosRequested = eos.requested();
+    stats.eosCompleted = eos.completed();
+    stats.eosPending = eos.pending();
+    stats.eosPendingGeneration = eos.pendingGeneration();
+    stats.eosSettledRequest = eos.completed();
+    stats.eosSettledGeneration = eos.completedGeneration();
+    stats.eosCallbacks = eos.callbacks();
+    stats.eosStaleRejected = eos.staleRejected();
+}
+
 // Post-flush seek setup fence. flush() closes it and it opens only once the
 // seek sequence (setTimeToDecode + sendSegmentEvent) has actually been
 // applied. A deferred or failed segment event keeps it closed, so a late
@@ -346,6 +403,78 @@ public:
 private:
     enum class State { Idle, Waiting, Armed, Applying, Deferred, Confirmed, Failed };
     std::atomic<State> state_{State::Idle};
+};
+
+// Portable event identity for CallbackDispatch: the numeric Starfish
+// constants live in the SDK header, which is not part of the host build.
+enum class CallbackEvent {
+    FrameReady,
+    LoadCompleted,
+    UnloadCompleted,
+    EndOfStream,
+    Playing,
+    Paused,
+    BufferFull,
+    DroppedFrame,
+    IntError,
+    StrError,
+    Other
+};
+
+// The adapter's callback decision state machine, extracted from the
+// TARGET_WEBOS-only implementation so the host suite exercises the actual
+// dispatch instead of only EosTracker. The adapter owns the state and the
+// unlocked ABI calls; this class decides, under the stats lock, what an event
+// means and whether an ABI result may still be committed. A callback can pass
+// the entry context check, block in Play()/setHdrInfo(), and resume after a
+// newer Load registered: commitPlay/commitHdr re-check the registration under
+// the lock before touching the newer load's readiness.
+class CallbackDispatch {
+public:
+    // The adapter's state. References, not ownership: the adapter keeps its
+    // members and the dispatcher works on them under the same mutex.
+    struct State {
+        std::mutex& mutex;
+        PipelineStats& stats;
+        EosTracker& eos;
+        SeekSetup& seek;
+        CallbackGap& frameGap;
+        uint64_t& eventSeq;
+        bool& playOk;
+        bool& playFailed;
+        std::string& pendingHdr;
+    };
+
+    struct Actions {
+        bool notify = false;
+        bool wantPlay = false;
+        std::string wantHdr;
+        bool stale = false; // rejected by the Load registration gate
+    };
+
+    explicit CallbackDispatch(State state) : state_(state) {}
+
+    // One firmware callback. Locks the stats mutex for its whole body. A
+    // callback from an older Load registration is dropped before any event is
+    // processed: an old UNLOADCOMPLETED would otherwise clear a pending EOS
+    // and satisfy unload() with a previous pipeline's teardown.
+    Actions onEvent(uint64_t callbackContext, CallbackEvent event, int rawType,
+                    const char* rawName, int64_t numValue, const std::string& text,
+                    int64_t nowMs);
+
+    // Commit the result of an unlocked Play(). Returns false (and changes
+    // nothing) when the callback's Load registration is no longer current;
+    // true when the result was committed.
+    bool commitPlay(uint64_t callbackContext, bool ok);
+
+    // Commit the result of an unlocked setHdrInfo(). Returns false (changing
+    // nothing) when the Load registration is no longer current; true when the
+    // callback is current -- the result is committed, or the payload is parked
+    // for the next LOADCOMPLETED when apiPresent is false.
+    bool commitHdr(uint64_t callbackContext, const std::string& payload, bool apiPresent, bool ok);
+
+private:
+    State state_;
 };
 
 // Drain-stage EOS dispatch. A rearm refused by the EOS fence never reached

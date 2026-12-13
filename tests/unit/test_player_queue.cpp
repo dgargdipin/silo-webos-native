@@ -1,8 +1,12 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <climits>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -1188,4 +1192,127 @@ TEST_CASE("eos drain policy: fence-blocked rearm waits without consuming ABI ret
     // Bounded quiescence has its own deadline.
     CHECK(policy.onTick(true, player::EosDrainPolicy::kQuiescenceTimeoutNs) ==
           player::EosDrainPolicy::Action::FailQuiescence);
+}
+
+namespace {
+
+// The adapter's real callback state, as CallbackDispatch sees it: the tests
+// drive the same dispatch the TARGET_WEBOS implementation delegates to.
+struct DispatchFixture {
+    std::mutex mutex;
+    player::PipelineStats stats;
+    player::EosTracker eos;
+    player::SeekSetup seek;
+    player::CallbackGap frameGap;
+    uint64_t eventSeq = 0;
+    bool playOk = false;
+    bool playFailed = false;
+    std::string pendingHdr;
+    player::CallbackDispatch dispatch;
+
+    DispatchFixture()
+        : dispatch(player::CallbackDispatch::State{mutex, stats, eos, seek, frameGap, eventSeq,
+                                                   playOk, playFailed, pendingHdr}) {}
+    // One Load registration: the callback context the firmware delivers for it.
+    void registerLoad(uint64_t context) {
+        eos.setCallbackContext(context);
+        eos.reset(context);
+    }
+};
+
+player::CallbackDispatch::Actions dispatchEvent(DispatchFixture& f, uint64_t context,
+                                               player::CallbackEvent event) {
+    return f.dispatch.onEvent(context, event, 0, "EVENT", 0, "", 1000);
+}
+
+} // namespace
+
+TEST_CASE("callback dispatch: a stale UNLOADCOMPLETED cannot clear the new load's EOS or readiness") {
+    DispatchFixture f;
+    f.registerLoad(1);
+    f.registerLoad(2); // the current Load registration
+    REQUIRE(f.eos.request() == 1);
+    f.stats.loaded = true;
+    const uint64_t unloadBefore = f.stats.unloadCompleted;
+    // A callback delivered for Load 1 after Load 2 registered.
+    const auto actions = dispatchEvent(f, 1, player::CallbackEvent::UnloadCompleted);
+    CHECK(actions.stale);
+    CHECK(f.stats.staleCallbacks == 1);
+    CHECK(f.stats.unloadCompleted == unloadBefore); // unload() is not satisfied
+    CHECK(f.stats.loaded);                         // the new load's readiness survives
+    CHECK(f.eos.pending() == 1);                    // the pending EOS survives
+    CHECK_FALSE(f.eos.settled());
+    // The genuine callback from the current context still processes.
+    const auto current = dispatchEvent(f, 2, player::CallbackEvent::UnloadCompleted);
+    CHECK_FALSE(current.stale);
+    CHECK(f.stats.unloadCompleted == unloadBefore + 1);
+    CHECK_FALSE(f.stats.loaded);
+}
+
+TEST_CASE("callback dispatch: a Play result that spanned a reload cannot overwrite the new load") {
+    DispatchFixture f;
+    f.registerLoad(1);
+    const auto actions = dispatchEvent(f, 1, player::CallbackEvent::LoadCompleted);
+    REQUIRE(actions.wantPlay);
+    // Play() is in flight: the next Load registers before it returns.
+    f.registerLoad(2);
+    CHECK_FALSE(f.dispatch.commitPlay(1, true));
+    CHECK_FALSE(f.playOk);
+    CHECK_FALSE(f.stats.playing);
+    CHECK_FALSE(f.stats.playAccepted);
+    CHECK(f.stats.staleCallbacks == 1);
+    // The new load's own callback still commits.
+    CHECK(f.dispatch.commitPlay(2, true));
+    CHECK(f.playOk);
+    CHECK(f.stats.playing);
+    CHECK(f.stats.playAccepted);
+}
+
+TEST_CASE("callback dispatch: an HDR result that spanned a reload is dropped") {
+    DispatchFixture f;
+    f.registerLoad(1);
+    f.pendingHdr = "hdr-old";
+    const auto actions = dispatchEvent(f, 1, player::CallbackEvent::LoadCompleted);
+    REQUIRE(actions.wantHdr == "hdr-old");
+    f.registerLoad(2);
+    CHECK_FALSE(f.dispatch.commitHdr(1, actions.wantHdr, true, true));
+    CHECK(f.stats.hdrInfoSent == 0);
+    CHECK(f.stats.hdrInfoOk == 0);
+    // A current callback commits normally.
+    CHECK(f.dispatch.commitHdr(2, "hdr-new", true, true));
+    CHECK(f.stats.hdrInfoSent == 1);
+    CHECK(f.stats.hdrInfoOk == 1);
+}
+
+TEST_CASE("callback gate: disable refuses entry and drain waits for an entered callback") {
+    player::CallbackGate gate;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    std::thread callback([&] {
+        entered = gate.enter();
+        while (!release.load()) std::this_thread::yield();
+        gate.leave();
+    });
+    while (!entered.load()) std::this_thread::yield();
+    gate.disable();
+    CHECK_FALSE(gate.enter()); // a new callback is refused
+    std::atomic<bool> drained{false};
+    std::thread drainer([&] {
+        gate.drain();
+        drained = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK_FALSE(drained); // the entered callback is still inside the adapter
+    release = true;
+    drainer.join();
+    callback.join();
+    CHECK(drained);
+    CHECK(gate.active() == 0);
+}
+
+TEST_CASE("callback gate: drain returns immediately when no callback is active") {
+    player::CallbackGate gate;
+    gate.disable();
+    gate.drain();
+    CHECK(gate.active() == 0);
 }
