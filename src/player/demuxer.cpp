@@ -20,6 +20,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <stop_token>
 #include <utility>
 
 namespace player {
@@ -31,11 +32,32 @@ int64_t rescaleToNs(int64_t value, AVRational timeBase) {
     return av_rescale_q(value, timeBase, kNs);
 }
 
+// Bridge from the caller's cancellation predicate into FFmpeg's interrupt
+// callback. The callback runs inside a read attempt, so it can only stop the
+// attempt at the next transfer boundary; for range AVIO it also requests the
+// stop source the token handed to RangeAvio came from, which aborts a queued
+// transfer and keeps every later one cancelled.
+struct CancelProbe {
+    const CancelCheck* cancel = nullptr;
+    std::stop_source* stop = nullptr;
+};
+
+int cancelInterrupt(void* opaque) {
+    auto* probe = static_cast<CancelProbe*>(opaque);
+    if (probe->cancel && *probe->cancel && (*probe->cancel)()) {
+        if (probe->stop) probe->stop->request_stop();
+        return 1;
+    }
+    return 0;
+}
+
 } // namespace
 
 struct Demuxer::Impl {
     AVFormatContext* fmt = nullptr;
     std::unique_ptr<RangeAvio> avio; // owns AVIOContext while fmt->pb points at it
+    CancelProbe probe;               // referenced by fmt->interrupt_callback
+    std::stop_source stop;           // range-avio token requested by the interrupt callback
 };
 
 Demuxer::Demuxer() : impl_(std::make_unique<Impl>()) {}
@@ -54,7 +76,12 @@ void Demuxer::close() {
         if (impl_->avio) impl_->fmt->pb = nullptr; // we free AVIOContext via RangeAvio below
         avformat_close_input(&impl_->fmt);
     }
-    if (impl_) impl_->avio.reset();
+    if (impl_) {
+        impl_->avio.reset();
+        impl_->probe.cancel = nullptr;
+        impl_->probe.stop = nullptr;
+        impl_->stop = std::stop_source{};
+    }
     streams_.clear();
     chapters_.clear();
     durationNs_ = 0;
@@ -67,6 +94,25 @@ void Demuxer::close() {
     // Selection is per-open state: a reused demuxer must not inherit the
     // previous file's audio track.
     selectedAudio_ = -1;
+    cancel_ = {};
+}
+
+void Demuxer::beginOpen(CancelCheck cancel) {
+    close();
+    error_.clear();
+    errorClass_ = DemuxError::None;
+    cancel_ = std::move(cancel);
+    impl_->stop = std::stop_source{};
+    impl_->probe.cancel = &cancel_;
+    impl_->probe.stop = &impl_->stop;
+}
+
+bool Demuxer::failOpen(DemuxError cls, const std::string& message, std::string& error) {
+    error = message;
+    close();
+    error_ = message;
+    errorClass_ = cls;
+    return false;
 }
 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
@@ -145,76 +191,80 @@ bool hasDolbyVisionTag(const std::string& codecTag) {
     return codecTag == "dvhe" || codecTag == "dvh1";
 }
 
-bool Demuxer::open(const std::string& path, std::string& error) {
-    close();
-    error_.clear();
+bool Demuxer::open(const std::string& path, std::string& error, CancelCheck cancel) {
+    beginOpen(std::move(cancel));
     source_ = path;
-    AVFormatContext* fmt = nullptr;
+    // The context is allocated here so the attempt is interruptible before the
+    // first read: avformat_open_input only honours a callback set on the
+    // context it is handed.
+    AVFormatContext* fmt = avformat_alloc_context();
+    if (!fmt) return failOpen(DemuxError::Open, "avformat_alloc_context failed", error);
+    fmt->interrupt_callback.callback = cancelInterrupt;
+    fmt->interrupt_callback.opaque = &impl_->probe;
     int rc = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
     if (rc < 0 || !fmt) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
-        error = "avformat_open_input failed: " + std::string(buf);
-        error_ = error;
-        return false;
+        return failOpen(cancelled() ? DemuxError::Cancelled : DemuxError::Open,
+                        "avformat_open_input failed: " + std::string(buf), error);
     }
     impl_->fmt = fmt;
     return finishOpen(error);
 }
 
-bool Demuxer::openUrl(const std::string& url, std::string& error) {
-    close();
-    error_.clear();
+bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel) {
+    beginOpen(std::move(cancel));
     source_ = url;
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
+    impl_->avio->setStopToken(impl_->stop.get_token());
     std::string aerr;
     if (!impl_->avio->open(url, aerr)) {
-        error = "avformat_open_input failed (range-avio): " + aerr;
-        error_ = error;
+        const bool wasCancelled = impl_->avio->cancelled();
         impl_->avio.reset();
-        return false;
+        return failOpen(wasCancelled ? DemuxError::Cancelled : DemuxError::Open,
+                        "avformat_open_input failed (range-avio): " + aerr, error);
     }
     AVFormatContext* fmt = avformat_alloc_context();
     if (!fmt) {
-        error = "avformat_alloc_context failed (range-avio)";
-        error_ = error;
         impl_->avio.reset();
-        return false;
+        return failOpen(DemuxError::Open, "avformat_alloc_context failed (range-avio)", error);
     }
     fmt->pb = impl_->avio->context();
+    fmt->interrupt_callback.callback = cancelInterrupt;
+    fmt->interrupt_callback.opaque = &impl_->probe;
     int rc = avformat_open_input(&fmt, url.c_str(), nullptr, nullptr);
     if (rc < 0 || !fmt) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
-        error = "avformat_open_input failed (HTTP " + std::to_string(impl_->avio->httpCode()) +
-                "): " + std::string(buf) + " range-avio: " + impl_->avio->lastError();
-        error_ = error;
+        const std::string detail = "avformat_open_input failed (HTTP " +
+                                   std::to_string(impl_->avio->httpCode()) + "): " +
+                                   std::string(buf) + " range-avio: " + impl_->avio->lastError();
+        const bool wasCancelled = impl_->avio->cancelled() || cancelled();
         if (fmt) { if (impl_->avio) fmt->pb = nullptr; avformat_free_context(fmt); }
         // FFmpeg may replace the buffer but the AVIOContext stays caller
         // owned: RangeAvio::close() frees the current buffer and context.
         impl_->avio.reset();
-        return false;
+        return failOpen(wasCancelled ? DemuxError::Cancelled : DemuxError::Open, detail, error);
     }
     impl_->fmt = fmt;
     return finishOpen(error);
 #else
-    error = "openUrl: libcurl not linked (SILO_HAVE_LIBCURL)";
-    error_ = error;
-    return false;
+    return failOpen(DemuxError::Open, "openUrl: libcurl not linked (SILO_HAVE_LIBCURL)", error);
 #endif
 }
 
 bool Demuxer::finishOpen(std::string& error) {
     AVFormatContext* fmt = impl_->fmt;
+    if (cancelled()) return failOpen(DemuxError::Cancelled, "open cancelled", error);
     int rc = avformat_find_stream_info(fmt, nullptr);
     if (rc < 0) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
-        error = "avformat_find_stream_info failed: " + std::string(buf);
-        error_ = error;
-        close();
-        return false;
+        // A cancelled probe surfaces as an arbitrary read error; report the
+        // attempt as cancelled instead of blaming the source.
+        return failOpen(cancelled() ? DemuxError::Cancelled : DemuxError::Probe,
+                        "avformat_find_stream_info failed: " + std::string(buf), error);
     }
     durationNs_ = fmt->duration != AV_NOPTS_VALUE
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
@@ -262,6 +312,16 @@ bool Demuxer::finishOpen(std::string& error) {
         info.profile = par->profile;
         info.channels = par->ch_layout.nb_channels;
         info.durationNs = rescaleToNs(st->duration, st->time_base);
+        if (const AVDictionaryEntry* t = av_dict_get(st->metadata, "language", nullptr, 0))
+            info.language = t->value;
+        if (const AVDictionaryEntry* t = av_dict_get(st->metadata, "title", nullptr, 0))
+            info.title = t->value;
+        const int disposition = st->disposition;
+        info.defaultTrack = (disposition & AV_DISPOSITION_DEFAULT) != 0;
+        info.forced = (disposition & AV_DISPOSITION_FORCED) != 0;
+        info.commentary = (disposition & AV_DISPOSITION_COMMENT) != 0;
+        info.hearingImpaired = (disposition & AV_DISPOSITION_HEARING_IMPAIRED) != 0;
+        info.role = classifyStreamRole(info.commentary, info.hearingImpaired);
         info.colorPrimaries = par->color_primaries;
         info.colorTransfer = par->color_trc;
         info.colorSpace = par->color_space;
@@ -319,6 +379,7 @@ bool Demuxer::finishOpen(std::string& error) {
         AVFrame* frame = av_frame_alloc();
         bool got = false;
         for (int i = 0; i < 60 && !got; ++i) {
+            if (cancelled()) break;
             AVPacket* pk = av_packet_alloc();
             if (!pk) break;
             // av_read_frame into fmt indexed packet: use local packet copy via fmt read
@@ -375,7 +436,20 @@ bool Demuxer::finishOpen(std::string& error) {
         }
         if (frame) av_frame_free(&frame);
         avcodec_free_context(&cctx);
-        av_seek_frame(fmt, info.index, 0, AVSEEK_FLAG_BACKWARD);
+        if (cancelled())
+            return failOpen(DemuxError::Cancelled, "open cancelled during metadata probe", error);
+        // The probe consumed packets, so reads may only resume once it
+        // accepts a seek back to the start (an index-based demuxer records
+        // the target and moves on the next read). A rejected rewind would
+        // silently start playback mid-file, so the open fails instead.
+        const int seekRc = av_seek_frame(fmt, info.index, 0, AVSEEK_FLAG_BACKWARD);
+        if (seekRc < 0) {
+            char buf[256];
+            av_strerror(seekRc, buf, sizeof(buf));
+            return failOpen(DemuxError::ProbeRewind,
+                            "metadata probe could not restore the read position: " + std::string(buf),
+                            error);
+        }
         break;
     }
     return true;
@@ -384,9 +458,15 @@ bool Demuxer::finishOpen(std::string& error) {
 bool Demuxer::readNext(Packet& out) {
     if (!isOpen() || eof_) return false;
     while (true) {
+    if (cancelled()) {
+        error_ = "read cancelled";
+        errorClass_ = DemuxError::Cancelled;
+        return false;
+    }
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) {
         error_ = "av_packet_alloc failed";
+        errorClass_ = DemuxError::Read;
         return false;
     }
     int rc = av_read_frame(impl_->fmt, pkt);
@@ -398,6 +478,9 @@ bool Demuxer::readNext(Packet& out) {
         }
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
+        // An abandoned read surfaces as AVERROR_EXIT (interrupt callback);
+        // report the attempt as cancelled, not as a source fault.
+        errorClass_ = (rc == AVERROR_EXIT || cancelled()) ? DemuxError::Cancelled : DemuxError::Read;
         error_ = "av_read_frame failed: " + std::string(buf);
         return false;
     }
@@ -506,6 +589,12 @@ std::string Demuxer::sourceSha256() {
 bool Demuxer::seekToNs(int64_t targetNs) {
     if (!isOpen()) {
         error_ = "seek on closed demuxer";
+        errorClass_ = DemuxError::Seek;
+        return false;
+    }
+    if (cancelled()) {
+        error_ = "seek cancelled";
+        errorClass_ = DemuxError::Cancelled;
         return false;
     }
     const StreamInfo* video = findStream(StreamKind::Video);
@@ -520,9 +609,11 @@ bool Demuxer::seekToNs(int64_t targetNs) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
         error_ = "av_seek_frame failed: " + std::string(buf);
+        errorClass_ = (rc == AVERROR_EXIT || cancelled()) ? DemuxError::Cancelled : DemuxError::Seek;
         return false;
     }
     eof_ = false;
+    errorClass_ = DemuxError::None;
     return true;
 }
 

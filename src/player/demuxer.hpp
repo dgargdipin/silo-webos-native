@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -27,6 +28,19 @@ DoviConfig parseDoviConfig(const uint8_t* data, size_t size);
 // DV-only picture (P5, P10.0) with no HDR10/HLG fallback.
 enum class DoviRoute { None, Native, DvOnly };
 DoviRoute classifyDovi(const DoviConfig& dv, const std::string& codecName, int videoTracks);
+
+// How a track is meant to be used, derived from the container dispositions so
+// the audio/subtitle chooser can rank the main programme first. A flagged
+// track must never outrank the programme (an E-AC3 commentary track otherwise
+// beats a lower-ranked main track).
+enum class StreamRole { Main, Commentary, HearingImpaired };
+// Precedence when a track carries both flags: commentary first, because that
+// is the difference the chooser must surface.
+inline StreamRole classifyStreamRole(bool commentary, bool hearingImpaired) {
+    if (commentary) return StreamRole::Commentary;
+    if (hearingImpaired) return StreamRole::HearingImpaired;
+    return StreamRole::Main;
+}
 
 struct StreamInfo {
     int index = -1;
@@ -60,6 +74,16 @@ struct StreamInfo {
     int minLuminanceX10000 = 0, maxLuminanceX10000 = 0;
     bool hasContentLight = false;
     int maxCLL = 0, maxFALL = 0;
+    // Container track metadata the chooser displays and ranks by. `language`
+    // is the ISO 639 code exactly as stored ("eng", "en"; empty when the
+    // container has none), `title` the track name.
+    std::string language;
+    std::string title;
+    bool defaultTrack = false;    // AV_DISPOSITION_DEFAULT
+    bool forced = false;          // AV_DISPOSITION_FORCED
+    bool commentary = false;      // AV_DISPOSITION_COMMENT
+    bool hearingImpaired = false; // AV_DISPOSITION_HEARING_IMPAIRED
+    StreamRole role = StreamRole::Main;
 };
 
 // One demuxer chapter in nanoseconds (loadChapters output).
@@ -126,6 +150,25 @@ inline DedupeArm dedupeArmDecision(bool haveCursor, int64_t cursorPos, bool curs
     return DedupeArm{orderable, !orderable};
 }
 
+// Polled inside the open/probe/read/seek loops of one attempt. Returning true
+// abandons it (DemuxError::Cancelled) instead of waiting for a stalled source:
+// FFmpeg's interrupt callback for an open/probe, our own checks for later
+// reads and seeks. The predicate is owned by the caller and must stay valid
+// for the whole attempt.
+using CancelCheck = std::function<bool()>;
+
+// Why the last open/read/seek failed, so a caller can choose a recovery action
+// instead of parsing message text.
+enum class DemuxError {
+    None,
+    Open,        // avformat_open_input / range-avio open
+    Probe,       // avformat_find_stream_info
+    ProbeRewind, // probe read packets but the source cannot rewind to the start
+    Read,        // av_read_frame
+    Seek,        // av_seek_frame
+    Cancelled,   // CancelCheck reported cancellation
+};
+
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;
 // packets are copied into immutable Packet payloads. Compiled only
 // when FFmpeg is found (SILO_HAVE_FFMPEG); the Impl hides FFmpeg types.
@@ -136,8 +179,11 @@ public:
     Demuxer(const Demuxer&) = delete;
     Demuxer& operator=(const Demuxer&) = delete;
 
-    bool open(const std::string& path, std::string& error);
-    bool openUrl(const std::string& url, std::string& error); // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl
+    bool open(const std::string& path, std::string& error, CancelCheck cancel = {});
+    // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl. A stalled transfer
+    // is abandoned through `cancel` alone: a transfer already in flight
+    // finishes first (range-avio bounds it to its curl timeout).
+    bool openUrl(const std::string& url, std::string& error, CancelCheck cancel = {});
     void close();
     bool isOpen() const;
     // The exact path/URL handed to FFmpeg by open()/openUrl(). Kept for
@@ -160,6 +206,7 @@ public:
     bool readNext(Packet& out);
     bool eof() const { return eof_; }
     const std::string& error() const { return error_; }
+    DemuxError errorClass() const { return errorClass_; }
 
     // Restrict returned audio packets to one stream (-1 = all audio).
     void selectAudioStream(int streamIndex) { selectedAudio_ = streamIndex; }
@@ -184,12 +231,19 @@ private:
     bool finishOpen(std::string& error);
     struct Impl;
     std::unique_ptr<Impl> impl_;
+    // Clears the per-open state and installs the attempt's cancellation.
+    void beginOpen(CancelCheck cancel);
+    // Records a classified open failure (closes the attempt) and returns false.
+    bool failOpen(DemuxError cls, const std::string& message, std::string& error);
+    bool cancelled() const { return cancel_ && cancel_(); }
     std::vector<StreamInfo> streams_;
     std::vector<Chapter> chapters_;
     int selectedAudio_ = -1;
     int64_t durationNs_ = 0;
     bool eof_ = false;
     std::string error_;
+    DemuxError errorClass_ = DemuxError::None;
+    CancelCheck cancel_;
     std::string source_; // exact path/URL passed to avformat_open_input
     // Decode-order read cursor of the last returned packet, per video track
     // (a cursor from another track says nothing about the re-read one).

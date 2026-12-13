@@ -2,10 +2,12 @@
 
 #ifdef SILO_HAVE_FFMPEG
 
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
-#include <array>
 #include <fstream>
+#include <set>
 
 #include <libavutil/dovi_meta.h>
 #include <string>
@@ -205,7 +207,7 @@ TEST_CASE("demuxer: HDR10 fixture colour + mastering metadata") {
     REQUIRE_FALSE(fixturePath.empty());
     player::Demuxer d;
     std::string err;
-    REQUIRE(d.open(fixturePath, err));
+    REQUIRE_MESSAGE(d.open(fixturePath, err), err);
     const auto* v = d.findStream(player::StreamKind::Video);
     REQUIRE(v != nullptr);
     std::printf("hdr probe: codec=%s prim=%d trc=%d space=%d range=%d hasPrim=%d hasLum=%d hasCL=%d maxCLL=%d\n",
@@ -506,5 +508,185 @@ TEST_CASE("demuxer: source hash reads the opened descriptor and rewinds") {
     // Closed demuxer: no descriptor to hash.
     d.close();
     CHECK(d.sourceSha256().empty());
+}
+
+TEST_CASE("demuxer: stream language, title, disposition and role") {
+    // Both fixtures are committed, so the asserted values are container facts,
+    // not values this test produced: spike-hdr10.mp4 tags both tracks "und"
+    // (MP4 mdhd, untagged), spike-clear.mkv marks only its first audio track
+    // default (Matroska FlagDefault). A fixture with a real language, a track
+    // title and commentary/forced flags belongs to the M3 fixture packet.
+    const auto fixture = [](const char* name) {
+        for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+            std::string cand = base + "/" + name;
+            if (std::filesystem::exists(cand)) return cand;
+        }
+        return std::string();
+    };
+    {
+        const std::string path = fixture("spike-hdr10.mp4");
+        REQUIRE_FALSE(path.empty());
+        player::Demuxer d;
+        std::string err;
+        REQUIRE_MESSAGE(d.open(path, err), err);
+        REQUIRE(d.findStream(player::StreamKind::Video) != nullptr);
+        REQUIRE(d.findStream(player::StreamKind::Audio) != nullptr);
+        for (const auto& s : d.streams()) {
+            CHECK(s.language == "und"); // mdhd language of an untagged track
+            CHECK(s.title.empty());
+            CHECK(s.defaultTrack);
+            CHECK_FALSE(s.forced);
+            CHECK_FALSE(s.commentary);
+            CHECK_FALSE(s.hearingImpaired);
+            CHECK(s.role == player::StreamRole::Main);
+        }
+    }
+    {
+        const std::string path = fixture("spike-clear.mkv");
+        REQUIRE_FALSE(path.empty());
+        player::Demuxer d;
+        std::string err;
+        REQUIRE_MESSAGE(d.open(path, err), err);
+        const player::StreamInfo* video = d.findStream(player::StreamKind::Video);
+        REQUIRE(video != nullptr);
+        CHECK_FALSE(video->defaultTrack);
+        std::vector<const player::StreamInfo*> audio;
+        for (const auto& s : d.streams()) {
+            CHECK(s.language.empty()); // Matroska track with no Language element
+            CHECK(s.title.empty());    // no track Name element (handler_name only)
+            CHECK_FALSE(s.forced);
+            CHECK_FALSE(s.commentary);
+            CHECK_FALSE(s.hearingImpaired);
+            CHECK(s.role == player::StreamRole::Main);
+            if (s.kind == player::StreamKind::Audio) audio.push_back(&s);
+        }
+        REQUIRE(audio.size() >= 2);
+        CHECK(audio[0]->defaultTrack);
+        CHECK_FALSE(audio[1]->defaultTrack);
+    }
+}
+
+TEST_CASE("demuxer: classifyStreamRole keeps flagged tracks off the programme") {
+    using player::StreamRole;
+    CHECK(player::classifyStreamRole(false, false) == StreamRole::Main);
+    CHECK(player::classifyStreamRole(true, false) == StreamRole::Commentary);
+    CHECK(player::classifyStreamRole(false, true) == StreamRole::HearingImpaired);
+    // Both flags: commentary is the difference the chooser must show.
+    CHECK(player::classifyStreamRole(true, true) == StreamRole::Commentary);
+}
+
+TEST_CASE("demuxer: cancellation aborts open, probe/read and seek") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    player::Demuxer d;
+    std::string err;
+    // Already cancelled: the attempt is abandoned instead of waiting for the
+    // source, and the failure is classified as cancellation, not a fault.
+    CHECK_FALSE(d.open(fixturePath, err, [] { return true; }));
+    CHECK(d.errorClass() == player::DemuxError::Cancelled);
+    CHECK_FALSE(d.isOpen());
+    // Cancellation belongs to one attempt: the next open is unaffected.
+    std::atomic<bool> cancel{false};
+    REQUIRE(d.open(fixturePath, err, [&] { return cancel.load(); }));
+    player::Packet p;
+    REQUIRE(d.readNext(p));
+    cancel.store(true);
+    CHECK_FALSE(d.readNext(p));
+    CHECK(d.errorClass() == player::DemuxError::Cancelled);
+    CHECK_FALSE(d.eof()); // cancelled, not a clean end of input
+    CHECK_FALSE(d.seekToNs(0));
+    CHECK(d.errorClass() == player::DemuxError::Cancelled);
+    // A later open without a predicate is not stuck cancelled.
+    REQUIRE(d.open(fixturePath, err));
+    CHECK(d.readNext(p));
+    CHECK(d.errorClass() == player::DemuxError::None);
+}
+
+TEST_CASE("demuxer: metadata probe that cannot rewind fails open") {
+    // A raw H.264 elementary stream has no timestamp index to seek in
+    // (FFmpeg's raw demuxer has no read_seek and builds no index), so the
+    // frame probe can read packets but cannot rewind to the start. open()
+    // must fail with a classified error: continuing would silently start
+    // playback mid-stream.
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    std::string elementary;
+    {
+        player::Demuxer source;
+        std::string err;
+        REQUIRE_MESSAGE(source.open(fixturePath, err), err);
+        const player::StreamInfo* video = source.findStream(player::StreamKind::Video);
+        REQUIRE(video != nullptr);
+        player::AnnexBConverter converter;
+        REQUIRE(converter.open(video->codecName, video->extradata));
+        player::Packet p;
+        int videoPackets = 0;
+        while (videoPackets < 40 && source.readNext(p)) {
+            if (p.kind != player::StreamKind::Video) continue;
+            player::Packet converted;
+            REQUIRE(converter.convert(p, converted));
+            elementary += *converted.data;
+            videoPackets++;
+        }
+        REQUIRE(videoPackets > 0);
+    }
+    const std::filesystem::path rawPath =
+        std::filesystem::temp_directory_path() / "silo-demuxer-probe-rewind.h264";
+    {
+        std::ofstream out(rawPath, std::ios::binary);
+        REQUIRE(out);
+        out.write(elementary.data(), (std::streamsize)elementary.size());
+    }
+    player::Demuxer raw;
+    std::string err;
+    const bool opened = raw.open(rawPath.string(), err);
+    std::filesystem::remove(rawPath);
+    CHECK_MESSAGE(!opened, err);
+    CHECK(raw.errorClass() == player::DemuxError::ProbeRewind);
+    CHECK(err.find("restore the read position") != std::string::npos);
+}
+
+TEST_CASE("demuxer: reuse after close does not inherit stream selection") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    player::Demuxer d;
+    std::string err;
+    REQUIRE_MESSAGE(d.open(fixturePath, err), err);
+    std::set<int> audioIndexes;
+    for (const auto& s : d.streams())
+        if (s.kind == player::StreamKind::Audio) audioIndexes.insert(s.index);
+    REQUIRE(audioIndexes.size() >= 2);
+    const int selected = *audioIndexes.rbegin();
+    d.selectAudioStream(selected);
+    player::Packet p;
+    int selectedPackets = 0;
+    for (int i = 0; i < 300 && d.readNext(p); ++i) {
+        if (p.kind != player::StreamKind::Audio) continue;
+        CHECK(p.streamIndex == selected);
+        selectedPackets++;
+    }
+    CHECK(selectedPackets > 0);
+
+    // The selection belonged to the closed attempt: the reopened demuxer
+    // produces every audio track again.
+    d.close();
+    REQUIRE(d.open(fixturePath, err));
+    std::set<int> seen;
+    int guard = 0;
+    while (seen.size() < audioIndexes.size() && guard++ < 400 && d.readNext(p))
+        if (p.kind == player::StreamKind::Audio) seen.insert(p.streamIndex);
+    CHECK(seen == audioIndexes);
 }
 #endif
