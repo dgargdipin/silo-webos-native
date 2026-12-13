@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "ui/element.hpp"
+#include "ui/text_engine.hpp"
 
 namespace ui {
 
@@ -36,5 +37,12 @@ std::string ellipsizeText(std::string_view text, int maxWidth, int scale);
 // intersected with `clip` and empty runs are dropped. Newlines start a new
 // line one textLineHeight below.
 std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, Rect clip);
+
+// Same layout rules over a real face: advances come from ui::TextEngine in
+// whole pixels, so a wrapped line never exceeds maxWidth (a single code point
+// wider than maxWidth gets its own line; clipping stays the painter's call).
+int measureTextWidth(const TextEngine& engine, std::string_view text);
+std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth);
+std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth);
 
 } // namespace ui

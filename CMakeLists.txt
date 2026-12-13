@@ -13,6 +13,11 @@ endif()
 # Optional host sanitizers + planted-leak hook (cmake/sanitizers.cmake).
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/sanitizers.cmake)
 
+# FreeType rasterizes real text for ui::TextEngine. Both profiles already ship
+# it (libass resolves fonts through it): the host dev package, the device
+# sysroot's freetype2 headers + libfreetype.so.
+find_package(Freetype REQUIRED)
+
 # Version stamp: git describe (fallback for tarball/no-git trees).
 # Runs at configure time only; tools/host-build.sh reconfigures every run,
 # so the stamp stays fresh without a manual re-cmake.
@@ -41,8 +46,9 @@ add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_pay
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/home_screen.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
-  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp)
+  src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp)
 target_include_directories(silo PRIVATE src third_party)
+target_link_libraries(silo PRIVATE Freetype::Freetype)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
 # Cross-only: sysroot EGL/GLES are link-only stubs (device provides
@@ -124,7 +130,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
     tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp tests/unit/test_library_store.cpp tests/unit/test_sources_model.cpp tests/unit/test_sources_screen.cpp tests/unit/test_redact.cpp tests/unit/test_state_directory.cpp tests/unit/test_state_worker.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/ui/sources_screen.cpp
-    src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
+    src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp tests/unit/test_text_engine.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
     src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp tests/unit/test_pipeline_contract.cpp src/ui/text_entry.cpp tests/unit/test_text_entry.cpp tests/unit/test_playback_capture.cpp src/ether/contract.cpp tests/unit/test_ether_contract.cpp src/ui/text_layout.cpp tests/unit/test_text_layout.cpp src/ether/http_client.cpp tests/unit/test_ether_http.cpp src/ether/session.cpp tests/unit/test_ether_session.cpp tests/unit/test_ether_headers_join.cpp src/ui/add_source_screen.cpp tests/unit/test_add_source_screen.cpp src/ui/home_screen.cpp tests/unit/test_home_screen.cpp src/ui/ether_settings_screen.cpp tests/unit/test_ether_settings_screen.cpp src/ether/playback.cpp tests/unit/test_ether_playback.cpp src/player/chapter_navigation.cpp tests/unit/test_chapter_navigation.cpp src/ui/chapter_menu.cpp tests/unit/test_chapter_menu.cpp)
@@ -145,9 +151,10 @@ if(NOT CMAKE_CROSSCOMPILING)
   if(Libass_FOUND)
     target_link_libraries(unit PRIVATE Libass::libass)
     target_compile_definitions(unit PRIVATE SILO_HAVE_LIBASS=1)
-    target_compile_definitions(unit PRIVATE SILO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   endif()
-  target_link_libraries(unit PRIVATE Threads::Threads)
+  target_link_libraries(unit PRIVATE Threads::Threads Freetype::Freetype)
+  # tests/fixtures/DejaVuSans.ttf is the face ui::TextEngine is tested against.
+  target_compile_definitions(unit PRIVATE SILO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   target_include_directories(unit PRIVATE src third_party third_party/doctest)
   add_test(NAME unit COMMAND unit)
 
@@ -155,12 +162,12 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
-    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
+    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/sources_screen.cpp
     src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
-  target_link_libraries(silo_shell_golden PRIVATE Threads::Threads)
+  target_link_libraries(silo_shell_golden PRIVATE Threads::Threads Freetype::Freetype)
   option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)
   if(SILO_M2_MESA AND NOT CMAKE_CROSSCOMPILING)
     find_library(EGL_LIBRARY NAMES EGL REQUIRED)
@@ -208,7 +215,7 @@ if(NOT CMAKE_CROSSCOMPILING)
       src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp
       src/media/state_directory.cpp src/ether/contract.cpp src/ether/http_client.cpp
       src/ether/session.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp
-      src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp
+      src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp
       src/ui/sources_screen.cpp src/ui/add_source_screen.cpp src/platform/qa_launch.cpp)
     target_include_directories(qa_tests PRIVATE src third_party third_party/doctest
       ${CMAKE_CURRENT_SOURCE_DIR})
@@ -231,7 +238,7 @@ if(NOT CMAKE_CROSSCOMPILING)
       target_compile_definitions(qa_tests PRIVATE SILO_HAVE_LIBCURL=1)
     endif()
     find_package(Threads REQUIRED)
-    target_link_libraries(qa_tests PRIVATE Threads::Threads)
+    target_link_libraries(qa_tests PRIVATE Threads::Threads Freetype::Freetype)
   endif()
 
   add_test(NAME m2_shell_goldens COMMAND ${Python3_EXECUTABLE}

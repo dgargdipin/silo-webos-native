@@ -29,6 +29,91 @@ void appendUtf8(std::string& out, char32_t cp) {
     }
 }
 
+// The greedy rules below are shared by the bitmap font and a real face; the
+// only difference is the per-code-point advance, so it is a parameter.
+//
+// `advance` returns whole pixels for one code point.
+template <typename Advance>
+int widthOf(std::string_view text, Advance advance) {
+    int width = 0;
+    for (char32_t cp : decodeUtf8(text)) width += advance(cp);
+    return width;
+}
+
+// maxWidth <= 0 means "do not wrap": the text comes back as one line and
+// clipping stays the painter's decision.
+template <typename Advance>
+std::vector<std::string> wrapByAdvance(std::string_view text, int maxWidth, Advance advance) {
+    std::vector<std::string> lines;
+    if (maxWidth <= 0) {
+        if (!text.empty()) lines.emplace_back(text);
+        return lines;
+    }
+    std::string line;
+    std::string word;
+    int lineWidth = 0, wordWidth = 0;
+    const auto breakLine = [&] {
+        lines.push_back(line);
+        line.clear();
+        lineWidth = 0;
+    };
+    const auto flushWord = [&] {
+        if (word.empty()) return;
+        const int spaceWidth = lineWidth > 0 ? advance(U' ') : 0;
+        if (lineWidth > 0) {
+            if (lineWidth + spaceWidth + wordWidth <= maxWidth) {
+                line += ' ';
+                lineWidth += spaceWidth;
+            } else {
+                breakLine();
+            }
+        }
+        // A single word wider than the line still has to fit: break it
+        // between code points (never inside one).
+        for (char32_t cp : decodeUtf8(word)) {
+            const int cpWidth = advance(cp);
+            if (lineWidth > 0 && lineWidth + cpWidth > maxWidth) breakLine();
+            appendUtf8(line, cp);
+            lineWidth += cpWidth;
+        }
+        word.clear();
+        wordWidth = 0;
+    };
+    for (char32_t cp : decodeUtf8(text)) {
+        if (cp == U'\n') {
+            flushWord();
+            breakLine();
+        } else if (cp == U' ') {
+            flushWord();
+        } else {
+            appendUtf8(word, cp);
+            wordWidth += advance(cp);
+        }
+    }
+    flushWord();
+    if (!line.empty()) lines.push_back(line);
+    return lines;
+}
+
+// The longest prefix that fits together with U+2026, or "" when not even the
+// ellipsis fits.
+template <typename Advance>
+std::string ellipsizeByAdvance(std::string_view text, int maxWidth, Advance advance) {
+    if (widthOf(text, advance) <= maxWidth) return std::string(text);
+    const int ellipsisWidth = advance(kEllipsis);
+    if (ellipsisWidth > maxWidth) return {};
+    std::string out;
+    int width = 0;
+    for (char32_t cp : decodeUtf8(text)) {
+        const int cpWidth = advance(cp);
+        if (width + cpWidth + ellipsisWidth > maxWidth) break;
+        appendUtf8(out, cp);
+        width += cpWidth;
+    }
+    appendUtf8(out, kEllipsis);
+    return out;
+}
+
 } // namespace
 
 int textAdvance(int scale) { return (kBitmapGlyphW + 1) * std::max(scale, 1); }
@@ -89,65 +174,18 @@ int measureTextWidth(std::string_view text, int scale) {
 }
 
 std::vector<std::string> wrapText(std::string_view text, int maxWidth, int scale) {
-    std::vector<std::string> lines;
+    // The bitmap font is monospaced, so a width narrower than one cell keeps
+    // the text unwrapped rather than splitting it.
     const int cells = maxWidth / textAdvance(scale);
-    if (cells <= 0) {
-        if (!text.empty()) lines.emplace_back(text);
-        return lines;
-    }
-    std::string line;
-    std::string word;
-    int lineCells = 0, wordCells = 0;
-    const auto breakLine = [&] {
-        lines.push_back(line);
-        line.clear();
-        lineCells = 0;
-    };
-    const auto flushWord = [&] {
-        if (wordCells == 0) return;
-        if (lineCells > 0) {
-            if (lineCells + 1 + wordCells <= cells) {
-                line += ' ';
-                ++lineCells;
-            } else {
-                breakLine();
-            }
-        }
-        // A single word wider than the line still has to fit: break it
-        // between code points (never inside one).
-        for (char32_t cp : decodeUtf8(word)) {
-            if (lineCells == cells) breakLine();
-            appendUtf8(line, cp);
-            ++lineCells;
-        }
-        word.clear();
-        wordCells = 0;
-    };
-    for (char32_t cp : decodeUtf8(text)) {
-        if (cp == U'\n') {
-            flushWord();
-            breakLine();
-        } else if (cp == U' ') {
-            flushWord();
-        } else {
-            appendUtf8(word, cp);
-            ++wordCells;
-        }
-    }
-    flushWord();
-    if (!line.empty()) lines.push_back(line);
-    return lines;
+    return wrapByAdvance(text, cells <= 0 ? 0 : cells * textAdvance(scale),
+                         [scale](char32_t) { return textAdvance(scale); });
 }
 
 std::string ellipsizeText(std::string_view text, int maxWidth, int scale) {
-    const auto cps = decodeUtf8(text);
+    // Same monospace cell rule: fewer than one cell means nothing fits.
     const int cells = maxWidth / textAdvance(scale);
-    if ((int)cps.size() <= cells) return std::string(text);
-    if (cells <= 0) return {};
-    std::string out;
-    for (int i = 0; i < cells - 1; ++i) appendUtf8(out, cps[(std::size_t)i]);
-    appendUtf8(out, kEllipsis);
-    return out;
+    return ellipsizeByAdvance(text, cells * textAdvance(scale),
+                              [scale](char32_t) { return textAdvance(scale); });
 }
 
 std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, Rect clip) {
@@ -181,6 +219,29 @@ std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, R
         penX += advance;
     }
     return rects;
+}
+
+int measureTextWidth(const TextEngine& engine, std::string_view text) {
+    int widest = 0;
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t end = text.find('\n', start);
+        int width = 0;
+        for (char32_t cp : decodeUtf8(text.substr(start, end - start)))
+            width += engine.glyphAdvance(cp);
+        widest = std::max(widest, width);
+        if (end == std::string_view::npos) return widest;
+        start = end + 1;
+    }
+}
+
+std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth) {
+    return wrapByAdvance(text, maxWidth, [&engine](char32_t cp) { return engine.glyphAdvance(cp); });
+}
+
+std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth) {
+    return ellipsizeByAdvance(text, maxWidth,
+                              [&engine](char32_t cp) { return engine.glyphAdvance(cp); });
 }
 
 } // namespace ui

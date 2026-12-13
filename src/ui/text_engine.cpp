@@ -1,0 +1,248 @@
+#include "ui/text_engine.hpp"
+
+#include <ft2build.h>
+#include FT_FREETYPE_H
+
+#include <algorithm>
+#include <filesystem>
+
+#include "ui/text_layout.hpp"
+
+namespace ui {
+namespace {
+
+// Pinned load flags: native hinting aimed at normal rendering, no auto-hinter
+// (it changes between FreeType releases), no embedded bitmaps. With integer
+// pen positions this is what makes coverage reproducible.
+constexpr int kLoadFlags = FT_LOAD_TARGET_NORMAL | FT_LOAD_NO_AUTOHINT | FT_LOAD_NO_BITMAP;
+
+int wholePixels(FT_Pos value) { return (int)((value + 32) >> 6); }          // round 26.6
+int roundUpPixels(FT_Pos value) { return (int)((value + 63) >> 6); }        // ceil 26.6
+
+std::vector<std::string> splitLines(std::string_view text) {
+    std::vector<std::string> lines;
+    if (text.empty()) return lines;
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t end = text.find('\n', start);
+        lines.emplace_back(text.substr(start, end - start));
+        if (end == std::string_view::npos) return lines;
+        start = end + 1;
+    }
+}
+
+} // namespace
+
+std::uint8_t CoverageSurface::at(int x, int y) const {
+    if (x < 0 || y < 0 || x >= width || y >= height) return 0;
+    return pixels[(std::size_t)y * (std::size_t)stride + (std::size_t)x];
+}
+
+TextEngine::TextEngine() { initLibrary(); }
+
+TextEngine::~TextEngine() { unload(); }
+
+bool TextEngine::initLibrary() {
+    unload();
+    FT_Library library = nullptr;
+    const FT_Error rc = FT_Init_FreeType(&library);
+    if (rc != 0) {
+        fail("FT_Init_FreeType failed (" + std::to_string(rc) + ")");
+        return false;
+    }
+    library_ = library;
+    return true;
+}
+
+void TextEngine::unload() {
+    if (face_ != nullptr) FT_Done_Face(face_);
+    face_ = nullptr;
+    if (library_ != nullptr) FT_Done_FreeType(library_);
+    library_ = nullptr;
+}
+
+void TextEngine::fail(std::string message) { error_ = std::move(message); }
+
+bool TextEngine::setFontFile(std::string_view path) {
+    if (!initLibrary()) return false;
+    if (path.empty()) {
+        fail("empty font path");
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::path(path), ec)) {
+        fail("font file not found: " + std::string(path));
+        return false;
+    }
+    return loadFace(std::string(path));
+}
+
+bool TextEngine::setFontInSearchPath(std::string_view fileName,
+                                     const std::vector<std::string>& searchPath) {
+    if (!initLibrary()) return false;
+    if (fileName.empty()) {
+        fail("empty font file name");
+        return false;
+    }
+    for (const std::string& dir : searchPath) {
+        const std::filesystem::path candidate = std::filesystem::path(dir) / fileName;
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) return loadFace(candidate.string());
+    }
+    fail("font not found: " + std::string(fileName) + " in " +
+         std::to_string(searchPath.size()) + " search dir(s)");
+    return false;
+}
+
+bool TextEngine::loadFace(const std::string& path) {
+    FT_Face face = nullptr;
+    const FT_Error rc = FT_New_Face(library_, path.c_str(), 0, &face);
+    if (rc != 0) {
+        fail("FT_New_Face failed (" + std::to_string(rc) + "): " + path);
+        return false;
+    }
+    face_ = face;
+    // Code points, not byte encodings: without a Unicode charmap every
+    // lookup would silently return .notdef.
+    if (FT_Select_Charmap(face_, FT_ENCODING_UNICODE) != 0) {
+        fail("font has no Unicode charmap: " + path);
+        unload();
+        return false;
+    }
+    fontPath_ = path;
+    if (!applySize()) {
+        unload();
+        return false;
+    }
+    error_.clear();
+    return true;
+}
+
+bool TextEngine::applySize() {
+    if (face_ == nullptr) return false;
+    if (FT_Set_Char_Size(face_, 0, (FT_F26Dot6)pixelSize_ * 64, (FT_UInt)dpi_, (FT_UInt)dpi_) != 0) {
+        fail("FT_Set_Char_Size failed at " + std::to_string(pixelSize_) + "px/" +
+             std::to_string(dpi_) + "dpi");
+        return false;
+    }
+    return true;
+}
+
+void TextEngine::setPixelSize(int px) {
+    pixelSize_ = std::max(px, 1);
+    if (face_ != nullptr && !applySize()) unload();
+}
+
+void TextEngine::setDpi(int dpi) {
+    dpi_ = std::max(dpi, 1);
+    if (face_ != nullptr && !applySize()) unload();
+}
+
+int TextEngine::glyphAdvance(char32_t codepoint) const {
+    if (face_ == nullptr) return 0;
+    if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) return 0;
+    return wholePixels(face_->glyph->advance.x);
+}
+
+TextMetrics TextEngine::metrics() const {
+    TextMetrics m;
+    if (face_ == nullptr || face_->size == nullptr) return m;
+    const FT_Size_Metrics& size = face_->size->metrics;
+    m.ascent = roundUpPixels(size.ascender);
+    m.descent = roundUpPixels(-size.descender);
+    m.lineHeight = std::max(roundUpPixels(size.height), m.ascent + m.descent);
+    return m;
+}
+
+TextMetrics TextEngine::measureUtf8(std::string_view text) const {
+    if (face_ == nullptr) return {};
+    std::vector<std::string> lines = splitLines(text);
+    TextMetrics m = metrics();
+    for (const std::string& line : lines) {
+        int width = 0;
+        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp);
+        m.width = std::max(m.width, width);
+    }
+    m.height = (int)lines.size() * m.lineHeight;
+    return m;
+}
+
+RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderFlags flags) const {
+    RenderedText out;
+    if (face_ == nullptr) {
+        out.error = error_.empty() ? "no font loaded" : error_;
+        return out;
+    }
+    std::vector<std::string> lines = (flags.wrap && maxWidth > 0)
+                                         ? wrapText(*this, text, maxWidth)
+                                         : splitLines(text);
+    if (flags.ellipsis && maxWidth > 0)
+        for (std::string& line : lines) line = ellipsizeText(*this, line, maxWidth);
+
+    const TextMetrics m = metrics();
+    std::vector<int> widths;
+    widths.reserve(lines.size());
+    for (const std::string& line : lines) {
+        int width = 0;
+        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp);
+        widths.push_back(width);
+    }
+    int width = 0;
+    for (int lineWidth : widths) width = std::max(width, lineWidth);
+
+    out.coverage.width = width;
+    out.coverage.height = (int)lines.size() * m.lineHeight;
+    out.coverage.stride = width;
+    out.coverage.pixels.assign((std::size_t)std::max(width, 0) *
+                                   (std::size_t)std::max(out.coverage.height, 0),
+                              0);
+    out.lineAdvances = widths;
+    out.ok = true;
+
+    for (std::size_t line = 0; line < lines.size(); ++line) {
+        const int baseline = (int)line * m.lineHeight + m.ascent;
+        int penX = 0;
+        for (char32_t cp : decodeUtf8(lines[line])) {
+            if (FT_Get_Char_Index(face_, cp) == 0) ++out.missingGlyphs;
+            if (FT_Load_Char(face_, cp, kLoadFlags) != 0) {
+                out.ok = false;
+                out.error = "FT_Load_Char failed for U+" + std::to_string((unsigned)cp);
+                return out;
+            }
+            if (FT_Render_Glyph(face_->glyph, FT_RENDER_MODE_NORMAL) != 0) {
+                out.ok = false;
+                out.error = "FT_Render_Glyph failed for U+" + std::to_string((unsigned)cp);
+                return out;
+            }
+            const FT_GlyphSlot slot = face_->glyph;
+            const FT_Bitmap& bitmap = slot->bitmap;
+            if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) {
+                out.ok = false;
+                out.error = "unsupported glyph pixel mode " + std::to_string(bitmap.pixel_mode);
+                return out;
+            }
+            const int originX = penX + slot->bitmap_left;
+            const int originY = baseline - slot->bitmap_top;
+            for (unsigned row = 0; row < bitmap.rows; ++row) {
+                const int y = originY + (int)row;
+                if (y < 0 || y >= out.coverage.height) continue;
+                const unsigned char* src =
+                    bitmap.buffer + (std::ptrdiff_t)row * (std::ptrdiff_t)bitmap.pitch;
+                for (unsigned col = 0; col < bitmap.width; ++col) {
+                    const int x = originX + (int)col;
+                    if (x < 0 || x >= out.coverage.width) continue;
+                    std::uint8_t& dst =
+                        out.coverage.pixels[(std::size_t)y * (std::size_t)out.coverage.stride +
+                                            (std::size_t)x];
+                    // Union of coverage, not a sum: overlapping outlines must
+                    // not brighten past full ink.
+                    dst = std::max(dst, (std::uint8_t)src[col]);
+                }
+            }
+            penX += wholePixels(slot->advance.x);
+        }
+    }
+    return out;
+}
+
+} // namespace ui

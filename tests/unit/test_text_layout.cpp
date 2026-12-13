@@ -8,6 +8,7 @@
 
 #include "ui/bitmap_font.hpp"
 #include "ui/layout.hpp"
+#include "ui/text_engine.hpp"
 #include "ui/text_layout.hpp"
 
 namespace {
@@ -24,6 +25,26 @@ bool contains(const std::vector<char32_t>& cps, char32_t cp) {
 
 // The replacement box is a single code point of its own.
 constexpr char32_t kReplacement = 0xFFFD;
+
+#ifdef SILO_FIXTURE_DIR
+const std::string kFontPath = std::string(SILO_FIXTURE_DIR) + "/DejaVuSans.ttf";
+#else
+const std::string kFontPath = "tests/fixtures/DejaVuSans.ttf";
+#endif
+
+// One face, one engine: FreeType faces carry mutable glyph state.
+struct FontFixture {
+    ui::TextEngine engine;
+    FontFixture() {
+        engine.setPixelSize(20);
+        engine.setFontFile(kFontPath);
+    }
+};
+
+ui::TextEngine& engine20() {
+    static FontFixture fixture;
+    return fixture.engine;
+}
 
 } // namespace
 
@@ -156,4 +177,50 @@ TEST_CASE("m3 text: runs start at the origin and advance per code point") {
     for (const ui::Rect& r : lines)
         if (r.y >= ui::textLineHeight(3)) secondLineTop = std::min(secondLineTop, r.y);
     CHECK(secondLineTop == ui::textLineHeight(3));
+}
+
+TEST_CASE("ft layout: wrapping breaks at spaces inside the width") {
+    ui::TextEngine& engine = engine20();
+    REQUIRE(engine.ready());
+    const std::string text = "alpha beta gamma";
+    const int widestWord = ui::measureTextWidth(engine, "gamma");
+    const auto lines = ui::wrapText(engine, text, widestWord);
+    CHECK(lines == std::vector<std::string>{"alpha", "beta", "gamma"});
+    for (const std::string& line : lines)
+        CHECK(ui::measureTextWidth(engine, line) <= widestWord);
+    // A word wider than the line breaks between code points, never inside one.
+    const auto squeezed = ui::wrapText(engine, "gamma", ui::measureTextWidth(engine, "gam"));
+    REQUIRE(squeezed.size() == 2);
+    CHECK(squeezed[0] + squeezed[1] == "gamma");
+    // A width that fits one more word keeps them on one line.
+    CHECK(ui::wrapText(engine, "alpha beta", ui::measureTextWidth(engine, "alpha beta")) ==
+          std::vector<std::string>{"alpha beta"});
+    // Zero width means "do not wrap": clipping stays the painter's decision.
+    CHECK(ui::wrapText(engine, text, 0) == std::vector<std::string>{text});
+    // The renderer applies the same breaks.
+    const ui::RenderedText rendered =
+        engine.renderUtf8(text, widestWord, ui::RenderFlags{true, false});
+    REQUIRE(rendered.ok);
+    CHECK(rendered.lineAdvances.size() == 3);
+    CHECK(rendered.coverage.height == 3 * engine.measureUtf8("a").lineHeight);
+}
+
+TEST_CASE("ft layout: ellipsis fits inside the width") {
+    ui::TextEngine& engine = engine20();
+    REQUIRE(engine.ready());
+    const std::string text = "https://example.com/very/long/path.mkv";
+    const int budget = ui::measureTextWidth(engine, "https://ex");
+    const std::string cut = ui::ellipsizeText(engine, text, budget);
+    REQUIRE(cut.size() < text.size());
+    CHECK(cut.substr(cut.size() - 3) == "\xE2\x80\xA6");
+    CHECK(ui::measureTextWidth(engine, cut) <= budget);
+    // Text that fits is returned unchanged; nothing fits below one ellipsis.
+    CHECK(ui::ellipsizeText(engine, "short", budget) == "short");
+    CHECK(ui::ellipsizeText(engine, text, engine.glyphAdvance(ui::kEllipsisCodepoint) - 1).empty());
+    // The renderer keeps overflowing lines inside maxWidth too.
+    const ui::RenderedText rendered =
+        engine.renderUtf8(text, budget, ui::RenderFlags{false, true});
+    REQUIRE(rendered.ok);
+    CHECK(rendered.coverage.width <= budget);
+    CHECK(rendered.coverage.width == ui::measureTextWidth(engine, cut));
 }
