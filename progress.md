@@ -628,3 +628,10 @@ vendoring manifest/README (final review)`):
   Fast media loop restored: the installed app dir is root-owned, so spike
   files/fixtures stage in /tmp/silo-<app uid> (created/chmod 0777 by the app)
   while debug API files stay in the app dir.
+- M3.2 first slice: media source model + resolver (src/media/). SourceType
+  classification (local/file/http/https/ether; SMB/DLNA explicitly
+  unsupported, never faked as local), local availability = regular file
+  readable, HTTP availability = well-formed attempt (real network errors
+  surface at open), and resolution = first available SUPPORTED source in
+  declared order, nullopt when none. Host-tested. PlayerSession,
+  PlaybackRequest lifecycle and LibraryStore persistence follow.

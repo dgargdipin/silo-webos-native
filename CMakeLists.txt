@@ -40,7 +40,7 @@ endif()
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp
   src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
-  src/platform/frame_png.cpp)
+  src/platform/frame_png.cpp src/media/source_resolver.cpp)
 target_include_directories(silo PRIVATE src third_party)
 
 # Hello frame (Task 5): Wayland/EGL surface + debug-server skeleton.
@@ -109,7 +109,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Threads REQUIRED)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
-    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp
+    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp src/media/source_resolver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
