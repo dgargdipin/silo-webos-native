@@ -7,6 +7,7 @@
 #include <deque>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 #include "player/load_payload.hpp"
 #include "player/packet_queue.hpp"
@@ -161,8 +162,8 @@ private:
 // on, so a registration may only be freed once ITS OWN teardown was proven (an
 // UNLOADCOMPLETED delivered for it): a later successful unload proves nothing
 // about an earlier timed-out one. Registrations are main-thread owned; a
-// trampoline only touches its own registration (proof, and reclaim once the
-// adapter is gone).
+// trampoline acquires shared ownership through acquire() before touching one
+// (proof, and reclaim once the adapter is gone).
 class CallbackRegistry {
 public:
     struct Registration {
@@ -170,9 +171,15 @@ public:
         uint64_t generation = 0;
         void* owner = nullptr; // opaque to the registry (the adapter)
         std::atomic<bool> teardownProven{false};
+        bool abandoned = false; // guarded by Store::mutex
     };
 
     CallbackRegistry() : gate_(std::make_shared<CallbackGate>()) {}
+    // Anything still owned at destruction is abandoned like an adapter's
+    // registrations: a late callback may still hold its raw context pointer.
+    ~CallbackRegistry() {
+        if (!registrations_.empty()) abandonUnproven();
+    }
 
     // Every registration holds the gate too, so it outlives the adapter
     // exactly as long as an unproven registration does.
@@ -180,12 +187,27 @@ public:
 
     // Register the callback context of one successful Load.
     Registration* add(uint64_t generation, void* owner) {
-        registrations_.push_back(std::make_unique<Registration>());
-        Registration& registration = *registrations_.back();
-        registration.gate = gate_;
-        registration.generation = generation;
-        registration.owner = owner;
-        return &registration;
+        auto registration = std::make_shared<Registration>();
+        registration->gate = gate_;
+        registration->generation = generation;
+        registration->owner = owner;
+        Registration* raw = registration.get();
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        shared.live.emplace(raw, registration);
+        registrations_.push_back(std::move(registration));
+        return raw;
+    }
+
+    // From a trampoline: shared ownership of the registration the firmware's
+    // raw context pointer names, or null once it was reclaimed. Never
+    // dereference callback data before this returned a non-null owner: a
+    // concurrent late teardown may erase the registration at any time.
+    static std::shared_ptr<Registration> acquire(Registration* registration) {
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        auto it = shared.live.find(registration);
+        return it == shared.live.end() ? nullptr : it->second;
     }
 
     // From the registration's own trampoline: UNLOADCOMPLETED was delivered,
@@ -198,32 +220,28 @@ public:
     // UNLOADCOMPLETED before being rejected: the proof belongs to this
     // registration, and once it is retained (adapter destroyed) the proof lets
     // the retained memory be reclaimed instead of leaking until exit. Nothing
-    // is dispatched -- the adapter is gone or going.
+    // is dispatched -- the adapter is gone or going. The caller must hold the
+    // shared ownership from acquire(): after the erase below it keeps the
+    // registration alive until it returns.
     static void onDisabledCallback(Registration& registration, bool unloadCompleted) {
         if (!unloadCompleted) return;
-        Retained& retained = retainedRegistry();
-        std::lock_guard<std::mutex> lock(retained.mutex);
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
         registration.teardownProven.store(true);
-        for (auto it = retained.registrations.begin(); it != retained.registrations.end(); ++it) {
-            if (it->get() == &registration) {
-                // Freed under the lock, before the caller (which holds its own
-                // gate copy) returns; the registration is not touched again.
-                retained.registrations.erase(it);
-                return;
-            }
-        }
+        if (registration.abandoned) shared.live.erase(&registration);
     }
 
     // Free every registration whose teardown is proven; unproven ones stay
     // owned. Call only with the gate drained (no callback in flight).
     size_t reclaimProven() {
-        // Serialize with a late callback proving its registration from the
-        // retained registry: a proof must not race the decision to free.
-        Retained& retained = retainedRegistry();
-        std::lock_guard<std::mutex> lock(retained.mutex);
+        // Serialize with a late callback proving its registration: a proof
+        // must not race the decision to free.
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
         size_t remaining = 0;
         for (auto it = registrations_.begin(); it != registrations_.end();) {
             if ((*it)->teardownProven.load()) {
+                shared.live.erase(it->get());
                 it = registrations_.erase(it);
             } else {
                 ++it;
@@ -233,23 +251,18 @@ public:
         return remaining;
     }
 
-    // Adapter destruction: the unproven registrations move to the process-wide
-    // retained registry, which outlives the adapter. A late trampoline may
-    // still dereference one (only touching its live registration and the
-    // disabled gate), and a late teardown proof reclaims it from there.
-    // Proven ones are freed.
+    // Adapter destruction: the unproven registrations stay in the process-wide
+    // store, which outlives the adapter. A late trampoline may still acquire
+    // one (only touching its live registration and the disabled gate), and a
+    // late teardown proof reclaims it from there. Proven ones are freed.
     void abandonUnproven() {
-        Retained& retained = retainedRegistry();
-        std::lock_guard<std::mutex> lock(retained.mutex);
-        for (auto& registration : registrations_)
-            retained.registrations.push_back(std::move(registration));
-        registrations_.clear();
-        // A proof that arrived while the adapter was being destroyed (a late
-        // callback under a disabled gate) is already reclaimable.
-        for (auto it = retained.registrations.begin(); it != retained.registrations.end();) {
-            if ((*it)->teardownProven.load()) it = retained.registrations.erase(it);
-            else ++it;
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        for (auto& registration : registrations_) {
+            if (registration->teardownProven.load()) shared.live.erase(registration.get());
+            else registration->abandoned = true;
         }
+        registrations_.clear();
     }
 
     size_t size() const { return registrations_.size(); }
@@ -262,26 +275,34 @@ public:
 
     // Registrations retained after their adapter was destroyed (tests).
     static size_t retainedSize() {
-        Retained& retained = retainedRegistry();
-        std::lock_guard<std::mutex> lock(retained.mutex);
-        return retained.registrations.size();
+        Store& shared = store();
+        std::lock_guard<std::mutex> lock(shared.mutex);
+        size_t count = 0;
+        for (const auto& entry : shared.live)
+            if (entry.second->abandoned) ++count;
+        return count;
     }
 
 private:
-    // Registrations abandoned by destroyed adapters, shared by the process:
-    // they must outlive their adapter, and are freed once their own teardown
-    // proof arrives. Destroyed only at exit, when no callback can still run.
-    struct Retained {
+    // Shared ownership of every live registration, keyed by the raw pointer
+    // the firmware holds. Trampolines acquire from here under the mutex, so a
+    // concurrent late teardown erasing a retained registration cannot free it
+    // underneath a trampoline that is still copying its gate.
+    struct Store {
         std::mutex mutex;
-        std::deque<std::unique_ptr<Registration>> registrations;
+        std::unordered_map<Registration*, std::shared_ptr<Registration>> live;
     };
-    static Retained& retainedRegistry() {
-        static Retained retained;
-        return retained;
+    static Store& store() {
+        // Process lifetime on purpose: firmware callbacks may still run while
+        // static destructors execute, so tearing the store down at exit could
+        // free a registration a late callback is about to acquire. Leaking it
+        // (the OS reclaims it at exit) keeps late callbacks safe by design.
+        static Store* shared = new Store();
+        return *shared;
     }
 
     std::shared_ptr<CallbackGate> gate_;
-    std::deque<std::unique_ptr<Registration>> registrations_;
+    std::deque<std::shared_ptr<Registration>> registrations_;
 };
 
 // Bounded, valid-UTF-8 copy of untrusted firmware/callback text: invalid

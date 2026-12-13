@@ -205,7 +205,12 @@ public:
         // request.
         auto* registration = callbackRegistry_.add(loadContext, this);
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
-            auto* registration = static_cast<CallbackRegistry::Registration*>(data);
+            // Acquire shared ownership through the synchronized registry lookup
+            // BEFORE dereferencing: a concurrent late teardown may erase this
+            // registration, and the raw pointer would then be dangling.
+            const auto registration = CallbackRegistry::acquire(
+                static_cast<CallbackRegistry::Registration*>(data));
+            if (!registration) return;
             // Keep the gate alive locally: a retained registration may
             // outlive the adapter, and leave() must complete on a live gate.
             const std::shared_ptr<CallbackGate> gate = registration->gate;
