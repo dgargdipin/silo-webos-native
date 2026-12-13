@@ -59,6 +59,7 @@ int runHeadlessShell(const debugapi::Config& config) {
             case ShellRuntime::CommandResult::State::Rejected: name = "rejected"; break;
             case ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
             case ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
+            case ShellRuntime::CommandResult::State::SessionOnly: name = "session-only"; break;
             default: break;
         }
         return nlohmann::json{{"id", id}, {"state", name}, {"error", error},

@@ -71,7 +71,7 @@ std::string safeError(const std::string& error, const char* fallback) {
 
 bool knownCommandState(const std::string& state) {
     return state == "pending" || state == "applied" || state == "rejected" ||
-           state == "cancelled" || state == "expired";
+           state == "cancelled" || state == "expired" || state == "session-only";
 }
 
 // Digits only, no sign/space, and no unsigned overflow.
@@ -298,7 +298,11 @@ bool Server::start(const Config& cfg) {
         const bool known = admissionKnown(id);
         std::string state = haveResult ? resultState(result) : std::string();
         if (state == "idle") state = "pending"; // admitted, not applied
-        if (!knownCommandState(state)) state = "pending"; // no terminal answer yet
+        // "idle" is an admitted-but-unapplied command: still in progress. Any
+        // other unrecognised state is a protocol bug, answered "unknown" so a
+        // client never polls forever on a false pending.
+        if (state == "idle") state = "pending";
+        else if (!knownCommandState(state)) state = "unknown";
         // An "expired" result for an id this server never admitted is not
         // evidence the id existed: answer unknown instead of confirming it.
         if (haveResult && state == "expired" && !known) haveResult = false;

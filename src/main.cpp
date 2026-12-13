@@ -1112,6 +1112,7 @@ int main(int argc, char** argv) {
                     case platform::ShellRuntime::CommandResult::State::Rejected: name = "rejected"; break;
                     case platform::ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
                     case platform::ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
+                    case platform::ShellRuntime::CommandResult::State::SessionOnly: name = "session-only"; break;
                     default: break;
                 }
                 return nlohmann::json{{"id", id},

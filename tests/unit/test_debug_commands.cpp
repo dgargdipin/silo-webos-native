@@ -211,7 +211,7 @@ TEST_CASE("debug commands: /commands reports pending then terminal results") {
     CHECK(res->status == 200);
     json state = json::parse(res->body);
     CHECK(state.value("id", 0) == 5);
-    CHECK(state.value("state", "") == "pending");
+    CHECK(state.value("state", "") == "unknown"); // never a false pending
     CHECK(state["routeGeneration"].is_null());
 
     // "idle" from a runtime means admitted-but-unapplied, never a final answer.
@@ -221,7 +221,7 @@ TEST_CASE("debug commands: /commands reports pending then terminal results") {
     }
     res = cli.Get("/commands/5");
     REQUIRE(res);
-    CHECK(json::parse(res->body).value("state", "") == "pending");
+    CHECK(json::parse(res->body).value("state", "") == "pending"); // admitted, not final
 
     for (const char* terminal : {"applied", "rejected", "cancelled"}) {
         {
@@ -306,7 +306,7 @@ TEST_CASE("debug commands: admission retention is bounded and age-expiring") {
     res = cli.Get("/commands/" + std::to_string(total));
     REQUIRE(res);
     CHECK(res->status == 200);
-    CHECK(json::parse(res->body).value("state", "") == "pending");
+    CHECK(json::parse(res->body).value("state", "") == "unknown"); // never a false pending
     srv.stop();
 }
 
