@@ -625,8 +625,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<platform::ShellRuntime> shellRuntime;
 #ifdef TARGET_WEBOS
     if (!spike.active)
-        shellRuntime = std::make_unique<platform::ShellRuntime>(std::chrono::steady_clock::now(),
-                                                               sourcesPath);
+        // Open the real Sources route even when no durable directory could be
+        // verified: the list works for this session and the UI says so.
+        shellRuntime = std::make_unique<platform::ShellRuntime>(
+            std::chrono::steady_clock::now(), sourcesPath, /*enableSources=*/true);
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;

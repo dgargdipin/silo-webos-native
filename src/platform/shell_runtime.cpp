@@ -49,11 +49,11 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
     return player.dump();
 }
 
-ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath)
+ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool enableSources)
     : shell_(now), sourcesPath_(std::move(sourcesPath)) {
     // The model and the Sources screen always exist: with no durable path they
     // are session-only (mutations report SessionOnly), never absent.
-    if (!sourcesPath_.empty()) {
+    if (enableSources || !sourcesPath_.empty()) {
         std::string error;
         sourcesModel_.load(sourcesPath_, error); // missing file = empty list
         route_ = "sources";

@@ -66,7 +66,11 @@ public:
     // model is loaded from that JSON file and every mutation must be durable
     // before it is Applied); when empty the M2 shell runs and the source model
     // is session-only.
-    explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "");
+    // enableSources opens the Sources route even without a durable path: the
+    // list is real but session-only, and the runtime says so instead of
+    // falling back to the M2 fixture shell.
+    explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "",
+                          bool enableSources = false);
 
     // Cross-thread command submission (HTTP workers, physical remote). Every
     // externally initiated mutation goes through this one bounded FIFO and is
