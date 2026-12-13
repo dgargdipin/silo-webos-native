@@ -814,3 +814,19 @@ vendoring manifest/README (final review)`):
     anything else is an error with counters and text, and teardown is
     single-invocation: no destructor unload after an explicit one, repeated
     stop is a no-op, unproven unload is never success.
+- Wave 1 batch D merged (host + cross green). Wave 1 complete.
+  * V1: playback capture reads the already-rendered playback frame instead of
+    redrawing hello/shell; playback has its own transparent paint path
+    (premultiplied clear, optional overlay rects, subtitle overlay) and the
+    overlay quad now sets its own GL state; M2 goldens unchanged.
+  * U: remote URL text entry as pure logic with a 2D D-pad grid (arrows move
+    key selection, Enter activates, Back cancels and restores), both cases,
+    Shift/Sym layers and the reserved URL punctuation reachable by remote,
+    a grid-independent insert/erase/caret API for hardware keys, 2048-byte
+    bound, masked mode that never leaks the value into labels, and a render
+    model the Add-source screen can paint.
+  * O: printable-ASCII glyph coverage with a statically-checked table order,
+    a visible replacement glyph for unknown code points, UTF-8-aware text
+    layout (decode with U+FFFD substitution, measure, wrap, ellipsize,
+    clipped glyph runs), and a colour/origin text paint plus an overlay
+    variant that emits no full-canvas clear.
