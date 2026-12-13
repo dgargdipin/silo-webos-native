@@ -682,11 +682,27 @@ TEST_CASE("m3 core reports a decoder error during Draining as Failed, never Done
     CHECK(core.snapshot().error.find("decoder error") != std::string::npos);
 }
 
+TEST_CASE("m3 core never guesses HDR for a stream with no colour metadata") {
+    player::Demuxer demux;
+    std::string error;
+    REQUIRE(demux.open(fixture("spike-hdr10.mkv"), error));
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(demux, adapter, clock.config());
+    CHECK(core.start({}, error));
+    // Unknown stays unknown: no transfer characteristics means no HDR claim.
+    CHECK(adapter.hdrPayload.empty());
+    CHECK_FALSE(core.snapshot().hdr.metadataPreserved);
+    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    CHECK_FALSE(core.snapshot().hdr.outputModeConfirmed.has_value());
+}
+
 TEST_CASE("m3 core fails the route when HDR signalling is refused") {
     player::Demuxer demux;
     std::string error;
-    // HDR10 HEVC + AAC: a playable route that must declare its HDR metadata.
-    REQUIRE(demux.open(fixture("spike-hdr10.mkv"), error));
+    // HDR10 HEVC: the MP4 actually carries transfer=PQ + content light, so the
+    // route must declare it (the .mkv fixture has no colour metadata at all).
+    REQUIRE(demux.open(fixture("spike-hdr10.mp4"), error));
     RecordingAdapter adapter;
     adapter.hdrOk = false; // the pipeline refuses setHdrInfo
     FakeClock clock;
@@ -702,7 +718,7 @@ TEST_CASE("m3 core fails the route when HDR signalling is refused") {
 TEST_CASE("m3 core keeps four independent HDR evidence levels") {
     player::Demuxer demux;
     std::string error;
-    REQUIRE(demux.open(fixture("spike-hdr10.mkv"), error));
+    REQUIRE(demux.open(fixture("spike-hdr10.mp4"), error));
     RecordingAdapter adapter;
     FakeClock clock;
     player::PlaybackCore core(demux, adapter, clock.config());
