@@ -322,6 +322,9 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
         fail(error);
         return false;
     }
+    // Nothing has been selected by hand yet: the track the attempt started with
+    // is what the pipeline decodes.
+    audioSel_.activeIndex = route_.audio.streamIndex;
     snap_.requestedStartNs = spec.startNs;
 
     // Stream selection and the resume position are the producer's work: this
@@ -485,6 +488,9 @@ void PlaybackCore::serviceIo() {
     if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done) return;
     while (auto event = io_.pollControl()) {
         if (event->key != key_) {
+            // Evidence from an attempt this core does not own (a switch posts
+            // one identity-advancing command at a time, so its own
+            // acknowledgements always carry the current identity).
             ++snap_.stale;
             continue;
         }
@@ -494,16 +500,31 @@ void PlaybackCore::serviceIo() {
                 // a second one is not something this layer acts on.
                 break;
             case IoEvent::Kind::SelectCompleted:
-                // The producer applied a track selection; a controller waits for
-                // this through the producer it posted it to, not through here.
+                // The producer applied a track selection. An acknowledgement is
+                // not proof of a switch: it only opens the evidence gate, and
+                // only for the revision and segment this transaction posted -
+                // a completion for another identity is another attempt's fact.
+                if (audioSwitch_.active && event->key == audioSwitch_.selectKey &&
+                    event->selection.audio == audioSwitch_.target)
+                    audioSwitch_.selectAcked = true;
                 break;
             case IoEvent::Kind::Prepared:
-            case IoEvent::Kind::SeekCompleted:
+            case IoEvent::Kind::SeekCompleted: {
                 // The producer reached the new segment's first packet. Only now
                 // is a presentation evidence about this segment.
-                if (setupTargetNs_ >= 0) armLanding(setupTargetNs_);
+                const bool reprime = event->kind == IoEvent::Kind::SeekCompleted &&
+                                     audioSwitch_.active &&
+                                     event->key == audioSwitch_.reprimeKey;
+                if (reprime) {
+                    audioSwitch_.reprimeAcked = true;
+                } else if (setupTargetNs_ >= 0) {
+                    // An audio switch has its own evidence: its reprime is not
+                    // the landing fence of a seek the viewer asked for.
+                    armLanding(setupTargetNs_);
+                }
                 producerSetupAcknowledged_ = true;
                 break;
+            }
             case IoEvent::Kind::EndOfInput:
                 eofSeen_ = true;
                 eofWatermark_ = event->lastSequence;
@@ -553,6 +574,11 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
                         }
                     } else {
                         ++snap_.fedAudio;
+                        // Accepted target audio near the reprime point is the
+                        // feed-side half of a switch's proof: media the
+                        // pipeline took, not media the producer handed off.
+                        if (audioSwitch_.active && p.streamIndex == audioSwitch_.target)
+                            audioSwitch_.window.onAccepted(p.feedPtsNs());
                         // The picture is final: music that keeps arriving is
                         // progress, and the watchdog still fails a tail that
                         // stops arriving.
@@ -753,6 +779,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                          " ms of the target from the new segment");
                 return;
             }
+            // A pending switch blocks feeding while it waits for the producer and
+            // carries a bounded budget of its own: the stall watchdogs must not
+            // end the attempt for a stop this layer asked for.
+            if (audioSwitch_.active) return;
             if (!snap_.firstFrameSeen) {
                 // Absolute: accepted packets can never defer it.
                 if (nowNs >= firstFrameDeadlineNs_) fail("no first frame");
@@ -811,16 +841,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     }
 }
 
-void PlaybackCore::tick(int64_t nowNs) {
-    if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done ||
-        snap_.state == CoreState::Idle)
-        return;
-    // Active playback only: a paused session consumes no deadline budget.
-    if (snap_.state == CoreState::Playing) activeNs_ += nowNs - lastTickNs_;
-    lastTickNs_ = nowNs;
-
-    serviceIo();
-    serviceLifecycle(nowNs);
+void PlaybackCore::pumpMedia(int64_t nowNs) {
     // Preroll is fed from Loading too: accepted Play admits bounded decoder
     // input, while the PLAYING callback stays an independent observation.
     const PipelineStats st = pipe_.stats();
@@ -852,6 +873,248 @@ void PlaybackCore::tick(int64_t nowNs) {
         enterDraining(nowNs);
     }
     snap_.nextWakeDelayNs = sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_);
+}
+
+void PlaybackCore::tick(int64_t nowNs) {
+    if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done ||
+        snap_.state == CoreState::Idle)
+        return;
+    // Active playback only: a paused session consumes no deadline budget.
+    if (snap_.state == CoreState::Playing) activeNs_ += nowNs - lastTickNs_;
+    lastTickNs_ = nowNs;
+
+    serviceIo();
+    serviceLifecycle(nowNs);
+    pumpMedia(nowNs);
+    // After the feed, so target audio the pipeline accepted this tick counts as
+    // this tick's evidence instead of waiting for the next one.
+    serviceAudioSwitch();
+}
+
+bool PlaybackCore::applyAudioCodec(const AudioRoute& audio, std::string& error) {
+    if (!pipe_.changeAudioCodec(audio.wireCodec, audio.optInfoJson)) {
+        error = "the pipeline refused the audio codec switch to " + audio.wireCodec;
+        return false;
+    }
+    return true;
+}
+
+bool PlaybackCore::postAudioSelection(int target, std::string& error) {
+    // The producer advances its track revision: media of the previous revision
+    // is stale from the instant this is admitted.
+    ++key_.trackRevision;
+    IoSelection selection;
+    selection.video = route_.videoStreamIndex;
+    selection.audio = target;
+    selection.subtitle = -1;
+    if (!io_.select(key_, selection)) {
+        error = "the media selection was refused for this attempt";
+        return false;
+    }
+    audioSwitch_.selectKey = key_;
+    audioSwitch_.target = target;
+    audioSwitch_.selectAcked = false;
+    audioSwitch_.reprimePosted = false;
+    audioSwitch_.reprimeAcked = false;
+    audioSwitch_.startedActiveNs = activeNs_;
+    audioSwitch_.active = true;
+    return true;
+}
+
+bool PlaybackCore::postAudioReprime(int64_t reprimeNs, std::string& error) {
+    // The reprime: after read-ahead the target track's packets around the
+    // picture were already consumed, so without it a switch could only observe
+    // audio far ahead (or none before the end). It is a new segment, so
+    // everything already handed off is stale at once.
+    ++key_.segment;
+    if (!io_.seek(key_, reprimeNs)) {
+        error = "the media reprime seek was refused for this attempt";
+        return false;
+    }
+    audioSwitch_.reprimeKey = key_;
+    audioSwitch_.reprimeNs = reprimeNs;
+    audioSwitch_.reprimePosted = true;
+    audioSwitch_.reprimeAcked = false;
+    audioSwitch_.window.arm(reprimeNs);
+    audioSwitch_.startedActiveNs = activeNs_;
+    // The re-read segment is a new pipeline generation: the flush drops the old
+    // segment's picture and audio, and the seek sequence expects its first
+    // video packet from the keyframe.
+    if (!pipe_.flush()) {
+        error = "pipeline flush failed";
+        return false;
+    }
+    pipe_.armSeek();
+    snap_.segment = pipe_.stats().generation;
+    producerSetupAcknowledged_ = false;
+    // The picture restarts from the keyframe, so the pre-switch sample is no
+    // longer the position: the new segment's samples re-verify it.
+    havePresentation_ = false;
+    regressing_ = false;
+    snap_.hasVerifiedPosition = false;
+    snap_.hasLanding = false;
+    audioTail_ = false;
+    sched_.setAudioTail(false);
+    sched_.onSeek();
+    sched_.onStreamReprime(StreamKind::Audio, reprimeNs);
+    videoQ_.clear();
+    audioQ_.clear();
+    pending_.reset();
+    hasFedVideoPts_ = false;
+    tailProgressed_ = false;
+    eofSeen_ = false;
+    eofWatermark_ = 0;
+    eosSent_ = false;
+    eosRequestId_ = 0;
+    snap_.eosRequested = false;
+    lastProgressNs_ = nowNs();
+    lastTickNs_ = lastProgressNs_;
+    return true;
+}
+
+bool PlaybackCore::selectAudio(int streamIndex, std::string& error) {
+    audioSel_ = AudioSelectionResult{};
+    audioSel_.requestedIndex = streamIndex;
+    audioSel_.activeIndex = route_.audio.streamIndex;
+    audioSel_.revision = key_.trackRevision;
+    const auto refuse = [this, &error](const std::string& why) {
+        audioSel_.state = AudioSelectionState::Refused;
+        audioSel_.reason = why;
+        error = why;
+        return false;
+    };
+    if (snap_.state != CoreState::Playing && snap_.state != CoreState::Paused)
+        return refuse("no playback to switch audio in");
+    if (audioSwitch_.active) return refuse("an audio switch is already pending");
+    // A switch would clobber the segment a seek has not landed yet.
+    if (awaitingLanding_) return refuse("cannot switch audio while a seek is still pending");
+    if (!inventory_) return refuse("no media inventory was published for this attempt");
+    // The candidate is qualified by the same route decision the attempt started
+    // with: an unsupported track is refused, never substituted or converted.
+    const RoutePlan plan =
+        planPlaybackRoute(inventory_->streams, inventory_->durationNs, streamIndex);
+    if (!plan.playable())
+        return refuse(plan.error.empty()
+                          ? "audio track " + std::to_string(streamIndex) + " has no route"
+                          : plan.error);
+    if (plan.audio.streamIndex != streamIndex)
+        return refuse("audio track " + std::to_string(streamIndex) + " is not the routed one");
+    if (streamIndex == route_.audio.streamIndex) {
+        // Already the routed track: there is nothing to switch and nothing to
+        // prove.
+        audioSel_.state = AudioSelectionState::Applied;
+        return true;
+    }
+
+    // Snapshot the working route and the position the reprime returns to. The
+    // pause state is left untouched: a paused pipeline feeds nothing, so the
+    // switch stays pending (its budget is active-playback time) until the
+    // resume feeds the target track.
+    audioSwitch_ = AudioSwitch{};
+    audioSwitch_.previous = route_.audio.streamIndex;
+    audioSwitch_.previousAudio = route_.audio;
+    // The position the reprime returns to, kept for a rollback that never
+    // reaches its own reprime.
+    audioSwitch_.reprimeNs = std::max<int64_t>(
+        0, snap_.hasVerifiedPosition
+               ? snap_.verifiedPositionNs
+               : (havePresentation_ ? lastPresentationNs_ : 0));
+    std::string codecError;
+    if (!applyAudioCodec(plan.audio, codecError)) {
+        // Refused before anything moved: the working track keeps decoding, so
+        // this never becomes a transaction.
+        return refuse(codecError);
+    }
+    route_ = plan;
+    std::string postError;
+    if (!postAudioSelection(streamIndex, postError)) {
+        // The codec already moved but the producer did not follow: roll the
+        // working track back instead of claiming a switch.
+        beginAudioRestore(postError);
+        return true;
+    }
+    audioSel_.revision = key_.trackRevision;
+    audioSel_.state = AudioSelectionState::Pending;
+    error.clear();
+    return true;
+}
+
+void PlaybackCore::beginAudioRestore(const std::string& why) {
+    audioSwitch_.refusal = why.empty() ? "the audio switch was not proven" : why;
+    audioSwitch_.active = false;
+    audioSwitch_.restoring = false;
+    audioSwitch_.window.settle();
+    audioSel_.state = AudioSelectionState::Restoring;
+    audioSel_.reason = audioSwitch_.refusal;
+    // The restore re-selects the ORIGINAL index with a new revision and
+    // re-primes: the previous selection is never assumed to still be live.
+    route_.audio = audioSwitch_.previousAudio;
+    std::string restoreError;
+    if (!applyAudioCodec(audioSwitch_.previousAudio, restoreError) ||
+        !postAudioSelection(audioSwitch_.previous, restoreError)) {
+        // Nothing working can be named: this is a playback error, not a switch.
+        audioSwitch_.active = false;
+        audioSel_.state = AudioSelectionState::Failed;
+        audioSel_.reason = "audio switch failed (" + audioSwitch_.refusal +
+                           ") and the previous track could not be restored: " + restoreError;
+        fail(audioSel_.reason);
+        return;
+    }
+    audioSwitch_.restoring = true;
+}
+
+void PlaybackCore::serviceAudioSwitch() {
+    if (!audioSwitch_.active) return;
+    // The reprime is posted only once the selection completed: a second
+    // identity-advancing command queued behind it would supersede it at the
+    // producer, which then never applies the new track.
+    if (!audioSwitch_.reprimePosted) {
+        if (audioSwitch_.selectAcked) {
+            std::string error;
+            if (!postAudioReprime(audioSwitch_.reprimeNs, error)) {
+                if (audioSwitch_.restoring) {
+                    audioSwitch_.active = false;
+                    audioSel_.state = AudioSelectionState::Failed;
+                    audioSel_.reason = "audio switch failed (" + audioSwitch_.refusal +
+                                       ") and the previous track could not be restored: " + error;
+                    fail(audioSel_.reason);
+                } else {
+                    beginAudioRestore(error);
+                }
+            }
+            return;
+        }
+    } else if (audioSwitch_.reprimeAcked && audioSwitch_.window.qualifyingAccepted()) {
+        // Committed only from the producer's acknowledgements for the revision
+        // and segment this transaction posted AND target audio the pipeline
+        // accepted near the reprime point. Either one alone proves nothing.
+        audioSwitch_.window.settle();
+        audioSwitch_.active = false;
+        audioSel_.revision = audioSwitch_.selectKey.trackRevision;
+        audioSel_.activeIndex = audioSwitch_.target;
+        if (audioSwitch_.restoring) {
+            // The rollback is proven: the request was refused and the track
+            // that was playing is decoding again.
+            audioSel_.state = AudioSelectionState::Refused;
+            audioSel_.reason = audioSwitch_.refusal;
+            audioSwitch_.restoring = false;
+        } else {
+            audioSel_.state = AudioSelectionState::Applied;
+            audioSel_.reason.clear();
+        }
+        return;
+    }
+    if (activeNs_ - audioSwitch_.startedActiveNs <= cfg_.audioSwitchTimeoutNs) return;
+    if (audioSwitch_.restoring) {
+        audioSwitch_.active = false;
+        audioSel_.state = AudioSelectionState::Failed;
+        audioSel_.reason = "the previous audio track could not be restored after the switch "
+                           "budget expired";
+        fail(audioSel_.reason);
+        return;
+    }
+    beginAudioRestore("no accepted target audio near the reprime point within the switch "
+                      "budget");
 }
 
 bool PlaybackCore::pause(std::string& error) {
@@ -899,6 +1162,12 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     }
     if (snap_.state != CoreState::Playing && snap_.state != CoreState::Paused) {
         error = "not started";
+        return false;
+    }
+    // A seek would move the segment and revision a pending switch is proving
+    // itself with; the switch is bounded, so it is refused instead.
+    if (audioSwitch_.active) {
+        error = "cannot seek while an audio switch is pending";
         return false;
     }
     // A repeat seek to the position the current one is already verified at is

@@ -66,6 +66,11 @@ void PlayerSession::publish() {
         // audio choice.
         return;
     }
+    // The core's route is the one it filters with (the intended track); the
+    // track the pipeline is proven to decode comes from the selection result.
+    route_.audio = core_->route().audio;
+    audioSelection_ = core_->audioSelection();
+    if (audioSelection_.activeIndex >= 0) snapshot_.audioStream = audioSelection_.activeIndex;
     const player::CoreSnapshot& c = core_->snapshot();
     const player::PipelineStats st = pipeline_ ? pipeline_->stats() : player::PipelineStats{};
     snapshot_.segment = c.segment;
@@ -189,6 +194,7 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     terminalSnapshot_ = SessionSnapshot{};
     terminalStats_ = player::PipelineStats{};
     hasTerminalSample_ = false;
+    audioSelection_ = player::AudioSelectionResult{};
     snapshot_.attempt = attempt;
     snapshot_.phase = SessionPhase::Opening;
     snapshot_.state = SessionState::Ready;
@@ -310,6 +316,7 @@ bool PlayerSession::startCore(int audioStreamIndex, int64_t startNs, std::string
     }
     pipelineLoaded_ = true;
     route_ = core_->route();
+    audioSelection_ = core_->audioSelection();
     snapshot_.requestedPositionNs = spec.startNs;
     publish();
     return true;
@@ -452,6 +459,32 @@ bool PlayerSession::disableSubtitles() {
     const bool disabled = subtitle_->disable(key_, result);
     subtitleSelection_ = result;
     return disabled;
+}
+
+bool PlayerSession::selectAudio(int streamIndex) {
+    if (!core_ || !inventory_ || !ioOpen_) {
+        // Nothing is decoding, so nothing can be switched: refuse instead of
+        // turning the request into an unobserved selection.
+        player::AudioSelectionResult result;
+        result.requestedIndex = streamIndex;
+        result.activeIndex = audioSelection_.activeIndex;
+        result.state = player::AudioSelectionState::Refused;
+        result.reason = "no playback to switch audio in";
+        audioSelection_ = result;
+        return false;
+    }
+    std::string error;
+    const bool admitted = core_->selectAudio(streamIndex, error);
+    audioSelection_ = core_->audioSelection();
+    if (!admitted) {
+        publish();
+        return false;
+    }
+    // The transaction advanced the attempt's identity: the close this session
+    // still owes is requested with the key the core now posts.
+    key_ = core_->attemptKey();
+    publish();
+    return true;
 }
 
 player::SubtitleClockSample PlayerSession::subtitleClock() const {

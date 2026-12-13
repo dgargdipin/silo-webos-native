@@ -30,11 +30,20 @@ public:
     bool publishSeekCompleted = true;
     bool publishClosed = true;     // close() proves reclamation
     bool publishCancelled = true;  // cancel() publishes Cancelled
+    bool seekOk = true;            // false: the reprime seek is refused
+    bool refuseNextSeek = false;   // false: only the next seek is refused
+    bool selectOk = true;          // false: the track selection is refused
+    // false: the acknowledgement is the test's to deliver (completeSelect()),
+    // which is how a switch is observed to be pending without evidence.
+    bool publishSelectCompleted = false;
 
     // ---- recorded commands ----
     std::vector<std::string> calls;
     int opens = 0, prepares = 0, seeks = 0, selects = 0, cancels = 0, closes = 0;
     player::AttemptKey lastKey;
+    // The key the last selection was admitted with: a selection advances the
+    // track revision, so its acknowledgement never carries the seek's key.
+    player::AttemptKey selectKey;
     std::string lastResource;
     std::optional<int64_t> seekTargetNs;
     std::optional<player::IoSelection> selection;
@@ -84,6 +93,11 @@ public:
         calls.push_back("seek");
         lastKey = key;
         seekTargetNs = targetNs;
+        if (refuseNextSeek) {
+            refuseNextSeek = false;
+            return false;
+        }
+        if (!seekOk) return false;
         if (publishSeekCompleted) completeSeek();
         return true;
     }
@@ -92,7 +106,10 @@ public:
         ++selects;
         calls.push_back("select");
         lastKey = key;
+        selectKey = key;
         selection = requested;
+        if (!selectOk) return false;
+        if (publishSelectCompleted) completeSelect();
         return true;
     }
 
@@ -127,6 +144,16 @@ public:
 
     // The seek the controller posted has now reached the new segment.
     void completeSeek() { publish(player::IoEvent::Kind::SeekCompleted, lastKey); }
+
+    // The selection the controller posted has now been applied, with the
+    // identity and selection it was admitted with.
+    void completeSelect() {
+        player::IoEvent event;
+        event.kind = player::IoEvent::Kind::SelectCompleted;
+        event.key = selectKey;
+        event.selection = selection.value_or(player::IoSelection{});
+        controls_.push_back(std::move(event));
+    }
 
     void publish(player::IoEvent::Kind kind, player::AttemptKey key) {
         player::IoEvent event;

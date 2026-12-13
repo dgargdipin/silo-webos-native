@@ -41,6 +41,30 @@ struct AudioCandidate {
     bool defaultTrack = false;
 };
 
+// What an audio selection request became, as the switch transaction observed
+// it. This is the audio transaction's own type: a subtitle selection publishes
+// its own result (SubtitleService::SelectionResult), and merging the two would
+// publish one transaction's facts as the other's.
+enum class AudioSelectionState {
+    Idle,      // no request in this attempt
+    Pending,   // admitted, the switch is posted but not proven yet
+    Applied,   // proven by the producer and the pipeline, see activeIndex
+    Refused,   // did not take effect; the track that was playing plays again
+    Restoring, // the target could not be proven and is being rolled back
+    Failed,    // the rollback failed too: a playback error, never a claimed success
+};
+
+struct AudioSelectionResult {
+    // The track revision this transaction posted (0 = none yet). A later
+    // transaction advances it, so a stale acknowledgement cannot match.
+    uint64_t revision = 0;
+    int requestedIndex = -1;
+    // The track the pipeline is proven to decode, never the request.
+    int activeIndex = -1;
+    AudioSelectionState state = AudioSelectionState::Idle;
+    std::string reason;
+};
+
 struct RoutePlan {
     RouteDisposition disposition = RouteDisposition::Playable;
     // Video (exactly one stream; multi-track files are refused rather than
@@ -109,6 +133,11 @@ struct CoreConfig {
     // move (e.g. a 15 s seek still presenting the old segment's zero).
     int64_t landingToleranceNs = 5LL * 1000 * 1000 * 1000;
     int64_t drainTimeoutNs = 15LL * 1000 * 1000 * 1000;
+    // Audio switch budget, measured in active playback only: the time in which
+    // SelectCompleted plus accepted target audio near the reprime point must
+    // arrive before the previous track is restored. A switch posted while
+    // paused keeps its budget until the resume feeds the target track.
+    int64_t audioSwitchTimeoutNs = 10LL * 1000 * 1000 * 1000;
     int maxReadsPerTick = 64;
     // Upper bound for one packet; clamped to the destination queue's byte
     // capacity (a packet above it can never be queued).
@@ -231,6 +260,16 @@ public:
     // evidence and every later filter carry the new one. A repeat of the target
     // the current position is already verified at is a no-op.
     bool seek(int64_t targetNs, std::string& error);
+    // Audio selection is a transaction, not a flag flip: the candidate is
+    // qualified by planPlaybackRoute (an unsupported one is refused and the
+    // audio that was playing keeps playing), the producer advances its track
+    // revision and is reprimed near the picture, and the switch is committed
+    // only from SelectCompleted for the posted revision plus target audio the
+    // pipeline accepted inside SwitchReprimeWindow. A switch whose evidence
+    // never arrives restores the previous track, and a failed restore is a
+    // playback error. True means admitted; what it became is audioSelection().
+    bool selectAudio(int streamIndex, std::string& error);
+    const AudioSelectionResult& audioSelection() const { return audioSel_; }
     // Cancel + close the media attempt (the producer owns reclamation; this
     // never joins it), wait bounded for the close acknowledgement, then unload
     // the pipeline. The playback outcome (Done/Failed) and its error are never
@@ -248,6 +287,30 @@ public:
     const RoutePlan& route() const { return route_; }
 
 private:
+    // The audio switch transaction. `target` is the track being proven: the
+    // requested one, then the previous one while restoring.
+    struct AudioSwitch {
+        bool active = false;
+        bool restoring = false;
+        int target = -1;
+        int previous = -1;
+        AudioRoute previousAudio;
+        // The identities this transaction posted, one per step. An
+        // acknowledgement for any other identity belongs to another attempt
+        // (or to the revision it superseded) and completes nothing.
+        AttemptKey selectKey;
+        AttemptKey reprimeKey;
+        bool selectAcked = false;
+        // The producer drops a command whose identity a later one already
+        // left, so the reprime is posted only once the selection completed.
+        bool reprimePosted = false;
+        bool reprimeAcked = false;
+        int64_t reprimeNs = 0;
+        int64_t startedActiveNs = 0; // active-playback origin of the budget
+        SwitchReprimeWindow window; // target-audio acceptance, near the reprime
+        std::string refusal;        // why the target was given up on
+    };
+
     void fail(const std::string& why);
     // Consume the producer's control evidence: Opened/Prepared/SeekCompleted
     // open the landing gate, EndOfInput carries the watermark, and
@@ -267,6 +330,23 @@ private:
     void feedQueues(int64_t nowNs);
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
+    // Drain, feed and the EOS decision for one tick; false when the attempt
+    // may not pump (startup, setup acknowledgement or transport missing).
+    void pumpMedia(int64_t nowNs);
+    // Advance the audio switch: commit it from the evidence it requires, or
+    // roll it back when the evidence never arrives.
+    void serviceAudioSwitch();
+    // The in-place codec change. False means the pipeline refused and nothing
+    // moved, so the working track keeps decoding.
+    bool applyAudioCodec(const AudioRoute& audio, std::string& error);
+    // Post one step of a switch: advance the producer's track revision and
+    // select, then (once that completed) reprime with a new segment near
+    // `reprimeNs` and start a new pipeline generation for the re-read segment.
+    bool postAudioSelection(int target, std::string& error);
+    bool postAudioReprime(int64_t reprimeNs, std::string& error);
+    // Roll back to the track that was playing, re-selecting its index with a
+    // new revision (the previous selection is never assumed to be live).
+    void beginAudioRestore(const std::string& why);
     void enterDraining(int64_t nowNs);
     // Capture the post-setup evidence baselines: only a presentation from this
     // segment, within the target tolerance, can satisfy the landing.
@@ -289,6 +369,8 @@ private:
     // The final video packet was accepted and presented, and no more video can
     // arrive: what follows is a legitimate audio tail, not a stalled picture.
     bool audioTail_ = false;
+    AudioSwitch audioSwitch_;
+    AudioSelectionResult audioSel_;
     bool hasFedVideoPts_ = false;
     int64_t lastFedVideoPtsNs_ = 0;
     bool tailProgressed_ = false;

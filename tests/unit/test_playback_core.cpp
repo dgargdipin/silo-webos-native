@@ -161,6 +161,16 @@ struct RecordingAdapter : player::PipelineAdapter {
         return true;
     }
     void armSeek() override {}
+    // The in-place audio codec change a switch needs (accepted unless a test
+    // scripts the firmware refusal).
+    bool codecOk = true;
+    std::vector<std::string> codecChanges;
+    bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) override {
+        (void)optInfoJson;
+        if (!codecOk) return false;
+        codecChanges.push_back(codecName);
+        return true;
+    }
     player::PipelineStats stats() const override {
         if (framesPerPoll > 0) {
             st.frameReady += framesPerPoll;
@@ -1596,4 +1606,62 @@ TEST_CASE("m3 core fails an audio tail that stops arriving after the last video 
     CHECK(snap.fedAudio == 0);
     CHECK(snap.error.find("audio tail stalled") != std::string::npos);
     CHECK(adapter.eosCalls == 0);
+}
+
+TEST_CASE("m3 core rolls a switch back when its evidence never arrives") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10); // no EOF: the attempt stays Playing
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; });
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+    REQUIRE(core.snapshot().hasVerifiedPosition);
+
+    REQUIRE(core.selectAudio(2, error));
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
+    CHECK(core.audioSelection().activeIndex == 1);
+    CHECK(io.selects == 1);
+    CHECK(io.seeks == 0); // the reprime waits for the selection to complete
+    CHECK(adapter.codecChanges.size() == 1);
+
+    // The producer acknowledges the selection and nothing else: an
+    // acknowledgement is not evidence that the target track decodes.
+    io.completeSelect();
+    clock.step();
+    core.tick(clock.nowNs);
+    CHECK(io.seeks == 1); // the reprime flushes the pipeline for the re-read segment
+    CHECK(core.snapshot().segment != 1);
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
+    CHECK(core.audioSelection().activeIndex == 1);
+
+    // Past the active-playback budget the working track is restored instead of
+    // being claimed, and the restore re-selects the original index.
+    clock.step(11000000000LL);
+    core.tick(clock.nowNs);
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Restoring);
+    CHECK(io.selects == 2);
+    REQUIRE(io.selection.has_value());
+    CHECK(io.selection->audio == 1);
+    CHECK(adapter.codecChanges.size() == 2);
+
+    // The restore proves itself the same way: acknowledgement plus accepted
+    // audio of the restored track near the reprime point.
+    io.completeSelect();
+    clock.step();
+    core.tick(clock.nowNs); // the rollback's own reprime
+    REQUIRE(io.seekTargetNs.has_value());
+    io.pushAudio(1, *io.seekTargetNs + 20000000LL);
+    for (int i = 0; i < 3; ++i) {
+        clock.step();
+        core.tick(clock.nowNs);
+    }
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Refused);
+    CHECK(core.audioSelection().activeIndex == 1);
+    CHECK(core.route().audio.streamIndex == 1);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
 }

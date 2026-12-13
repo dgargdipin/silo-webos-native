@@ -15,6 +15,7 @@
 
 #include "player/demuxer.hpp"
 #include "player/media_io_worker.hpp"
+#include "player/pipeline_adapter.hpp" // SwitchReprimeWindow
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -1201,4 +1202,104 @@ TEST_CASE("m4 media worker subtitle cues cannot satisfy the A/V eof watermark") 
 
     worker.close(key);
     CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m3 media worker re-primes a switched audio track near the requested point") {
+    const std::string path = fixture("dual-audio.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    Drained drained;
+    const player::AttemptKey key = makeKey(31, 1);
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->video >= 0);
+    REQUIRE(opened->audio >= 0);
+    int secondAudio = -1;
+    for (const player::StreamInfo& info : opened->event.inventory->streams)
+        if (info.kind == player::StreamKind::Audio && info.index != opened->audio)
+            secondAudio = info.index;
+    REQUIRE(secondAudio >= 0);
+
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+
+    // The switch transaction as a controller posts it. The selection advances
+    // the track revision; the reprime is posted only once that completed,
+    // because the producer drops a queued command whose identity a later one
+    // already left.
+    player::AttemptKey selectKey = key;
+    ++selectKey.trackRevision;
+    player::IoSelection switched = selection;
+    switched.audio = secondAudio;
+    REQUIRE(worker.select(selectKey, switched));
+
+    bool selectCompleted = false;
+    const bool selected = waitFor([&] {
+        while (auto packet = worker.pollPacket(player::StreamKind::Video))
+            drained.packets.push_back(std::move(*packet));
+        while (auto packet = worker.pollPacket(player::StreamKind::Audio))
+            drained.packets.push_back(std::move(*packet));
+        while (auto event = worker.pollControl()) {
+            if (event->kind == player::IoEvent::Kind::SelectCompleted &&
+                event->key == selectKey && event->selection.audio == secondAudio)
+                selectCompleted = true;
+            if (event->kind == player::IoEvent::Kind::Failed) return true;
+            drained.events.push_back(std::move(*event));
+        }
+        return selectCompleted;
+    });
+    CHECK(selected);
+    REQUIRE(selectCompleted);
+
+    // Now the reprime: a new segment near the position the viewer is watching.
+    player::AttemptKey reprimeKey = selectKey;
+    ++reprimeKey.segment;
+    const int64_t reprimeNs = 2000000000LL; // 2 s into the 60 s fixture
+    REQUIRE(worker.seek(reprimeKey, reprimeNs));
+
+    // Evidence the reprime produced, collected while the consumer keeps the
+    // handoff moving (the worker reads on its own thread).
+    bool reprimeCompleted = false, targetNearReprime = false;
+    bool oldTrackAfterReprime = false;
+    const bool settled = waitFor([&] {
+        while (auto packet = worker.pollPacket(player::StreamKind::Video))
+            drained.packets.push_back(std::move(*packet));
+        while (auto packet = worker.pollPacket(player::StreamKind::Audio)) {
+            if (packet->key == reprimeKey) {
+                if (packet->packet.streamIndex == secondAudio) {
+                    const int64_t at = packet->packet.hasPts ? packet->packet.ptsNs : -1;
+                    const int64_t window = player::SwitchReprimeWindow::kNearWindowNs;
+                    if (at >= reprimeNs - window && at <= reprimeNs + window)
+                        targetNearReprime = true;
+                } else {
+                    oldTrackAfterReprime = true;
+                }
+            }
+            drained.packets.push_back(std::move(*packet));
+        }
+        while (auto event = worker.pollControl()) {
+            if (event->kind == player::IoEvent::Kind::SeekCompleted && event->key == reprimeKey)
+                reprimeCompleted = true;
+            if (event->kind == player::IoEvent::Kind::Failed) return true;
+            drained.events.push_back(std::move(*event));
+        }
+        return reprimeCompleted && targetNearReprime;
+    });
+
+    CHECK(settled);
+    CHECK(reprimeCompleted);
+    // Target audio the producer handed off near the reprime point, carrying the
+    // revision and segment the transaction posted.
+    CHECK(targetNearReprime);
+    // The superseded track is not read any more, so no packet of it belongs to
+    // the new segment.
+    CHECK_FALSE(oldTrackAfterReprime);
+    CHECK(accountingBalances(worker.stats()));
+
+    // The close the controller owes after a switch names the attempt as it now
+    // is (the reprime's segment and revision).
+    worker.close(reprimeKey);
+    CHECK(worker.waitClosed(reprimeKey, 10000ms));
 }
