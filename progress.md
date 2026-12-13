@@ -654,3 +654,9 @@ vendoring manifest/README (final review)`):
   silently dropping state. Host-tested round-trip, absence, corruption,
   clamping and ordering. SQLite migration waits for the first real
   open/play/stop flow.
+- M3.2 fourth slice: media::SourcesModel - registered local/HTTP sources
+  with probe-based validation, duplicate/unsupported/unavailable
+  rejection, clamped focus selection, removal re-clamp, and JSON
+  persistence (selected index included; availability is re-probed on
+  load so a deleted file shows unavailable rather than disappearing).
+  Host-tested validation, selection, persistence and reload.
