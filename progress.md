@@ -660,3 +660,9 @@ vendoring manifest/README (final review)`):
   persistence (selected index included; availability is re-probed on
   load so a deleted file shows unavailable rather than disappearing).
   Host-tested validation, selection, persistence and reload.
+- M3.2 fifth slice: ui::SourcesScreen - the first production-shaped
+  screen: rows from SourcesModel with a focus graph chained up/down,
+  selection mirrored into the model, Enter -> OpenSelected, Back -> Back,
+  and an honest empty state with no focus. Exact rects asserted
+  (source rows at y=160/240, 1744x72). Host-tested. Next: wire it into the
+  device shell route and start PlayerSession on OpenSelected.
