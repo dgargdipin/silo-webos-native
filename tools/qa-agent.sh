@@ -60,11 +60,12 @@ PROMPT_EOF
 )
 
 echo "qa-agent: pass on $BRANCH@$TIP ($(date -Is))"
-codex exec -m gpt-6.3-astra -c model_reasoning_effort="high" \
-  --dangerously-bypass-approvals-and-sandbox \
-  --# QA writes into its own long-lived worktree so it never dirties the
+# QA writes into its own long-lived worktree so it never dirties the
 # integration tree. Fall back to the main tree when it is absent.
 QA_REPO=${QA_REPO:-/home/dgargdipin/repos/qa-wt}
 [ -d "$QA_REPO/.git" ] || QA_REPO="$REPO"
-cd "$QA_REPO" \
+
+codex exec -m gpt-6.3-astra -c model_reasoning_effort="high" \
+  --dangerously-bypass-approvals-and-sandbox \
+  --cd "$QA_REPO" \
   "$PROMPT" 2>&1 | tee /tmp/silo-qa/pass-$(date +%s).log
