@@ -20,6 +20,8 @@ using testsupport::ScriptedMediaIo;
 // and EOS request/settled identity from EosTracker's contract.
 struct RecordingAdapter : player::PipelineAdapter {
     bool loadOk = true, unloadOk = true, eosOk = true, hdrOk = true;
+    // A pipeline that refuses the resume Play: no transport is reopened.
+    bool playOk = true;
     // The deferred signalling path: setHdrInfo() stores the payload and the
     // firmware answers later (the real adapter's LOADCOMPLETED dispatch).
     bool hdrDeferred = false;
@@ -105,6 +107,7 @@ struct RecordingAdapter : player::PipelineAdapter {
     }
     bool play() override {
         ++plays;
+        if (!playOk) return false;
         // An ABI acceptance reopens feeding; it is never transport observation.
         st.playAccepted = true;
         st.playing = true;
@@ -743,14 +746,165 @@ TEST_CASE("m3 core resumes a paused seek on a PLAYING callback that follows the 
     for (int i = 0; i < 1000; ++i) core.tick(clock.step());
     CHECK(core.snapshot().state == player::CoreState::Loading);
     CHECK(core.snapshot().error.empty());
+    // The published resume evidence: baselined before the resume Play, still
+    // pending until a later callback proves this transport.
+    CHECK(core.snapshot().resumePending);
+    CHECK(core.snapshot().resumeCallbackBase == 1);
 
     // The adapter publishes the genuine callback for the resumed transport.
     adapter.observePlaying();
     runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
     CHECK(core.snapshot().state == player::CoreState::Playing);
     CHECK(core.snapshot().error.empty());
+    CHECK_FALSE(core.snapshot().resumePending);
+    CHECK(core.snapshot().resumeCallbackBase == 1);
     CHECK(core.snapshot().hasLanding);
     CHECK(core.snapshot().landingTargetNs == 1000000000);
+}
+
+TEST_CASE("m3 core resume without a fresh PLAYING callback fails at the startup deadline") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.startingTimeoutNs = 100000000; // 100 ms, the same budget start() gets
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+
+    REQUIRE(core.pause(error));
+    io.pushVideo(0, 1000000000);
+    REQUIRE(core.resume(error));
+    // The pre-pause PLAYING is still the adapter's observation and an accepted
+    // resume reopens feeding: neither is transport evidence for the resume.
+    CHECK(adapter.stats().playingObserved);
+    CHECK(adapter.stats().playAccepted);
+    const int ticks = runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 500);
+    REQUIRE(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("resume") != std::string::npos);
+    CHECK(core.snapshot().state != player::CoreState::Playing);
+    CHECK(ticks < 500);
+}
+
+TEST_CASE("m3 core refused resume keeps the paused attempt and its landable position") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    REQUIRE(core.pause(error));
+
+    adapter.playOk = false; // the firmware refuses the resume Play
+    const uint64_t base = core.snapshot().resumeCallbackBase;
+    CHECK_FALSE(core.resume(error));
+    CHECK(error == "pipeline refused resume");
+    // Nothing was baselined and no transport evidence was claimed: the attempt
+    // is still Paused and a later resume is still admissible.
+    CHECK(core.snapshot().state == player::CoreState::Paused);
+    CHECK_FALSE(core.snapshot().resumePending);
+    CHECK(core.snapshot().resumeCallbackBase == base);
+    adapter.playOk = true;
+    REQUIRE(core.resume(error));
+    core.tick(clock.step());
+    CHECK(core.snapshot().resumePending);
+}
+
+TEST_CASE("m3 core treats a repeat seek to the verified position as a no-op [qa-f010]") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+
+    const int64_t chapter = 60000000000LL;
+    REQUIRE(core.seek(chapter, error));
+    io.pushVideo(0, chapter);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; });
+    REQUIRE(core.snapshot().hasLanding);
+    REQUIRE(core.snapshot().verifiedPositionNs == chapter);
+    const int seeks = io.seeks;
+    const uint64_t generation = adapter.stats().generation;
+
+    // Selecting the same chapter again while its frame is displayed: the same
+    // request, not a new attempt to land.
+    REQUIRE(core.seek(chapter, error));
+    CHECK(io.seeks == seeks);
+    CHECK(adapter.stats().generation == generation);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().hasLanding);
+    CHECK(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().verifiedPositionNs == chapter);
+    CHECK(core.snapshot().error.empty());
+
+    // One frame later the position moved on, so the same chapter is a real
+    // seek again: it must land instead of timing out while frames advance.
+    const int64_t advanced = chapter + 40000000LL;
+    io.pushVideo(0, advanced);
+    runUntil(core, clock, [&] { return core.snapshot().verifiedPositionNs == advanced; });
+    REQUIRE(core.snapshot().verifiedPositionNs == advanced);
+    REQUIRE(core.seek(chapter, error));
+    CHECK(io.seeks == seeks + 1);
+    io.pushVideo(0, chapter);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; });
+    CHECK(core.snapshot().hasLanding);
+    CHECK(core.snapshot().landingNs == chapter);
+    CHECK(core.snapshot().verifiedPositionNs == chapter);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().error.empty());
+}
+
+TEST_CASE("m3 core keeps the new segment's first keyframe across a cached seek [qa-f014]") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
+    REQUIRE(core.snapshot().firstFrameSeen);
+    const uint64_t fedBefore = core.snapshot().fedVideo;
+
+    // A cached seek: the producer completes it and hands off the new segment's
+    // keyframe before this seek call returns, so the packet is already in the
+    // handoff when the flush completes.
+    player::AttemptKey next = core.attemptKey();
+    next.segment++;
+    player::Packet keyframe;
+    keyframe.kind = player::StreamKind::Video;
+    keyframe.streamIndex = 0;
+    keyframe.ptsNs = 30000000000LL;
+    keyframe.dtsNs = keyframe.ptsNs;
+    keyframe.hasPts = true;
+    keyframe.hasDts = true;
+    keyframe.durationNs = 40000000;
+    keyframe.keyFrame = true;
+    keyframe.data = std::make_shared<const std::string>(64, '\x02');
+    io.pushPacket(std::move(keyframe), next);
+
+    REQUIRE(core.seek(30000000000LL, error));
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; });
+    CHECK(core.snapshot().hasLanding);
+    // The packet belonged to the new segment: it was fed, not consumed.
+    CHECK(core.snapshot().fedVideo == fedBefore + 1);
+    CHECK(core.snapshot().presentationNs == 30000000000LL);
+    CHECK(core.snapshot().landingNs == 30000000000LL);
 }
 
 TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when paused") {

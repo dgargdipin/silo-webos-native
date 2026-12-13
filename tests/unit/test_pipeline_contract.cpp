@@ -90,6 +90,29 @@ TEST_CASE("adapter contract: unknown Feed responses are an error, never success"
     CHECK(reply("Error: BufferFull overflow") == FeedResult::Error);
 }
 
+TEST_CASE("adapter contract: a stale Load registration cannot count a PLAYING callback") {
+    DispatchFixture f;
+    const uint64_t first = 1;
+    f.registerLoad(first);
+    f.dispatch.onEvent(first, player::CallbackEvent::Playing, 0, "PLAYING", 0, "", 1000);
+    CHECK(f.stats.playingObserved);
+    CHECK(f.stats.playingCallbacks == 1);
+
+    // A newer Load replaced the registration. A delayed PLAYING from the old
+    // one must not advance the counter a resume baselines: it says nothing
+    // about the transport that resume reopened.
+    const uint64_t second = 2;
+    f.registerLoad(second);
+    const player::CallbackDispatch::Actions stale =
+        f.dispatch.onEvent(first, player::CallbackEvent::Playing, 0, "PLAYING", 0, "", 1001);
+    CHECK(stale.stale);
+    CHECK(f.stats.staleCallbacks == 1);
+    CHECK(f.stats.playingCallbacks == 1);
+
+    f.dispatch.onEvent(second, player::CallbackEvent::Playing, 0, "PLAYING", 0, "", 1002);
+    CHECK(f.stats.playingCallbacks == 2);
+}
+
 TEST_CASE("adapter contract: one Unload per load, repeats are idempotent") {
     UnloadLifecycle teardown;
     teardown.onLoad();

@@ -481,19 +481,6 @@ bool PlaybackCore::drainFromIo(int64_t nowNs) {
     return snap_.state != CoreState::Failed;
 }
 
-void PlaybackCore::discardHandedOff() {
-    // Anything the superseded segment's producer already handed off must not
-    // reach the flushed pipeline; the handoff discards what it still holds, and
-    // this drains what the consumer had already adopted.
-    for (StreamKind kind : {StreamKind::Video, StreamKind::Audio}) {
-        while (auto packet = io_.pollPacket(kind)) {
-            if (packet->key == key_ && packet->packet.seq > lastSeq_)
-                lastSeq_ = packet->packet.seq;
-            ++snap_.stale;
-        }
-    }
-}
-
 void PlaybackCore::serviceIo() {
     if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done) return;
     while (auto event = io_.pollControl()) {
@@ -672,9 +659,11 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
         snap_.state != CoreState::Paused) {
         const int64_t delta = st.presentationPtsNs - landingTargetNs_;
-        // The sample must also be nearer the requested target than the pre-seek
-        // sample was: an unchanged position inside the tolerance (a short seek)
-        // is not movement.
+        // The sample must be nearer the requested target than the pre-seek
+        // sample was: a sample that did not move is the old position, not the
+        // new segment. A seek to the position the pre-seek sample already had
+        // is refused earlier as a no-op (seek), so a repeat can never need
+        // equality here.
         const bool moved =
             !landingBaselineValid_ ||
             distanceTo(st.presentationPtsNs, landingTargetNs_) <
@@ -692,6 +681,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         }
     }
     snap_.seekPending = awaitingLanding_;
+    // Resume evidence is published as observed: the count the resume baselined
+    // before its Play, and whether it is still waiting for a later callback.
+    snap_.resumePending = resumePending_;
+    snap_.resumeCallbackBase = resumeTransportBase_;
 
     switch (snap_.state) {
         case CoreState::Loading: {
@@ -714,6 +707,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             if (st.loaded && st.playAccepted && transportObserved &&
                 st.generation == snap_.segment) {
                 resumePending_ = false;
+                snap_.resumePending = false; // the same tick that resolved it
                 snap_.state = CoreState::Playing;
                 // A presentation observed during preroll belongs to this
                 // segment, and transport is now observed: it is checkpoint
@@ -873,6 +867,12 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
         error = "not started";
         return false;
     }
+    // A repeat seek to the position the current one is already verified at is
+    // the same request the viewer already made: restarting the segment cannot
+    // produce new evidence, only another landing that looks exactly like the
+    // old sample. Leave the attempt where it is.
+    if (!awaitingLanding_ && snap_.hasVerifiedPosition && snap_.verifiedPositionNs == targetNs)
+        return true;
     // A new seek supersedes any earlier one: the landing fence and the
     // producer's acknowledgement both restart with this command.
     awaitingLanding_ = false;
@@ -892,10 +892,10 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
         return false;
     }
     pipe_.armSeek();
-    // What the old segment's producer had already handed off must not reach
-    // the flushed pipeline (once the producer applies the seek it pushes no
-    // more of it).
-    discardHandedOff();
+    // The handoff is NOT drained here: the producer may already have pushed the
+    // new segment's first packets (a cached seek completes before the flush
+    // returns), so stale keys are rejected at consumption time in drainFromIo
+    // and a packet of the new segment is preserved.
     sched_.onSeek();
     videoQ_.clear();
     audioQ_.clear();

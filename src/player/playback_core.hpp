@@ -144,6 +144,10 @@ struct CoreSnapshot {
     int64_t presentationNs = 0;
     // Requested start/seek target. Never a substitute for an observation.
     int64_t requestedStartNs = 0;
+    // Resume evidence: the genuine-PLAYING count the resume baselined before its
+    // Play call, and whether that resumed transport is still unobserved.
+    uint64_t resumeCallbackBase = 0;
+    bool resumePending = false;
     // A seek/resume is owing a landing; the pre-seek sample is not evidence.
     bool seekPending = false;
     // Qualified landing: a presentation from the segment the seek set up,
@@ -224,7 +228,8 @@ public:
     bool resume(std::string& error);
     // Refused while draining or terminal (only a current segment can seek).
     // Admitted: advances the attempt's segment, so the seek command, its
-    // evidence and every later filter carry the new one.
+    // evidence and every later filter carry the new one. A repeat of the target
+    // the current position is already verified at is a no-op.
     bool seek(int64_t targetNs, std::string& error);
     // Cancel + close the media attempt (the producer owns reclamation; this
     // never joins it), wait bounded for the close acknowledgement, then unload
@@ -259,9 +264,6 @@ private:
     // Pop handed-off packets into the queues, bounded per tick and paced by
     // the scheduler; nothing is converted or decoded here.
     bool drainFromIo(int64_t nowNs);
-    // Drop what the superseded segment's producer already handed off, so a
-    // flushed pipeline cannot be fed pre-seek media.
-    void discardHandedOff();
     void feedQueues(int64_t nowNs);
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
