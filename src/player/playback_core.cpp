@@ -18,33 +18,27 @@ bool needsAnnexB(const std::string& ffmpegCodec) {
     return ffmpegCodec == "h264" || ffmpegCodec == "hevc";
 }
 
+// One chooser row: the shared route builder decides support and the wire
+// codec (profile-aware DTS naming, no route for an unknown codec, no route
+// for a stream without channels/frequency).
 AudioCandidate makeCandidate(const StreamInfo& stream) {
+    const AudioRouteResult route = buildNativeAudioRoute(stream);
     AudioCandidate candidate;
     candidate.streamIndex = stream.index;
     candidate.codec = stream.codecName;
-    candidate.wireCodec = pipelineCodecName(stream.codecName);
-    candidate.supported =
-        audioRouteError(makeAudioRoute(stream.index, stream.codecName)).empty();
+    candidate.wireCodec = route.route.wireCodec;
+    candidate.supported = route.supported;
     candidate.channels = stream.channels;
     candidate.sampleRate = stream.sampleRate;
+    candidate.role = stream.role;
+    candidate.defaultTrack = stream.defaultTrack;
     return candidate;
 }
 
-bool routeAudio(RoutePlan& plan, const StreamInfo& stream) {
-    const AudioCandidate candidate = makeCandidate(stream);
-    if (!candidate.supported) return false;
-    plan.audio = makeAudioRoute(stream.index, stream.codecName,
-                                audioOptInfoJson(candidate.wireCodec, stream.channels,
-                                                 stream.sampleRate, stream.profile,
-                                                 !stream.extradata.empty()));
-    plan.audio.wireCodec = candidate.wireCodec; // passthrough of the source codec
-    const std::string routeError = audioRouteError(plan.audio);
-    if (!routeError.empty()) {
-        plan.disposition = RouteDisposition::Unsupported;
-        plan.error = "audio route rejected: " + routeError;
-        return false;
-    }
-    return true;
+bool programmeEligible(const StreamInfo& stream) { return stream.role == StreamRole::Main; }
+
+const char* firstCodecName(const std::vector<const StreamInfo*>& audios) {
+    return audios.empty() ? "" : audios.front()->codecName.c_str();
 }
 
 } // namespace
@@ -77,7 +71,9 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
     }
     const StreamInfo& v = *video;
     plan.videoStreamIndex = v.index;
+    plan.videoSourceCodec = v.codecName;
     plan.videoCodec = pipelineCodecName(v.codecName);
+    plan.videoProfile = v.profile;
     plan.width = v.width;
     plan.height = v.height;
     plan.fpsRate = v.fpsRate;
@@ -121,16 +117,20 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
             return plan;
         }
         plan.dolbyProfile = v.dovi.profile;
-        plan.dolbyDualTrack = v.dovi.elPresent;
+        // el_present_flag says an enhancement layer exists, not that it is a
+        // separate track; one elementary stream is all this route can carry.
+        plan.dolbyDualTrack = false;
         plan.hdr.dvCompatibilityId = v.dovi.blSignalCompatibilityId;
         plan.hdr.dvBlPresent = v.dovi.blPresent;
         plan.hdr.dvElPresent = v.dovi.elPresent;
         plan.hdr.dvRpuPresent = v.dovi.rpuPresent;
     } else if (hasDolbyVisionTag(v.codecTag)) {
         // The tag alone is a DV declaration whose configuration was not
-        // parsed: playing it as plain HEVC would drop the DV signalling.
+        // parsed (missing or malformed record): playing it as plain HEVC
+        // would drop the DV signalling, and it is not the same file as one
+        // that never declared DV at all.
         plan.disposition = RouteDisposition::Unsupported;
-        plan.error = "Dolby Vision tag " + v.codecTag + " without DOVI metadata";
+        plan.error = "Dolby Vision tag " + v.codecTag + " without a parsed DOVI record";
         return plan;
     }
 
@@ -156,36 +156,68 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
                          " is not an audio stream of this file";
             return plan;
         }
-        if (!routeAudio(plan, *chosen)) {
-            if (plan.error.empty())
-                plan.error = "chosen audio track has no route: " + chosen->codecName;
+        const AudioRouteResult route = buildNativeAudioRoute(*chosen);
+        if (!route.supported) {
             plan.disposition = RouteDisposition::Unsupported;
+            plan.error = "chosen audio track " + std::to_string(chosen->index) +
+                         " has no route: " + route.reason;
             return plan;
         }
+        plan.audio = route.route;
         return plan;
     }
 
-    // Highest-priority track overall. If it cannot be routed, the viewer
-    // chooses: an automatic substitution would be a fidelity decision.
-    const StreamInfo* best = nullptr;
+    // Programme eligibility comes before fidelity ranking: a commentary or
+    // accessibility track is never the programme an automatic selection
+    // falls back to, however well it ranks.
+    const StreamInfo* preferred = nullptr; // highest-priority programme track
     int bestPriority = -1;
     for (const StreamInfo* a : audios) {
-        const int priority = audioCodecPriority(a->codecName);
+        if (!programmeEligible(*a)) continue;
+        const int priority = audioStreamPriority(*a);
         if (priority > bestPriority) {
             bestPriority = priority;
-            best = a;
+            preferred = a;
         }
     }
-    if (routeAudio(plan, *best)) return plan;
-    const bool alternative = std::any_of(
-        plan.audioCandidates.begin(), plan.audioCandidates.end(),
-        [best](const AudioCandidate& c) { return c.supported && c.streamIndex != best->index; });
-    plan.disposition =
-        alternative ? RouteDisposition::AudioChoiceRequired : RouteDisposition::Unsupported;
-    if (plan.error.empty())
-        plan.error = (alternative ? "audio track choice required: "
-                                  : "unsupported audio codec: ") +
-                     best->codecName;
+    const auto alternativeSupported = [&plan, preferred](bool includeCommentary) {
+        return std::any_of(plan.audioCandidates.begin(), plan.audioCandidates.end(),
+                           [preferred, includeCommentary](const AudioCandidate& c) {
+                               if (!c.supported) return false;
+                               if (preferred && c.streamIndex == preferred->index) return false;
+                               // A flagged track can only be chosen explicitly.
+                               if (!includeCommentary && c.role != StreamRole::Main) return false;
+                               return true;
+                           });
+    };
+
+    if (!preferred) {
+        // No programme track at all: nothing may be selected automatically.
+        if (alternativeSupported(true)) {
+            plan.disposition = RouteDisposition::AudioChoiceRequired;
+            plan.error = "audio track choice required: file has no programme audio track";
+        } else {
+            plan.disposition = RouteDisposition::Unsupported;
+            plan.error = "unsupported audio track: " + std::string(firstCodecName(audios));
+        }
+        return plan;
+    }
+    const AudioRouteResult preferredRoute = buildNativeAudioRoute(*preferred);
+    if (preferredRoute.supported) {
+        plan.audio = preferredRoute.route;
+        return plan;
+    }
+    // The preferred programme track has no route; an automatic substitution
+    // would be a fidelity decision, so the viewer chooses.
+    const std::string refusal =
+        ": " + (preferredRoute.reason.empty() ? preferred->codecName : preferredRoute.reason);
+    if (alternativeSupported(false)) {
+        plan.disposition = RouteDisposition::AudioChoiceRequired;
+        plan.error = "audio track choice required: " + preferred->codecName + refusal;
+    } else {
+        plan.disposition = RouteDisposition::Unsupported;
+        plan.error = "unsupported audio track: " + preferred->codecName + refusal;
+    }
     return plan;
 }
 
@@ -218,13 +250,20 @@ void PlaybackCore::fail(const std::string& why) {
     if (snap_.error.empty()) snap_.error = why;
 }
 
-void PlaybackCore::armLanding() {
+void PlaybackCore::armLanding(int64_t targetNs) {
     const PipelineStats st = pipe_.stats();
     landingFrameBase_ = st.frameReady;
+    // The fence is the segment the setup produced, not the pre-flush one.
+    landingGeneration_ = st.generation;
+    landingTargetNs_ = targetNs;
     landingArmedActiveNs_ = activeNs_;
     awaitingLanding_ = true;
-    snap_.firstFrameSeen = false;
+    snap_.seekPending = true;
     snap_.hasLanding = false;
+    snap_.hasVerifiedPosition = false;
+    snap_.firstFrameSeen = false;
+    havePresentation_ = false;
+    regressing_ = false;
 }
 
 bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
@@ -263,7 +302,6 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
         fail(error);
         return false;
     }
-    if (spec.startNs > 0) armLanding();
 
     LoadSpec load;
     load.windowId = spec.windowId;
@@ -284,9 +322,27 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
         fail(error);
         return false;
     }
+    // HDR signalling is a route precondition, not an afterthought: a refused
+    // call means this attempt cannot deliver the picture it declared, so it
+    // fails before a single packet is fed.
     const std::string hdrPayload = buildHdrInfoPayload(route_.hdr);
-    if (!hdrPayload.empty()) pipe_.setHdrInfo(hdrPayload);
-    if (spec.startNs > 0) sched_.onSeek();
+    snap_.hdr.metadataPreserved = !hdrPayload.empty();
+    if (!hdrPayload.empty()) {
+        if (!pipe_.setHdrInfo(hdrPayload)) {
+            error = "HDR signalling refused by the pipeline";
+            fail(error);
+            return false;
+        }
+        snap_.hdr.signallingAccepted = true;
+    }
+    const PipelineStats afterLoad = pipe_.stats();
+    snap_.segment = afterLoad.generation;
+    // The resume fence is armed after Load: the loaded pipeline is the
+    // segment the presentation must come from.
+    if (spec.startNs > 0) {
+        armLanding(spec.startNs);
+        sched_.onSeek();
+    }
     snap_.state = CoreState::Loading;
     stageStartNs_ = nowNs();
     lastProgressNs_ = stageStartNs_;
@@ -436,71 +492,110 @@ void PlaybackCore::enterDraining(int64_t nowNs) {
 void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     const PipelineStats st = pipe_.stats();
 
-    // Fresh evidence only. hasPresentationPts is sticky adapter state, so it
-    // is never progress by itself; a repeated presentation PTS is not either.
-    const bool frameAdvanced = st.frameReady != lastFrameReady_;
-    if (frameAdvanced) {
+    // Failure precedence is global: a decoder/pipeline error is terminal in
+    // every phase (Loading, Playing, Paused, Draining). Completion can never
+    // outrun an observed error, so an error during drain is not a natural end.
+    if (st.startupFailed) {
+        fail("pipeline rejected playback start" +
+             (st.lastError.empty() ? std::string() : ": " + st.lastError));
+        return;
+    }
+    if (st.errors > 0 && !st.lastError.empty()) {
+        fail("pipeline error: " + st.lastError);
+        return;
+    }
+
+    // Callback activity and presentation advancement are independent
+    // evidence: frames arriving is not media time moving.
+    if (st.frameReady != lastFrameReady_) {
         lastFrameReady_ = st.frameReady;
+        lastFrameCallbackNs_ = nowNs;
         lastProgressNs_ = nowNs;
-        if (st.frameReady > 0) snap_.firstFrameSeen = true;
+        if (st.frameReady > 0) {
+            snap_.firstFrameSeen = true;
+            // Decoding was observed on a route that declared HDR metadata.
+            // The output mode stays unknown regardless.
+            if (snap_.hdr.metadataPreserved) snap_.hdr.decodingObserved = true;
+        }
     }
     if (st.hasPresentationPts) {
-        if (st.presentationPtsNs != lastPresentationNs_) {
+        if (!havePresentation_ || st.presentationPtsNs > lastPresentationNs_) {
+            havePresentation_ = true;
             lastPresentationNs_ = st.presentationPtsNs;
+            lastPresentationAdvanceNs_ = nowNs;
             lastProgressNs_ = nowNs;
+            regressing_ = false;
+            if (!awaitingLanding_ && snap_.state != CoreState::Loading) {
+                snap_.hasVerifiedPosition = true;
+                snap_.verifiedPositionNs = st.presentationPtsNs;
+            }
+        } else if (st.presentationPtsNs < lastPresentationNs_) {
+            if (!regressing_) {
+                regressing_ = true;
+                regressionStartNs_ = nowNs;
+            }
+        } else {
+            regressing_ = false;
         }
         sched_.onPresentation(st.presentationPtsNs);
         snap_.hasPresentation = true;
         snap_.presentationNs = st.presentationPtsNs;
     }
-    // A seek lands only on a frame decoded after the flush that publishes a
-    // presentation; the pre-seek sample says nothing about the new segment.
-    if (awaitingLanding_ && st.frameReady > landingFrameBase_ && st.hasPresentationPts) {
-        awaitingLanding_ = false;
-        snap_.firstFrameSeen = true;
-        snap_.hasLanding = true;
-        snap_.landingNs = st.presentationPtsNs;
-        lastProgressNs_ = nowNs;
+
+    // A seek lands only on a presentation from the segment its setup created
+    // and only within the target tolerance: a newer frame count alone (or the
+    // old segment's sample) is not a landing.
+    if (awaitingLanding_ && st.hasPresentationPts &&
+        st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
+        snap_.state != CoreState::Paused) {
+        const int64_t delta = st.presentationPtsNs - landingTargetNs_;
+        if (delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs) {
+            awaitingLanding_ = false;
+            snap_.hasLanding = true;
+            snap_.landingNs = st.presentationPtsNs;
+            snap_.landingTargetNs = landingTargetNs_;
+            snap_.hasVerifiedPosition = true;
+            snap_.verifiedPositionNs = st.presentationPtsNs;
+            snap_.firstFrameSeen = true;
+            lastProgressNs_ = nowNs;
+            regressing_ = false;
+        }
     }
+    snap_.seekPending = awaitingLanding_;
 
     switch (snap_.state) {
         case CoreState::Loading: {
-            if (st.startupFailed) {
-                fail("pipeline rejected playback start" + (st.lastError.empty()
-                                                               ? std::string()
-                                                               : ": " + st.lastError));
-                return;
+            // Load and Starting have separate budgets: a slow load must not
+            // spend the transport budget, and readiness is never inferred.
+            if (st.loaded && !snap_.loadCompleted) {
+                snap_.loadCompleted = true;
+                startingStartNs_ = nowNs;
             }
-            if (st.errors > 0 && st.lastError.size()) {
-                fail("pipeline error: " + st.lastError);
-                return;
-            }
-            // Feed only once the firmware reports the load completed and the
-            // playing callback has been observed (Play is owned by that path).
-            if (st.loaded && st.playingObserved) {
+            snap_.playAccepted = st.playAccepted;
+            snap_.playingObserved = st.playingObserved;
+            if (st.loaded && st.playAccepted && st.playingObserved) {
                 snap_.state = CoreState::Playing;
                 stageStartNs_ = nowNs;
                 lastProgressNs_ = nowNs;
+                lastPresentationAdvanceNs_ = nowNs;
                 firstFrameDeadlineNs_ = nowNs + cfg_.firstFrameTimeoutNs;
                 return;
             }
-            const int64_t deadline =
-                st.loaded ? cfg_.firstFrameTimeoutNs : cfg_.loadTimeoutNs;
-            if (nowNs - stageStartNs_ > deadline) {
-                fail(st.loaded ? "pipeline never started playing"
-                               : "pipeline load timed out");
+            if (!st.loaded) {
+                if (nowNs - stageStartNs_ > cfg_.loadTimeoutNs)
+                    fail("pipeline load timed out (no LOADCOMPLETED)");
+            } else if (nowNs - startingStartNs_ > cfg_.startingTimeoutNs) {
+                fail(st.playAccepted ? "pipeline never observed playing after Play"
+                                     : "pipeline never accepted Play");
             }
             return;
         }
         case CoreState::Playing: {
-            if (st.startupFailed || (st.errors > 0 && st.lastError.size())) {
-                fail("pipeline error: " + (st.lastError.empty() ? "startup failed"
-                                                                : st.lastError));
-                return;
-            }
             if (awaitingLanding_) {
                 if (activeNs_ - landingArmedActiveNs_ > cfg_.landingTimeoutNs)
-                    fail("seek did not land: no presentation from the new segment");
+                    fail("seek did not land: no presentation within " +
+                         std::to_string(cfg_.landingToleranceNs / 1000000) +
+                         " ms of the target from the new segment");
                 return;
             }
             if (!snap_.firstFrameSeen) {
@@ -508,6 +603,25 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                 if (nowNs >= firstFrameDeadlineNs_) fail("no first frame");
                 return;
             }
+            // Legitimate stops are phase changes (pause, drain, seek); here
+            // playback is active and evidence must keep arriving.
+            if (st.hasPresentationPts && regressing_ &&
+                nowNs - regressionStartNs_ > cfg_.presentationStallTimeoutNs) {
+                fail("media time regressed: presentation PTS went backwards and stopped "
+                     "advancing");
+                return;
+            }
+            if (st.hasPresentationPts && !regressing_ &&
+                nowNs - lastPresentationAdvanceNs_ > cfg_.presentationStallTimeoutNs) {
+                const bool callbacksContinue = nowNs - lastFrameCallbackNs_ <= cfg_.stallTimeoutNs;
+                fail(callbacksContinue
+                         ? "media time frozen: frame callbacks continue but presentation PTS "
+                           "has not advanced"
+                         : "playback stalled (no fresh frame or presentation)");
+                return;
+            }
+            // No media time to judge, or it is moving: the plain no-progress
+            // deadline still applies (frame callbacks and presentation both).
             if (nowNs - lastProgressNs_ > cfg_.stallTimeoutNs)
                 fail("playback stalled (no fresh frame or presentation)");
             return;
@@ -580,22 +694,29 @@ bool PlaybackCore::resume(std::string& error) {
     }
     // Ordinary resume: the scheduler keeps its accepted-media pacing and
     // backoff, only the progress clock restarts. A pending seek keeps its
-    // suspended landing requirement.
+    // suspended landing requirement and is re-armed from this instant.
+    snap_.playAccepted = pipe_.stats().playAccepted;
     snap_.state = CoreState::Playing;
     lastProgressNs_ = nowNs();
     lastTickNs_ = lastProgressNs_;
+    lastPresentationAdvanceNs_ = lastProgressNs_;
+    lastFrameCallbackNs_ = lastProgressNs_;
     firstFrameDeadlineNs_ = lastProgressNs_ + cfg_.firstFrameTimeoutNs;
     return true;
 }
 
 bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
+    if (snap_.state == CoreState::Draining) {
+        error = "cannot seek while draining";
+        return false;
+    }
     if (snap_.state != CoreState::Playing && snap_.state != CoreState::Paused) {
         error = "not started";
         return false;
     }
-    // Baselines before the flush: evidence from the old segment must not
-    // satisfy the landing requirement.
-    armLanding();
+    // A new seek supersedes any earlier one; the fence is rebuilt after the
+    // flush below.
+    awaitingLanding_ = false;
     if (!demux_.seekToNs(targetNs)) {
         error = "demux seek failed";
         fail(error);
@@ -621,24 +742,30 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     eosSent_ = false;
     eosRequestId_ = 0;
     snap_.eosRequested = false;
-    // Requested, not observed: presentation stays the last real sample until
-    // a fresh callback lands.
+    // Requested, not observed: the previous presentation is not evidence that
+    // this seek moved, and it may not be checkpointed as the new position.
     snap_.requestedStartNs = targetNs;
+    snap_.hasLanding = false;
+    snap_.hasVerifiedPosition = false;
+    // The fence is armed AFTER the flush: only a presentation from the new
+    // segment can land.
+    armLanding(targetNs);
+    snap_.segment = landingGeneration_;
     lastProgressNs_ = nowNs();
     lastTickNs_ = lastProgressNs_;
     return true;
 }
 
-void PlaybackCore::stop(std::string& error) {
-    if (snap_.state == CoreState::Idle) return;
+bool PlaybackCore::stop(std::string& cleanupError) {
     videoQ_.clear();
     audioQ_.clear();
     pending_.reset();
-    if (!pipe_.unload(1500, error)) {
-        fail("unload failed: " + error);
-        return;
-    }
+    if (snap_.state == CoreState::Idle) return true;
+    const bool unloaded = pipe_.unload(1500, cleanupError);
+    // The playback outcome stays what was observed: a teardown result never
+    // rewrites a failure into a completion or the reverse.
     if (snap_.state != CoreState::Failed) snap_.state = CoreState::Done;
+    return unloaded;
 }
 
 } // namespace player

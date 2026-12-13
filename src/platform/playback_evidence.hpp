@@ -1,0 +1,78 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+
+#include "media/player_session.hpp"
+#include "player/artifact_hash.hpp"
+#include "player/pipeline_adapter.hpp"
+
+namespace platform {
+
+// One wall-clock measurement group (loop, render, swap, demux, feed). A group
+// with no samples is published as null, never as zero.
+struct TimingSummary {
+    uint64_t samples = 0;
+    int64_t totalNs = 0;
+    int64_t maxNs = 0;
+    void add(int64_t ns) {
+        ++samples;
+        totalNs += ns;
+        if (ns > maxNs) maxNs = ns;
+    }
+};
+
+// Everything /state.player needs that the session and the pipeline do not
+// own. Empty strings and negative numbers mean "not measured" and are
+// published as null.
+struct EvidenceDiagnostics {
+    player::RunIdentity run;
+    std::string mode;
+    int64_t elapsedMs = -1;
+    uint64_t snapshotSeq = 0;
+    // Panel/receiver mode: never inferred, only reported by something that
+    // observed it. Unset stays null in the snapshot.
+    std::optional<bool> outputModeConfirmed;
+    std::optional<bool> exportedReady;
+    TimingSummary loopMs;
+    TimingSummary renderMs;
+    TimingSummary swapMs;
+    TimingSummary demuxMs;
+    TimingSummary feedMs;
+};
+
+// The `player` object of /state, schemaVersion 1: run/session/clock/video/
+// audio/pipeline/timing groups. Every fact the player did not observe is
+// null; no field is a guess (an unmeasured timing is not 0 ms, an
+// unconfirmed output mode is not false).
+std::string playbackEvidenceJson(const media::SessionSnapshot& session,
+                                 const player::RoutePlan& route,
+                                 const player::PipelineStats& stats,
+                                 const EvidenceDiagnostics& diagnostics);
+
+// Retains one attempt's evidence. While the attempt is live every observation
+// replaces the record; once it reached Terminal with its cleanup resolved the
+// record is frozen, so a poll after natural end still shows the outcome,
+// cleanup result, EOS identity and failure text. A later attempt (higher
+// attempt id) replaces it; a default snapshot never does.
+class PlaybackEvidence {
+public:
+    void observe(const media::SessionSnapshot& snapshot, const player::RoutePlan& route,
+                 const player::PipelineStats& stats);
+    bool retained() const { return frozen_; }
+    const media::SessionSnapshot& snapshot() const { return snapshot_; }
+    const player::RoutePlan& route() const { return route_; }
+    const player::PipelineStats& stats() const { return stats_; }
+    std::string json(const EvidenceDiagnostics& diagnostics) const {
+        return playbackEvidenceJson(snapshot_, route_, stats_, diagnostics);
+    }
+
+private:
+    media::SessionSnapshot snapshot_;
+    player::RoutePlan route_;
+    player::PipelineStats stats_;
+    bool frozen_ = false;
+};
+
+} // namespace platform

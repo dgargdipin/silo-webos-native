@@ -18,6 +18,9 @@ struct FakeAdapter : player::PipelineAdapter {
     uint64_t requests = 0;
     bool loadOk = true, playOk = true, pauseOk = true, unloadOk = true, flushOk = true;
     bool eosOk = true;
+    bool reportPlayAccepted = true;
+    bool settleEos = true;
+    bool errorOnEos = false;
     int refuseNext = 0;
     bool feedFails = false;
     player::LoadSpec lastSpec;
@@ -29,6 +32,7 @@ struct FakeAdapter : player::PipelineAdapter {
         if (!loadOk) { error = "fake load"; return false; }
         // The firmware completes the load and plays without an extra Play().
         st.loaded = true;
+        st.playAccepted = reportPlayAccepted;
         st.playingObserved = true;
         st.generation = 1;
         return true;
@@ -73,11 +77,17 @@ struct FakeAdapter : player::PipelineAdapter {
         st.eosPending = st.eosRequested;
         st.eosPendingGeneration = st.generation;
         st.endOfStream += 1;
+        if (!settleEos) return true;
         st.eosCompleted = st.eosRequested;
         st.eosSettledRequest = st.eosRequested;
         st.eosSettledGeneration = st.generation;
         st.eosPending = 0;
         st.eosSettled = true;
+        if (errorOnEos) {
+            st.errors += 1;
+            st.lastError = "decoder error";
+            st.firstError = "decoder error";
+        }
         return true;
     }
     void armSeek() override { ++arms; }
@@ -152,16 +162,24 @@ TEST_CASE("m3 session transport transitions and refusals are explicit") {
     CHECK(fake->arms == 1);
     CHECK(session.snapshot().requestedPositionNs == 1000000000);
 
-    // Backend refusals propagate instead of being claimed as success.
-    fake->playOk = false;
-    CHECK_FALSE(session.play()); // resume refused
+    // A play request is only admissible from Paused: refused, not reported
+    // as success, in any other phase.
+    CHECK_FALSE(session.play());
+    CHECK(session.snapshot().phase == media::SessionPhase::Seeking);
     fake->flushOk = false;
     CHECK_FALSE(session.seekToNs(0));
-    CHECK(session.snapshot().state == media::SessionState::Failed);
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::Failed);
+    CHECK(session.snapshot().error.find("flush") != std::string::npos);
 
+    // Cleanup success is observed (unload returned true), and a failed
+    // playback is not rewritten into a natural stop by teardown.
     REQUIRE(session.stop(error));
     CHECK(fake->unloads == 1);
-    CHECK(session.snapshot().state == media::SessionState::Stopped);
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Succeeded);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::Failed);
+    CHECK(session.snapshot().state == media::SessionState::Failed);
 }
 
 TEST_CASE("m3 session unload failure is reported") {
@@ -175,8 +193,12 @@ TEST_CASE("m3 session unload failure is reported") {
     REQUIRE(session.open(req, error));
     fake->unloadOk = false;
     CHECK_FALSE(session.stop(error));
-    CHECK(session.snapshot().state == media::SessionState::Failed);
-    CHECK(session.snapshot().error.find("unload") != std::string::npos);
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Failed);
+    CHECK(session.snapshot().cleanupError.find("unload") != std::string::npos);
+    // The playback had no error of its own: teardown must not invent one.
+    CHECK(session.snapshot().error.empty());
+    CHECK(session.snapshot().outcome == media::SessionOutcome::UserStop);
 }
 
 TEST_CASE("m3 session plays the whole fixture and settles EOS") {
@@ -197,11 +219,21 @@ TEST_CASE("m3 session plays the whole fixture and settles EOS") {
         ++calls;
     }
     CHECK(calls < 20000); // bounded work per tick, no spin
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::NaturalEnd);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Pending);
     CHECK(session.snapshot().state == media::SessionState::Stopped);
     CHECK(fake->eosCalls == 1);              // completion came from settled EOS
     CHECK(session.snapshot().firstFrameSeen);
     CHECK(session.snapshot().hasPosition);   // published from a video packet
+    CHECK(session.snapshot().positionVerified);
     CHECK(fake->feeds > 0);
+
+    // The only teardown path resolves the owed unload and keeps the outcome.
+    REQUIRE(session.stop(error));
+    CHECK(fake->unloads == 1);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Succeeded);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::NaturalEnd);
 }
 
 TEST_CASE("m3 session backs off on BufferFull and fails on real refusal") {
@@ -243,4 +275,120 @@ TEST_CASE("m3 session refuses an unplayable route without starting the pipeline"
     CHECK(session.snapshot().disposition == player::RouteDisposition::Unsupported);
     CHECK(session.snapshot().error.find("truehd") != std::string::npos);
     CHECK(session.snapshot().state == media::SessionState::Failed);
+}
+
+TEST_CASE("m3 session refuses a second open instead of resetting the attempt") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+    const uint64_t attempt = session.snapshot().attempt;
+    CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+
+    std::string secondError;
+    CHECK_FALSE(session.open(req, secondError));
+    CHECK(secondError == "session already open");
+    CHECK(fake->loads == 1); // no pipeline work for a refused open
+    CHECK(session.snapshot().attempt == attempt);
+    CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+}
+
+TEST_CASE("m3 session admits transport only in its phase") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+
+    // Load completed, so the attempt is Starting: neither a pause nor a
+    // second play is admissible yet.
+    CHECK_FALSE(session.pause());
+    CHECK_FALSE(session.play());
+    CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+
+    int64_t now = 0;
+    while (session.snapshot().phase != media::SessionPhase::Playing && now < 100000000LL) {
+        session.tick(now);
+        now += 1000000;
+    }
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Playing);
+    REQUIRE(session.pause());
+    CHECK(session.snapshot().phase == media::SessionPhase::Paused);
+    REQUIRE(session.play());
+    CHECK(session.snapshot().phase == media::SessionPhase::Playing);
+
+    // A seek is admitted and publishes Seeking until the new segment lands.
+    REQUIRE(session.seekToNs(1000000000));
+    CHECK(session.snapshot().phase == media::SessionPhase::Seeking);
+    CHECK_FALSE(session.snapshot().positionVerified); // not checkpoint eligible
+    while (session.snapshot().phase == media::SessionPhase::Seeking &&
+           now < 2000000000LL) {
+        session.tick(now);
+        now += 1000000;
+    }
+    CHECK(session.snapshot().phase == media::SessionPhase::Playing);
+    CHECK(session.snapshot().hasLanding);
+    CHECK(session.snapshot().positionVerified);
+
+    // Choosing an audio track is not an available operation here.
+    CHECK_FALSE(session.chooseAudio(1));
+    CHECK(fake->loads == 1);
+}
+
+TEST_CASE("m3 session reports a decoder error during drain as failure, not natural end") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    fake->errorOnEos = true;
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+
+    int64_t now = 0;
+    int calls = 0;
+    while (session.snapshot().phase != media::SessionPhase::Terminal && calls < 20000) {
+        session.tick(now);
+        now += 1000000;
+        ++calls;
+    }
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::Failed);
+    CHECK(session.snapshot().state == media::SessionState::Failed);
+    CHECK(session.snapshot().error.find("decoder error") != std::string::npos);
+
+    // Teardown resolves the unload but keeps the observed failure.
+    REQUIRE(session.stop(error));
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Succeeded);
+    CHECK(session.snapshot().outcome == media::SessionOutcome::Failed);
+    CHECK(session.snapshot().state == media::SessionState::Failed);
+    CHECK(session.snapshot().error.find("decoder error") != std::string::npos);
+}
+
+TEST_CASE("m3 session refuses to turn a missing Play acceptance into playback") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    fake->reportPlayAccepted = false;
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+    int64_t now = 0;
+    for (int i = 0; i < 100; ++i) {
+        session.tick(now);
+        now += 1000000;
+    }
+    CHECK(session.snapshot().phase != media::SessionPhase::Playing);
+    CHECK_FALSE(session.snapshot().playAccepted);
+    CHECK(fake->feeds == 0);
 }

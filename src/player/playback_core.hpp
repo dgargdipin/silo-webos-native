@@ -18,8 +18,8 @@ namespace player {
 // never discovered after quality was dropped.
 enum class RouteDisposition {
     Playable,
-    // The highest-priority track has no route but another original track
-    // does: the viewer must choose. Never resolved automatically.
+    // The highest-priority programme track has no route but another original
+    // track does: the viewer must choose. Never resolved automatically.
     AudioChoiceRequired,
     Unsupported,
 };
@@ -33,6 +33,10 @@ struct AudioCandidate {
     bool supported = false;
     int channels = 0;
     int sampleRate = 0;
+    // Container intent: a commentary/accessibility track is a candidate the
+    // viewer may pick, never the programme an automatic selection falls back to.
+    StreamRole role = StreamRole::Main;
+    bool defaultTrack = false;
 };
 
 struct RoutePlan {
@@ -40,12 +44,15 @@ struct RoutePlan {
     // Video (exactly one stream; multi-track files are refused rather than
     // interleaved into one queue).
     int videoStreamIndex = -1;
-    std::string videoCodec; // pipeline name ("H264"/"HEVC"/"AV1"...)
+    std::string videoSourceCodec; // FFmpeg source name ("h264", "hevc", ...)
+    std::string videoCodec;       // pipeline name ("H264"/"HEVC"/"AV1"...)
+    int videoProfile = 0;         // container/codec profile as reported
     int width = 0, height = 0;
     int fpsRate = 0, fpsScale = 0;
     bool needAnnexB = false; // H.264/HEVC need AVCC -> Annex-B
-    // Dolby Vision: profile > 0 means the route is DV (native or DV-only);
-    // dual track means a separate EL track exists and must not be reordered.
+    // Dolby Vision: profile > 0 means the route is DV (native or DV-only).
+    // dolbyDualTrack is only set when a separate enhancement-layer track was
+    // observed; el_present_flag alone does not prove one.
     int dolbyProfile = 0;
     bool dolbyDualTrack = false;
     // HDR/DV metadata the stream declares, verbatim (setHdrInfo source).
@@ -78,12 +85,25 @@ RoutePlan planPlaybackRoute(const Demuxer& demux, int chosenAudioStream = -1);
 struct CoreConfig {
     // Injectable monotonic clock; steady_clock by default.
     std::function<int64_t()> clockNs;
+    // Load budget: from start() until LOADCOMPLETED.
     int64_t loadTimeoutNs = 15LL * 1000 * 1000 * 1000;
+    // Starting budget: from the observed LOADCOMPLETED until this attempt's
+    // Play was accepted and playback was observed. Separate from Load so a
+    // late load cannot consume the transport budget.
+    int64_t startingTimeoutNs = 10LL * 1000 * 1000 * 1000;
     int64_t firstFrameTimeoutNs = 20LL * 1000 * 1000 * 1000;
     int64_t stallTimeoutNs = 15LL * 1000 * 1000 * 1000;
+    // A presentation PTS that does not advance for this long (while frame
+    // callbacks keep arriving) is a frozen media clock, not progress.
+    int64_t presentationStallTimeoutNs = 15LL * 1000 * 1000 * 1000;
     // Seek landing budget, measured in active playback only (a paused seek
     // keeps its requirement without consuming it).
     int64_t landingTimeoutNs = 10LL * 1000 * 1000 * 1000;
+    // A presentation from the new segment counts as a landing only within
+    // this distance of the requested target. A keyframe seek may land before
+    // the target, but a sample that far away is evidence the seek did not
+    // move (e.g. a 15 s seek still presenting the old segment's zero).
+    int64_t landingToleranceNs = 5LL * 1000 * 1000 * 1000;
     int64_t drainTimeoutNs = 15LL * 1000 * 1000 * 1000;
     int maxReadsPerTick = 64;
     // Upper bound for one packet; clamped to the destination queue's byte
@@ -97,18 +117,45 @@ struct CoreConfig {
 
 enum class CoreState { Idle, Loading, Playing, Paused, Draining, Done, Failed };
 
+// What is actually known about HDR/DV delivery. Four independent facts: the
+// container metadata is preserved in the route, the pipeline accepted the
+// signalling call, frames were observed being decoded, and the output mode
+// (panel/receiver) is confirmed. The last one is never inferred: it stays
+// unknown until something observes the display mode itself.
+struct HdrEvidence {
+    bool metadataPreserved = false;  // route carries the stream's metadata
+    bool signallingAccepted = false; // setHdrInfo() accepted this attempt
+    bool decodingObserved = false;   // a frame was observed on an HDR route
+    std::optional<bool> outputModeConfirmed; // null = unobserved
+};
+
 struct CoreSnapshot {
     CoreState state = CoreState::Idle;
     std::string error;
-    // Presentation is only ever published from pipeline callbacks.
+    // Presentation is published only from pipeline callbacks. `presentationNs`
+    // is the last sample observed, which may belong to a superseded segment.
     bool hasPresentation = false;
     int64_t presentationNs = 0;
+    // Requested start/seek target. Never a substitute for an observation.
     int64_t requestedStartNs = 0;
-    // Position a seek was observed to land on (keyframe-imprecise), never the
-    // requested target.
+    // A seek/resume is owing a landing; the pre-seek sample is not evidence.
+    bool seekPending = false;
+    // Qualified landing: a presentation from the segment the seek set up,
+    // inside landingToleranceNs of the target.
     bool hasLanding = false;
     int64_t landingNs = 0;
+    int64_t landingTargetNs = 0;
+    // Presentation that belongs to the current segment and may be persisted
+    // or displayed as the current position.
+    bool hasVerifiedPosition = false;
+    int64_t verifiedPositionNs = 0;
     bool firstFrameSeen = false;
+    // Observed transport evidence for this attempt (never assumed).
+    bool loadCompleted = false;
+    bool playAccepted = false;
+    bool playingObserved = false;
+    uint64_t segment = 0; // pipeline generation of the accepted segment setup
+    HdrEvidence hdr;
     bool eosRequested = false;
     uint64_t fedVideo = 0, fedAudio = 0, refused = 0;
     // Packets that reached the session but are not part of the active route
@@ -143,14 +190,18 @@ public:
 
     // Plan + demux seek to the start position + Load. Play stays owned by
     // the adapter's LOADCOMPLETED path; this never issues a duplicate Play.
+    // A refused HDR signalling call fails the attempt before the first feed.
     bool start(const StartSpec& spec, std::string& error);
     // Ingest/feed/lifecycle step. Called once per frame with the same clock
     // unit (nanoseconds) start/seek/resume use.
     void tick(int64_t nowNs);
     bool pause(std::string& error);
     bool resume(std::string& error);
+    // Refused while draining or terminal (only a current segment can seek).
     bool seek(int64_t targetNs, std::string& error);
-    void stop(std::string& error);
+    // Unload and report the cleanup result. The playback outcome (Done/Failed)
+    // and its error are never overwritten by a teardown result.
+    bool stop(std::string& cleanupError);
 
     const CoreSnapshot& snapshot() const { return snap_; }
     const RoutePlan& route() const { return route_; }
@@ -162,9 +213,9 @@ private:
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
     void enterDraining(int64_t nowNs);
-    // Capture the post-seek evidence baselines; required until a frame from
-    // the new segment publishes a presentation.
-    void armLanding();
+    // Capture the post-setup evidence baselines: only a presentation from this
+    // segment, within the target tolerance, can satisfy the landing.
+    void armLanding(int64_t targetNs);
     int64_t nowNs() const;
 
     Demuxer& demux_;
@@ -180,16 +231,24 @@ private:
     bool eofSeen_ = false;
     bool demuxFailed_ = false;
     bool eosSent_ = false;
-    bool awaitingLanding_ = false; // seek issued, no fresh presentation yet
+    bool awaitingLanding_ = false; // seek issued, no qualified presentation yet
     int64_t stageStartNs_ = 0;     // load/drain stage origin
+    int64_t startingStartNs_ = 0;  // observed LOADCOMPLETED origin
     // Absolute: transport acceptance can never defer the first frame.
     int64_t firstFrameDeadlineNs_ = 0;
     int64_t lastProgressNs_ = 0; // last fresh frame/presentation evidence
+    int64_t lastFrameCallbackNs_ = 0;
     int64_t lastPresentationNs_ = 0;
+    int64_t lastPresentationAdvanceNs_ = 0;
+    int64_t regressionStartNs_ = 0;
+    bool regressing_ = false;
+    bool havePresentation_ = false;
     int64_t lastTickNs_ = 0;
     int64_t activeNs_ = 0; // active playback only (paused time excluded)
     int64_t landingArmedActiveNs_ = 0;
+    int64_t landingTargetNs_ = 0;
     uint64_t landingFrameBase_ = 0;
+    uint64_t landingGeneration_ = 0;
     uint64_t lastFrameReady_ = 0;
     uint64_t eosRequestId_ = 0;
     uint64_t eosGeneration_ = 0;
