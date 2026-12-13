@@ -210,7 +210,17 @@ if(NOT CMAKE_CROSSCOMPILING)
       src/ui/sources_screen.cpp src/ui/add_source_screen.cpp src/platform/qa_launch.cpp)
     target_include_directories(qa_tests PRIVATE src third_party third_party/doctest
       ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(qa_tests PRIVATE FFmpeg::avformat)
+    # Static archives reference each other (avcodec needs swresample): group
+    # them so link order cannot hide a symbol.
+    target_link_libraries(qa_tests PRIVATE
+      "-Wl,--start-group" FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
+      "-Wl,--end-group")
+    if(FFmpeg_HAVE_SWRESAMPLE)
+      target_link_libraries(qa_tests PRIVATE
+        "-Wl,--start-group" FFmpeg::avformat FFmpeg::avcodec FFmpeg::avutil
+        FFmpeg::swresample "-Wl,--end-group")
+      target_compile_definitions(qa_tests PRIVATE SILO_HAVE_SWRESAMPLE=1)
+    endif()
     target_compile_definitions(qa_tests PRIVATE SILO_HAVE_FFMPEG=1
       SILO_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     if(CURL_FOUND)
