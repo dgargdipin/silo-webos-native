@@ -868,3 +868,21 @@ vendoring manifest/README (final review)`):
   * Back inside one command batch clears the runtime's pending open as well,
     so Enter-then-Back can never leave an attempt that starts after the user
     left (regression test added).
+- Wave 3 lanes B and C merged (host + cross green):
+  * B (cancellation/identity): the demuxer takes the attempt's stop_source and
+    hands the same token to RangeAvio and to the FFmpeg interrupt check, so a
+    cancel aborts a stalled initial fetch instead of waiting for the server.
+    IoHandoff moves Failed/Cancelled/Closed to a dedicated terminal queue that
+    can never be capacity-refused or blocked behind media/EOF, refuses
+    Opened/Prepared/SeekCompleted after cancel/close/failure, and records close
+    acknowledgements per attempt. HTTP identity now fails when a previously
+    established validator disappears, uses checked range arithmetic, requires
+    redirect continuity and sanitizes server header text. Annex-B framing is
+    established from trusted configuration and ambiguous bytes are refused.
+  * C (inventory/URL/admission): tools/check_test_inventory.py fails the gate
+    when a src file is in no target, a unit test is unregistered, or a source is
+    registered twice - the defect that let packet O vanish while the ledger
+    claimed it merged. The text-entry grid reaches all 95 printable ASCII
+    characters with signed-URL punctuation byte-for-byte, rejects malformed
+    UTF-8, edits whole code points and refuses overlength instead of truncating.
+    The debug server now has exactly one admission function.
