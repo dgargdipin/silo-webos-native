@@ -534,3 +534,17 @@ vendoring manifest/README (final review)`):
   SILO_DEBUG_PORT default 1997 (0 = ephemeral). Verified end to end on host:
   route=shell, focus shell-one, POST /input right -> shell-two. Host and
   cross builds green. TV gate for the physical remote remains deferred.
+- Product direction revised 2026-12-13 (Astra memo, docs/superpowers/
+  specs/2026-12-13-revised-product-direction.md; the 2026-12-11 spec keeps
+  technical decisions but its product goals/milestones are superseded):
+  Apple-TV-like remote-first shell, direct play (local files, HTTP(S),
+  Ether original_http as an OPTIONAL source), Kodi-like playback depth;
+  web-app parity is no longer the definition of done. Revised milestones:
+  M1 playback foundation, M2 native shell, M3 standalone direct player,
+  M4 library/premium experience, M5 Ether/unified discovery, M6 playback
+  depth, M7 hardening/cutover. Immediate Session-1 items recorded.
+- M2 Task 5 fixes from that memo: headless loop now samples the frame,
+  steps the runtime, services capture for THAT frame, then publishes
+  state; shell paint applies the eased pose (and shadow) to every
+  focusable element, so outgoing focus animates back instead of only the
+  focused button moving.

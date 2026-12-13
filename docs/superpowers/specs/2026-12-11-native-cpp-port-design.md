@@ -1,3 +1,7 @@
+> **Product direction superseded 2026-12-13:** goals, parity requirements, Ether dependency and
+> milestone sequence now follow [2026-12-13-revised-product-direction.md](2026-12-13-revised-product-direction.md).
+> Technical decisions in this document remain authoritative unless the revision says otherwise.
+
 # Native C++ Port — Design
 
 Date: 2026-12-11. Status: draft for owner approval (Approach A picked 2026-12-11).

@@ -30,8 +30,11 @@ int runHeadlessShell(const debugapi::Config& config) {
     if (!server.start(config)) return 2;
     uint64_t frames = 0;
     while (server.running()) {
-        server.serviceScreenshot(); // frame-owned: rasterize on this thread
-        runtime.step(std::chrono::steady_clock::now());
+        // One sample per frame: advance the frame-owned runtime, then let a
+        // waiting capture read THAT frame, then publish its state.
+        const ui::FrameTime now = std::chrono::steady_clock::now();
+        runtime.step(now);
+        server.serviceScreenshot(); // rasterizes the just-sampled frame
         server.publishState(runtime.snapshot(++frames, 0));
         std::this_thread::sleep_for(16ms);
     }
