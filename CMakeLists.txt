@@ -136,5 +136,20 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(unit PRIVATE Threads::Threads)
   target_include_directories(unit PRIVATE src third_party third_party/doctest)
   add_test(NAME unit COMMAND unit)
+
+  # M2 golden driver (host-only): Home rects + three shell frames.
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
+    src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
+    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp
+    src/platform/software_frame.cpp src/platform/frame_png.cpp
+    src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp)
+  target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
+  target_link_libraries(silo_shell_golden PRIVATE Threads::Threads)
+  add_test(NAME m2_shell_goldens COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_shell_goldens.py
+    --driver $<TARGET_FILE:silo_shell_golden>
+    --expected ${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/m2
+    --actual ${CMAKE_CURRENT_BINARY_DIR}/m2-actual)
 endif()
 

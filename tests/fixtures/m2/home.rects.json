@@ -1,0 +1,82 @@
+[
+  {
+    "id": "home",
+    "rect": {
+      "h": 1080,
+      "w": 1920,
+      "x": 0,
+      "y": 0
+    },
+    "visible": true
+  },
+  {
+    "id": "hero",
+    "rect": {
+      "h": 516,
+      "w": 1744,
+      "x": 88,
+      "y": 0
+    },
+    "visible": true
+  },
+  {
+    "id": "posters",
+    "rect": {
+      "h": 390,
+      "w": 1744,
+      "x": 88,
+      "y": 540
+    },
+    "visible": true
+  },
+  {
+    "id": "poster-a",
+    "rect": {
+      "h": 390,
+      "w": 260,
+      "x": 88,
+      "y": 540
+    },
+    "visible": true
+  },
+  {
+    "id": "poster-b",
+    "rect": {
+      "h": 390,
+      "w": 260,
+      "x": 372,
+      "y": 540
+    },
+    "visible": true
+  },
+  {
+    "id": "landscapes",
+    "rect": {
+      "h": 200,
+      "w": 1744,
+      "x": 88,
+      "y": 954
+    },
+    "visible": true
+  },
+  {
+    "id": "landscape-a",
+    "rect": {
+      "h": 200,
+      "w": 360,
+      "x": 88,
+      "y": 954
+    },
+    "visible": true
+  },
+  {
+    "id": "landscape-b",
+    "rect": {
+      "h": 200,
+      "w": 360,
+      "x": 472,
+      "y": 954
+    },
+    "visible": true
+  }
+]

@@ -554,3 +554,12 @@ vendoring manifest/README (final review)`):
   horizontal-run rectangles - both backends consume the identical list.
   Tests assert text runs exist, stay inside their element, and grow when
   the status line is filled. Host + cross green.
+- M2 Task 6 complete: host-only `silo_shell_golden` driver writes the Home
+  rects JSON (exact spec dimensions) plus three shell frames on an explicit
+  clock (initial, Right+60ms, Right+120ms settled), and
+  check_shell_goldens.py compares rects structurally and decoded RGBA
+  exactly (first differing pixel + count reported). Baselines are stored
+  zlib-compressed (44KB total, reviewed before staging). Negative check
+  verified: one displaced rectangle and one changed pixel both fail with
+  exit 1. Leak gate PASS (ASan/UBSan/LSan + Valgrind, 2 ctest targets
+  including the golden driver).
