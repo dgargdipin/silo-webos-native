@@ -64,6 +64,7 @@ exec docker run --rm ${DOCKER_ARGS:-} \
   -e BUILD_ARGS="${BUILD_ARGS:-}" -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
   -e VALGRIND="${VALGRIND:-}" -e LAUNCH_ARGS="$LAUNCH_ARGS" \
   -e SILO_BUILD_DIR="${SILO_BUILD_DIR:-build-host}" \
+  -e SILO_BUILD_TARGET="${SILO_BUILD_TARGET:-}" \
   -e CCACHE_DIR=/ccache \
   -v "$REPO:/src" -v "$CCACHE_HOST_DIR:/ccache" -w /src \
   "$IMAGE" \
@@ -79,7 +80,14 @@ exec docker run --rm ${DOCKER_ARGS:-} \
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
       cmake -S . -B "${SILO_BUILD_DIR:-build-host}" $LAUNCH_ARGS $BUILD_ARGS
-      cmake --build "${SILO_BUILD_DIR:-build-host}" --parallel "${SILO_BUILD_JOBS:-2}"
+      # SILO_BUILD_TARGET lets a parallel agent compile only what it owns;
+      # the coordinator still runs the full gate at merge time.
+      if [ -n "${SILO_BUILD_TARGET:-}" ]; then
+        cmake --build "${SILO_BUILD_DIR:-build-host}" --target "$SILO_BUILD_TARGET" \
+          --parallel "${SILO_BUILD_JOBS:-2}"
+      else
+        cmake --build "${SILO_BUILD_DIR:-build-host}" --parallel "${SILO_BUILD_JOBS:-2}"
+      fi
       command -v ccache >/dev/null && ccache --show-stats | grep -E "Hits:|Misses:" || true
     '\'' sh
     if [ -n "$VALGRIND" ] && ! command -v valgrind >/dev/null 2>&1; then
