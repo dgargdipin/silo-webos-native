@@ -2,6 +2,8 @@
 
 #include <filesystem>
 #include <fstream>
+#include <string>
+#include <vector>
 
 #include "ui/sources_screen.hpp"
 
@@ -18,6 +20,49 @@ struct TempFile {
         std::filesystem::remove(path, ec);
     }
 };
+
+// A SourcesModel loaded from JSON: local paths that do not exist load as
+// unavailable, http URLs as available (availability is re-probed on load).
+struct TempModel {
+    std::filesystem::path config = std::filesystem::temp_directory_path() / "silo-sources-screen.json";
+    media::SourcesModel model;
+
+    TempModel(const std::vector<std::string>& uris, int selected) {
+        std::string json = "{\"version\":1,\"selected\":" + std::to_string(selected) + ",\"sources\":[";
+        for (std::size_t i = 0; i < uris.size(); ++i) {
+            if (i) json += ",";
+            json += "{\"uri\":\"" + uris[i] + "\"}";
+        }
+        json += "]}";
+        std::ofstream(config) << json;
+        std::string error;
+        REQUIRE(model.load(config.string(), error));
+        REQUIRE(error.empty());
+    }
+    ~TempModel() {
+        std::error_code ec;
+        std::filesystem::remove(config, ec);
+    }
+};
+
+std::string http(int index) { return "http://host/movie-" + std::to_string(index) + ".mkv"; }
+
+std::vector<std::string> httpList(int count) {
+    std::vector<std::string> uris;
+    for (int i = 0; i < count; ++i) uris.push_back(http(i));
+    return uris;
+}
+
+// Row `first`..`first+kVisibleRows-1` are the window; every other row is not
+// in the tree, and window rows stack from the list origin at 80 px pitch.
+void checkWindow(const ui::Element& root, int count, int first) {
+    for (int i = 0; i < count; ++i) {
+        const ui::Element* row = ui::findElement(root, "source-" + std::to_string(i));
+        const bool shown = i >= first && i < first + ui::SourcesScreen::kVisibleRows;
+        REQUIRE((row != nullptr) == shown);
+        if (shown) CHECK(row->rect == ui::Rect{88, 160 + (i - first) * 80, 1744, 72});
+    }
+}
 
 } // namespace
 
@@ -36,15 +81,18 @@ TEST_CASE("m3 sources screen lists rows, moves focus and opens") {
     REQUIRE(ui::findElement(root, "source-0") != nullptr);
     CHECK(ui::findElement(root, "source-0")->text == media.path.string());
     CHECK(ui::findElement(root, "source-0")->rect == ui::Rect{88, 160, 1744, 72});
+    CHECK(ui::findElement(root, "sources-status")->rect == ui::Rect{88, 816, 1744, 32});
     CHECK(screen.focusedId() == "source-0");
 
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.focusedId() == "source-1");
+    CHECK(screen.focusedIndex() == 1);
     CHECK(model.selectedIndex() == 1);
     CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.focusedId() == "source-0");
     CHECK(model.selectedIndex() == 0);
     CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::OpenSelected);
+    CHECK(model.selectedIndex() == screen.focusedIndex());
     CHECK(screen.handleKey(ui::RemoteKey::Back, t0) == ui::SourcesScreen::Action::Back);
 }
 
@@ -54,6 +102,7 @@ TEST_CASE("m3 sources screen empty state is honest") {
     ui::SourcesScreen screen(model, t0);
     REQUIRE(ui::findElement(screen.root(), "sources-empty") != nullptr);
     CHECK(screen.focusedId().empty());
+    CHECK(screen.focusedIndex() == -1);
     CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
 
@@ -67,4 +116,124 @@ TEST_CASE("m3 sources screen empty state is honest") {
     CHECK(ui::findElement(screen.root(), "sources-empty") == nullptr);
     std::error_code ec;
     std::filesystem::remove(p, ec);
+}
+
+TEST_CASE("m3 sources screen opens the persisted selection, window included") {
+    TempModel tmp(httpList(20), 11);
+    CHECK(tmp.model.selectedIndex() == 11);
+
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(tmp.model, t0);
+    // Focus starts from the model selection instead of the first row, and the
+    // window is scrolled so that row is on screen.
+    CHECK(screen.focusedId() == "source-11");
+    CHECK(screen.focusedIndex() == 11);
+    CHECK(tmp.model.selectedIndex() == 11);
+    checkWindow(screen.root(), 20, 4);
+
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::OpenSelected);
+    REQUIRE(tmp.model.selected() != nullptr);
+    CHECK(tmp.model.selected()->uri == http(11));
+}
+
+TEST_CASE("m3 sources screen scrolls every row of a long list into the window") {
+    TempModel tmp(httpList(20), 0);
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(tmp.model, t0);
+    checkWindow(screen.root(), 20, 0);
+    CHECK(screen.focusedIndex() == 0);
+
+    // Down walks the whole list; the window follows focus one row per move.
+    for (int i = 1; i < 20; ++i) {
+        CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+        CHECK(screen.focusedIndex() == i);
+        CHECK(tmp.model.selectedIndex() == i);
+        const ui::Element* row = ui::findElement(screen.root(), "source-" + std::to_string(i));
+        REQUIRE(row != nullptr);
+        CHECK(row->visible);
+        CHECK(row->rect.y >= 160);
+        CHECK(row->rect.y <= 720);
+        if (i == 8) checkWindow(screen.root(), 20, 1);
+    }
+    checkWindow(screen.root(), 20, 12);
+    // The bottom of the list clamps instead of wrapping.
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedIndex() == 19);
+
+    // Up walks back to the top and stops there.
+    for (int i = 18; i >= 0; --i) {
+        CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+        CHECK(screen.focusedIndex() == i);
+    }
+    checkWindow(screen.root(), 20, 0);
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedIndex() == 0);
+}
+
+TEST_CASE("m3 sources screen labels unavailable sources and never opens them") {
+    TempModel tmp({"/nonexistent/silo-a.mkv", http(1), "/nonexistent/silo-b.mkv", http(3)}, 0);
+    REQUIRE(tmp.model.sources().size() == 4);
+    REQUIRE_FALSE(tmp.model.sources()[0].available);
+    REQUIRE_FALSE(tmp.model.sources()[2].available);
+
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(tmp.model, t0);
+    // The persisted selection is unavailable, so focus lands on the nearest
+    // openable row and the selection follows it.
+    CHECK(screen.focusedId() == "source-1");
+    CHECK(tmp.model.selectedIndex() == 1);
+
+    const ui::Element* unavailable = ui::findElement(screen.root(), "source-0");
+    REQUIRE(unavailable != nullptr);
+    CHECK(unavailable->visible);
+    CHECK_FALSE(unavailable->focusable);
+    CHECK(unavailable->text.find("unavailable") != std::string::npos);
+    CHECK(ui::findElement(screen.root(), "source-1")->text == http(1));
+
+    // Up/Down skip the unavailable rows rather than parking on them.
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedIndex() == 3);
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedIndex() == 1);
+
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::OpenSelected);
+    REQUIRE(tmp.model.selected() != nullptr);
+    CHECK(tmp.model.selected()->uri == http(1));
+}
+
+TEST_CASE("m3 sources screen with only unavailable sources has no openable focus") {
+    TempModel tmp({"/nonexistent/silo-a.mkv", "/nonexistent/silo-b.mkv"}, 1);
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(tmp.model, t0);
+
+    CHECK(screen.focusedId().empty());
+    CHECK(screen.focusedIndex() == -1);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+    // Both rows still render, honestly labelled; no empty-state note.
+    for (const char* id : {"source-0", "source-1"}) {
+        const ui::Element* row = ui::findElement(screen.root(), id);
+        REQUIRE(row != nullptr);
+        CHECK(row->visible);
+        CHECK(row->text.find("unavailable") != std::string::npos);
+    }
+    CHECK(ui::findElement(screen.root(), "sources-empty") == nullptr);
+}
+
+TEST_CASE("m3 sources screen redacts credentials and query parameters") {
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add("https://user:s3cret@host/movie.mkv?token=abc123&exp=99", error));
+    REQUIRE(model.add("http://host/plain.mkv", error));
+
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(model, t0);
+    const ui::Element* signedRow = ui::findElement(screen.root(), "source-0");
+    REQUIRE(signedRow != nullptr);
+    CHECK(signedRow->text == "https://host/movie.mkv (parameters redacted)");
+    CHECK(signedRow->text.find("s3cret") == std::string::npos);
+    CHECK(signedRow->text.find("token") == std::string::npos);
+    CHECK(signedRow->text.find("abc123") == std::string::npos);
+    CHECK(ui::findElement(screen.root(), "source-1")->text == "http://host/plain.mkv");
 }
