@@ -39,11 +39,16 @@ they expose APIs and platform wires them.
 
 ## Milestones after M3 closure
 
-- **M4 library/premium shell**: real Home with Continue Watching from
-  `LibraryStore`, source detail screen, playback OSD (seek, pause, tracks,
-  subtitles), Remove/Retry. Entry criteria: M3 device-qualified.
-- **M5 Ether**: remote media list over HTTP(S) JSON catalog + downloads
-  cache; no transcoding, presigned URL redaction.
+- **M3 standalone player** (critical path): add source by remote (typed
+  URL), play/pause/seek, audio + subtitle choice, OSD, stop, resume,
+  natural-end retirement. No local library UI required to close M3.
+- **M4 Ether + direct links** (owner ruling 2026-12-13): the owner plays
+  from Ether or from plain HTTP/HTTPS links (e.g. TorBox), so M4 is the
+  Ether catalog over its `apiv2` plus exact `original_http` resolution,
+  with direct URLs as a first-class source. SMB, USB, DLNA, NFS, WebDAV are
+  explicitly out of scope; do not build them.
+- **M5 playback depth**: chapters, sidecar/embedded subtitles, audio
+  switching, DV/HDR qualification matrix.
 - **M6 playback depth**: audio track switching, embedded+sidecar subtitles,
   HDR/DV mode verification matrix on the TV, chapters.
 - **M7 hardening**: soak tests, error taxonomy UI, OpenWiki + docs refresh,

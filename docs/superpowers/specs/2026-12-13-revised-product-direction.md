@@ -109,10 +109,10 @@ Never silently discard a video enhancement layer, reduce resolution, convert los
 | App-accessible local files | P0 | Implement immediately. |
 | HTTP/HTTPS media URLs | P0 | Primary independent network playback path. |
 | Ether `original_http` | P0 | Resolve into the same playback path. |
-| USB storage | P0 feasibility probe | Promote to supported only after native access is proven. |
-| SMB2/SMB3 | P1 | First browsable general-purpose network share. |
-| DLNA/UPnP | P2 | Discovery and browsing after SMB. |
-| NFS/WebDAV | P2 | Expand according to actual owner usage. |
+| USB storage | Out of scope (owner confirmed) | - |
+| SMB2/SMB3 | Out of scope (owner ruling 2026-12-13) | Not needed: the owner plays from Ether or direct HTTP/HTTPS links. Keep the source interface open but build nothing for SMB. |
+| DLNA/UPnP | Out of scope | - |
+| NFS/WebDAV | Out of scope | - |
 | FTP, optical-disc menus, add-ons | Later | Outside initial release scope. |
 
 **Important webOS constraint:** USB access cannot be assumed. LG's developer forum describes [USB access restrictions](https://forum.webostv.developer.lge.com/t/whether-the-usb-host-function-is-supported/28132), and there is a [Kodi-specific report of USB mounts being inaccessible inside its webOS application environment](https://github.com/webosbrew/apps-repo/issues/143). Neither establishes the exact permissions of this native IPK on the owner's firmware.
