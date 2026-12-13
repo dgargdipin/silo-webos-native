@@ -515,3 +515,13 @@ vendoring manifest/README (final review)`):
   incl. audio-route invariant bypass in the scheduler pump, unknown
   packets entering audioQ, zero-frame stream hang, tv_run.py lead-sign
   inversion and false-ok cases. Wave 2 fixes those.
+- Phase 23 FINAL (2026-12-13 morning): Astra's last pass returned
+  "VERDICT: ready to merge" with no new High/Medium issues - the
+  callback-identity/teardown series (waves 17-19) is closed and the
+  integration branch is signed off as the recovery baseline. Full gate
+  set on the integrated tree stayed green throughout: host suite,
+  ASan+UBSan+LSan, Valgrind (0 errors / 0 leaks; the 208 still-reachable
+  bytes are the documented process-lifetime registration store), and the
+  ARM cross build. TV-only qualification (P5/P7/P8.1/P8.4/P10 panel mode,
+  audible/synced audio, FEL contribution, forced-HDR10) remains deferred
+  to the device batch.
