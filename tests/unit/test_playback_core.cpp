@@ -23,8 +23,9 @@ struct RecordingAdapter : player::PipelineAdapter {
     // The deferred signalling path: setHdrInfo() stores the payload and the
     // firmware answers later (the real adapter's LOADCOMPLETED dispatch).
     bool hdrDeferred = false;
-    // The firmware's LOADCOMPLETED path submits Play and observes PLAYING;
-    // these two flags let a test report one without the other.
+    // The firmware's LOADCOMPLETED path submits Play; the PLAYING callback is
+    // independent observation. Withholding it models a firmware that reports
+    // PLAYING later (after accepting Feed) or never.
     bool reportPlayAccepted = true;
     bool reportPlayingObserved = true;
     // Presentation evidence: publish one frame per accepted video packet
@@ -60,6 +61,9 @@ struct RecordingAdapter : player::PipelineAdapter {
         if (!loadOk) { error = "refused"; return false; }
         st.loaded = true;
         st.playAccepted = reportPlayAccepted;
+        // Accepted Play authorizes decoder input; a PLAYING callback is the
+        // separate transport observation.
+        st.playing = reportPlayAccepted;
         st.playingObserved = reportPlayingObserved;
         st.generation = 1;
         return true;
@@ -97,7 +101,15 @@ struct RecordingAdapter : player::PipelineAdapter {
         ++st.generation;
         return true;
     }
-    bool play() override { ++plays; st.playingObserved = true; return true; }
+    bool play() override {
+        ++plays;
+        // An ABI acceptance reopens feeding; it is never transport observation.
+        st.playAccepted = true;
+        st.playing = true;
+        return true;
+    }
+    // The firmware raised PLAYING (the genuine observation).
+    void observePlaying() { st.playingObserved = true; }
     bool pause() override { return true; }
     bool setHdrInfo(const std::string& payload) override {
         hdrPayload = payload;
@@ -706,6 +718,7 @@ TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when 
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.landingTimeoutNs = 50000000; // 50 ms of active playback
+    cfg.startingTimeoutNs = 50000000; // 50 ms for the resumed transport
     player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
     std::string error;
     REQUIRE(core.start({}, error));
@@ -722,11 +735,17 @@ TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when 
     adapter.publishFrames = false; // the new segment never presents
     io.pushVideo(0, 500000000);
     REQUIRE(core.resume(error));
+    // The landing budget stays suspended while the resumed transport is
+    // unobserved: an accepted resume is pending (Starting), not playback.
+    for (int i = 0; i < 10; ++i) core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+    CHECK_FALSE(core.snapshot().hasLanding);
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
     }, 500);
     CHECK(core.snapshot().state == player::CoreState::Failed);
-    CHECK(core.snapshot().error.find("land") != std::string::npos);
+    CHECK(core.snapshot().error.find("resume") != std::string::npos);
+    CHECK_FALSE(core.snapshot().hasLanding); // never certified without a sample
 }
 
 TEST_CASE("m3 core fails loudly on pipeline refusal and separates cleanup failure") {
@@ -1201,4 +1220,103 @@ TEST_CASE("m3 core refuses a seek while draining") {
     REQUIRE(core.snapshot().state == player::CoreState::Draining);
     CHECK_FALSE(core.seek(1000000000, error));
     CHECK(error.find("draining") != std::string::npos);
+}
+
+TEST_CASE("m3 core accepted_play_prerolls_before_playing_callback") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false; // Play accepted, no PLAYING yet
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    scriptPackets(io, 10);
+    for (int i = 0; i < 20; ++i) core.tick(clock.step());
+    const player::CoreSnapshot& snap = core.snapshot();
+    // Play acceptance authorizes bounded decoder input without waiting for the
+    // PLAYING callback: the attempt prerolls and stays Starting, which is not
+    // Playing, and the transport observation remains unset.
+    CHECK(snap.state == player::CoreState::Loading);
+    CHECK(snap.playAccepted);
+    CHECK_FALSE(snap.playingObserved);
+    CHECK(snap.fedVideo > 0);
+    CHECK(snap.fedAudio > 0);
+    CHECK(snap.firstFrameSeen);
+    CHECK(snap.state != player::CoreState::Playing);
+}
+
+TEST_CASE("m3 core playing_callback_after_first_feed_starts_playback") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false; // PLAYING depends on accepted Feed
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().fedVideo > 0; }, 50);
+    REQUIRE(core.snapshot().fedVideo > 0);
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+
+    // The firmware reports PLAYING only now, after accepting elementary data.
+    adapter.observePlaying();
+    for (int i = 0; i < 5; ++i) core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().playingObserved);
+    CHECK(core.snapshot().firstFrameSeen);
+}
+
+TEST_CASE("m3 core missing_playing_after_feed_times_out") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.startingTimeoutNs = 100000000; // 100 ms
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    scriptPackets(io, 20);
+    const int ticks = runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 500);
+    REQUIRE(core.snapshot().state == player::CoreState::Failed);
+    // Bounded preroll: data was admitted, the attempt never claimed transport,
+    // and it failed at the Starting deadline instead of hanging.
+    CHECK(core.snapshot().fedVideo > 0);
+    CHECK(core.snapshot().error.find("playing") != std::string::npos);
+    CHECK(core.snapshot().state != player::CoreState::Playing);
+    CHECK(ticks < 500);
+}
+
+TEST_CASE("m3 core preroll_eof_cannot_bypass_startup") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.startingTimeoutNs = 100000000; // 100 ms
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    // The clip ends while startup is unresolved: draining would settle the
+    // pipeline and report an end the attempt never reached.
+    scriptClip(io, 10);
+    const int ticks = runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 500);
+    REQUIRE(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().state != player::CoreState::Draining);
+    CHECK(core.snapshot().state != player::CoreState::Done);
+    CHECK(adapter.eosCalls == 0);
+    CHECK(core.snapshot().error.find("playing") != std::string::npos);
+    CHECK(ticks < 500);
 }

@@ -3,9 +3,33 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <type_traits>
+#include <utility>
 
 namespace player {
 namespace {
+
+// PipelineStats::playingCallbacks is A9's cumulative count of genuine PLAYING
+// callbacks. It is not in this tree yet, so this lane compiles alone against
+// the readiness latch; the detection makes the A9 merge a no-op here.
+template <typename T, typename = void>
+struct HasPlayingCallbacks : std::false_type {};
+template <typename T>
+struct HasPlayingCallbacks<T, std::void_t<decltype(T::playingCallbacks)>>
+    : std::true_type {};
+
+// Transport observation count for one adapter sample. Without A9's counter it
+// is 0, so a resume can never mistake an accepted Play for a fresh callback.
+template <typename Stats>
+uint64_t snapshotTransport(const Stats& st) {
+    if constexpr (HasPlayingCallbacks<Stats>::value) return st.playingCallbacks;
+    return 0;
+}
+
+// A resume is observed only by a PLAYING callback that arrived after it.
+bool freshTransportObserved(uint64_t baseline, const PipelineStats& now) {
+    return snapshotTransport(now) != baseline;
+}
 
 int64_t distanceTo(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
 
@@ -393,11 +417,22 @@ bool PlaybackCore::pushPacket(Packet&& pkt) {
     return false;
 }
 
+bool PlaybackCore::feedReady(const PipelineStats& st) const {
+    // A9 exposes this as PipelineStats::feedReady. Until it lands, the same
+    // fact is the adapter's per-segment readiness latch: accepted Play admits
+    // media, independently of the PLAYING callback.
+    return st.loaded && st.playAccepted && st.playing;
+}
+
+bool PlaybackCore::mayPump(const PipelineStats& st) const {
+    const bool eligiblePhase =
+        snap_.state == CoreState::Loading || snap_.state == CoreState::Playing;
+    return eligiblePhase && st.generation == snap_.segment && feedReady(st) &&
+           producerSetupAcknowledged_ && !st.startupFailed &&
+           !hdrSignallingBlocks(st.hdrState) && !hdrSignallingFailed(st.hdrState);
+}
+
 bool PlaybackCore::drainFromIo(int64_t nowNs) {
-    // A seek's setup is in flight: what the producer handed off still belongs
-    // to the segment the pipeline was just flushed of, so nothing is fed until
-    // the producer acknowledges the new segment (SeekCompleted/Prepared).
-    if (awaitingLanding_ && !landingGateOpen_) return true;
     // Every stream that has a queued head is blocked by the horizon or a
     // backoff: taking more would only grow the queues. A stream with an empty
     // queue may still have packets in the handoff, so it keeps reading.
@@ -495,7 +530,7 @@ void PlaybackCore::serviceIo() {
                 // The producer reached the new segment's first packet. Only now
                 // is a presentation evidence about this segment.
                 if (setupTargetNs_ >= 0) armLanding(setupTargetNs_);
-                landingGateOpen_ = true;
+                producerSetupAcknowledged_ = true;
                 break;
             case IoEvent::Kind::EndOfInput:
                 eofSeen_ = true;
@@ -648,7 +683,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     // only after the producer acknowledged that setup, and only within the
     // target tolerance: a newer frame count alone (or the old segment's
     // sample) is not a landing.
-    if (awaitingLanding_ && landingGateOpen_ && st.hasPresentationPts &&
+    if (awaitingLanding_ && producerSetupAcknowledged_ && st.hasPresentationPts &&
         st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
         snap_.state != CoreState::Paused) {
         const int64_t delta = st.presentationPtsNs - landingTargetNs_;
@@ -683,8 +718,25 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             }
             snap_.playAccepted = st.playAccepted;
             snap_.playingObserved = st.playingObserved;
-            if (st.loaded && st.playAccepted && st.playingObserved) {
+            // Startup needs a genuine PLAYING observation for this segment. A
+            // resume needs one that arrived after it: the pre-pause callback is
+            // not evidence about the resumed transport.
+            const bool transportObserved =
+                resumePending_ ? freshTransportObserved(resumeTransportBase_, st)
+                               : st.playingObserved;
+            // Only facts of this segment can start playback: a stale
+            // generation must not bootstrap a Playing phase.
+            if (st.loaded && st.playAccepted && transportObserved &&
+                st.generation == snap_.segment) {
+                resumePending_ = false;
                 snap_.state = CoreState::Playing;
+                // A presentation observed during preroll belongs to this
+                // segment, and transport is now observed: it is checkpoint
+                // eligible until a pending landing says otherwise.
+                if (!awaitingLanding_ && havePresentation_) {
+                    snap_.hasVerifiedPosition = true;
+                    snap_.verifiedPositionNs = lastPresentationNs_;
+                }
                 stageStartNs_ = nowNs;
                 lastProgressNs_ = nowNs;
                 lastPresentationAdvanceNs_ = nowNs;
@@ -695,8 +747,9 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                 if (nowNs - stageStartNs_ > cfg_.loadTimeoutNs)
                     fail("pipeline load timed out (no LOADCOMPLETED)");
             } else if (nowNs - startingStartNs_ > cfg_.startingTimeoutNs) {
-                fail(st.playAccepted ? "pipeline never observed playing after Play"
-                                     : "pipeline never accepted Play");
+                fail(resumePending_ ? "pipeline never observed playing after resume"
+                     : st.playAccepted ? "pipeline never observed playing after Play"
+                                       : "pipeline never accepted Play");
             }
             return;
         }
@@ -768,10 +821,10 @@ void PlaybackCore::tick(int64_t nowNs) {
 
     serviceIo();
     serviceLifecycle(nowNs);
-    if (snap_.state != CoreState::Playing) return;
-    // The picture is not yet signalled: feeding it would play an undeclared
-    // transfer, so the scheduler waits for the adapter to accept the call.
-    if (hdrSignallingBlocks(pipe_.stats().hdrState)) return;
+    // Preroll is fed from Loading too: accepted Play admits bounded decoder
+    // input, while the PLAYING callback stays an independent observation.
+    const PipelineStats st = pipe_.stats();
+    if (!mayPump(st)) return;
 
     if (!drainFromIo(nowNs)) return;
     feedQueues(nowNs);
@@ -779,9 +832,10 @@ void PlaybackCore::tick(int64_t nowNs) {
     // End of application work: every packet the producer pushed before EOF is
     // consumed (its watermark), the tail is handed to the pipeline, and the
     // settling callback declares completion. A watermark that has not been
-    // reached yet is not a reason to finish early.
-    if (eofSeen_ && lastSeq_ >= eofWatermark_ && !pending_ && videoQ_.empty() &&
-        audioQ_.empty()) {
+    // reached yet is not a reason to finish early. Only an observed transport
+    // may drain: an EOF during preroll cannot bypass the startup deadline.
+    if (snap_.state == CoreState::Playing && eofSeen_ && lastSeq_ >= eofWatermark_ &&
+        !pending_ && videoQ_.empty() && audioQ_.empty()) {
         enterDraining(nowNs);
     }
     snap_.nextWakeDelayNs = sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_);
@@ -805,20 +859,23 @@ bool PlaybackCore::resume(std::string& error) {
         error = "not paused";
         return false;
     }
+    // Baseline before the call: a PLAYING callback raised from inside Play() is
+    // fresh evidence for this resume; the pre-pause callback is not.
+    const uint64_t transport = snapshotTransport(pipe_.stats());
     if (!pipe_.play()) {
         error = "pipeline refused resume";
         return false;
     }
-    // Ordinary resume: the scheduler keeps its accepted-media pacing and
-    // backoff, only the progress clock restarts. A pending seek keeps its
-    // suspended landing requirement and is re-armed from this instant.
     snap_.playAccepted = pipe_.stats().playAccepted;
-    snap_.state = CoreState::Playing;
-    lastProgressNs_ = nowNs();
-    lastTickNs_ = lastProgressNs_;
-    lastPresentationAdvanceNs_ = lastProgressNs_;
-    lastFrameCallbackNs_ = lastProgressNs_;
-    firstFrameDeadlineNs_ = lastProgressNs_ + cfg_.firstFrameTimeoutNs;
+    // An accepted resume reopens feeding, but it is not transport observation:
+    // stay pending (Loading -> SessionPhase::Starting) until a genuine PLAYING
+    // callback arrives after this point.
+    resumeTransportBase_ = transport;
+    resumePending_ = true;
+    snap_.state = CoreState::Loading;
+    const int64_t now = nowNs();
+    startingStartNs_ = now;
+    lastTickNs_ = now;
     return true;
 }
 
@@ -834,7 +891,7 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     // A new seek supersedes any earlier one: the landing fence and the
     // producer's acknowledgement both restart with this command.
     awaitingLanding_ = false;
-    landingGateOpen_ = false;
+    producerSetupAcknowledged_ = false;
     setupTargetNs_ = targetNs;
     // The seek moves the attempt to a new segment; the producer admits only the
     // new segment and drops everything already handed off for the old one.

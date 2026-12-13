@@ -146,8 +146,16 @@ public:
     // Frame-loop service (open evidence + ingest + feed + lifecycle).
     bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
-    // Observed adapter statistics for the live attempt (all zero before open).
+    // Observed adapter statistics: the live sample while the attempt still owns
+    // its core, the retained terminal sample afterwards (never defaults).
     player::PipelineStats pipelineStats() const;
+    // Terminal sample retained across teardown. `hasTerminalSample()` is false
+    // until stop() has taken it, so an unobserved sample is never published as
+    // measured zeros. The playback outcome and the cleanup result stay separate
+    // fields of the snapshot.
+    bool hasTerminalSample() const { return hasTerminalSample_; }
+    const SessionSnapshot& terminalSnapshot() const { return terminalSnapshot_; }
+    const player::PipelineStats& terminalStats() const { return terminalStats_; }
     const player::RoutePlan& route() const { return route_; }
 
 private:
@@ -173,6 +181,9 @@ private:
     bool pipelineLoaded_ = false;
     int requestedAudioStream_ = -1;
     int64_t openStartedNs_ = -1;
+    SessionSnapshot terminalSnapshot_;
+    player::PipelineStats terminalStats_;
+    bool hasTerminalSample_ = false;
 };
 
 } // namespace media

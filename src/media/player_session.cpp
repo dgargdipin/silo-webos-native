@@ -1,5 +1,6 @@
 #include "media/player_session.hpp"
 
+#include <atomic>
 #include <chrono>
 
 #include "player/load_payload.hpp"
@@ -8,6 +9,14 @@ namespace media {
 namespace {
 
 constexpr int kTeardownTimeoutMs = 1500;
+
+// Attempt ids are process-wide, never per session: one long-lived worker
+// refuses a session id it already opened, and retained evidence refuses a
+// reused attempt, so a new PlayerSession must not restart at 1.
+uint64_t allocateAttempt() {
+    static std::atomic<uint64_t> next{0};
+    return ++next;
+}
 
 } // namespace
 
@@ -164,16 +173,19 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
             return false;
         }
     }
-    // Application-allocated only for the first attempt of this object: a
-    // reused session must never repeat an identity the caller already froze.
-    const uint64_t attempt =
-        snapshot_.attempt == 0 && cfg_.attemptId != 0 ? cfg_.attemptId : snapshot_.attempt + 1;
+    // An application-allocated id wins (one identity for commands, packets,
+    // callbacks and evidence); otherwise take a process-wide id so a new
+    // session can never repeat an identity the caller already froze.
+    const uint64_t attempt = cfg_.attemptId != 0 ? cfg_.attemptId : allocateAttempt();
     snapshot_ = SessionSnapshot{};
     route_ = player::RoutePlan{};
     core_.reset();
     pipelineLoaded_ = false;
     inventory_.reset();
     openStartedNs_ = -1;
+    terminalSnapshot_ = SessionSnapshot{};
+    terminalStats_ = player::PipelineStats{};
+    hasTerminalSample_ = false;
     snapshot_.attempt = attempt;
     snapshot_.phase = SessionPhase::Opening;
     snapshot_.state = SessionState::Ready;
@@ -353,9 +365,11 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
 }
 
 player::PipelineStats PlayerSession::pipelineStats() const {
-    // The adapter outlives the core (the session owns it for the whole
-    // attempt), so the same accessor answers after stop() resolved the unload:
-    // terminal evidence keeps the final counters instead of default zeros.
+    if (core_) return core_->pipelineStats();
+    // After teardown the core is gone: the retained sample is the last real
+    // adapter evidence. The adapter itself outlives the core, so it is the
+    // fallback when a stop path did not record a sample.
+    if (hasTerminalSample_) return terminalStats_;
     return pipeline_ ? pipeline_->stats() : player::PipelineStats{};
 }
 
@@ -413,6 +427,13 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
         if (pipelineLoaded_ && pipeline_)
             unloaded = pipeline_->unload(kTeardownTimeoutMs, unloadError);
     }
+    // Take the final adapter sample while the adapter is still owned, and only
+    // after teardown resolved: the core is about to be gone, and a
+    // default-constructed sample would publish fabricated zeros as evidence.
+    if (pipeline_) {
+        terminalStats_ = pipeline_->stats();
+        hasTerminalSample_ = true;
+    }
     pipelineLoaded_ = false;
 
     snapshot_.phase = SessionPhase::Terminal;
@@ -425,6 +446,9 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
     cleanupError = cleaned ? std::string() : unloadError;
     snapshot_.state = snapshot_.outcome == SessionOutcome::Failed ? SessionState::Failed
                                                                  : SessionState::Stopped;
+    // The published terminal snapshot survives the destroyed core: the playback
+    // outcome and the cleanup result stay independent fields.
+    terminalSnapshot_ = snapshot_;
     return cleaned;
 }
 

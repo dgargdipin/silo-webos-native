@@ -1,10 +1,13 @@
 #include <doctest.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "../support/scripted_media_io.hpp"
 #include "media/player_session.hpp"
+#include "player/media_io_worker.hpp"
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -37,7 +40,11 @@ struct FakeAdapter : player::PipelineAdapter {
         // The firmware completes the load and plays without an extra Play().
         st.loaded = true;
         st.playAccepted = reportPlayAccepted;
+        // Accepted Play authorizes decoder input; PLAYING is the separate
+        // transport observation the script reports.
+        st.playing = reportPlayAccepted;
         st.playingObserved = true;
+        st.loadCompleted++;
         st.generation = 1;
         return true;
     }
@@ -58,6 +65,8 @@ struct FakeAdapter : player::PipelineAdapter {
     bool unload(int, std::string& error) override {
         ++unloads;
         if (!unloadOk) { error = "fake unload"; return false; }
+        // The teardown completion the adapter observed, like the real one.
+        st.unloadCompleted++;
         st.loaded = false;
         return true;
     }
@@ -71,7 +80,15 @@ struct FakeAdapter : player::PipelineAdapter {
         ++st.generation;
         return true;
     }
-    bool play() override { ++plays; st.playingObserved = true; return playOk; }
+    bool play() override {
+        ++plays;
+        if (!playOk) return false;
+        // An accepted resume reopens feeding; transport observation is a
+        // callback, never the ABI return value.
+        st.playAccepted = true;
+        st.playing = true;
+        return true;
+    }
     bool pause() override { ++pauses; return pauseOk; }
     // EosTracker contract: reserve the request, then settle exactly that one.
     bool pushEos() override {
@@ -177,6 +194,13 @@ struct SessionFixture {
     }
     std::string error;
 };
+
+// One sample of the real monotonic clock, in the unit every tick uses.
+int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 } // namespace
 
@@ -300,21 +324,25 @@ TEST_CASE("m3 session transport transitions and refusals are explicit") {
     CHECK_FALSE(f.session->snapshot().hasLanding);
     CHECK_FALSE(f.session->snapshot().positionVerified); // not checkpoint eligible
     REQUIRE(f.session->play());
-    CHECK(f.session->snapshot().phase == media::SessionPhase::Seeking);
-    f.fake->flushOk = false;
-    CHECK_FALSE(f.session->seekToNs(0));
-    CHECK(f.session->snapshot().phase == media::SessionPhase::Terminal);
-    CHECK(f.session->snapshot().outcome == media::SessionOutcome::Failed);
-    CHECK(f.session->snapshot().error.find("flush") != std::string::npos);
-
-    // Cleanup success is observed (unload returned true), and a failed
-    // playback is not rewritten into a natural stop by teardown.
+    // An accepted resume is readiness, not transport observation: the attempt
+    // reports Starting until a fresh PLAYING callback belongs to the resume.
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
+    CHECK(f.session->snapshot().phase != media::SessionPhase::Playing);
     REQUIRE(f.session->stop(f.error));
     CHECK(f.fake->unloads == 1);
     CHECK(f.session->snapshot().phase == media::SessionPhase::Terminal);
     CHECK(f.session->snapshot().cleanup == media::CleanupResult::Succeeded);
-    CHECK(f.session->snapshot().outcome == media::SessionOutcome::Failed);
-    CHECK(f.session->snapshot().state == media::SessionState::Failed);
+    CHECK(f.session->snapshot().outcome == media::SessionOutcome::UserStop);
+
+    // A pipeline that refuses the seek's flush is terminal with its cause.
+    SessionFixture g;
+    REQUIRE(g.session->open(SessionFixture::request(), g.error));
+    REQUIRE(g.tickTo(media::SessionPhase::Playing));
+    g.fake->flushOk = false;
+    CHECK_FALSE(g.session->seekToNs(0));
+    CHECK(g.session->snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(g.session->snapshot().outcome == media::SessionOutcome::Failed);
+    CHECK(g.session->snapshot().error.find("flush") != std::string::npos);
 }
 
 TEST_CASE("m3 session unload failure is reported") {
@@ -451,10 +479,6 @@ TEST_CASE("m3 session admits transport only in its phase") {
     // and a pause is admissible, while a second play is not (only Paused).
     CHECK(f.session->snapshot().phase == media::SessionPhase::Playing);
     CHECK_FALSE(f.session->play());
-    REQUIRE(f.session->pause());
-    CHECK(f.session->snapshot().phase == media::SessionPhase::Paused);
-    REQUIRE(f.session->play());
-    CHECK(f.session->snapshot().phase == media::SessionPhase::Playing);
 
     // A seek is admitted and publishes Seeking until the new segment lands.
     REQUIRE(f.session->seekToNs(1000000000));
@@ -465,6 +489,14 @@ TEST_CASE("m3 session admits transport only in its phase") {
     REQUIRE(f.tickTo(media::SessionPhase::Playing));
     CHECK(f.session->snapshot().hasLanding);
     CHECK(f.session->snapshot().positionVerified);
+
+    // Resume is admitted from Paused only, and it is pending transport
+    // observation rather than a claimed Playing phase.
+    REQUIRE(f.session->pause());
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Paused);
+    REQUIRE(f.session->play());
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
+    CHECK_FALSE(f.session->play()); // a pending resume is not Paused
 
     // Choosing an audio track is not an available operation here.
     CHECK_FALSE(f.session->chooseAudio(1));
@@ -517,11 +549,17 @@ TEST_CASE("m3 session admits a resume after a paused seek and lands") {
     CHECK(f.session->snapshot().hasLanding == false);
     f.io.pushVideo(0, 2000000000);
     f.io.pushVideo(0, 2100000000);
-    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    for (int i = 0; i < 200 && !f.session->snapshot().hasLanding; ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+    }
     CHECK(f.session->snapshot().hasLanding);
     CHECK(f.session->snapshot().landingTargetNs == 2000000000);
     CHECK(f.session->snapshot().positionVerified);
-    CHECK(f.session->snapshot().state == media::SessionState::Playing);
+    // The observed sample is checkpoint eligible, but the resumed transport is
+    // still unobserved: the session reports Starting, never Playing.
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
+    CHECK(f.session->snapshot().state != media::SessionState::Playing);
 }
 
 TEST_CASE("m3 session never reports a failed cleanup as success on a repeated stop") {
@@ -541,4 +579,89 @@ TEST_CASE("m3 session never reports a failed cleanup as success on a repeated st
     CHECK(f.session->snapshot().cleanup == media::CleanupResult::Failed);
     CHECK_FALSE(secondError.empty());
     CHECK(secondError == f.session->snapshot().cleanupError);
+}
+
+TEST_CASE("m3 session pause_resume_requires_current_transport_evidence [resume-a9]") {
+    SessionFixture f;
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    REQUIRE(f.session->pause());
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Paused);
+
+    f.io.pushVideo(0, 100000000); // media is available for the resumed transport
+    REQUIRE(f.session->play());
+    // An accepted Play is readiness, not observation: the session is Starting
+    // the instant resume returns, never Playing.
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
+    CHECK(f.session->snapshot().state != media::SessionState::Playing);
+    for (int i = 0; i < 100; ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+    }
+    // Still pending: the pre-pause PLAYING is not evidence about the resumed
+    // transport. [resume-a9] the positive path needs A9's cumulative
+    // PipelineStats::playingCallbacks, which a fresh PLAYING callback advances.
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
+    CHECK(f.session->snapshot().state != media::SessionState::Playing);
+}
+
+TEST_CASE("m3 session terminal_adapter_sample_survives_stop") {
+    SessionFixture f;
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    f.io.pushVideo(0, 0);
+    f.session->tick(f.nowNs);
+    f.nowNs += 1000000;
+    REQUIRE(f.session->stop(f.error));
+
+    // The core is gone: the retained sample is the final adapter evidence, not
+    // a default-constructed record published as measured zeros.
+    CHECK(f.session->hasTerminalSample());
+    const player::PipelineStats& terminal = f.session->terminalStats();
+    CHECK(terminal.loadCompleted == 1);   // historical: the Load completed
+    CHECK_FALSE(terminal.loaded);         // current: the pipeline was unloaded
+    CHECK(terminal.unloadCompleted == 1); // observed teardown completion
+    CHECK(terminal.fedVideoPackets > 0);
+    CHECK(f.session->pipelineStats().unloadCompleted == 1);
+    // Playback outcome and cleanup result stay independent fields.
+    CHECK(f.session->terminalSnapshot().outcome == media::SessionOutcome::UserStop);
+    CHECK(f.session->terminalSnapshot().cleanup == media::CleanupResult::Succeeded);
+    CHECK(f.session->terminalSnapshot().attempt == f.session->snapshot().attempt);
+}
+
+TEST_CASE("m3 session reopen_uses_fresh_worker_attempt") {
+    player::MediaIoWorker worker;
+    uint64_t previous = 0;
+    for (int open = 0; open < 2; ++open) {
+        auto adapter = std::make_unique<FakeAdapter>();
+        FakeAdapter* fake = adapter.get();
+        media::PlayerSession session(worker, std::move(adapter));
+        std::string error;
+        REQUIRE(session.open(mediaRequest(fixture("spike-clear.mkv")), error));
+        // One worker, two consecutive opens: the attempt identity advances, so
+        // the worker never refuses a reused session id and evidence can tell
+        // the attempts apart.
+        CHECK(session.snapshot().attempt > previous);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!session.snapshot().firstFrameSeen &&
+               session.snapshot().phase != media::SessionPhase::Terminal &&
+               std::chrono::steady_clock::now() < deadline) {
+            session.tick(steadyNs());
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        REQUIRE_MESSAGE(session.snapshot().firstFrameSeen, session.snapshot().error);
+        CHECK(fake->loads == 1);
+        if (open > 0) CHECK(session.snapshot().attempt != previous);
+        previous = session.snapshot().attempt;
+
+        REQUIRE(session.stop(error));
+        // Each attempt retains its own terminal sample after teardown.
+        CHECK(session.hasTerminalSample());
+        CHECK(session.terminalSnapshot().attempt == previous);
+        CHECK(session.terminalStats().loadCompleted == 1);
+        CHECK(session.terminalStats().unloadCompleted == 1);
+        CHECK(session.terminalStats().fedVideoPackets > 0);
+    }
+    CHECK(worker.stats().packetsPushed > 0);
 }

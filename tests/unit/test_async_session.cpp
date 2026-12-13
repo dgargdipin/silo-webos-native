@@ -10,6 +10,8 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "media/player_session.hpp"
 #include "player/media_io_worker.hpp"
@@ -46,17 +48,45 @@ struct FixtureAdapter final : player::PipelineAdapter {
     int loads = 0, unloads = 0, eosCalls = 0;
     uint64_t requests = 0;
     bool publishFrames = true;
+    // Firmware orderings the device consult leaves open: PLAYING only after the
+    // first accepted Feed, a decoder that refuses the head N times, and a
+    // sample whose generation does not belong to the attempt's segment.
+    bool observePlayingAfterFirstFeed = false;
+    int refuseVideoFeeds = 0;
+    // Model a current segment this attempt never set up: the sample that
+    // establishes the attempt's generation is its own, every later sample
+    // reports another one (as a flush of a segment this attempt does not own).
+    bool reportStaleGeneration = false;
+    mutable int samplesSinceLoad = 0;
+    std::vector<std::pair<uint64_t, int64_t>> videoSubmissions; // (seq, pts)
+    uint64_t firstAcceptedVideoSeq = 0;
+    bool firstAcceptedSawObservation = false;
 
     bool load(const player::LoadSpec& spec, std::string& error) override {
         ++loads;
         if (spec.videoCodec.empty()) { error = "no video codec"; return false; }
         st.loaded = true;
         st.playAccepted = true;
-        st.playingObserved = true;
+        // Accepted Play admits media; PLAYING stays the separate observation.
+        st.playing = true;
+        st.playingObserved = !observePlayingAfterFirstFeed;
         st.generation = 1;
+        samplesSinceLoad = 0;
         return true;
     }
     player::FeedResult feed(const player::Packet& p) override {
+        if (p.kind == player::StreamKind::Video) {
+            videoSubmissions.emplace_back(p.seq, p.ptsNs);
+            if (refuseVideoFeeds > 0) {
+                --refuseVideoFeeds;
+                ++st.feedBufferFull;
+                return player::FeedResult::BufferFull;
+            }
+            if (firstAcceptedVideoSeq == 0) {
+                firstAcceptedVideoSeq = p.seq;
+                firstAcceptedSawObservation = st.playingObserved;
+            }
+        }
         if (p.kind == player::StreamKind::Video && firstVideoBytes.empty() && p.data)
             firstVideoBytes = p.data->substr(0, 4);
         if (publishFrames && p.kind == player::StreamKind::Video && p.hasPts) {
@@ -64,6 +94,8 @@ struct FixtureAdapter final : player::PipelineAdapter {
             st.presentationPtsNs = p.ptsNs;
             ++st.frameReady;
         }
+        if (observePlayingAfterFirstFeed && p.kind == player::StreamKind::Video)
+            st.playingObserved = true;
         return player::FeedResult::Ok;
     }
     bool unload(int, std::string& error) override {
@@ -93,7 +125,12 @@ struct FixtureAdapter final : player::PipelineAdapter {
     }
     void armSeek() override {}
     bool setHdrInfo(const std::string&) override { return true; }
-    player::PipelineStats stats() const override { return st; }
+    player::PipelineStats stats() const override {
+        player::PipelineStats sample = st;
+        if (reportStaleGeneration && ++samplesSinceLoad > 1)
+            sample.generation = st.generation + 100;
+        return sample;
+    }
 };
 
 // Drives the frame loop with the real clock until `done` or the deadline. The
@@ -225,6 +262,83 @@ TEST_CASE("m3 async session reports an unreadable resource as Failed, never as a
     std::string cleanupError;
     CHECK(session.stop(cleanupError));
     std::filesystem::remove(path);
+}
+
+TEST_CASE("m3 async session starts when playing depends on feed") {
+    const std::string media = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(media.empty());
+    player::MediaIoWorker worker;
+    auto adapter = std::make_unique<FixtureAdapter>();
+    FixtureAdapter* fake = adapter.get();
+    fake->observePlayingAfterFirstFeed = true; // PLAYING depends on accepted Feed
+    media::PlayerSession session(worker, std::move(adapter));
+
+    std::string error;
+    REQUIRE(session.open(request(media), error));
+    REQUIRE(runUntil(session, [&] {
+        return session.snapshot().phase == media::SessionPhase::Playing;
+    }));
+    // The attempt prerolled while the transport was unobserved: the first
+    // accepted Feed happened before any PLAYING callback, and it worked.
+    CHECK_FALSE(fake->firstAcceptedSawObservation);
+    CHECK(session.snapshot().fedVideo > 0);
+    CHECK(session.snapshot().playingObserved);
+    std::string cleanupError;
+    CHECK(session.stop(cleanupError));
+}
+
+TEST_CASE("m3 async session starting_feed_retains_refused_head") {
+    const std::string media = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(media.empty());
+    player::MediaIoWorker worker;
+    auto adapter = std::make_unique<FixtureAdapter>();
+    FixtureAdapter* fake = adapter.get();
+    fake->observePlayingAfterFirstFeed = true;
+    fake->refuseVideoFeeds = 3; // the decoder refuses the head three times
+    media::PlayerSession session(worker, std::move(adapter));
+
+    std::string error;
+    REQUIRE(session.open(request(media), error));
+    REQUIRE(runUntil(session, [&] { return session.snapshot().fedVideo > 0; }));
+    // A refused head is retried as the same packet: identity before and after
+    // the refusals is sequence and timestamp, never a substitute packet.
+    REQUIRE(fake->videoSubmissions.size() >= 4);
+    CHECK(fake->videoSubmissions[0] == fake->videoSubmissions[1]);
+    CHECK(fake->videoSubmissions[0] == fake->videoSubmissions[3]);
+    CHECK(fake->firstAcceptedVideoSeq == fake->videoSubmissions[0].first);
+    CHECK(session.snapshot().refused > 0);
+    CHECK(session.snapshot().fedVideo > 0);
+    // The head was retained and accepted before PLAYING was observed.
+    CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+    REQUIRE(runUntil(session, [&] {
+        return session.snapshot().phase == media::SessionPhase::Playing;
+    }));
+    std::string cleanupError;
+    CHECK(session.stop(cleanupError));
+}
+
+TEST_CASE("m3 async session stale_generation_cannot_bootstrap_playback") {
+    const std::string media = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(media.empty());
+    player::MediaIoWorker worker;
+    auto adapter = std::make_unique<FixtureAdapter>();
+    FixtureAdapter* fake = adapter.get();
+    fake->reportStaleGeneration = true; // the sample belongs to another segment
+    media::PlayerSession session(worker, std::move(adapter));
+
+    std::string error;
+    REQUIRE(session.open(request(media), error));
+    for (int i = 0; i < 200; ++i) {
+        session.tick(monoNs());
+        std::this_thread::sleep_for(1ms);
+    }
+    // Readiness from a segment this attempt does not own starts nothing.
+    CHECK(session.snapshot().phase != media::SessionPhase::Playing);
+    CHECK(session.snapshot().fedVideo == 0);
+    CHECK(session.snapshot().fedAudio == 0);
+    CHECK(fake->videoSubmissions.empty());
+    std::string cleanupError;
+    CHECK(session.stop(cleanupError));
 }
 
 #endif // SILO_HAVE_FFMPEG

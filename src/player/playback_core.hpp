@@ -91,8 +91,9 @@ struct CoreConfig {
     // Load budget: from start() until LOADCOMPLETED.
     int64_t loadTimeoutNs = 15LL * 1000 * 1000 * 1000;
     // Starting budget: from the observed LOADCOMPLETED until this attempt's
-    // Play was accepted and playback was observed. Separate from Load so a
-    // late load cannot consume the transport budget.
+    // Play was accepted and playback was observed. A resume restarts it: an
+    // accepted resume stays pending until fresh transport observation.
+    // Separate from Load so a late load cannot consume the transport budget.
     int64_t startingTimeoutNs = 10LL * 1000 * 1000 * 1000;
     int64_t firstFrameTimeoutNs = 20LL * 1000 * 1000 * 1000;
     int64_t stallTimeoutNs = 15LL * 1000 * 1000 * 1000;
@@ -247,6 +248,14 @@ private:
     // open the landing gate, EndOfInput carries the watermark, and
     // Failed/Cancelled/Closed are explicit outcomes rather than a quiet end.
     void serviceIo();
+    // Transport readiness for one coherent adapter sample: the current
+    // pipeline admits elementary data (A9's `feedReady` fact), independent of
+    // the PLAYING callback.
+    bool feedReady(const PipelineStats& st) const;
+    // Whether this attempt may submit media now: an eligible phase, the same
+    // segment, acknowledged producer setup, accepted transport and no blocking
+    // or refused HDR declaration.
+    bool mayPump(const PipelineStats& st) const;
     // Pop handed-off packets into the queues, bounded per tick and paced by
     // the scheduler; nothing is converted or decoded here.
     bool drainFromIo(int64_t nowNs);
@@ -279,9 +288,14 @@ private:
     bool eosSent_ = false;
     bool awaitingLanding_ = false; // seek issued, no qualified presentation yet
     // The producer acknowledged the current setup (Prepared / SeekCompleted).
-    // Until then a presentation is not landing evidence: the new segment is
-    // not proven to be reading yet.
-    bool landingGateOpen_ = false;
+    // Until then a presentation is not landing evidence (the new segment is not
+    // proven to be reading yet), and no media is pumped into a segment whose
+    // setup was never acknowledged.
+    bool producerSetupAcknowledged_ = false;
+    // A resume is pending until a PLAYING callback arrives after it: an
+    // accepted Play is readiness, never transport observation.
+    bool resumePending_ = false;
+    uint64_t resumeTransportBase_ = 0;
     int64_t setupTargetNs_ = -1; // target the pending setup was posted for
     int64_t stageStartNs_ = 0;     // load/drain stage origin
     int64_t startingStartNs_ = 0;  // observed LOADCOMPLETED origin
