@@ -504,7 +504,10 @@ struct MediaIoWorker::Impl {
                 }
                 return;
             }
-            ++packetsRead;
+            // A packet is counted as read only once its outcome is known, so the
+            // ledger balances at every instant, not just at quiescence: a
+            // snapshot taken while one packet is in flight must not show it as
+            // read-but-unaccounted.
             if (packet.kind == StreamKind::Subtitle) {
                 // Cues are decoded where they are rendered, so they never cross
                 // the A/V handoff: the selected track goes to the subtitle lane
@@ -515,10 +518,12 @@ struct MediaIoWorker::Impl {
                 } else {
                     ++packetsFiltered;
                 }
+                ++packetsRead;
                 continue;
             }
             if (!isSelected(packet)) {
                 ++packetsFiltered;
+                ++packetsRead;
                 continue;
             }
             if (packet.kind == StreamKind::Video && converter && converter->active()) {
@@ -526,6 +531,7 @@ struct MediaIoWorker::Impl {
                 if (cfg.failConversion || !converter->convert(packet, converted)) {
                     // Never hand AVCC bytes to a consumer that expects Annex-B.
                     ++packetsFailed;
+                    ++packetsRead;
                     publishFailed(key, attempt, "bitstream conversion failed for stream " +
                                                     std::to_string(packet.streamIndex));
                     return;
@@ -538,6 +544,7 @@ struct MediaIoWorker::Impl {
             // pushPacket, so it is a failure instead of a stall.
             if (bytes > cfg.limits.maxBytes) {
                 ++packetsFailed;
+                ++packetsRead;
                 publishFailed(key, attempt, "packet of " + std::to_string(bytes) +
                                                " bytes exceeds the handoff byte budget");
                 return;
@@ -551,9 +558,11 @@ struct MediaIoWorker::Impl {
                 // closing, or its identity advanced; the evidence belongs to
                 // settle()/the new segment.
                 ++packetsRefused;
+                ++packetsRead;
                 return;
             }
             ++packetsPushed;
+            ++packetsRead;
             bytesPushed += bytes;
             lastPushed = sequence;
         }

@@ -1296,6 +1296,8 @@ TEST_CASE("m3 media worker re-primes a switched audio track near the requested p
     // The superseded track is not read any more, so no packet of it belongs to
     // the new segment.
     CHECK_FALSE(oldTrackAfterReprime);
+    // The ledger balances at every instant, including while a packet is in
+    // flight, so this must not depend on where the snapshot lands.
     CHECK(accountingBalances(worker.stats()));
 
     // The close the controller owes after a switch names the attempt as it now
