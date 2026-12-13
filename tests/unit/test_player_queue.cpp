@@ -787,6 +787,47 @@ TEST_CASE("eos tracker: an old duplicate after rearming is rejected by its load 
     CHECK(eos.requested() == 2);
 }
 
+TEST_CASE("eos tracker: a callback from an older load context cannot settle or clear the current EOS") {
+    // An old UNLOADCOMPLETED/ENDOFSTREAM arrives after the next Load has
+    // registered. It must be rejected by identity before it can clear the
+    // current pending request or prove teardown for the current pipeline.
+    player::EosTracker eos;
+    eos.setCallbackContext(1);
+    eos.reset(1);
+    eos.setCallbackContext(2); // next Load registered
+    eos.reset(2);
+    REQUIRE(eos.request() == 1);
+    CHECK_FALSE(eos.acceptsContext(1));
+    CHECK(eos.acceptsContext(2));
+    CHECK_FALSE(eos.onCallbackFrom(1)); // stale Load-1 event
+    CHECK(eos.pending() == 1);          // the current pending EOS survives
+    CHECK_FALSE(eos.settled());
+    // The genuine callback from the current context still settles it.
+    CHECK(eos.onCallbackFrom(2));
+    CHECK(eos.completed() == 1);
+}
+
+TEST_CASE("eos tracker: a stale-context callback is not teardown proof") {
+    player::EosTracker eos;
+    eos.setCallbackContext(1);
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    eos.reset(2);             // flush/load while request 1 is in flight
+    eos.setCallbackContext(2); // next Load registered
+    CHECK_FALSE(eos.onCallbackFrom(1)); // old Load's late callback
+    CHECK(eos.hardFenced());           // still no rearm: nothing was proven
+    CHECK(eos.request() == 0);
+}
+
+TEST_CASE("eos tracker: callback context is the Load registration, not the segment generation") {
+    player::EosTracker eos;
+    eos.setCallbackContext(7);
+    eos.reset(7);
+    eos.reset(8); // flush: the generation moves, the registration does not
+    CHECK(eos.acceptsContext(7));
+    CHECK_FALSE(eos.acceptsContext(8));
+}
+
 TEST_CASE("eos tracker: teardown proof outlives a callback and its duplicate") {
     // Reproduced: reset -> old callback -> duplicate -> teardown -> next load
     // stayed permanently hard-fenced because the pre-teardown callback count
@@ -980,6 +1021,7 @@ TEST_CASE("pipeline stats json: EOS evidence is keyed by generation and request"
     st.eosSettled = false;
     st.eosRearmBlocked = true;
     st.fencedFrames = 4;
+    st.staleCallbacks = 3;
     const auto j = nlohmann::json::parse(player::pipelineStatsJson(st));
     // A pending request 2 in generation 3 is never settled by the completion
     // of request 1 in generation 2.
@@ -995,6 +1037,7 @@ TEST_CASE("pipeline stats json: EOS evidence is keyed by generation and request"
     CHECK(j["eosSettled"] == false);
     CHECK(j["eosRearmBlocked"] == true);
     CHECK(j["fencedFrames"] == 4);
+    CHECK(j["staleCallbacks"] == 3);
 }
 
 TEST_CASE("pipeline stats json: presentation validity is explicit") {

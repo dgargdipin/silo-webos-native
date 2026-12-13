@@ -109,6 +109,7 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["eosCallbacks"] = s.eosCallbacks;
     j["eosStaleRejected"] = s.eosStaleRejected;
     j["fencedFrames"] = s.fencedFrames;
+    j["staleCallbacks"] = s.staleCallbacks;
     json events = json::array();
     for (const std::string& e : s.recentEvents) events.push_back(e);
     j["recentEvents"] = std::move(events);

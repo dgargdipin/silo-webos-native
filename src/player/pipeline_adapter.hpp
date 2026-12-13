@@ -32,6 +32,7 @@ struct PipelineStats {
     uint64_t endOfStream = 0;
     uint64_t frameReady = 0;
     uint64_t fencedFrames = 0; // FRAMEREADY rejected by the seek fence (not progress)
+    uint64_t staleCallbacks = 0; // callback from an older Load registration: rejected
     uint64_t bufferFullEvents = 0;
     uint64_t droppedFrames = 0;
     uint64_t errors = 0;
@@ -168,6 +169,11 @@ public:
     // rejected even after rearming: identity, not ordering.
     void setCallbackContext(uint64_t context) { context_ = context; }
     uint64_t callbackContext() const { return context_; }
+    // True when the callback came from the current Load registration. An
+    // adapter must check this before processing ANY event: an old
+    // UNLOADCOMPLETED would otherwise clear a current pending EOS and satisfy
+    // unload() with a teardown that belongs to a previous pipeline.
+    bool acceptsContext(uint64_t context) const { return context == context_; }
 
     bool onCallback() { return onCallbackFrom(context_); }
 

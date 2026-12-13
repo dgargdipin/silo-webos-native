@@ -32,11 +32,13 @@ namespace {
 class StarfishPipeline final : public PipelineAdapter {
 public:
     ~StarfishPipeline() override {
-        if (api_) {
+        const auto api = pinApi();
+        if (api) {
             std::string err;
             unload(300, err);
-            api_.reset();
         }
+        std::lock_guard<std::mutex> lock(mutex_);
+        api_.reset();
     }
 
     // The TV libraries throw C++ exceptions across the ABI (observed:
@@ -83,15 +85,12 @@ public:
 
     bool load(const LoadSpec& spec, std::string& error) override {
         uint64_t loadContext = 0;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pendingHdr_.clear();
-        }
-        api_.reset();
+        std::shared_ptr<StarfishMediaAPIs> retired;
         {
             // Reset BEFORE Load: a synchronous LOADCOMPLETED callback may
             // set readiness during the call; resetting after would erase it.
             std::lock_guard<std::mutex> lock(mutex_);
+            pendingHdr_.clear();
             stats_.playing = false;
             stats_.playingObserved = false;
             stats_.hasPresentationPts = false;
@@ -109,9 +108,18 @@ public:
             eos_.reset(stats_.generation);
             eos_.setCallbackContext(loadContext);
             syncEosStats();
+            // Retire the previous pipeline only after the new context is
+            // current: its late callbacks are then rejected by the gate.
+            retired = std::move(api_);
         }
-        api_ = std::make_unique<StarfishMediaAPIs>();
-        StarfishMediaAPIs* api = api_.get();
+        // Release the previous pipeline OUTSIDE the lock: its teardown may
+        // invoke a callback synchronously, and onEvent takes mutex_.
+        retired.reset();
+        auto api = std::make_shared<StarfishMediaAPIs>();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            api_ = api;
+        }
         bool notifyOk = false;
         guarded([&] { notifyOk = api->notifyForeground(); return notifyOk; }, "notifyForeground");
         if (!notifyOk) std::fprintf(stderr, "silo-player: notifyForeground failed\n");
@@ -149,7 +157,10 @@ public:
             error = "Starfish Load failed (payload follows in log)";
             recordError(error);
             std::fprintf(stderr, "silo-player: Load payload: %s\n", payload.c_str());
-            api_.reset();
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                api_.reset();
+            }
             return false;
         }
         {
@@ -168,7 +179,7 @@ public:
     }
 
     FeedResult feed(const Packet& packet) override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) {
             recordError("feed before load");
             std::lock_guard<std::mutex> lock(mutex_);
@@ -186,11 +197,11 @@ public:
         if (packet.kind == StreamKind::Video) {
             const SeekSetup::Action action = seek_.onVideoFeed();
             if (action == SeekSetup::Action::ApplySequence) {
-                applySeekSequence(api, packet.feedPtsNs());
+                applySeekSequence(api.get(), packet.feedPtsNs());
             } else if (action == SeekSetup::Action::RetrySegment) {
-                retryPendingSegmentEvent(api);
+                retryPendingSegmentEvent(api.get());
             } else if (pendingSeg_) {
-                retryPendingSegmentEvent(api);
+                retryPendingSegmentEvent(api.get());
             } else if (pendingStart_) {
                 bool loaded = false;
                 {
@@ -199,7 +210,7 @@ public:
                 }
                 if (loaded) { // Kodi runs this from the LOADCOMPLETED state
                     pendingStart_ = false;
-                    applyStartSequence(api, packet.feedPtsNs());
+                    applyStartSequence(api.get(), packet.feedPtsNs());
                 }
             }
         }
@@ -240,7 +251,7 @@ public:
     }
 
     bool unload(int timeoutMs, std::string& error) override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return true;
         uint64_t before;
         {
@@ -270,7 +281,7 @@ public:
     }
 
     bool flush() override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         // Close the presentation fence BEFORE the ABI call: a callback racing
         // the flush must not republish the old segment. It stays closed
@@ -300,7 +311,7 @@ public:
     }
 
     bool play() override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         bool ok = false;
         guarded([&] { ok = api->Play(); return ok; }, "Play");
@@ -310,7 +321,7 @@ public:
     }
 
     bool pause() override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         bool ok = false;
         guarded([&] { ok = api->Pause(); return ok; }, "Pause");
@@ -318,7 +329,7 @@ public:
     }
 
     bool pushEos() override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         // Reserve the request BEFORE entering the ABI: the firmware may call
         // back synchronously from inside pushEOS(), and that completion must
@@ -354,7 +365,7 @@ public:
     }
 
     bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         using Fn = bool (StarfishMediaAPIs::*)(const std::string&, const std::string&);
         // ARM EABI member-function pointer = {code address, this-adjust}.
@@ -382,7 +393,7 @@ public:
     }
 
     bool setTimeToDecode(int64_t ptsNs) override {
-        StarfishMediaAPIs* api = api_.get();
+        auto api = pinApi();
         if (!api) return false;
         const std::string payload = buildSetTimeToDecodePayload(ptsNs);
         bool ok = false;
@@ -391,7 +402,8 @@ public:
     }
 
     bool sendSegmentEvent() override {
-        return trySendSegmentEvent(api_.get()) == SegResult::Ok;
+        const auto api = pinApi();
+        return trySendSegmentEvent(api.get()) == SegResult::Ok;
     }
 
     // True when accepted: sent immediately (already loaded) or stored
@@ -410,7 +422,8 @@ public:
             std::fprintf(stderr, "silo-player: setHdrInfo deferred until LOADCOMPLETED\n");
             return true;
         }
-        return fireHdrPayload(api_.get(), payloadJson);
+        const auto api = pinApi();
+        return fireHdrPayload(api.get(), payloadJson);
     }
 
     void armSeek() override { seek_.arm(); }
@@ -422,6 +435,15 @@ public:
 
 private:
     enum class SegResult { Ok, NullPipeline, Failed };
+
+    // Pin the current API for the duration of an unlocked ABI call. load()
+    // replaces api_ under mutex_, but a pinned copy keeps the object alive
+    // until the call (or callback) completes: no raw pointer survives a
+    // possible replacement.
+    std::shared_ptr<StarfishMediaAPIs> pinApi() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return api_;
+    }
 
     // Distinct failure reasons (null api/player/pipeline vs exception)
     // to stderr + stats. NullPipeline is deferrable (retry on next
@@ -614,9 +636,20 @@ private:
         bool notify = false;
         bool wantPlay = false;
         std::string wantHdr;
-        StarfishMediaAPIs* api = api_.get();
+        std::shared_ptr<StarfishMediaAPIs> api;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            // The registration context identifies the Load that produced this
+            // callback. Reject a stale one BEFORE any event is processed: an
+            // old UNLOADCOMPLETED would otherwise clear a pending EOS and
+            // satisfy unload() with a previous pipeline's teardown.
+            if (!eos_.acceptsContext(callbackContext)) {
+                stats_.staleCallbacks++;
+                return;
+            }
+            // Pin under the same lock that guards api_: a concurrent load()
+            // replacement cannot destroy the pipeline while this callback runs.
+            api = api_;
             {
                 // Raw callback trail: names where known, numbers always.
                 const char* name = type == PF_EVENT_TYPE_FRAMEREADY ? "FRAMEREADY"
@@ -759,7 +792,7 @@ private:
                     break;
             }
         }
-        if (!wantHdr.empty() && api) fireHdrPayload(api, wantHdr);
+        if (!wantHdr.empty() && api) fireHdrPayload(api.get(), wantHdr);
         if (wantPlay && api) {
             bool ok = false;
             guarded([&] { ok = api->Play(); return ok; }, "Play");
@@ -779,7 +812,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     PipelineStats stats_;
-    std::unique_ptr<StarfishMediaAPIs> api_;
+    std::shared_ptr<StarfishMediaAPIs> api_; // guarded by mutex_
     bool pendingStart_ = false; // main-thread only (feed path)
     SeekSetup seek_;        // post-flush fence, shared with the callback thread
     bool pendingSeg_ = false; // main-thread only (feed path)
