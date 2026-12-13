@@ -28,11 +28,15 @@ digits, or null when that artifact was not staged). The document is also passed
 inline as SILO_STAGE_IDENTITY_JSON (and in launch-env.sh), because a TV-side
 wrapper cannot read a host path. The stage command installs it in the app
 directory; after the stage manifest is merged the runner rewrites the same path
-with the exact final identity, so the launch wrapper must install the final
-SILO_STAGE_IDENTITY_JSON as spike.identity.json before Luna starts the app.
-The app publishes the staged identity back in /state.run, and ok requires it to
-match the runner's final identity, so a wrapper that did not install it fails
-as artifact-mismatch instead of silently running with a stale descriptor.
+with the exact final identity, so the install command must install the final
+SILO_STAGE_IDENTITY_JSON as spike.identity.json on the DEVICE. The runner does
+not trust a reread of its own host file: the install command copies the
+descriptor it reads back from the device into SILO_IDENTITY_READBACK, and a
+readback that is not the final identity aborts the run before Luna is
+dispatched. The app publishes the staged identity back in /state.run, and ok
+requires it to match the runner's final identity, so a wrapper that installed
+something else fails as artifact-mismatch instead of silently running with a
+stale descriptor.
 
 Token: SILO_DEBUG_TOKEN or --token-file (never logged).
 Exit: 0 only for outcome "ok"; every other outcome is nonzero and named in
@@ -72,6 +76,13 @@ MIN_ZERO_FRAME_GRACE_MS = (PLAYER_FIRST_FRAME_MS + PLAYER_PREROLL_ESCAPE_MS
 FAILED_STAGES = ("failed", "error")
 FAILED_OUTCOMES = ("failed", "error", "rejected", "timeout", "cancelled")
 SUCCESS_OUTCOMES = ("ok", "success", "completed", "done")
+
+# The exact EOS identity the app may publish in /state.session. A value that is
+# not a whole number (a boolean, a fraction or an explicit null) is corrupt
+# evidence: it is never truncated and never aliases a different request.
+EOS_IDENTITY_FIELDS = ("generation", "eosRequested", "eosCompleted", "eosPending",
+                       "eosPendingGeneration", "eosSettledRequest",
+                       "eosSettledGeneration")
 
 
 # ---------------------------------------------------------------- helpers
@@ -342,18 +353,34 @@ def eos_completion(session, counters):
     a boolean, or a settled generation without its settled request is corrupt
     evidence and is rejected before any legacy fallback. The flat settled flag
     is a legacy fallback only when the app publishes no typed counters.
+
+    An ABSENT identity field is legacy: the app never had it, so the counters
+    fallback may still apply. An EXPLICIT null is different -- the app claims
+    the identity exists but is unknown -- and it is rejected exactly like a
+    fraction or a boolean: an unknown identity cannot prove the current
+    request settled.
     """
-    gen = exact_int(session.get("generation"))
-    req = exact_int(session.get("eosRequested"))
-    comp = exact_int(session.get("eosCompleted"))
-    pending = exact_int(session.get("eosPending"))
-    settled_req = exact_int(session.get("eosSettledRequest"))
-    settled_gen = exact_int(session.get("eosSettledGeneration"))
+    explicit_null = session.get("eosExplicitNull") or ()
+
+    def identity(name):
+        value = exact_int(session.get(name))
+        if value is None and name in explicit_null:
+            return _INVALID
+        return value
+
+    gen = identity("generation")
+    req = identity("eosRequested")
+    comp = identity("eosCompleted")
+    pending = identity("eosPending")
+    pending_gen = identity("eosPendingGeneration")
+    settled_req = identity("eosSettledRequest")
+    settled_gen = identity("eosSettledGeneration")
     flat = counters.get("eosSettled")
 
     # A noninteger identity cannot prove anything: never truncate it, never
     # let it fall through to the flat flag or to inherited legacy counters.
-    if any(v is _INVALID for v in (gen, req, comp, pending, settled_req, settled_gen)):
+    if any(v is _INVALID for v in (gen, req, comp, pending, pending_gen,
+                                   settled_req, settled_gen)):
         return False, None, None
 
     # A reserved request is pending until its callback settles it: neither a
@@ -518,6 +545,10 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "eosPendingGeneration": session_g.get("eosPendingGeneration"),
             "eosSettledRequest": session_g.get("eosSettledRequest"),
             "eosSettledGeneration": session_g.get("eosSettledGeneration"),
+            # Identity keys the app published as an explicit null: a claim of
+            # unknown identity, not an absent legacy field (see eos_completion).
+            "eosExplicitNull": sorted(k for k in EOS_IDENTITY_FIELDS
+                                      if k in session_g and session_g[k] is None),
             "unloadCompleted": session_g.get("unloadCompleted"),
             "firstFailure": first_failure,
             "outcome": session_g.get("outcome"),
@@ -1312,8 +1343,18 @@ def self_test():
         pinned_bin = sha256_file(elf_path)
         pinned_fix = sha256_file(fixture_path)
         declared_path = os.path.join(tmp, "declared.json")
+        final_identity = {"runId": "run-1", "binarySha256": pinned_bin,
+                          "fixtureSha256": pinned_fix}
+        matching_path = os.path.join(tmp, "matching.identity.json")
+        stale_path = os.path.join(tmp, "stale.identity.json")
+        with open(matching_path, "w") as f:
+            json.dump(final_identity, f)
+        with open(stale_path, "w") as f:
+            json.dump(dict(final_identity, binarySha256="0" * 64), f)
+        install_match = "cp %s \"$SILO_IDENTITY_READBACK\"" % shlex.quote(matching_path)
+        install_stale = "cp %s \"$SILO_IDENTITY_READBACK\"" % shlex.quote(stale_path)
 
-        def mocked_run(declared, launch=""):
+        def mocked_run(declared, launch="", install=install_match):
             with open(declared_path, "w") as f:
                 json.dump(declared, f)
             out = tempfile.mkdtemp(dir=tmp)
@@ -1322,7 +1363,8 @@ def self_test():
                 binary=elf_path, binary_elf="", fixture=fixture_path,
                 staged_fixture="", pre_cmd="", cleanup_cmd="", flag=[],
                 stage_cmd="cp %s \"$SILO_STAGE_MANIFEST\"" % shlex.quote(declared_path),
-                launch_cmd=launch, state_url="http://127.0.0.1:1/state")
+                install_cmd=install, launch_cmd=launch,
+                state_url="http://127.0.0.1:1/state")
             return run_locked(args, "tok", {}), out
 
         code, out = mocked_run({"binarySha256": "c" * 64, "fixtureSha256": "e" * 64})
@@ -1366,8 +1408,8 @@ def self_test():
                 or "export SILO_FIXTURE_SHA256=" + pinned_fix not in launch_env):
             failures.append("launch env must transport the identity file and hashes: %r"
                             % launch_env)
-        # The final document travels inline too: a TV-side wrapper cannot read
-        # the host path, so this is the copy it installs before Luna starts.
+        # The final document travels inline too: a TV-side install command
+        # cannot read the host path.
         inline = [line for line in launch_env.splitlines()
                   if line.startswith("export SILO_STAGE_IDENTITY_JSON=")]
         if len(inline) != 1:
@@ -1376,11 +1418,46 @@ def self_test():
         else:
             parts = shlex.split(inline[0])
             if (len(parts) != 2 or not parts[1].startswith("SILO_STAGE_IDENTITY_JSON=")
-                    or json.loads(parts[1].split("=", 1)[1])
-                    != {"runId": "run-1", "binarySha256": pinned_bin,
-                        "fixtureSha256": pinned_fix}):
+                    or json.loads(parts[1].split("=", 1)[1]) != final_identity):
                 failures.append("launch env identity JSON must be the final identity: %r"
                                 % inline[0])
+
+        # Final descriptor: the prelaunch proof is the DEVICE-side readback the
+        # install command writes, not a reread of the host file. A stale
+        # readback must abort before Luna dispatch.
+        marker = os.path.join(tmp, "launched")
+        dispatch = "touch %s" % shlex.quote(marker)
+        code, out = mocked_run({"binarySha256": pinned_bin, "fixtureSha256": pinned_fix},
+                               launch=dispatch, install=install_stale)
+        with open(os.path.join(out, "final.json")) as f:
+            final = json.load(f)
+        if code == 0 or final["outcome"] != "identity-error":
+            failures.append("a stale device descriptor must abort before launch: %r %r"
+                            % (code, final.get("outcome")))
+        if os.path.exists(marker):
+            failures.append("a stale device descriptor must not dispatch Luna")
+
+        # A launch with no device-side install cannot verify what the app reads.
+        code, out = mocked_run({"binarySha256": pinned_bin, "fixtureSha256": pinned_fix},
+                               launch=dispatch, install="")
+        with open(os.path.join(out, "final.json")) as f:
+            final = json.load(f)
+        if code == 0 or final["outcome"] != "identity-error":
+            failures.append("launch without a device install must not run: %r %r"
+                            % (code, final.get("outcome")))
+        if os.path.exists(marker):
+            failures.append("launch without a device install must not dispatch Luna")
+
+        # No readback at all is not verification either.
+        code, out = mocked_run({"binarySha256": pinned_bin, "fixtureSha256": pinned_fix},
+                               launch=dispatch, install="true")
+        with open(os.path.join(out, "final.json")) as f:
+            final = json.load(f)
+        if code == 0 or final["outcome"] != "identity-error":
+            failures.append("a missing device readback must abort before launch: %r %r"
+                            % (code, final.get("outcome")))
+        if os.path.exists(marker):
+            failures.append("a missing device readback must not dispatch Luna")
 
     # NEW-BLOCKER: --expect-eos requires a completion matching the current
     # generation; completed=1/requested=2 across generations must fail.
@@ -1388,7 +1465,8 @@ def self_test():
 
     def eos_case(generation, requested, completed, generations=None,
                  flat_settled=True, pending=None, settled_generation=None,
-                 settled_request=None):
+                 settled_request=None, pending_generation=None,
+                 explicit_null=()):
         session = {"generation": generation, "stage": "done"}
         if requested is not None:
             session["eosRequested"] = requested
@@ -1396,10 +1474,14 @@ def self_test():
             session["eosCompleted"] = completed
         if pending is not None:
             session.update(eosPending=pending, eosPendingGeneration=generation)
+        if pending_generation is not None:
+            session["eosPendingGeneration"] = pending_generation
         if settled_generation is not None:
             session["eosSettledGeneration"] = settled_generation
         if settled_request is not None:
             session["eosSettledRequest"] = settled_request
+        for key in explicit_null:
+            session[key] = None
         state = typed(run={"id": "run-1"}, session=session,
                       clock={"presentationPtsNs": 0})
         # An explicit flat flag is authoritative: True does not overrule the
@@ -1472,6 +1554,26 @@ def self_test():
         failures.append("a boolean is not a request id")
     if eos_case(2, 2, 2, pending=2.8)[0] != "rejected-criteria":
         failures.append("a fractional pending request must not satisfy --expect-eos")
+    # Previous EOS blocker: eosPendingGeneration is a typed identity too. The
+    # app leaves it at the last pending generation after settling, so a whole
+    # number there is not a veto -- but a fraction or boolean is corrupt.
+    if eos_case(2, 2, 2, pending_generation=2.8)[0] != "rejected-criteria":
+        failures.append("a fractional pending generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, pending_generation=True)[0] != "rejected-criteria":
+        failures.append("a boolean pending generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, pending_generation=2)[0] != "ok":
+        failures.append("a leftover exact pending generation must not veto --expect-eos")
+    # Previous EOS blocker: an explicit null is a claim of unknown identity,
+    # not an absent legacy field -- it must never fall back to counters.
+    if eos_case(2, 2, 2, explicit_null=("eosSettledGeneration",
+                                       "eosSettledRequest"))[0] != "rejected-criteria":
+        failures.append("explicit null settled identity must not fall back to counters")
+    if eos_case(2, 2, 2, explicit_null=("generation",))[0] != "rejected-criteria":
+        failures.append("explicit null generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, explicit_null=("eosRequested",))[0] != "rejected-criteria":
+        failures.append("explicit null request id must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, explicit_null=("eosPendingGeneration",))[0] != "rejected-criteria":
+        failures.append("explicit null pending generation must not satisfy --expect-eos")
     # An integral JSON number denotes exactly that integer identity.
     if eos_case(2.0, 2.0, 2.0)[0] != "ok":
         failures.append("an integral JSON number must keep its exact identity")
@@ -1556,10 +1658,17 @@ def main():
                          "the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256, "
                          "SILO_STAGE_IDENTITY (install as spike.identity.json) and "
                          "SILO_STAGE_MANIFEST (declare what it staged there)")
+    ap.add_argument("--install-cmd", default="",
+                    help="device-side install command run after the final identity is "
+                         "known and before Luna; gets SILO_STAGE_IDENTITY_JSON (install "
+                         "as spike.identity.json on the DEVICE), SILO_STAGE_IDENTITY "
+                         "(host copy) and SILO_IDENTITY_READBACK (write the descriptor "
+                         "read back from the device there). A readback that is not the "
+                         "final identity aborts the run. Required with --launch-cmd")
     ap.add_argument("--launch-cmd", default="",
-                    help="launch command; gets SILO_STAGE_IDENTITY_JSON (install as "
-                         "spike.identity.json before Luna starts the app), "
-                         "SILO_STAGE_IDENTITY and SILO_LAUNCH_ENV_FILE")
+                    help="Luna dispatch command; gets the run identity and "
+                         "SILO_LAUNCH_ENV_FILE. The descriptor is installed and "
+                         "verified by --install-cmd, not here")
     ap.add_argument("--pre-cmd", default="", help="close/cleanup the previous app instance")
     ap.add_argument("--cleanup-cmd", default="")
     ap.add_argument("--flag", action="append", default=[], metavar="K=V",
@@ -1706,9 +1815,10 @@ def run_locked(args, token, missing_paths):
     # the app process.
     # The app reads spike.identity.json once at startup. The stage command may
     # install this first copy; the final identity is rewritten below once the
-    # stage manifest is merged. The launch wrapper gets the final document
+    # stage manifest is merged. The install command gets the final document
     # inline as SILO_STAGE_IDENTITY_JSON (a TV-side wrapper cannot read this
-    # host path) and must install it before Luna starts the app.
+    # host path), installs it on the device and reads it back for verification
+    # before Luna is dispatched.
     write_identity_file(identity_file, run_meta)
     staged_descriptor = identity_document(run_meta)
     stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture,
@@ -1733,24 +1843,53 @@ def run_locked(args, token, missing_paths):
     except (ValueError, OSError) as e:
         return early_failure(final_path, "artifact-error", str(e), run_meta)
     write_identity_file(identity_file, run_meta)
-    # Verify the descriptor handed to launch is exactly the final identity
-    # before any Luna launch: a partial write or a stale document must never
-    # start the app.
+    # The host copy is only a sanity check that the file handed to the device
+    # is the final identity. The proof is the DEVICE-side readback below.
     final_identity = identity_document(run_meta)
     try:
         with open(identity_file) as f:
-            installed_identity = json.load(f)
+            host_identity = json.load(f)
     except (OSError, ValueError) as e:
         return early_failure(final_path, "identity-error",
                              "identity descriptor unreadable: %s" % e, run_meta)
-    if installed_identity != final_identity:
+    if host_identity != final_identity:
         return early_failure(final_path, "identity-error",
                              "identity descriptor is not the final identity", run_meta)
     identity_changed = final_identity != staged_descriptor
     if identity_changed:
-        print("tv_run: final identity differs from the staged copy; the launch "
-              "wrapper must install SILO_STAGE_IDENTITY_JSON before Luna starts",
+        print("tv_run: final identity differs from the staged copy; the install "
+              "command must install SILO_STAGE_IDENTITY_JSON on the device",
               flush=True)
+    # Require device-side installation and readback before Luna dispatch: a
+    # reread of the host file proves nothing about what the app will read.
+    if args.launch_cmd and not args.install_cmd:
+        return early_failure(final_path, "identity-error",
+                             "launch without --install-cmd: the device-side identity "
+                             "cannot be verified before Luna", run_meta)
+    readback_path = os.path.join(args.out, "installed.identity.json")
+    if args.install_cmd:
+        if os.path.exists(readback_path):
+            os.unlink(readback_path)
+        install_env = {**identity_env(),
+                       "SILO_STAGE_IDENTITY": identity_file,
+                       "SILO_STAGE_IDENTITY_JSON": identity_json(run_meta),
+                       "SILO_IDENTITY_READBACK": readback_path}
+        code = run_cmd(args.install_cmd, env=install_env, label="install")
+        if code != 0:
+            return early_failure(final_path, "install-failed",
+                                 "install command exited %d" % code, run_meta)
+        # Written by the command that ran against the device, so this is the
+        # installed document, not a host reread.
+        try:
+            with open(readback_path) as f:
+                device_identity = json.load(f)
+        except (OSError, ValueError) as e:
+            return early_failure(final_path, "identity-error",
+                                 "device identity readback unreadable: %s" % e, run_meta)
+        if device_identity != final_identity:
+            return early_failure(final_path, "identity-error",
+                                 "device identity is not the final identity: %r"
+                                 % (device_identity,), run_meta)
     launch_env = identity_env()
     launch_env["SILO_STAGE_IDENTITY"] = identity_file
     launch_env["SILO_STAGE_IDENTITY_JSON"] = identity_json(run_meta)
