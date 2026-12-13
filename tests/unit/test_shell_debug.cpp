@@ -257,7 +257,7 @@ TEST_CASE("m3 runtime routes between shell and sources and hands off open reques
     std::ofstream(emptyPath) << "{\"version\":1,\"sources\":[],\"selected\":-1}";
     platform::ShellRuntime emptyRt(t0, emptyPath.string());
     CHECK(emptyRt.route() == "sources");
-    CHECK(emptyRt.focusedId().empty());
+    CHECK(emptyRt.focusedId() == ui::SourcesScreen::kAddRowId);
     REQUIRE(emptyRt.enqueue(ui::RemoteKey::Enter));
     emptyRt.step(t0);
     CHECK_FALSE(emptyRt.takePendingOpen().has_value());
@@ -280,7 +280,7 @@ TEST_CASE("m3 runtime adds and removes sources, persisting them") {
     const ui::FrameTime t0{};
     {
         platform::ShellRuntime rt(t0, sourcesPath.string());
-        CHECK(rt.focusedId().empty());
+        CHECK(rt.focusedId() == ui::SourcesScreen::kAddRowId); // no sources yet
         std::string error;
         REQUIRE(rt.addSource(mediaPath.string(), error));
         CHECK(rt.focusedId() == "source-0");

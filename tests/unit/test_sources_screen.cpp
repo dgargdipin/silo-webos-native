@@ -60,7 +60,8 @@ void checkWindow(const ui::Element& root, int count, int first) {
         const ui::Element* row = ui::findElement(root, "source-" + std::to_string(i));
         const bool shown = i >= first && i < first + ui::SourcesScreen::kVisibleRows;
         REQUIRE((row != nullptr) == shown);
-        if (shown) CHECK(row->rect == ui::Rect{88, 160 + (i - first) * 80, 1744, 72});
+        // The "+ Add source" row occupies the first slot at y=160.
+        if (shown) CHECK(row->rect == ui::Rect{88, 240 + (i - first) * 80, 1744, 72});
     }
 }
 
@@ -80,8 +81,9 @@ TEST_CASE("m3 sources screen lists rows, moves focus and opens") {
     CHECK(ui::findElement(root, "sources-title")->text == "Sources");
     REQUIRE(ui::findElement(root, "source-0") != nullptr);
     CHECK(ui::findElement(root, "source-0")->text == media.path.string());
-    CHECK(ui::findElement(root, "source-0")->rect == ui::Rect{88, 160, 1744, 72});
-    CHECK(ui::findElement(root, "sources-status")->rect == ui::Rect{88, 816, 1744, 32});
+    CHECK(ui::findElement(root, "source-0")->rect == ui::Rect{88, 240, 1744, 72});
+    REQUIRE(ui::findElement(root, ui::SourcesScreen::kAddRowId) != nullptr);
+    CHECK(ui::findElement(root, "sources-status")->rect == ui::Rect{88, 896, 1744, 32});
     CHECK(screen.focusedId() == "source-0");
 
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
@@ -101,9 +103,11 @@ TEST_CASE("m3 sources screen empty state is honest") {
     const ui::FrameTime t0{};
     ui::SourcesScreen screen(model, t0);
     REQUIRE(ui::findElement(screen.root(), "sources-empty") != nullptr);
-    CHECK(screen.focusedId().empty());
+    // With nothing registered, focus lands on the add row so a cold TV can
+    // register its first source with the remote alone.
+    CHECK(screen.focusedId() == ui::SourcesScreen::kAddRowId);
     CHECK(screen.focusedIndex() == -1);
-    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::AddSource);
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
 
     // Adding a source and refreshing lands focus on the first row.
@@ -151,8 +155,8 @@ TEST_CASE("m3 sources screen scrolls every row of a long list into the window") 
         const ui::Element* row = ui::findElement(screen.root(), "source-" + std::to_string(i));
         REQUIRE(row != nullptr);
         CHECK(row->visible);
-        CHECK(row->rect.y >= 160);
-        CHECK(row->rect.y <= 720);
+        CHECK(row->rect.y >= 240); // below the fixed "+ Add source" row
+        CHECK(row->rect.y <= 872); // list bottom (8 rows + add row)
         if (i == 8) checkWindow(screen.root(), 20, 1);
     }
     checkWindow(screen.root(), 20, 12);
@@ -166,7 +170,11 @@ TEST_CASE("m3 sources screen scrolls every row of a long list into the window") 
         CHECK(screen.focusedIndex() == i);
     }
     checkWindow(screen.root(), 20, 0);
+    CHECK(screen.focusedIndex() == 0);
+    // Up from the first source lands on the fixed add row.
     CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == ui::SourcesScreen::kAddRowId);
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.focusedIndex() == 0);
 }
 
@@ -206,9 +214,11 @@ TEST_CASE("m3 sources screen with only unavailable sources has no openable focus
     const ui::FrameTime t0{};
     ui::SourcesScreen screen(tmp.model, t0);
 
-    CHECK(screen.focusedId().empty());
+    // No openable source: focus still reaches the add row, so the screen is
+    // never a dead end.
+    CHECK(screen.focusedId() == ui::SourcesScreen::kAddRowId);
     CHECK(screen.focusedIndex() == -1);
-    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::AddSource);
     CHECK(screen.handleKey(ui::RemoteKey::Up, t0) == ui::SourcesScreen::Action::None);
     CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
     // Both rows still render, honestly labelled; no empty-state note.

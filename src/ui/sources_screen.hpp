@@ -13,7 +13,9 @@ namespace ui {
 // list. It owns no playback; the caller acts on OpenSelected.
 class SourcesScreen {
 public:
-    enum class Action { None, OpenSelected, Back };
+    enum class Action { None, OpenSelected, AddSource, Back };
+    // Always-present first row: opens the URL/path entry screen.
+    static constexpr std::string_view kAddRowId = "source-add";
 
     // Rows laid out at once; the window follows focus through longer lists.
     static constexpr int kVisibleRows = 8;

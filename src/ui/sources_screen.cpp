@@ -10,7 +10,9 @@ namespace {
 
 constexpr int kRowHeight = 72;
 constexpr int kRowGap = 8;
-constexpr int kListHeight =
+// The add row sits above the scrolling window, so the list is one row taller
+// than the number of visible source rows.
+constexpr int kListHeight = kRowHeight + kRowGap +
     SourcesScreen::kVisibleRows * kRowHeight + (SourcesScreen::kVisibleRows - 1) * kRowGap;
 constexpr std::string_view kRowPrefix = "source-";
 
@@ -104,6 +106,16 @@ void SourcesScreen::build(int focusIndex) {
     list.style.height = AxisSize{kListHeight}; // rows scroll under a fixed window
 
     graph_ = FocusGraph{};
+    {
+        Element add;
+        add.type = ElementType::Button;
+        add.id = std::string(kAddRowId);
+        add.text = "+ Add source";
+        add.focusable = true;
+        add.style.height = AxisSize{kRowHeight};
+        list.children.push_back(std::move(add));
+        graph_.landingOrder.push_back(std::string(kAddRowId));
+    }
     const int end = std::min(count, windowStart_ + kVisibleRows);
     for (int i = windowStart_; i < end; ++i) {
         const std::string id = rowId(i);
@@ -164,14 +176,31 @@ SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Up:
         case RemoteKey::Down: {
+            if (focus_.focusedId() == kAddRowId) {
+                // Down leaves the add row for the first openable source.
+                const int first = availableRow(model_.sources(), 0);
+                if (key == RemoteKey::Down && first >= 0) {
+                    build(first);
+                    animator_.retarget(focus_.focusedId(), now);
+                }
+                return Action::None; // Up clamps on the add row
+            }
             const int next = stepRow(model_.sources(), focusedIndex(),
                                      key == RemoteKey::Up ? -1 : 1);
-            if (next < 0) return Action::None; // clamp at the openable edges
+            if (next < 0) {
+                if (key == RemoteKey::Up) { // Up from the first source: add row
+                    build(availableRow(model_.sources(), model_.selectedIndex()));
+                    focus_.restore(root_, graph_, std::string(kAddRowId));
+                    animator_.retarget(focus_.focusedId(), now);
+                }
+                return Action::None;
+            }
             build(next);
             animator_.retarget(focus_.focusedId(), now);
             return Action::None;
         }
         case RemoteKey::Enter: {
+            if (focus_.focusedId() == kAddRowId) return Action::AddSource;
             const auto& sources = model_.sources();
             const int index = focusedIndex();
             if (index < 0 || index >= (int)sources.size() || !sources[index].available)
