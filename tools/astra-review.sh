@@ -67,6 +67,14 @@ not suggestions):
   missing/clamped/duplicate chapters (spec §2.9).
 - Direct playback of Ether originals and plain HTTP/HTTPS links remains the only
   content scope (no SMB/USB/DLNA).
+- The look must be customisable data, not code (theme tokens, one place, no
+  inline colours/spacing in screens), and must feel like Apple TV / the owner's
+  Apple Silo reference: dark, large type, one lifted focus, short precise
+  motion, 60 fps smooth on a 2-core TV. Judge every UI packet against the
+  smoothness budgets in spec §2.10 (frame time, no hot-path allocation, text
+  atlases, bounded artwork uploads, no blocking work on the frame thread).
+  FreeType is available in the sysroot - hand-drawn bitmap fonts are not an
+  acceptable end state.
 
 Deliver, in this order:
 1. VERDICT: MERGE OK / CONTINUE (do not merge) / STOP-AND-FIX, one line, then a

@@ -459,3 +459,36 @@ Chapters are a required Kodi-parity feature, not a nice-to-have. The TV must:
 - handle files with no chapters (feature simply absent, never a fake chapter),
   chapters beyond the duration (clamped), duplicate/zero-length chapters
   (deduplicated), and unknown chapter names (show the timestamp instead).
+
+### 2.10 Customisation, Apple-TV design language and smoothness (owner note 2026-12-13)
+
+The application will change heavily during the initial development cycle, so the
+look must be **data, not code**. It must look and feel like the Apple TV
+experience (and the owner's "Apple Silo" reference): calm, dark, large
+typography, one clearly lifted focus, generous spacing, short and precise
+motion.
+
+Rules:
+
+- **Theme tokens in one place.** Colours, type scale, spacing, radii, focus
+  scale/lift, animation durations and easing live in a single token set
+  (eventually loadable from a theme file), never inline in screens. Changing
+  the look must not require touching screen code. A screen may only use tokens.
+- **Layout is a 1920x1080 grid with a fixed safe area** (88 px side margins as
+  already used). Cards/rails/hero come from the token grid; no magic numbers per
+  screen.
+- **Motion:** focus lift/scale ~120 ms ease-out (existing), hero settle ~150 ms,
+  overlay enter/leave <= 200 ms; motion is transform/opacity only (scale, lift,
+  shadow), never a layout recomputation per frame. No bounce, no long
+  transitions, nothing that delays input.
+- **Smoothness budgets on the 2-core TV:** one frame <= 16.6 ms at 1080p60;
+  zero heap allocation in the focus/paint hot path; text is uploaded once per
+  string change (glyph atlas), artwork decoded off the frame thread and uploaded
+  with a bounded per-frame budget; no synchronous I/O or JSON serialisation on
+  the frame thread; command/state publication sampled at a bounded cadence.
+- **Perceived smoothness:** input is handled before painting; a focus move never
+  waits for data; lists are virtualised (bounded window); additions never move
+  the focus.
+- **Customisability is observable:** the theme tokens are published in the
+  debug state so a QA run can assert a look change took effect without reading
+  code.
