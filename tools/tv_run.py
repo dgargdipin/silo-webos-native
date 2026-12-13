@@ -22,12 +22,17 @@ to staging and launch in the environment and to launch-env.sh
 reaches the app process; /state must echo it.
 
 The runner also writes spike.identity.json (SILO_STAGE_IDENTITY), the file the
-app reads once at startup: a JSON object with "id" (the run id), and
-"binarySha256"/"fixtureSha256" (64 lowercase hex digits, or null when that
-artifact was not staged). The stage command installs it in the app directory;
-after the stage manifest is merged the runner rewrites the same path with the
-exact final identity, so the launch wrapper must refresh it before the app
-starts.
+app reads once at startup: a JSON object with "runId" (the run id the app
+echoes in /state.run.id), and "binarySha256"/"fixtureSha256" (64 lowercase hex
+digits, or null when that artifact was not staged). The document is also passed
+inline as SILO_STAGE_IDENTITY_JSON (and in launch-env.sh), because a TV-side
+wrapper cannot read a host path. The stage command installs it in the app
+directory; after the stage manifest is merged the runner rewrites the same path
+with the exact final identity, so the launch wrapper must install the final
+SILO_STAGE_IDENTITY_JSON as spike.identity.json before Luna starts the app.
+The app publishes the staged identity back in /state.run, and ok requires it to
+match the runner's final identity, so a wrapper that did not install it fails
+as artifact-mismatch instead of silently running with a stale descriptor.
 
 Token: SILO_DEBUG_TOKEN or --token-file (never logged).
 Exit: 0 only for outcome "ok"; every other outcome is nonzero and named in
@@ -200,14 +205,21 @@ def merge_staged_identity(expected, declared):
 def identity_document(run_meta):
     """The spike.identity.json document the app reads once at startup.
 
-    Format: a JSON object with "id" (the run id the app must echo in
+    Format: a JSON object with "runId" (the run id the app must echo in
     /state.run.id) and "binarySha256"/"fixtureSha256" (64 lowercase hex
     digits of the ELF the TV runs and the staged fixture, or null when that
-    artifact is unavailable). Extra keys are not part of the format.
+    artifact is unavailable). Extra keys are not part of the format. The app
+    parses this exact document with player::parseRunIdentity
+    (src/player/load_payload.cpp), which reads these three keys.
     """
-    return {"id": run_meta.get("id"),
+    return {"runId": run_meta.get("id"),
             "binarySha256": run_meta.get("binarySha256"),
             "fixtureSha256": run_meta.get("fixtureSha256")}
+
+
+def identity_json(run_meta):
+    """The identity document as one environment-safe JSON string."""
+    return json.dumps(identity_document(run_meta), sort_keys=True)
 
 
 def write_identity_file(path, run_meta):
@@ -266,6 +278,28 @@ def as_ms(value):
     return None
 
 
+_INVALID = object()
+
+
+def exact_int(value):
+    """An exact integer identity value: None when absent, _INVALID otherwise.
+
+    A typed identity is a whole number. A boolean is not one, and 2.8 is not
+    2 -- truncating a fractional id would let a corrupt counter settle a
+    different request. Integral JSON numbers (2.0) are accepted because they
+    denote exactly that integer.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return _INVALID
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return _INVALID
+
+
 def terminal_flags(session, log):
     """(failed, successful) from the authoritative typed stage/outcome.
 
@@ -304,16 +338,23 @@ def eos_completion(session, counters):
     One firmware callback settles exactly one reserved request, so a pending
     request is never settled and completed=1/requested=2 is not a completion.
     An explicitly unsettled flag vetoes stale counters inherited across a
-    flush. The flat settled flag is a legacy fallback only when the app
-    publishes no typed counters.
+    flush. A typed identity is a whole number and complete: a fractional id,
+    a boolean, or a settled generation without its settled request is corrupt
+    evidence and is rejected before any legacy fallback. The flat settled flag
+    is a legacy fallback only when the app publishes no typed counters.
     """
-    gen = as_int(session.get("generation"))
-    req = as_int(session.get("eosRequested"))
-    comp = as_int(session.get("eosCompleted"))
-    pending = as_int(session.get("eosPending"))
-    settled_req = as_int(session.get("eosSettledRequest"))
-    settled_gen = as_int(session.get("eosSettledGeneration"))
+    gen = exact_int(session.get("generation"))
+    req = exact_int(session.get("eosRequested"))
+    comp = exact_int(session.get("eosCompleted"))
+    pending = exact_int(session.get("eosPending"))
+    settled_req = exact_int(session.get("eosSettledRequest"))
+    settled_gen = exact_int(session.get("eosSettledGeneration"))
     flat = counters.get("eosSettled")
+
+    # A noninteger identity cannot prove anything: never truncate it, never
+    # let it fall through to the flat flag or to inherited legacy counters.
+    if any(v is _INVALID for v in (gen, req, comp, pending, settled_req, settled_gen)):
+        return False, None, None
 
     # A reserved request is pending until its callback settles it: neither a
     # stale flat flag nor an inherited completion may satisfy it.
@@ -321,27 +362,32 @@ def eos_completion(session, counters):
         return False, settled_gen, settled_req
     if flat is False:
         return False, settled_gen, settled_req
-    if settled_req is not None:
-        # Exact identity published: zero means nothing has settled yet, and a
-        # completion is only the current request when BOTH its generation and
-        # its request id match. A missing generation cannot prove the current
-        # one, and counters that contradict the settled id are inconsistent.
+    if settled_req is not None or settled_gen is not None:
+        # Exact identity published: it must be complete. Zero means nothing
+        # has settled yet, and a completion is only the current request when
+        # BOTH its generation and its request id match. A missing generation
+        # cannot prove the current one, and counters that contradict the
+        # settled id are inconsistent.
+        if settled_req is None or settled_gen is None or gen is None:
+            return False, settled_gen, settled_req
         if settled_req <= 0:
             return False, settled_gen, settled_req
-        if gen is None or settled_gen != gen:
+        if settled_gen != gen:
             return False, settled_gen, settled_req
-        if req is not None and settled_req != req:
+        if req is None or comp is None:
             return False, settled_gen, settled_req
-        if comp is not None and settled_req != comp:
-            return False, settled_gen, settled_req
-        if req is not None and comp is not None and comp > req:
+        if settled_req != req or settled_req != comp or comp > req:
             return False, settled_gen, settled_req
         return True, settled_gen, settled_req
-    if req is None or comp is None:
-        return flat, None, None
-    # Legacy counters with no settled identity: the last request is settled
-    # only when it is also the last completion, exactly.
-    return req > 0 and comp == req, gen, comp
+    if req is not None or comp is not None:
+        # Typed counters without a settled identity: both counts are needed,
+        # so a half-published pair is incomplete, not permission to fall back.
+        if req is None or comp is None:
+            return False, None, None
+        # The last request is settled only when it is also the last
+        # completion, exactly.
+        return req > 0 and comp == req, gen, comp
+    return flat, None, None
 
 
 # ------------------------------------------------------- state normalization
@@ -439,6 +485,10 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "gitSha": run_g.get("gitSha"),
             "binarySha256": run_g.get("binarySha256"),
             "fixtureSha256": run_g.get("fixtureSha256"),
+            # The identity the app actually read (descriptor or launch env).
+            # A stale descriptor is visible here and never silently accepted.
+            "binarySha256Staged": run_g.get("binarySha256Staged"),
+            "fixtureSha256Staged": run_g.get("fixtureSha256Staged"),
             "mode": run_g.get("mode"),
             "firmware": run_g.get("firmware"),
             "platformCode": flat("platformCode"),
@@ -462,11 +512,12 @@ def normalize_state(state, run_meta, seq, elapsed_ms):
             "eosCompleted": session_g.get("eosCompleted"),
             # Exact identity of the completion (generation and request id).
             # Cumulative counters alone cannot tell generation 2 that
-            # generation 1 settled.
-            "eosPending": as_int(session_g.get("eosPending")),
-            "eosPendingGeneration": as_int(session_g.get("eosPendingGeneration")),
-            "eosSettledRequest": as_int(session_g.get("eosSettledRequest")),
-            "eosSettledGeneration": as_int(session_g.get("eosSettledGeneration")),
+            # generation 1 settled. Kept raw: eos_completion rejects a
+            # fractional or boolean identity instead of truncating it here.
+            "eosPending": session_g.get("eosPending"),
+            "eosPendingGeneration": session_g.get("eosPendingGeneration"),
+            "eosSettledRequest": session_g.get("eosSettledRequest"),
+            "eosSettledGeneration": session_g.get("eosSettledGeneration"),
             "unloadCompleted": session_g.get("unloadCompleted"),
             "firstFailure": first_failure,
             "outcome": session_g.get("outcome"),
@@ -587,6 +638,12 @@ def artifact_identity(snap, run_meta, require_all=False):
     unpublished hash may still be pending publication, but a device hash with
     no staged counterpart can never verify and fails immediately. An actual
     mismatch always fails.
+
+    The staged hash is what the app read from spike.identity.json (or the
+    launch environment). It must be the runner's FINAL identity: a stale
+    descriptor is a mismatch even when the device hash of the opened file is
+    correct, because the run would otherwise be reported under an identity the
+    app never received.
     """
     keys = ("binarySha256", "fixtureSha256")
     published = [(k, snap["run"].get(k)) for k in keys]
@@ -603,6 +660,17 @@ def artifact_identity(snap, run_meta, require_all=False):
                 return "%s: device %s != staged %s" % (key, pub, want)
         elif require_all:
             return "%s: device did not publish a hash" % key
+        staged = snap["run"].get(key + "Staged")
+        if staged is not None:
+            if not is_sha256(staged):
+                return "%s: app staged identity is not a sha256: %r" % (key, staged)
+            if want is None:
+                return "%s: app staged %s but no host artifact was staged" % (key, staged)
+            if staged != want:
+                return ("%s: app staged %s != runner final %s (stale descriptor)"
+                        % (key, staged, want))
+        elif require_all and want is not None:
+            return "%s: app published no staged identity (descriptor not installed)" % key
     return None
 
 
@@ -708,20 +776,22 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
     unload_done = c["unloadCompleted"] or 0
     unload_pending = unloads > unload_done
     failed_stage, successful_stage = terminal_flags(session, log)
-    generation = session.get("generation")
     # EOS evidence is kept per generation *and* request id: unload keeps a
     # settled fact alive, but the completion of request 1 must not satisfy a
     # later pending request 2 in the same generation. An explicit unsettled
     # report is respected over saved evidence.
     eos_state, _, _ = eos_completion(session, c)
     eos_settled = eos_state is True
-    if eos_state is not False and eos_settled_generations:
+    # Saved evidence is keyed by an exact generation and matched to an exact
+    # request id: a fractional or boolean identity must not alias one.
+    generation = exact_int(session.get("generation"))
+    if eos_state is not False and eos_settled_generations and generation is not _INVALID:
         stored = eos_settled_generations.get(generation)
-        requested = as_int(session.get("eosRequested"))
+        requested = exact_int(session.get("eosRequested"))
         # A legacy boolean has no request id, so it counts only when the app
         # publishes none either; a numbered completion must match the current
         # request exactly.
-        if (stored is not None
+        if (stored is not None and requested is not _INVALID
                 and (requested is None or (stored is not True and stored == requested))):
             eos_settled = True
     terminal = (failed_stage or successful_stage or eos_settled
@@ -754,7 +824,8 @@ def classify(snap, raw, args, first_seen_ms, now_ms, ever_reachable,
             return "rejected-criteria", (
                 "terminal without a matching-generation eos completion "
                 "(generation=%r requested=%r completed=%r)" % (
-                    generation, session.get("eosRequested"), session.get("eosCompleted")))
+                    session.get("generation"), session.get("eosRequested"),
+                    session.get("eosCompleted")))
         if args.expect_min_frames and frames < args.expect_min_frames:
             return "rejected-criteria", "frameReady=%d < %d" % (frames, args.expect_min_frames)
         if args.expect_video_packets and fed_video < args.expect_video_packets:
@@ -1109,6 +1180,24 @@ def self_test():
     bad_hash = snap(typed(run={"binarySha256": "not-a-hash", "fixtureSha256": "f" * 64}))
     if artifact_identity(bad_hash, meta) is None:
         failures.append("a non-sha256 device identity must fail")
+    # The staged identity the app publishes is the descriptor it actually
+    # read: a stale or invented one fails even when the opened file's hash is
+    # right, and the ok decision requires it at all.
+    fresh = snap(typed(run={"binarySha256": "b" * 64, "fixtureSha256": "f" * 64,
+                            "binarySha256Staged": "b" * 64,
+                            "fixtureSha256Staged": "f" * 64}))
+    if artifact_identity(fresh, meta, require_all=True) is not None:
+        failures.append("a matching staged identity must verify")
+    stale = snap(typed(run={"binarySha256": "b" * 64, "fixtureSha256": "f" * 64,
+                            "binarySha256Staged": "c" * 64,
+                            "fixtureSha256Staged": "f" * 64}))
+    if artifact_identity(stale, meta) is None:
+        failures.append("a stale staged descriptor must fail despite a matching device hash")
+    if artifact_identity(both, meta, require_all=True) is None:
+        failures.append("the ok decision must require the app's staged identity")
+    invented = snap(typed(run={"binarySha256Staged": "b" * 64}))
+    if artifact_identity(invented, {}) is None:
+        failures.append("a staged identity with no host artifact must fail")
 
     # #8: binary identity is the ELF the TV runs, never the IPK container, and
     # the staged fixture hash is what the stage command declares it staged.
@@ -1187,11 +1276,19 @@ def self_test():
                                        {"fixtureSha256": "a" * 64})
         if filled != {"binarySha256": None, "fixtureSha256": "a" * 64}:
             failures.append("an unpinned hash may be filled by the stage manifest: %r" % filled)
-        # The app-facing identity document carries the exact run identity.
+        # The app-facing identity document carries the exact run identity
+        # under the ONE canonical field name. player::parseRunIdentity
+        # (src/player/load_payload.cpp) reads "runId"; the runner once wrote
+        # "id", so the app saw a null run id. The C++ regression belongs to
+        # the helper owner; this pins the exact document it must parse.
         doc = identity_document({"id": "run-1", "binarySha256": "b" * 64,
                                  "fixtureSha256": None, "idSource": "app"})
-        if doc != {"id": "run-1", "binarySha256": "b" * 64, "fixtureSha256": None}:
+        if doc != {"runId": "run-1", "binarySha256": "b" * 64, "fixtureSha256": None}:
             failures.append("identity document must carry exactly the run identity: %r" % doc)
+        if "id" in doc:
+            failures.append("identity document must not publish a second run id field: %r" % doc)
+        if set(json.loads(json.dumps(doc))) != {"runId", "binarySha256", "fixtureSha256"}:
+            failures.append("identity document keys must be exactly the app's contract: %r" % doc)
         # The launch env file is the transportable form of the run identity.
         env_path = os.path.join(tmp, "launch-env.sh")
         write_launch_env(env_path, {"SILO_RUN_ID": "run-1", "SILO_FIXTURE_SHA256": "a b"})
@@ -1240,7 +1337,7 @@ def self_test():
                             % (code, final.get("outcome")))
         if manifest["binarySha256"] != pinned_bin or manifest["fixtureSha256"] != pinned_fix:
             failures.append("a conflicting stage manifest must preserve the pinned identity")
-        if staged_identity != {"id": "run-1", "binarySha256": pinned_bin,
+        if staged_identity != {"runId": "run-1", "binarySha256": pinned_bin,
                                "fixtureSha256": pinned_fix}:
             failures.append("the app identity must stay pinned on conflict: %r" % staged_identity)
 
@@ -1250,20 +1347,40 @@ def self_test():
             final = json.load(f)
         with open(os.path.join(out, "spike.identity.json")) as f:
             staged_identity = json.load(f)
+        with open(os.path.join(out, "manifest.json")) as f:
+            manifest = json.load(f)
         with open(os.path.join(out, "launch-env.sh")) as f:
             launch_env = f.read()
         if code == 0 or final["outcome"] != "launch-failed":
             failures.append("a matching stage manifest must reach launch: %r %r"
                             % (code, final.get("outcome")))
-        if staged_identity != {"id": "run-1", "binarySha256": pinned_bin,
+        if staged_identity != {"runId": "run-1", "binarySha256": pinned_bin,
                                "fixtureSha256": pinned_fix}:
             failures.append("the app identity must carry the exact staged identity: %r"
                             % staged_identity)
+        if manifest.get("identityChangedAfterStage") is not False:
+            failures.append("a matching stage manifest must not mark the identity stale: %r"
+                            % manifest)
         if ("export SILO_STAGE_IDENTITY=" not in launch_env
                 or "export SILO_BINARY_SHA256=" + pinned_bin not in launch_env
                 or "export SILO_FIXTURE_SHA256=" + pinned_fix not in launch_env):
             failures.append("launch env must transport the identity file and hashes: %r"
                             % launch_env)
+        # The final document travels inline too: a TV-side wrapper cannot read
+        # the host path, so this is the copy it installs before Luna starts.
+        inline = [line for line in launch_env.splitlines()
+                  if line.startswith("export SILO_STAGE_IDENTITY_JSON=")]
+        if len(inline) != 1:
+            failures.append("launch env must transport the final identity inline: %r"
+                            % launch_env)
+        else:
+            parts = shlex.split(inline[0])
+            if (len(parts) != 2 or not parts[1].startswith("SILO_STAGE_IDENTITY_JSON=")
+                    or json.loads(parts[1].split("=", 1)[1])
+                    != {"runId": "run-1", "binarySha256": pinned_bin,
+                        "fixtureSha256": pinned_fix}):
+                failures.append("launch env identity JSON must be the final identity: %r"
+                                % inline[0])
 
     # NEW-BLOCKER: --expect-eos requires a completion matching the current
     # generation; completed=1/requested=2 across generations must fail.
@@ -1272,8 +1389,11 @@ def self_test():
     def eos_case(generation, requested, completed, generations=None,
                  flat_settled=True, pending=None, settled_generation=None,
                  settled_request=None):
-        session = {"generation": generation, "stage": "done",
-                   "eosRequested": requested, "eosCompleted": completed}
+        session = {"generation": generation, "stage": "done"}
+        if requested is not None:
+            session["eosRequested"] = requested
+        if completed is not None:
+            session["eosCompleted"] = completed
         if pending is not None:
             session.update(eosPending=pending, eosPendingGeneration=generation)
         if settled_generation is not None:
@@ -1329,6 +1449,32 @@ def self_test():
         failures.append("an explicitly pending request must not satisfy --expect-eos")
     if eos_case(2, 2, 2, pending=2, settled_generation=2, settled_request=2)[0] != "rejected-criteria":
         failures.append("pending must veto even matching settled counters")
+    # Previous EOS blocker: a typed identity is whole and never truncated. A
+    # fractional id must not become a valid one, and a settled generation
+    # without its settled request is incomplete -- never a flat fallback.
+    if eos_case(2, 2.8, 2)[0] != "rejected-criteria":
+        failures.append("a fractional request id must not satisfy --expect-eos")
+    if eos_case(2, 2, 2.8)[0] != "rejected-criteria":
+        failures.append("a fractional completed id must not satisfy --expect-eos")
+    if eos_case(2.8, 2, 2)[0] != "rejected-criteria":
+        failures.append("a fractional generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_generation=2, settled_request=2.8)[0] != "rejected-criteria":
+        failures.append("a fractional settled request must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_generation=2.8, settled_request=2)[0] != "rejected-criteria":
+        failures.append("a fractional settled generation must not satisfy --expect-eos")
+    if eos_case(2, 2, 2, settled_generation=2)[0] != "rejected-criteria":
+        failures.append("a settled generation without a settled request must not satisfy --expect-eos")
+    if eos_case(2, 2, None)[0] != "rejected-criteria":
+        failures.append("a typed request without a completion must not fall back to the flat flag")
+    if eos_case(2, None, 2)[0] != "rejected-criteria":
+        failures.append("a typed completion without a request must not fall back to the flat flag")
+    if eos_case(2, True, 2)[0] != "rejected-criteria":
+        failures.append("a boolean is not a request id")
+    if eos_case(2, 2, 2, pending=2.8)[0] != "rejected-criteria":
+        failures.append("a fractional pending request must not satisfy --expect-eos")
+    # An integral JSON number denotes exactly that integer identity.
+    if eos_case(2.0, 2.0, 2.0)[0] != "ok":
+        failures.append("an integral JSON number must keep its exact identity")
 
     # NEW-IMP-3 / #8: flat "playing" is Play()'s return and aggregate
     # BufferFull is pipeline-level, not per-stream facts. Capability caps and
@@ -1410,7 +1556,10 @@ def main():
                          "the staged SILO_BINARY_SHA256/SILO_FIXTURE_SHA256, "
                          "SILO_STAGE_IDENTITY (install as spike.identity.json) and "
                          "SILO_STAGE_MANIFEST (declare what it staged there)")
-    ap.add_argument("--launch-cmd", default="")
+    ap.add_argument("--launch-cmd", default="",
+                    help="launch command; gets SILO_STAGE_IDENTITY_JSON (install as "
+                         "spike.identity.json before Luna starts the app), "
+                         "SILO_STAGE_IDENTITY and SILO_LAUNCH_ENV_FILE")
     ap.add_argument("--pre-cmd", default="", help="close/cleanup the previous app instance")
     ap.add_argument("--cleanup-cmd", default="")
     ap.add_argument("--flag", action="append", default=[], metavar="K=V",
@@ -1490,6 +1639,9 @@ def run_locked(args, token, missing_paths):
         "binarySha256": None,
         "fixtureSha256": None,
     }
+    # True when the stage manifest changed the identity after the stage command
+    # installed its copy: the launch wrapper must then install the final one.
+    identity_changed = False
 
     def write_manifest():
         write_json(os.path.join(args.out, "manifest.json"), {
@@ -1504,6 +1656,7 @@ def run_locked(args, token, missing_paths):
             "stageManifest": stage_manifest,
             "stageIdentity": identity_file,
             "launchEnvFile": launch_env_file,
+            "identityChangedAfterStage": identity_changed,
             "binarySha256": run_meta["binarySha256"],
             "fixtureSha256": run_meta["fixtureSha256"],
             "hostStart": host_start,
@@ -1553,9 +1706,11 @@ def run_locked(args, token, missing_paths):
     # the app process.
     # The app reads spike.identity.json once at startup. The stage command may
     # install this first copy; the final identity is rewritten below once the
-    # stage manifest is merged, and the launch wrapper refreshes it from the
-    # same path before starting the app.
+    # stage manifest is merged. The launch wrapper gets the final document
+    # inline as SILO_STAGE_IDENTITY_JSON (a TV-side wrapper cannot read this
+    # host path) and must install it before Luna starts the app.
     write_identity_file(identity_file, run_meta)
+    staged_descriptor = identity_document(run_meta)
     stage_env = {"SILO_BINARY": args.binary, "SILO_FIXTURE": args.fixture,
                  "SILO_STAGE_MANIFEST": stage_manifest,
                  "SILO_STAGE_IDENTITY": identity_file, **identity_env()}
@@ -1578,8 +1733,27 @@ def run_locked(args, token, missing_paths):
     except (ValueError, OSError) as e:
         return early_failure(final_path, "artifact-error", str(e), run_meta)
     write_identity_file(identity_file, run_meta)
+    # Verify the descriptor handed to launch is exactly the final identity
+    # before any Luna launch: a partial write or a stale document must never
+    # start the app.
+    final_identity = identity_document(run_meta)
+    try:
+        with open(identity_file) as f:
+            installed_identity = json.load(f)
+    except (OSError, ValueError) as e:
+        return early_failure(final_path, "identity-error",
+                             "identity descriptor unreadable: %s" % e, run_meta)
+    if installed_identity != final_identity:
+        return early_failure(final_path, "identity-error",
+                             "identity descriptor is not the final identity", run_meta)
+    identity_changed = final_identity != staged_descriptor
+    if identity_changed:
+        print("tv_run: final identity differs from the staged copy; the launch "
+              "wrapper must install SILO_STAGE_IDENTITY_JSON before Luna starts",
+              flush=True)
     launch_env = identity_env()
     launch_env["SILO_STAGE_IDENTITY"] = identity_file
+    launch_env["SILO_STAGE_IDENTITY_JSON"] = identity_json(run_meta)
     write_launch_env(launch_env_file, launch_env)
     write_manifest()
     code = run_cmd(args.launch_cmd, label="launch",
