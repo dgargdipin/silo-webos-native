@@ -1,6 +1,7 @@
 #include "ether/contract.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <utility>
 
@@ -135,11 +136,6 @@ const json& needObject(Reader& r, const json& obj, const char* name) {
     return *v;
 }
 
-std::string optionalString(const json& obj, const char* name) {
-    const json* v = optionalMember(obj, name);
-    return v != nullptr && v->is_string() ? v->get<std::string>() : std::string();
-}
-
 double optionalDouble(const json& obj, const char* name) {
     const json* v = optionalMember(obj, name);
     return v != nullptr && v->is_number() ? v->get<double>() : 0.0;
@@ -148,6 +144,32 @@ double optionalDouble(const json& obj, const char* name) {
 bool optionalBool(const json& obj, const char* name) {
     const json* v = optionalMember(obj, name);
     return v != nullptr && v->is_boolean() && v->get<bool>();
+}
+
+// §6.3 reports the source-offer ids as strings; an integer is read as the same
+// number rather than refused.
+std::string needId(Reader& r, const json& obj, const char* name) {
+    const json* v = member(r, obj, name);
+    if (v == nullptr) {
+        return {};
+    }
+    if (v->is_string()) {
+        std::string out = v->get<std::string>();
+        if (out.empty()) {
+            r.fail(ContractError::MissingField, quoted(name) + " is empty");
+        }
+        return out;
+    }
+    if (v->is_number_integer()) {
+        return std::to_string(v->get<long long>());
+    }
+    r.fail(ContractError::WrongType, quoted(name) + " is not a string or an integer id");
+    return {};
+}
+
+std::string optionalString(const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    return v != nullptr && v->is_string() ? v->get<std::string>() : std::string();
 }
 
 bool decode(Reader& r, const std::string& body, json& out) {
@@ -387,6 +409,13 @@ Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body) {
     const json& plan = needObject(r, doc, "playback_plan");
     if (!r.failed()) {
         out.planId = needString(r, plan, "plan_id");
+        // §6.1/§6.3: both the document and the nested plan state protocol 3. A
+        // plan in another revision is not a document this client understands.
+        const int nestedVersion = needInt(r, plan, "protocol_version");
+        if (!r.failed() && nestedVersion != 3) {
+            r.fail(ContractError::UnsupportedVersion,
+                   "\"playback_plan.protocol_version\" is " + std::to_string(nestedVersion) + ", not 3");
+        }
         const json* planSession = member(r, plan, "session_id");
         if (planSession != nullptr && (!planSession->is_string() ||
                                        planSession->get<std::string>() != out.sessionId)) {
@@ -412,8 +441,10 @@ Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body) {
                            " is not the original file over http_progressive");
             }
             if (!r.failed() && out.stream.url.rfind("/api/v2/stream/", 0) != 0) {
+                // The URL is not quoted: a signed query value must never reach a
+                // diagnostic (Astra 2026-12-13 P0.5).
                 r.fail(ContractError::NotOriginalQuality,
-                       "stream url " + quoted(out.stream.url.c_str()) + " is not the session's original file");
+                       "stream url is not the session's /api/v2/stream/{session} original file");
             }
             if (const json* headers = optionalMember(stream, "headers"); headers != nullptr) {
                 if (!headers->is_object()) {
@@ -449,12 +480,35 @@ Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body) {
             out.timeline.timelineOffsetSeconds = needDouble(r, timeline, "timeline_offset_seconds");
             out.timeline.canSeekAnywhere = needBool(r, timeline, "can_seek_anywhere");
             out.timeline.seekRestoration = needString(r, timeline, "seek_restoration");
+            if (!r.failed() &&
+                (!std::isfinite(out.timeline.playerStartSeconds) || out.timeline.playerStartSeconds < 0)) {
+                r.fail(ContractError::WrongType,
+                       "\"timeline.player_start_seconds\" is not a finite player position >= 0");
+            }
         }
-        if (const json* selected = optionalMember(plan, "selected_tracks"); selected != nullptr) {
-            if (const json* audio = optionalMember(*selected, "audio"); audio != nullptr) {
-                const json* index = optionalMember(*audio, "index");
-                if (index != nullptr && index->is_number_integer()) {
-                    out.audioTrackIndex = index->get<int>();
+        // §6.3: the plan names the attempt it belongs to and the file its source
+        // carries. A plan cannot be matched to this client's attempt without them.
+        if (!r.failed()) {
+            out.planAttemptKey = needString(r, plan, "plan_attempt_key");
+            if (!r.failed() && out.planAttemptKey != out.planId) {
+                r.fail(ContractError::Malformed,
+                       "\"playback_plan.plan_attempt_key\" is not the plan's own \"plan_id\"");
+            }
+        }
+        const json& source = needObject(r, plan, "source");
+        if (!r.failed()) {
+            out.requestedMediaFileId = needId(r, plan, "requested_media_file_id");
+            out.effectiveMediaFileId = needId(r, plan, "effective_media_file_id");
+            out.sourceMediaFileId = needId(r, source, "media_file_id");
+        }
+        const json& selected = needObject(r, plan, "selected_tracks");
+        if (!r.failed()) {
+            const json& audio = needObject(r, selected, "audio");
+            if (!r.failed()) {
+                out.audioTrackId = needString(r, audio, "id");
+                out.audioTrackIndex = needInt(r, audio, "index");
+                if (!r.failed() && out.audioTrackIndex < 0) {
+                    r.fail(ContractError::WrongType, "\"selected_tracks.audio.index\" is negative");
                 }
             }
         }

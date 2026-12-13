@@ -145,12 +145,23 @@ struct PlaybackPlan {
     int protocolVersion = 0;
     std::string sessionId;
     std::string planId;
+    // §6.3 makes plan_attempt_key the plan's own id; a different key means the
+    // answer belongs to another attempt.
+    std::string planAttemptKey;
     std::string delivery;
     StreamEndpoint stream;
     Timeline timeline;
     std::string decisionReason;
+    // §6.3: the ids the plan echoes and the file its source carries. They are
+    // echoes of the request, not proof of the release actually served.
+    std::string requestedMediaFileId;
+    std::string effectiveMediaFileId;
+    std::string sourceMediaFileId;
+    // §6.3: selected_tracks.audio.id is "file:<file_id>:audio:<index>"; the
+    // player needs the selection to check it against the stream it opens.
+    std::string audioTrackId;
     int audioTrackIndex = -1;
-    std::string subtitleMode; // off, burn_in, sidecar
+    std::string subtitleMode; // off, burn_in, render, convert
     std::string subtitleTrackId;
 };
 

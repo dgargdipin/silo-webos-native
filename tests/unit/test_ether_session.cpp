@@ -230,6 +230,37 @@ TEST_CASE("m4 ether handshake maps a refused credential to Expired") {
     CHECK(header(fake.requests.front(), "Authorization") == "Bearer SECRET-TOKEN");
 }
 
+TEST_CASE("m4 ether classifies a 401 the real client reports as an HTTP status error") {
+    // Astra 2026-12-13 P1: performance reports a non-2xx as HttpError::Status
+    // with the status still set. A 401 reached the generic transport branch and
+    // the session never became Expired.
+    FakeTransport fake;
+    fake.answer = reply(401, "");
+    fake.answer.error = ether::HttpError::Status;
+    fake.answer.problem = ether::ProblemFamily::Unauthorized;
+    fake.answer.detail = "status 401";
+    ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
+                                goodSettings());
+
+    CHECK(session.refreshCapabilities() == false);
+    CHECK(session.status().state == ether::SessionState::Expired);
+    CHECK(session.status().reason.find("401") != std::string::npos);
+    CHECK(fake.requests.size() == 1); // still no retry
+
+    SUBCASE("getJson marks the credential Expired through the same error path") {
+        FakeTransport other;
+        other.answer = reply(401, R"({"title":"Unauthorized","status":401})");
+        other.answer.error = ether::HttpError::Status;
+        other.answer.problem = ether::ProblemFamily::Unauthorized;
+        ether::EtherSession routed([&other](const ether::HttpRequest& r) { return other(r); },
+                                   goodSettings());
+
+        CHECK(routed.getJson("/api/v2/home/sections").status == 401);
+        CHECK(routed.status().state == ether::SessionState::Expired);
+        CHECK(other.requests.size() == 1);
+    }
+}
+
 TEST_CASE("m4 ether handshake never sends an empty credential") {
     FakeTransport fake;
     fake.answer = reply(200, capabilitiesBody());

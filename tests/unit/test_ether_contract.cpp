@@ -103,6 +103,14 @@ TEST_CASE("ether fixtures parse as the documented contract") {
         CHECK(parsed.value.stream.url == "/api/v2/stream/3f1c8a52-9d4e-4b17-8a61-0c5e2b7d94aa");
         CHECK(parsed.value.stream.headers.at("X-Silo-Device-Id") == "living-room-tv");
         CHECK(parsed.value.timeline.canSeekAnywhere);
+        CHECK(parsed.value.timeline.playerStartSeconds == doctest::Approx(0));
+        // The attempt key, the echoed ids and the selection are typed fields so
+        // the resolver can validate them once against the request (§6.3).
+        CHECK(parsed.value.planAttemptKey == parsed.value.planId);
+        CHECK(parsed.value.requestedMediaFileId == "9001");
+        CHECK(parsed.value.effectiveMediaFileId == "9001");
+        CHECK(parsed.value.sourceMediaFileId == "9001");
+        CHECK(parsed.value.audioTrackId == "file:9001:audio:0");
         CHECK(parsed.value.audioTrackIndex == 0);
         CHECK(parsed.value.subtitleMode == "render");
         CHECK(parsed.value.subtitleTrackId == "file:9001:subtitle:0");
@@ -253,6 +261,29 @@ TEST_CASE("ether contract names the field it is missing") {
         CHECK(parsed.error == ether::ContractError::MissingField);
     }
 
+    SUBCASE("plan without its attempt key") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"].erase("plan_attempt_key");
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::MissingField);
+        CHECK(parsed.detail.find("plan_attempt_key") != std::string::npos);
+    }
+
+    SUBCASE("plan without its source") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"].erase("source");
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::MissingField);
+        CHECK(parsed.detail.find("source") != std::string::npos);
+    }
+
+    SUBCASE("plan without a selected audio id") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"]["selected_tracks"]["audio"].erase("id");
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::MissingField);
+    }
+
     SUBCASE("wrong types are not coerced") {
         json doc = json::parse(mustFixture("item-detail.json"));
         doc["versions"][0]["file_id"] = 9001;
@@ -261,5 +292,42 @@ TEST_CASE("ether contract names the field it is missing") {
         json caps = json::parse(mustFixture("playback-capabilities.json"));
         caps["allowed"] = "true";
         CHECK(ether::parsePlaybackCapabilities(caps.dump()).error == ether::ContractError::WrongType);
+    }
+}
+
+TEST_CASE("ether contract refuses an inconsistent plan document") {
+    // Astra 2026-12-13 P0.5: these are invariants of §6.3 itself, so the parser
+    // refuses them before the resolver compares anything against a request.
+    SUBCASE("a plan_attempt_key that is not the plan's own plan_id") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"]["plan_attempt_key"] = "another-attempt";
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::Malformed);
+        CHECK(parsed.detail.find("plan_attempt_key") != std::string::npos);
+    }
+
+    SUBCASE("a negative player start position") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"]["timeline"]["player_start_seconds"] = -1;
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::WrongType);
+        CHECK(parsed.detail.find("player_start_seconds") != std::string::npos);
+    }
+
+    SUBCASE("a nested plan protocol 2") {
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"]["protocol_version"] = 2;
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::UnsupportedVersion);
+        CHECK(parsed.detail.find("not 3") != std::string::npos);
+    }
+
+    SUBCASE("a stream url that is not quoted into the refusal") {
+        // A signed stream URL must never reach a diagnostic string.
+        json doc = json::parse(mustFixture("playback-start-original.json"));
+        doc["playback_plan"]["stream"]["url"] = "https://cdn.example/x?token=abc";
+        const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
+        CHECK(parsed.error == ether::ContractError::NotOriginalQuality);
+        CHECK(parsed.detail.find("abc") == std::string::npos);
     }
 }

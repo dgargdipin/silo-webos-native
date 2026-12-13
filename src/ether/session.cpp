@@ -179,16 +179,19 @@ bool EtherSession::refreshCapabilities() {
         return false;
     }
     const HttpResponse response = getJson(kCapabilitiesPath);
-    if (response.error != HttpError::Ok) {
-        setStatus(SessionState::Failed,
-                  std::string("capabilities request failed: ") + httpErrorName(response.error) +
-                      (response.detail.empty() ? std::string() : ": " + response.detail));
-        return false;
-    }
+    // Astra 2026-12-13 P1: the real client reports a non-2xx as
+    // HttpError::Status with the status still set, so 401 has to be classified
+    // before the generic transport branch or Expired is missed.
     if (response.status == 401) {
         setStatus(SessionState::Expired,
                   "capabilities answered HTTP 401 (credential rejected, or the viewer has no "
                   "wire profile id); sign in again");
+        return false;
+    }
+    if (response.error != HttpError::Ok) {
+        setStatus(SessionState::Failed,
+                  std::string("capabilities request failed: ") + httpErrorName(response.error) +
+                      (response.detail.empty() ? std::string() : ": " + response.detail));
         return false;
     }
     if (response.status != 200) {
@@ -238,11 +241,13 @@ HttpResponse EtherSession::getJson(const std::string& path,
     request.identity = identity();
     request.extraHeaders = headers; // validated by the transport (no CRLF injection)
     HttpResponse response = transport_(request);
+    // A dead credential is session state whichever error shape and route
+    // reported it (§8).
+    if (response.status == 401) {
+        setStatus(SessionState::Expired, "HTTP 401 from " + redacted(path) + ": credential rejected");
+    }
     if (response.error != HttpError::Ok) {
         response.detail = redacted(response.detail);
-    } else if (response.status == 401) {
-        // A dead credential is session state, whichever route reported it (§8).
-        setStatus(SessionState::Expired, "HTTP 401 from " + redacted(path) + ": credential rejected");
     }
     return response;
 }

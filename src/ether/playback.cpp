@@ -13,13 +13,14 @@ namespace {
 
 using json = nlohmann::json;
 
-constexpr const char* kStartPath = "/api/v2/playback/start"; // §6.1
+constexpr const char* kStartPath = "/api/v2/playback/start";  // §6.1
+constexpr const char* kSessionPath = "/api/v2/playback/";     // §7: DELETE {session}
 constexpr std::string_view kStreamPrefix = "/api/v2/stream/"; // §6.2
 
 OriginalPlayback refuse(const EtherSession& session, PlaybackKind kind, std::string reason) {
     OriginalPlayback out;
     out.kind = kind;
-    // A refusal reason may quote a URL the server sent: redact before it can
+    // A refusal reason may quote anything the server sent: redact before it can
     // reach a log or the UI (T9).
     out.reason = session.redacted(media::redactText(reason));
     return out;
@@ -57,22 +58,6 @@ std::string startBody(const PlaybackStart& start, const PlaybackCapabilities& ca
     return body.dump();
 }
 
-// §6.3 reports the source-offer ids as strings; an integer is read as the same
-// number rather than refused.
-std::optional<std::string> idOf(const json& object, const char* name) {
-    const auto it = object.find(name);
-    if (it == object.end()) {
-        return std::nullopt;
-    }
-    if (it->is_string()) {
-        return it->get<std::string>();
-    }
-    if (it->is_number_integer()) {
-        return std::to_string(it->get<long long>());
-    }
-    return std::nullopt;
-}
-
 // The session segment of "/api/v2/stream/{session}", without a query or
 // fragment (the media route may carry ?token=, §2).
 std::string streamSession(std::string_view url) {
@@ -107,11 +92,46 @@ std::string headerValue(const std::map<std::string, std::string>& headers, const
     return {};
 }
 
+// §7: DELETE /api/v2/playback/{session} terminates a session this client
+// started. A plan this client will not play must not leave that session alive.
+// The answer is reported verbatim: "confirmed stopped" is the only claim of
+// success, and it is still not a playback claim.
+// shortcut: the stop body is sent as documented; ether/http_client.cpp must
+// forward it (ET lane owns DELETE body handling).
+std::string stopSession(const Transport& transport, const std::string& baseUrl,
+                        const ClientIdentity& identity, const std::string& sessionId,
+                        const std::string& stopId, const PlaybackCapabilities& capabilities) {
+    HttpRequest request;
+    request.method = "DELETE";
+    request.url = baseUrl + kSessionPath + sessionId;
+    // §7 requires installation_id and stop_id; the attempt id is this client's
+    // one stop key for the attempt, so a repeated stop is the same stop.
+    request.body = json{{"installation_id", capabilities.installationId}, {"stop_id", stopId}}.dump();
+    request.identity = identity;
+
+    const HttpResponse response = transport(request);
+    if (response.error != HttpError::Ok && response.error != HttpError::Status) {
+        return std::string("playback/stop got no answer: ") + httpErrorName(response.error) +
+               (response.detail.empty() ? std::string() : ": " + response.detail);
+    }
+    if (response.status != 200) {
+        return "playback/stop answered HTTP " + std::to_string(response.status) + ": not stopped";
+    }
+    const Parsed<ProgressAck> ack = parseProgressAck(response.body);
+    if (!ack.ok()) {
+        return "playback/stop answered HTTP 200 with a document this client cannot read: not stopped";
+    }
+    if (ack.value.outcome != "stopped") {
+        return "playback/stop answered outcome \"" + ack.value.outcome + "\": not stopped";
+    }
+    return "playback/stop confirmed stopped";
+}
+
 } // namespace
 
 const char* playbackKindName(PlaybackKind kind) {
     switch (kind) {
-        case PlaybackKind::Playable: return "Playable";
+        case PlaybackKind::Unverified: return "Unverified";
         case PlaybackKind::Unavailable: return "Unavailable";
         case PlaybackKind::IdentityMismatch: return "IdentityMismatch";
         case PlaybackKind::Malformed: return "Malformed";
@@ -136,11 +156,22 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
                       "X-Silo-Device-Id are required");
     }
     const PlaybackCapabilities& capabilities = session_.capabilities();
-    if (capabilities.installationId.empty()) {
-        // §6.1 hard-requires the echoed installation_id, which only the §4
-        // handshake supplies.
+    const SessionStatus& status = session_.status();
+    if (status.state == SessionState::Expired) {
+        return refuse(session_, PlaybackKind::Expired,
+                      "the Ether credential is expired" +
+                          (status.reason.empty() ? std::string() : ": " + status.reason) +
+                          "; sign in again before resolving playback (§8)");
+    }
+    if (status.state != SessionState::Authenticated || !capabilities.allowed ||
+        capabilities.installationId.empty()) {
+        // §6.1 hard-requires the echoed installation_id, which only an allowed
+        // §4 handshake supplies: a plan from a denied or failed handshake is a
+        // plan this device may not start.
         return refuse(session_, PlaybackKind::Malformed,
-                      "no negotiated installation_id: refresh playback capabilities first (§4)");
+                      "playback capabilities are not established (allowed=false or a §4 handshake "
+                      "that failed); re-read capabilities before resolving playback" +
+                          (status.reason.empty() ? std::string() : ": " + status.reason));
     }
     if (start.fileId.empty()) {
         return refuse(session_, PlaybackKind::Malformed, "no file_id requested");
@@ -172,7 +203,7 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
                           (response.detail.empty() ? std::string() : ": " + response.detail));
     }
     switch (response.status) {
-        case 200: // §6.3: a non-playable outcome is answered 200 with no plan
+        case 200: // §6.3: an outcome that is not playable, and no plan
         case 201: // §6.3: a plan
             break;
         case 401:
@@ -202,15 +233,26 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
                                                       : " (request refused)"));
     }
 
-    // Parse once: the identity fields §6.3 echoes are not on PlaybackPlan, and
-    // a non-playable outcome must be read before the plan parser calls the
-    // missing plan a malformed document.
     const json document = json::parse(response.body, nullptr, false);
+    const bool documentIsObject = !document.is_discarded() && document.is_object();
+    const std::optional<std::string> outcome =
+        documentIsObject && document.contains("outcome") && document.at("outcome").is_string()
+            ? std::optional<std::string>(document.at("outcome").get<std::string>())
+            : std::nullopt;
+
+    // §6.3 answers a plan with 201 only; a 200 states a terminal outcome and
+    // carries no playback_plan. A "playable" shape behind a 200 is not a plan.
+    if (response.status == 200) {
+        if (!outcome || *outcome == "playable" ||
+            (documentIsObject && document.contains("playback_plan"))) {
+            return refuse(session_, PlaybackKind::Malformed,
+                          "playback/start answered HTTP 200 without the documented terminal "
+                          "outcome: a playback plan is answered 201 only (§6.3)");
+        }
+    }
     // §6.3: "adaptation_unavailable" and any other outcome is the server saying
     // it has no original route — not a plan, and not a substitute either.
-    if (!document.is_discarded() && document.is_object() && document.contains("outcome") &&
-        document.at("outcome").is_string() &&
-        document.at("outcome").get<std::string>() != "playable") {
+    if (outcome && *outcome != "playable") {
         std::string serverReason;
         if (const auto terminal = document.find("terminal");
             terminal != document.end() && terminal->is_object()) {
@@ -220,10 +262,32 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
             }
         }
         return refuse(session_, PlaybackKind::Unavailable,
-                      "the server answered outcome \"" + document.at("outcome").get<std::string>() +
-                          "\"" + (serverReason.empty() ? std::string() : ": " + serverReason) +
+                      "the server answered outcome \"" + *outcome + "\"" +
+                          (serverReason.empty() ? std::string() : ": " + serverReason) +
                           ": there is no original route for this request (§6.3)");
     }
+
+    // The server started a session for this attempt. Every refusal from here
+    // terminates it, so a rejected answer leaves nothing running (§7).
+    std::string createdSession;
+    if (documentIsObject) {
+        const auto it = document.find("session_id");
+        if (it != document.end() && it->is_string()) {
+            createdSession = it->get<std::string>();
+        }
+    }
+    const auto reject = [&](PlaybackKind kind, const std::string& why) {
+        OriginalPlayback out = refuse(session_, kind, why);
+        if (createdSession.empty()) {
+            return out;
+        }
+        out.sessionId = createdSession;
+        out.cleanup = session_.redacted(media::redactText(
+            stopSession(transport_, checked.normalizedBaseUrl, request.identity, createdSession,
+                        start.attemptId, capabilities)));
+        out.reason = session_.redacted(media::redactText(out.reason + "; " + out.cleanup));
+        return out;
+    };
 
     const Parsed<PlaybackPlan> parsed = parseOriginalPlaybackPlan(response.body);
     if (!parsed.ok()) {
@@ -232,56 +296,45 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
         const PlaybackKind kind = parsed.error == ContractError::NotOriginalQuality
                                       ? PlaybackKind::Unavailable
                                       : PlaybackKind::Malformed;
-        return refuse(session_, kind,
-                      std::string("playback plan refused: ") + contractErrorName(parsed.error) + ": " +
-                          parsed.detail);
+        return reject(kind, std::string("playback plan refused: ") + contractErrorName(parsed.error) +
+                                ": " + parsed.detail);
     }
     const PlaybackPlan& plan = parsed.value;
 
-    // Astra P0 (2026-12-13): a matching delivery and protocol alone authorized a
-    // plan that belonged to another file or session. Every identity the server
-    // echoed must agree with this request. shortcut: these fields are read from
-    // the body here because contract.hpp's PlaybackPlan has no member for them;
-    // move them into contract when that lane reopens it.
-    if (document.is_discarded() || !document.is_object() || !document.contains("playback_plan") ||
-        !document.at("playback_plan").is_object()) {
-        return refuse(session_, PlaybackKind::Malformed, "the accepted plan is not a JSON object");
-    }
-    const json& planDocument = document.at("playback_plan");
-
-    const std::optional<std::string> requestedId = idOf(planDocument, "requested_media_file_id");
-    const std::optional<std::string> effectiveId = idOf(planDocument, "effective_media_file_id");
-    if (!requestedId || !effectiveId) {
-        return refuse(session_, PlaybackKind::Malformed,
-                      "the plan does not echo requested_media_file_id and "
-                      "effective_media_file_id (§6.3)");
-    }
-    if (*requestedId != start.fileId || *effectiveId != start.fileId) {
-        return refuse(session_, PlaybackKind::IdentityMismatch,
+    // The echoed ids must agree with this request; they still do not prove
+    // which release was served (see the quarantine below).
+    if (plan.requestedMediaFileId != start.fileId || plan.effectiveMediaFileId != start.fileId) {
+        return reject(PlaybackKind::IdentityMismatch,
                       "asked for file \"" + start.fileId + "\" but the plan reports requested \"" +
-                          *requestedId + "\" and effective \"" + *effectiveId +
+                          plan.requestedMediaFileId + "\" and effective \"" +
+                          plan.effectiveMediaFileId +
                           "\": the server substituted another media file");
     }
-    if (const auto source = planDocument.find("source");
-        source != planDocument.end() && source->is_object()) {
-        if (const std::optional<std::string> sourceId = idOf(*source, "media_file_id");
-            sourceId && *sourceId != start.fileId) {
-            return refuse(session_, PlaybackKind::IdentityMismatch,
-                          "the plan delivers source file \"" + *sourceId + "\" but file \"" +
-                              start.fileId + "\" was asked for");
-        }
+    if (plan.sourceMediaFileId != start.fileId) {
+        return reject(PlaybackKind::IdentityMismatch,
+                      "the plan delivers source file \"" + plan.sourceMediaFileId + "\" but file \"" +
+                          start.fileId + "\" was asked for");
     }
 
-    const auto nestedVersion = planDocument.find("protocol_version");
-    if (nestedVersion == planDocument.end() || !nestedVersion->is_number_integer()) {
-        return refuse(session_, PlaybackKind::Malformed,
-                      "the nested playback_plan carries no protocol_version (§6.3)");
+    // §6.3: the player starts at the requested position on the source's own
+    // timeline. A different start is a different resource, not this request.
+    if (std::fabs(plan.timeline.playerStartSeconds - start.startPositionSeconds) > 1e-3) {
+        return reject(PlaybackKind::Malformed,
+                      "the plan starts the player at " +
+                          std::to_string(plan.timeline.playerStartSeconds) + " s but " +
+                          std::to_string(start.startPositionSeconds) +
+                          " s was requested (§6.3)");
     }
-    if (nestedVersion->get<int>() != 3 || plan.protocolVersion != 3) {
-        return refuse(session_, PlaybackKind::Malformed,
-                      "nested playback_plan.protocol_version is " +
-                          std::to_string(nestedVersion->get<int>()) + " and the plan's is " +
-                          std::to_string(plan.protocolVersion) + ", not 3 (§6.1)");
+
+    // §6.3: selected_tracks.audio.id is "file:<file_id>:audio:<index>", so the
+    // selection must name this file at the ordinal the plan reports.
+    const std::string expectedAudioId =
+        "file:" + plan.effectiveMediaFileId + ":audio:" + std::to_string(plan.audioTrackIndex);
+    if (plan.audioTrackId != expectedAudioId) {
+        return reject(PlaybackKind::Malformed,
+                      "the plan selects audio id \"" + plan.audioTrackId +
+                          "\" but its own delivery is \"" + expectedAudioId +
+                          "\": the selected track is inconsistent (§6.3)");
     }
 
     // §6.2: the stream URL is the session that owns the bytes this plan
@@ -289,11 +342,11 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
     const std::string urlSession = streamSession(plan.stream.url);
     const std::string shownUrl = session_.redacted(media::redactUri(plan.stream.url));
     if (urlSession.empty()) {
-        return refuse(session_, PlaybackKind::Malformed,
+        return reject(PlaybackKind::Malformed,
                       "the stream URL is not a single /api/v2/stream/{session} path: " + shownUrl);
     }
     if (urlSession != plan.sessionId) {
-        return refuse(session_, PlaybackKind::IdentityMismatch,
+        return reject(PlaybackKind::IdentityMismatch,
                       "the stream URL belongs to session " + urlSession + " but the plan session is " +
                           plan.sessionId);
     }
@@ -302,26 +355,30 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
     // device's id — otherwise the bytes belong to another device's session.
     const std::string deviceHeader = headerValue(plan.stream.headers, "X-Silo-Device-Id");
     if (deviceHeader.empty()) {
-        return refuse(session_, PlaybackKind::Malformed,
-                      "the plan carries no stream X-Silo-Device-Id header (§6.3)");
+        return reject(PlaybackKind::Malformed, "the plan carries no stream X-Silo-Device-Id header (§6.3)");
     }
     if (deviceHeader != settings.deviceId) {
-        return refuse(session_, PlaybackKind::IdentityMismatch,
+        return reject(PlaybackKind::IdentityMismatch,
                       "the stream is bound to device \"" + deviceHeader + "\", not this device");
     }
 
-    OriginalPlayback out;
-    out.kind = PlaybackKind::Playable;
-    // §9: stream.url is server-relative, so the player needs the base URL added.
-    out.rawUri = checked.normalizedBaseUrl + plan.stream.url;
-    out.uri = session_.redacted(media::redactUri(out.rawUri));
-    out.sessionId = plan.sessionId;
-    out.headersForStream = plan.stream.headers;
-    // §9: no endpoint states an expiry for the original bytes, so none is claimed.
-    out.expiresAt = std::nullopt;
-    // Astra 2026-12-13: Ether may fail over to another release and the echoed
-    // ids do not prove which one was served, so no concrete binding is claimed.
-    out.releaseBinding = std::nullopt;
+    // Astra 2026-12-13 P0.5: the plan echoes the ids of the request
+    // (playback.go:468) and the server may resolve an alternative release
+    // (version_handles.go:458-469), so nothing in this answer proves which
+    // concrete release the stream carries. A plan is therefore never playable
+    // on this evidence: quarantine it, keep the selection for later
+    // verification, and never expose an openable stream URI.
+    OriginalPlayback out = reject(
+        PlaybackKind::Unverified,
+        "the plan proves no exact release binding: it only echoes the requested file ids (§6.3) "
+        "and the server may resolve another release for the same offer, so which file the stream "
+        "carries is unverified. Playback stays blocked until the server supplies an enforceable "
+        "exact-release guarantee");
+    out.expiresAt = std::nullopt; // §9 states no expiry for the original bytes
+    out.plan = plan;
+    // The result is diagnostics only: keep the URL with every query value masked.
+    out.plan.stream.url = session_.redacted(media::redactUri(plan.stream.url));
+    out.uri = session_.redacted(media::redactUri(checked.normalizedBaseUrl + plan.stream.url));
     return out;
 }
 
