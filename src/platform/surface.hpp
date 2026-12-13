@@ -1,11 +1,13 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <cstdint>
 #include <mutex>
 #include <string>
 #include <vector>
 
+#include "platform/remote_input.hpp"
 #include "platform/rolling_timing.hpp"
 
 namespace platform {
@@ -29,6 +31,10 @@ public:
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
     bool captureFramePNG(std::string& pngOut);
     void dispatchEvents(int timeoutMs); // pump Wayland events up to timeout
+    // Wayland keyboard -> semantic keys (evdev codes, OK hold timing).
+    void setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler);
+    void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now);
+    void resetRemoteInput();
     // M1 overlay: RGBA bitmap quad at pixel rect (GLES layer above the
     // exported video plane). Thread-safe setters; upload happens in render().
     void setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx);
@@ -60,6 +66,9 @@ private:
     std::atomic<uint64_t> presentErrors_{0};
     RollingTiming renderTiming_;
     RollingTiming swapTiming_;
+    platform::RemoteInput remoteInput_;
+    std::mutex keyMutex_;
+    std::function<void(ui::RemoteKey)> remoteKeyHandler_;
 
     // Opaque impl handles (wl_display* etc.) kept as void* so the
     // header needs no Wayland/EGL headers.

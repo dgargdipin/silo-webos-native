@@ -835,12 +835,14 @@ int main() {
                                                     appDir + "/debugapi.token",
                                                     appDir + "/debugapi.lan", port);
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
-        server.setKeyHandler([](ui::RemoteKey key) {
-            // M0 hello handler: echo only; the shell runtime owns the keys
-            // on the shell route (M2 Task 4).
+        // One handler for both input sources (debug API and the physical
+        // remote through the Wayland keyboard listener).
+        auto handleRemoteKey = [](ui::RemoteKey key) {
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
             return true;
-        });
+        };
+        server.setKeyHandler(handleRemoteKey);
+        surface.setRemoteKeyHandler([handleRemoteKey](ui::RemoteKey key) { handleRemoteKey(key); });
         // Publish the first real snapshot BEFORE the server accepts
         // requests: a poller that reads the default empty player would see a
         // null codec and could classify it as a final answer
