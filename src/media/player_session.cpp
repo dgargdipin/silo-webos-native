@@ -1,12 +1,20 @@
 #include "media/player_session.hpp"
 
+#include <chrono>
+
 #include "player/load_payload.hpp"
 
 namespace media {
+namespace {
 
-PlayerSession::PlayerSession(player::Demuxer& demux,
-                             std::unique_ptr<player::PipelineAdapter> pipeline)
-    : demux_(demux), pipeline_(std::move(pipeline)) {}
+constexpr int kTeardownTimeoutMs = 1500;
+
+} // namespace
+
+PlayerSession::PlayerSession(player::MediaIo& io,
+                             std::unique_ptr<player::PipelineAdapter> pipeline,
+                             SessionConfig cfg)
+    : io_(io), pipeline_(std::move(pipeline)), cfg_(cfg) {}
 
 PlayerSession::~PlayerSession() {
     if (pipelineLoaded_ && pipeline_) {
@@ -14,13 +22,23 @@ PlayerSession::~PlayerSession() {
         pipeline_->unload(500, err);
         pipelineLoaded_ = false;
     }
+    if (ioOpen_) {
+        // The producer reclaims asynchronously; nothing is joined here.
+        io_.cancel(key_);
+        io_.close(key_);
+    }
+}
+
+void PlayerSession::terminal(const std::string& why, SessionOutcome outcome) {
+    snapshot_.phase = SessionPhase::Terminal;
+    if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = outcome;
+    snapshot_.error = why;
+    snapshot_.state = outcome == SessionOutcome::Failed ? SessionState::Failed
+                                                        : SessionState::Stopped;
 }
 
 void PlayerSession::terminalFailure(const std::string& why) {
-    snapshot_.phase = SessionPhase::Terminal;
-    if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = SessionOutcome::Failed;
-    snapshot_.error = why;
-    snapshot_.state = SessionState::Failed;
+    terminal(why, SessionOutcome::Failed);
 }
 
 void PlayerSession::publishRoute() {
@@ -34,7 +52,8 @@ void PlayerSession::publishRoute() {
 void PlayerSession::publish() {
     publishRoute();
     if (!core_) {
-        // Terminal state published by teardown or a pre-load refusal.
+        // Terminal state published by teardown, an open failure or an owed
+        // audio choice.
         return;
     }
     const player::CoreSnapshot& c = core_->snapshot();
@@ -58,6 +77,7 @@ void PlayerSession::publish() {
     snapshot_.fedAudio = c.fedAudio;
     snapshot_.skipped = c.skipped;
     snapshot_.refused = c.refused;
+    snapshot_.stale = c.stale;
     if (!c.error.empty()) snapshot_.error = c.error;
 
     // Completion is observed, never set by an operation: the phase follows
@@ -86,7 +106,8 @@ void PlayerSession::publish() {
         case player::CoreState::Failed:
             snapshot_.phase = SessionPhase::Terminal;
             if (snapshot_.outcome == SessionOutcome::None)
-                snapshot_.outcome = SessionOutcome::Failed;
+                snapshot_.outcome = c.cancelled ? SessionOutcome::Cancelled
+                                                : SessionOutcome::Failed;
             break;
     }
     if (snapshot_.phase == SessionPhase::Terminal)
@@ -145,10 +166,13 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     route_ = player::RoutePlan{};
     core_.reset();
     pipelineLoaded_ = false;
+    inventory_.reset();
+    openStartedNs_ = -1;
     snapshot_.attempt = attempt;
     snapshot_.phase = SessionPhase::Opening;
     snapshot_.state = SessionState::Ready;
     request_ = request;
+    requestedAudioStream_ = audioStreamIndex;
 
     const MediaSource source = SourceResolver::probe(request.source.uri);
     if (!SourceResolver::supported(source.type)) {
@@ -161,43 +185,83 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
         terminalFailure(error);
         return false;
     }
-    std::string demuxError;
-    const bool opened = source.type == SourceType::Http
-                            ? demux_.openUrl(source.uri, demuxError)
-                            : demux_.open(source.uri, demuxError);
-    if (!opened) {
-        error = "demux open failed: " + demuxError;
-        terminalFailure(error);
-        return false;
-    }
     if (!pipeline_) {
         error = "no pipeline";
         terminalFailure(error);
         return false;
     }
-    // The plan is decided before any pipeline call, so a disposition is
-    // reported without having started anything.
-    route_ = player::planPlaybackRoute(demux_, audioStreamIndex);
+    // Admitted, not opened: the producer owns the network and the probe. Its
+    // outcome (§Opened/Failed/Cancelled) is consumed in tick().
+    key_ = player::AttemptKey{};
+    key_.session = attempt;
+    key_.segment = 1;
+    if (!io_.open(key_, source.uri)) {
+        error = "media open was refused for this attempt";
+        terminalFailure(error);
+        return false;
+    }
+    ioOpen_ = true;
+    return true;
+}
+
+void PlayerSession::pumpOpen(int64_t nowNs) {
+    if (openStartedNs_ < 0) openStartedNs_ = nowNs;
+    // Only the probe outcome belongs to this layer. Everything the producer
+    // publishes after Opened fuels the core, so the loop stops there instead of
+    // consuming evidence the core will never see again.
+    while (!inventory_) {
+        const std::optional<player::IoEvent> event = io_.pollControl();
+        if (!event) break;
+        if (event->key != key_) continue; // a superseded attempt's evidence
+        switch (event->kind) {
+            case player::IoEvent::Kind::Opened:
+                inventory_ = event->inventory;
+                break;
+            case player::IoEvent::Kind::Failed:
+                terminalFailure("media open failed: " + event->error);
+                return;
+            case player::IoEvent::Kind::Cancelled:
+                // Cancellation is an explicit outcome, never a natural end.
+                terminal("media open cancelled", SessionOutcome::Cancelled);
+                return;
+            case player::IoEvent::Kind::Closed:
+                terminalFailure("media closed while opening");
+                return;
+            default:
+                // Prepared/SeekCompleted/EndOfInput cannot precede Opened.
+                break;
+        }
+    }
+    if (!inventory_) {
+        if (nowNs - openStartedNs_ > cfg_.openTimeoutNs) {
+            terminalFailure("media open timed out (no probe inventory)");
+        }
+        return;
+    }
+
+    // The plan is decided from the immutable inventory before any pipeline
+    // call, so a disposition is reported without having started anything.
+    route_ = player::planPlaybackRoute(inventory_->streams, inventory_->durationNs,
+                                       requestedAudioStream_);
     publishRoute();
     if (route_.disposition == player::RouteDisposition::AudioChoiceRequired) {
         // The resource stays open: a choice resolves this attempt without a
         // second open and without starting the pipeline.
         snapshot_.phase = SessionPhase::ChoosingAudio;
         snapshot_.error = route_.error;
-        error = route_.error;
-        return false;
+        return;
     }
     if (!route_.playable()) {
-        error = route_.error.empty() ? "route is not playable" : route_.error;
-        terminalFailure(error);
-        return false;
+        terminalFailure(route_.error.empty() ? "route is not playable" : route_.error);
+        return;
     }
-    return startCore(audioStreamIndex, error);
+    std::string error;
+    if (!startCore(requestedAudioStream_, error)) snapshot_.error = error;
 }
 
 bool PlayerSession::startCore(int audioStreamIndex, std::string& error) {
     snapshot_.phase = SessionPhase::Preparing;
-    core_ = std::make_unique<player::PlaybackCore>(demux_, *pipeline_);
+    core_ = std::make_unique<player::PlaybackCore>(io_, key_, inventory_, *pipeline_);
     player::PlaybackCore::StartSpec spec;
     spec.startNs = request_.startPositionNs;
     spec.windowId = request_.windowId;
@@ -219,11 +283,12 @@ bool PlayerSession::startCore(int audioStreamIndex, std::string& error) {
 }
 
 bool PlayerSession::chooseAudio(int streamIndex) {
-    if (snapshot_.phase != SessionPhase::ChoosingAudio) {
+    if (snapshot_.phase != SessionPhase::ChoosingAudio || !inventory_) {
         // Not an audio-choice decision: never a silent reopen.
         return false;
     }
-    const player::RoutePlan plan = player::planPlaybackRoute(demux_, streamIndex);
+    const player::RoutePlan plan = player::planPlaybackRoute(inventory_->streams,
+                                                             inventory_->durationNs, streamIndex);
     if (!plan.playable()) {
         // Stay in ChoosingAudio: the viewer can pick another candidate.
         snapshot_.error = plan.error.empty() ? "chosen audio track has no route" : plan.error;
@@ -278,7 +343,12 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
 }
 
 bool PlayerSession::tick(int64_t nowNs) {
-    if (!core_) return false;
+    if (snapshot_.phase == SessionPhase::Opening) {
+        pumpOpen(nowNs);
+        publish();
+        if (snapshot_.phase == SessionPhase::Terminal) return false;
+    }
+    if (!core_) return snapshot_.phase == SessionPhase::Playing;
     core_->tick(nowNs);
     publish();
     return snapshot_.phase == SessionPhase::Playing;
@@ -294,29 +364,40 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
         return true;
     }
     // The playback outcome is what was observed; `reason` only names a
-    // teardown that started before any completion or failure was seen.
+    // teardown that started before any completion, failure or cancellation
+    // was seen.
     if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = reason;
     snapshot_.phase = SessionPhase::Unloading;
     snapshot_.cleanup = CleanupResult::Pending;
 
     std::string unloadError;
+    bool mediaClosed = true;
     bool unloaded = true;
     if (core_) {
+        // The core owns the started attempt's media teardown.
         unloaded = core_->stop(unloadError);
-    } else if (pipelineLoaded_ && pipeline_) {
-        unloaded = pipeline_->unload(1500, unloadError);
+        core_.reset();
+        ioOpen_ = false;
+    } else {
+        if (ioOpen_) {
+            io_.cancel(key_);
+            io_.close(key_);
+            mediaClosed = player::waitMediaClosed(io_, key_, std::chrono::milliseconds(1500));
+            ioOpen_ = false;
+        }
+        if (pipelineLoaded_ && pipeline_)
+            unloaded = pipeline_->unload(kTeardownTimeoutMs, unloadError);
     }
     pipelineLoaded_ = false;
-    core_.reset();
 
     snapshot_.phase = SessionPhase::Terminal;
-    snapshot_.cleanup = unloaded ? CleanupResult::Succeeded : CleanupResult::Failed;
-    snapshot_.cleanupError = unloaded ? std::string() : unloadError;
-    cleanupError = unloaded ? std::string() : unloadError;
+    const bool cleaned = mediaClosed && unloaded;
+    snapshot_.cleanup = cleaned ? CleanupResult::Succeeded : CleanupResult::Failed;
+    snapshot_.cleanupError = cleaned ? std::string() : unloadError;
+    cleanupError = cleaned ? std::string() : unloadError;
     snapshot_.state = snapshot_.outcome == SessionOutcome::Failed ? SessionState::Failed
                                                                  : SessionState::Stopped;
-    if (!unloaded) return false;
-    return true;
+    return cleaned;
 }
 
 } // namespace media

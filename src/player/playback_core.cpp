@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 
 namespace player {
 namespace {
@@ -10,12 +11,6 @@ int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
         .count();
-}
-
-// Video codecs whose elementary packets are AVCC/MP4-framed in the container
-// and must be Annex-B before Starfish sees them.
-bool needsAnnexB(const std::string& ffmpegCodec) {
-    return ffmpegCodec == "h264" || ffmpegCodec == "hevc";
 }
 
 // One chooser row: the shared route builder decides support and the wire
@@ -83,7 +78,9 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
         plan.error = "unsupported video codec: " + v.codecName;
         return plan;
     }
-    plan.needAnnexB = needsAnnexB(v.codecName);
+    // H.264/HEVC carry AVCC in the container and need Annex-B before Starfish;
+    // the conversion itself belongs to the media producer.
+    plan.needAnnexB = v.codecName == "h264" || v.codecName == "hevc";
 
     // HDR/DV metadata is part of the route: the adapter is told what the
     // picture is instead of inferring it, and no routing decision below is
@@ -233,8 +230,21 @@ bool eosCompletionProven(const PipelineStats& stats, uint64_t requestId,
            stats.eosPending == 0;
 }
 
-PlaybackCore::PlaybackCore(Demuxer& demux, PipelineAdapter& pipe, CoreConfig cfg)
-    : demux_(demux),
+bool waitMediaClosed(MediaIo& io, AttemptKey key, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        while (auto event = io.pollControl())
+            if (event->key == key && event->kind == IoEvent::Kind::Closed) return true;
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+PlaybackCore::PlaybackCore(MediaIo& io, AttemptKey key, std::shared_ptr<const OpenedMedia> media,
+                           PipelineAdapter& pipe, CoreConfig cfg)
+    : io_(io),
+      key_(key),
+      inventory_(std::move(media)),
       pipe_(pipe),
       cfg_(cfg),
       sched_(cfg.feed),
@@ -272,7 +282,12 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
         fail(error);
         return false;
     }
-    route_ = planPlaybackRoute(demux_, spec.audioStreamIndex);
+    if (!inventory_) {
+        error = "no media inventory was published for this attempt";
+        fail(error);
+        return false;
+    }
+    route_ = planPlaybackRoute(inventory_->streams, inventory_->durationNs, spec.audioStreamIndex);
     if (!route_.playable()) {
         error = route_.error.empty() ? "route is not playable" : route_.error;
         fail(error);
@@ -280,25 +295,16 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     }
     snap_.requestedStartNs = spec.startNs;
 
-    if (route_.needAnnexB) {
-        const StreamInfo* v = nullptr;
-        for (const StreamInfo& s : demux_.streams())
-            if (s.index == route_.videoStreamIndex) v = &s;
-        if (!v || !converter_.open(v->codecName, v->extradata)) {
-            error = "bitstream conversion is unavailable for " + route_.videoCodec;
-            fail(error);
-            return false;
-        }
-    }
-    // Select the active audio track in the demuxer (readNext also filters,
-    // this keeps the demuxer contract explicit for other readers).
-    if (route_.audio.streamIndex >= 0) demux_.selectAudioStream(route_.audio.streamIndex);
-
-    // Resume is a demux seek: filling ptsToDecodeNs alone would leave the
-    // demuxer reading from zero and call that progress. It also owes a
-    // landing, exactly like a runtime seek.
-    if (spec.startNs > 0 && !demux_.seekToNs(spec.startNs)) {
-        error = "resume seek failed";
+    // Stream selection and the resume position are the producer's work: this
+    // only admits them, and every outcome (Prepared/Failed) comes back as
+    // evidence. The producer filters by selection and converts to Annex-B.
+    IoSelection selection;
+    selection.video = route_.videoStreamIndex;
+    selection.audio = route_.audio.streamIndex;
+    selection.subtitle = -1;
+    selection.startNs = spec.startNs;
+    if (!io_.prepare(key_, selection)) {
+        error = "media prepare was refused for this attempt";
         fail(error);
         return false;
     }
@@ -338,8 +344,11 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     const PipelineStats afterLoad = pipe_.stats();
     snap_.segment = afterLoad.generation;
     // The resume fence is armed after Load: the loaded pipeline is the
-    // segment the presentation must come from.
+    // segment the presentation must come from. The gate stays closed until the
+    // producer acknowledges the setup (Prepared), so a pre-setup sample is
+    // never landing evidence.
     if (spec.startNs > 0) {
+        setupTargetNs_ = spec.startNs;
         armLanding(spec.startNs);
         sched_.onSeek();
     }
@@ -356,18 +365,25 @@ bool PlaybackCore::pushPacket(Packet&& pkt) {
     return false;
 }
 
-bool PlaybackCore::drainFromDemux(int64_t nowNs) {
+bool PlaybackCore::drainFromIo(int64_t nowNs) {
+    // A seek's setup is in flight: what the producer handed off still belongs
+    // to the segment the pipeline was just flushed of, so nothing is fed until
+    // the producer acknowledges the new segment (SeekCompleted/Prepared).
+    if (awaitingLanding_ && !landingGateOpen_) return true;
     // Every stream that has a queued head is blocked by the horizon or a
-    // backoff: reading more would only grow the queues. A stream with an
-    // empty queue may still have packets in the demux, so it keeps reading.
+    // backoff: taking more would only grow the queues. A stream with an empty
+    // queue may still have packets in the handoff, so it keeps reading.
     const bool allQueuedBlocked = videoQ_.head() != nullptr &&
                                   (!route_.audio.attached() || audioQ_.head() != nullptr) &&
                                   sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_) > 0;
     if (allQueuedBlocked) return true;
 
-    for (int i = 0; i < cfg_.maxReadsPerTick && !eofSeen_ && !demuxFailed_; ++i) {
-        // A retained packet must be placed before reading anything new, or
-        // the demuxer advances past it and the packet is lost.
+    // EndOfInput may arrive while its packets are still in the handoff, so
+    // the loop is bounded by work, not by the event (the watermark below
+    // decides when the segment is really drained).
+    for (int i = 0; i < cfg_.maxReadsPerTick; ++i) {
+        // A retained packet must be placed before taking anything new, or the
+        // producer advances past it and the packet is lost.
         if (pending_) {
             Packet retry = *pending_;
             if (!pushPacket(std::move(retry))) break;
@@ -377,37 +393,29 @@ bool PlaybackCore::drainFromDemux(int64_t nowNs) {
             audioQ_.size() >= audioQ_.limits().maxPackets)
             break;
 
-        Packet pkt;
-        if (!demux_.readNext(pkt)) {
-            if (demux_.eof()) {
-                eofSeen_ = true;
-            } else {
-                // A demux error is not end of stream.
-                demuxFailed_ = true;
-                fail("demux read failed: " + demux_.error());
-            }
-            break;
+        // Video first, then audio: both lanes are bounded, so a missing kind
+        // never hides the other one.
+        std::optional<IoPacket> next = io_.pollPacket(StreamKind::Video);
+        if (!next) next = io_.pollPacket(StreamKind::Audio);
+        if (!next) break;
+        if (next->key != key_) {
+            // Evidence from an attempt this core does not own is not media.
+            ++snap_.stale;
+            continue;
         }
+        Packet pkt = std::move(next->packet);
+        if (pkt.seq > lastSeq_) lastSeq_ = pkt.seq;
 
         const bool wanted =
             (pkt.kind == StreamKind::Video && pkt.streamIndex == route_.videoStreamIndex) ||
             (pkt.kind == StreamKind::Audio && route_.audio.attached() &&
              pkt.streamIndex == route_.audio.streamIndex);
         if (!wanted) {
-            ++snap_.skipped; // other tracks, subtitles, data: never submitted
+            ++snap_.skipped; // other tracks, data: never submitted
             continue;
         }
-        if (pkt.kind == StreamKind::Video && converter_.active()) {
-            Packet converted;
-            if (!converter_.convert(pkt, converted)) {
-                fail("bitstream conversion failed");
-                return false;
-            }
-            pkt = std::move(converted);
-        }
-        // Annex-B framing grows a packet: the capacity check belongs after
-        // conversion, and a packet above the destination queue's byte
-        // capacity can never be queued (it would sit in pending_ forever).
+        // Annex-B framing grows a packet, and the producer already converted
+        // it: the capacity check belongs on the bytes that will be queued.
         PacketQueue& q = pkt.kind == StreamKind::Audio ? audioQ_ : videoQ_;
         const size_t capacity = std::min(cfg_.maxPacketBytes, q.limits().maxBytes);
         if (pkt.size() > capacity) {
@@ -422,7 +430,61 @@ bool PlaybackCore::drainFromDemux(int64_t nowNs) {
             break;
         }
     }
-    return !demuxFailed_;
+    return snap_.state != CoreState::Failed;
+}
+
+void PlaybackCore::discardHandedOff() {
+    // shortcut: the producer may still have one packet in flight across the
+    // seek command, and Contract A carries no per-segment identity to reject
+    // it; the landing fence (new generation + tolerance + fresh frame) is what
+    // qualifies such a packet. Upgrade when the producer keys packets by
+    // segment.
+    for (StreamKind kind : {StreamKind::Video, StreamKind::Audio}) {
+        while (auto packet = io_.pollPacket(kind)) {
+            if (packet->key == key_ && packet->packet.seq > lastSeq_)
+                lastSeq_ = packet->packet.seq;
+            ++snap_.stale;
+        }
+    }
+}
+
+void PlaybackCore::serviceIo() {
+    if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done) return;
+    while (auto event = io_.pollControl()) {
+        if (event->key != key_) {
+            ++snap_.stale;
+            continue;
+        }
+        switch (event->kind) {
+            case IoEvent::Kind::Opened:
+                // The probe inventory was consumed before this attempt started;
+                // a second one is not something this layer acts on.
+                break;
+            case IoEvent::Kind::Prepared:
+            case IoEvent::Kind::SeekCompleted:
+                // The producer reached the new segment's first packet. Only now
+                // is a presentation evidence about this segment.
+                if (setupTargetNs_ >= 0) armLanding(setupTargetNs_);
+                landingGateOpen_ = true;
+                break;
+            case IoEvent::Kind::EndOfInput:
+                eofSeen_ = true;
+                eofWatermark_ = event->lastSequence;
+                break;
+            case IoEvent::Kind::Failed:
+                fail(event->error.empty() ? "media I/O failed"
+                                          : "media I/O failed: " + event->error);
+                break;
+            case IoEvent::Kind::Cancelled:
+                // Cancellation is an explicit outcome, never a natural end.
+                snap_.cancelled = true;
+                fail("media I/O cancelled");
+                break;
+            case IoEvent::Kind::Closed:
+                fail("media I/O closed before the attempt finished");
+                break;
+        }
+    }
 }
 
 void PlaybackCore::feedQueues(int64_t nowNs) {
@@ -542,10 +604,11 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         snap_.presentationNs = st.presentationPtsNs;
     }
 
-    // A seek lands only on a presentation from the segment its setup created
-    // and only within the target tolerance: a newer frame count alone (or the
-    // old segment's sample) is not a landing.
-    if (awaitingLanding_ && st.hasPresentationPts &&
+    // A seek lands only on a presentation from the segment its setup created,
+    // only after the producer acknowledged that setup, and only within the
+    // target tolerance: a newer frame count alone (or the old segment's
+    // sample) is not a landing.
+    if (awaitingLanding_ && landingGateOpen_ && st.hasPresentationPts &&
         st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
         snap_.state != CoreState::Paused) {
         const int64_t delta = st.presentationPtsNs - landingTargetNs_;
@@ -656,15 +719,19 @@ void PlaybackCore::tick(int64_t nowNs) {
     if (snap_.state == CoreState::Playing) activeNs_ += nowNs - lastTickNs_;
     lastTickNs_ = nowNs;
 
+    serviceIo();
     serviceLifecycle(nowNs);
     if (snap_.state != CoreState::Playing) return;
 
-    if (!drainFromDemux(nowNs)) return;
+    if (!drainFromIo(nowNs)) return;
     feedQueues(nowNs);
 
-    // End of application work: hand the tail to the pipeline and let the
-    // settling callback declare completion.
-    if (eofSeen_ && !pending_ && videoQ_.empty() && audioQ_.empty()) {
+    // End of application work: every packet the producer pushed before EOF is
+    // consumed (its watermark), the tail is handed to the pipeline, and the
+    // settling callback declares completion. A watermark that has not been
+    // reached yet is not a reason to finish early.
+    if (eofSeen_ && lastSeq_ >= eofWatermark_ && !pending_ && videoQ_.empty() &&
+        audioQ_.empty()) {
         enterDraining(nowNs);
     }
     snap_.nextWakeDelayNs = sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_);
@@ -714,11 +781,13 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
         error = "not started";
         return false;
     }
-    // A new seek supersedes any earlier one; the fence is rebuilt after the
-    // flush below.
+    // A new seek supersedes any earlier one: the landing fence and the
+    // producer's acknowledgement both restart with this command.
     awaitingLanding_ = false;
-    if (!demux_.seekToNs(targetNs)) {
-        error = "demux seek failed";
+    landingGateOpen_ = false;
+    setupTargetNs_ = targetNs;
+    if (!io_.seek(key_, targetNs)) {
+        error = "media seek was refused for this attempt";
         fail(error);
         return false;
     }
@@ -728,17 +797,16 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
         return false;
     }
     pipe_.armSeek();
-    if (converter_.active() && !converter_.reset()) {
-        error = "bitstream reset failed";
-        fail(error);
-        return false;
-    }
+    // What the old segment's producer had already handed off must not reach
+    // the flushed pipeline (once the producer applies the seek it pushes no
+    // more of it).
+    discardHandedOff();
     sched_.onSeek();
     videoQ_.clear();
     audioQ_.clear();
     pending_.reset();
     eofSeen_ = false;
-    demuxFailed_ = false;
+    eofWatermark_ = 0;
     eosSent_ = false;
     eosRequestId_ = 0;
     snap_.eosRequested = false;
@@ -748,7 +816,7 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     snap_.hasLanding = false;
     snap_.hasVerifiedPosition = false;
     // The fence is armed AFTER the flush: only a presentation from the new
-    // segment can land.
+    // segment can land, and it stays closed until SeekCompleted arrives.
     armLanding(targetNs);
     snap_.segment = landingGeneration_;
     lastProgressNs_ = nowNs();
@@ -761,11 +829,25 @@ bool PlaybackCore::stop(std::string& cleanupError) {
     audioQ_.clear();
     pending_.reset();
     if (snap_.state == CoreState::Idle) return true;
-    const bool unloaded = pipe_.unload(1500, cleanupError);
+
+    // Media teardown: wake anything blocked in the producer, ask it to reclaim
+    // the attempt, and wait a bounded time for the acknowledgement. The
+    // producer owns its thread; nothing here joins it.
+    io_.cancel(key_);
+    io_.close(key_);
+    const bool mediaClosed = waitMediaClosed(io_, key_, std::chrono::milliseconds(1500));
+
+    std::string unloadError;
+    const bool unloaded = pipe_.unload(1500, unloadError);
+    if (!mediaClosed) {
+        cleanupError = "media close was not acknowledged";
+    } else if (!unloaded) {
+        cleanupError = unloadError;
+    }
     // The playback outcome stays what was observed: a teardown result never
     // rewrites a failure into a completion or the reverse.
     if (snap_.state != CoreState::Failed) snap_.state = CoreState::Done;
-    return unloaded;
+    return mediaClosed && unloaded;
 }
 
 } // namespace player

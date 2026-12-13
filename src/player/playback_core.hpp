@@ -1,14 +1,16 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
 
-#include "player/bitstream.hpp"
-#include "player/demuxer.hpp"
+#include "player/demuxer.hpp" // StreamInfo (probe inventory)
 #include "player/load_payload.hpp"
+#include "player/media_io.hpp"
 #include "player/packet_queue.hpp"
 #include "player/pipeline_adapter.hpp"
 
@@ -77,7 +79,8 @@ struct RoutePlan {
 // supported original track or the plan refuses.
 RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t durationNs,
                             int chosenAudioStream = -1);
-// Route decision over an opened demuxer.
+// Route decision over an opened demuxer's inventory (probe result only, no
+// media reads).
 RoutePlan planPlaybackRoute(const Demuxer& demux, int chosenAudioStream = -1);
 
 // Every clock field here is nanoseconds of one monotonic clock: the caller
@@ -161,6 +164,12 @@ struct CoreSnapshot {
     // Packets that reached the session but are not part of the active route
     // (other audio tracks, subtitles, unknown/data streams).
     uint64_t skipped = 0;
+    // Packets dropped because they belong to a superseded attempt or segment
+    // (never fed, never counted as media).
+    uint64_t stale = 0;
+    // Media I/O reported cancellation: the attempt ended because it was
+    // cancelled, which is not a natural end and not a playback error.
+    bool cancelled = false;
     // Scheduler's next eligible feed; 0 when something can be fed now.
     int64_t nextWakeDelayNs = 0;
 };
@@ -170,11 +179,20 @@ struct CoreSnapshot {
 bool eosCompletionProven(const PipelineStats& stats, uint64_t requestId,
                          uint64_t generation);
 
-// One direct-play attempt over a demuxer and a pipeline adapter: route plan,
-// single owner of initial Play, packet-conserving ingest (Annex-B conversion,
-// per-stream filtering, retained rejected packets), scheduler-paced feeding,
-// EOS lifecycle with settlement, and timeouts that fail loudly. Every state
-// derives from observed adapter evidence; nothing is assumed.
+// Bounded proof that the producer reclaimed the attempt and acknowledged its
+// close. The producer owns its thread, so nothing here joins it; false means
+// reclamation was not proven within the budget.
+bool waitMediaClosed(MediaIo& io, AttemptKey key, std::chrono::milliseconds timeout);
+
+// One direct-play attempt over a media I/O producer and a pipeline adapter:
+// route plan, single owner of initial Play, packet-conserving ingest (per-stream
+// filtering, retained rejected packets), scheduler-paced feeding, EOS lifecycle
+// with settlement, and timeouts that fail loudly. Every state derives from
+// observed adapter or media-I/O evidence; nothing is assumed.
+//
+// The core never opens, probes, reads, seeks or converts media itself: it
+// consumes the inventory the producer published and posts commands to the
+// MediaIo. All blocking work (and Annex-B conversion) belongs to the producer.
 class PlaybackCore {
 public:
     struct StartSpec {
@@ -184,13 +202,17 @@ public:
         int audioStreamIndex = -1;
     };
 
-    PlaybackCore(Demuxer& demux, PipelineAdapter& pipe, CoreConfig cfg = {});
+    // `inventory` is the immutable probe result published (Opened) for `key`;
+    // every command this core posts carries that same attempt identity.
+    PlaybackCore(MediaIo& io, AttemptKey key, std::shared_ptr<const OpenedMedia> inventory,
+                 PipelineAdapter& pipe, CoreConfig cfg = {});
     PlaybackCore(const PlaybackCore&) = delete;
     PlaybackCore& operator=(const PlaybackCore&) = delete;
 
-    // Plan + demux seek to the start position + Load. Play stays owned by
-    // the adapter's LOADCOMPLETED path; this never issues a duplicate Play.
-    // A refused HDR signalling call fails the attempt before the first feed.
+    // Plan from the inventory + post the selected-stream prepare (which seeks)
+    // + Load. Play stays owned by the adapter's LOADCOMPLETED path; this never
+    // issues a duplicate Play. A refused HDR signalling call fails the attempt
+    // before the first feed.
     bool start(const StartSpec& spec, std::string& error);
     // Ingest/feed/lifecycle step. Called once per frame with the same clock
     // unit (nanoseconds) start/seek/resume use.
@@ -199,8 +221,10 @@ public:
     bool resume(std::string& error);
     // Refused while draining or terminal (only a current segment can seek).
     bool seek(int64_t targetNs, std::string& error);
-    // Unload and report the cleanup result. The playback outcome (Done/Failed)
-    // and its error are never overwritten by a teardown result.
+    // Cancel + close the media attempt (the producer owns reclamation; this
+    // never joins it), wait bounded for the close acknowledgement, then unload
+    // the pipeline. The playback outcome (Done/Failed) and its error are never
+    // overwritten by a teardown result.
     bool stop(std::string& cleanupError);
 
     const CoreSnapshot& snapshot() const { return snap_; }
@@ -208,7 +232,16 @@ public:
 
 private:
     void fail(const std::string& why);
-    bool drainFromDemux(int64_t nowNs);
+    // Consume the producer's control evidence: Opened/Prepared/SeekCompleted
+    // open the landing gate, EndOfInput carries the watermark, and
+    // Failed/Cancelled/Closed are explicit outcomes rather than a quiet end.
+    void serviceIo();
+    // Pop handed-off packets into the queues, bounded per tick and paced by
+    // the scheduler; nothing is converted or decoded here.
+    bool drainFromIo(int64_t nowNs);
+    // Drop what the superseded segment's producer already handed off, so a
+    // flushed pipeline cannot be fed pre-seek media.
+    void discardHandedOff();
     void feedQueues(int64_t nowNs);
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
@@ -218,20 +251,27 @@ private:
     void armLanding(int64_t targetNs);
     int64_t nowNs() const;
 
-    Demuxer& demux_;
+    MediaIo& io_;
+    AttemptKey key_;
+    std::shared_ptr<const OpenedMedia> inventory_;
     PipelineAdapter& pipe_;
     CoreConfig cfg_;
     RoutePlan route_;
-    AnnexBConverter converter_;
     FeedScheduler sched_;
     PacketQueue videoQ_;
     PacketQueue audioQ_;
     std::optional<Packet> pending_; // queue-rejected packet, retained verbatim
     CoreSnapshot snap_;
-    bool eofSeen_ = false;
-    bool demuxFailed_ = false;
+    bool eofSeen_ = false;      // EndOfInput observed from the producer
+    uint64_t eofWatermark_ = 0; // last sequence the producer pushed
+    uint64_t lastSeq_ = 0;      // highest sequence popped from the producer
     bool eosSent_ = false;
     bool awaitingLanding_ = false; // seek issued, no qualified presentation yet
+    // The producer acknowledged the current setup (Prepared / SeekCompleted).
+    // Until then a presentation is not landing evidence: the new segment is
+    // not proven to be reading yet.
+    bool landingGateOpen_ = false;
+    int64_t setupTargetNs_ = -1; // target the pending setup was posted for
     int64_t stageStartNs_ = 0;     // load/drain stage origin
     int64_t startingStartNs_ = 0;  // observed LOADCOMPLETED origin
     // Absolute: transport acceptance can never defer the first frame.

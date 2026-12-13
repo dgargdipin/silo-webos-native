@@ -5,7 +5,7 @@
 #include <string>
 
 #include "media/media_source.hpp"
-#include "player/demuxer.hpp"
+#include "player/media_io.hpp"
 #include "player/playback_core.hpp"
 #include "player/pipeline_adapter.hpp"
 
@@ -42,6 +42,13 @@ enum class CleanupResult { NotRequired, Pending, Succeeded, Failed };
 // Legacy single-value projection of phase/outcome for the current production
 // caller (src/main.cpp). The authoritative state is `phase` + `outcome`.
 enum class SessionState { Idle, Ready, Playing, Paused, Stopped, Failed };
+
+struct SessionConfig {
+    // Open budget: from the first tick after open() until the producer
+    // publishes the probe inventory. The caller is never blocked on the
+    // network; the deadline is enforced across ticks.
+    int64_t openTimeoutNs = 15LL * 1000 * 1000 * 1000;
+};
 
 struct SessionSnapshot {
     SessionPhase phase = SessionPhase::Idle;
@@ -83,21 +90,29 @@ struct SessionSnapshot {
     bool playingObserved = false;
     player::HdrEvidence hdr;
     uint64_t fedVideo = 0, fedAudio = 0, skipped = 0, refused = 0;
+    // Packets the media producer handed off that this attempt did not use
+    // (superseded attempt/segment).
+    uint64_t stale = 0;
 };
 
-// Owns one playback attempt: source resolution, demuxer open, route plan and
-// the shared player::PlaybackCore (the same machinery the M1 harness proved
-// on device). Everything this class reports comes from observed adapter
-// evidence; refusals are errors, never successes.
+// Owns one playback attempt: source resolution, the media producer's probe
+// inventory, the route plan and the shared player::PlaybackCore (the same
+// machinery the M1 harness proved on device). All media I/O belongs to the
+// player::MediaIo producer, so nothing here opens, reads or converts media on
+// the caller thread. Everything this class reports comes from observed
+// adapter/producer evidence; refusals are errors, never successes.
 class PlayerSession {
 public:
-    PlayerSession(player::Demuxer& demux, std::unique_ptr<player::PipelineAdapter> pipeline);
+    PlayerSession(player::MediaIo& io, std::unique_ptr<player::PipelineAdapter> pipeline,
+                  SessionConfig cfg = {});
     ~PlayerSession();
     PlayerSession(const PlayerSession&) = delete;
     PlayerSession& operator=(const PlayerSession&) = delete;
 
     // Admitted once per attempt: a second open while the session is live (or
-    // awaiting cleanup) is refused, never a silent reset.
+    // awaiting cleanup) is refused, never a silent reset. Admits the source
+    // and the producer's open; the probe inventory arrives in tick(), which is
+    // also where the open deadline is enforced.
     bool open(const PlaybackRequest& request, std::string& error);
     // Same open with an explicit audio track choice (the stream index of a
     // candidate). Required when open() stopped at AudioChoiceRequired; the
@@ -105,7 +120,7 @@ public:
     bool openWithAudio(const PlaybackRequest& request, int audioStreamIndex,
                        std::string& error);
     // Resolve an AudioChoiceRequired decision on the already opened resource:
-    // no second demux open and no silent substitution. Refused outside the
+    // no second media open and no silent substitution. Refused outside the
     // ChoosingAudio phase.
     bool chooseAudio(int streamIndex);
     // Admits a resume: only a Paused attempt can play.
@@ -114,30 +129,39 @@ public:
     // Admits a seek from Playing, Paused or an earlier pending seek; refused
     // while draining or terminal.
     bool seekToNs(int64_t targetNs);
-    // Teardown: unload once, then publish the cleanup result. `reason` only
-    // names the outcome when none was observed yet (natural end and failure
-    // are never rewritten).
+    // Teardown: cancel + close the media attempt, unload once, then publish the
+    // cleanup result. `reason` only names the outcome when none was observed yet
+    // (natural end and cancellation are never rewritten).
     bool stop(std::string& cleanupError,
               SessionOutcome reason = SessionOutcome::UserStop);
-    // Frame-loop service (ingest + feed + lifecycle).
+    // Frame-loop service (open evidence + ingest + feed + lifecycle).
     bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
     const player::RoutePlan& route() const { return route_; }
 
 private:
     bool begin(const PlaybackRequest& request, int audioStreamIndex, std::string& error);
+    // Consume the producer's open evidence and start once the inventory exists.
+    void pumpOpen(int64_t nowNs);
     bool startCore(int audioStreamIndex, std::string& error);
+    void terminal(const std::string& why, SessionOutcome outcome);
     void terminalFailure(const std::string& why);
     void publish();
     void publishRoute();
 
-    player::Demuxer& demux_;
+    player::MediaIo& io_;
+    player::AttemptKey key_;
+    std::shared_ptr<const player::OpenedMedia> inventory_;
     std::unique_ptr<player::PipelineAdapter> pipeline_;
     std::unique_ptr<player::PlaybackCore> core_;
     player::RoutePlan route_;
     SessionSnapshot snapshot_;
+    SessionConfig cfg_;
     PlaybackRequest request_;
+    bool ioOpen_ = false; // the producer still owns an attempt for key_
     bool pipelineLoaded_ = false;
+    int requestedAudioStream_ = -1;
+    int64_t openStartedNs_ = -1;
 };
 
 } // namespace media

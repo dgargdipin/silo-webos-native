@@ -1,8 +1,10 @@
 #include <doctest.h>
 
+#include <memory>
 #include <string>
 #include <vector>
 
+#include "../support/scripted_media_io.hpp"
 #include "player/playback_core.hpp"
 
 #ifndef SILO_FIXTURE_DIR
@@ -10,6 +12,8 @@
 #endif
 
 namespace {
+
+using testsupport::ScriptedMediaIo;
 
 // Models what the firmware reports, never what the core wants to hear: a
 // frame counter, a presentation sample that is sticky just like the adapter's,
@@ -32,8 +36,8 @@ struct RecordingAdapter : player::PipelineAdapter {
     bool errorOnEos = false;
     bool bufferFullForever = false;
     int feedFailAfter = -1;
-    // Backpressure after N accepted packets: the demux never reaches EOF, so
-    // the attempt stays Playing while callbacks keep arriving.
+    // Backpressure after N accepted packets: the producer never reaches EOF,
+    // so the attempt stays Playing while callbacks keep arriving.
     int refuseAfterAccepted = -1;
     // Scripted callback activity independent of feeding: the firmware can
     // deliver FRAMEREADY while no packet is accepted.
@@ -170,6 +174,38 @@ player::StreamInfo audioStream(int index, const char* codec) {
     return s;
 }
 
+// The probe inventory a worker publishes for a two-audio-track file.
+std::shared_ptr<player::OpenedMedia> mediaInventory() {
+    auto inventory = std::make_shared<player::OpenedMedia>();
+    inventory->streams = {videoStream(0, "h264", "avc1"), audioStream(1, "aac"),
+                          audioStream(2, "aac")};
+    inventory->durationNs = 40000000000LL;
+    return inventory;
+}
+
+player::AttemptKey attemptKey(uint64_t session = 7, uint64_t segment = 1) {
+    player::AttemptKey key;
+    key.session = session;
+    key.segment = segment;
+    return key;
+}
+
+// Scripts the producer's handoff: `count` interleaved video/audio packets
+// 100 ms apart.
+void scriptPackets(ScriptedMediaIo& io, int count, int64_t startNs = 0) {
+    for (int i = 0; i < count; ++i) {
+        io.pushVideo(0, startNs + i * 100000000LL);
+        io.pushAudio(1, startNs + i * 100000000LL);
+    }
+}
+
+// The same handoff for a clip that ends: the honest EOF watermark follows the
+// last packet.
+void scriptClip(ScriptedMediaIo& io, int count, int64_t startNs = 0) {
+    scriptPackets(io, count, startNs);
+    io.publishEndOfInput(io.lastSequence());
+}
+
 // Drives one core until it reaches a terminal state, stepping the shared
 // clock by 1 ms per tick.
 template <typename Pred>
@@ -202,27 +238,55 @@ TEST_CASE("m3 core plans a supported direct-play route") {
     CHECK(demux.durationNs() > 0);
 }
 
-TEST_CASE("m3 core plays a fixture to settled EOS without losing packets") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+TEST_CASE("m3 core plans from the published inventory, not from media reads") {
+    // The core receives the probe result immutably: the same streams and
+    // duration a worker publishes, with no demuxer anywhere in reach.
+    const auto inventory = mediaInventory();
+    CHECK(player::planPlaybackRoute(inventory->streams, inventory->durationNs).playable());
+
+    ScriptedMediaIo io;
+    io.inventory = inventory;
     RecordingAdapter adapter;
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    CHECK(io.prepares == 1);
+    REQUIRE(io.selection.has_value());
+    CHECK(io.selection->video == 0);
+    CHECK(io.selection->audio == 1); // the programme track, never a substitution
+    CHECK(io.selection->startNs == 0);
+    // The whole ingest is the producer's handoff: the core never opens,
+    // probes, reads or seeks media itself.
+    CHECK_FALSE(io.called("open"));
+}
+
+TEST_CASE("m3 core plays a scripted segment to settled EOS without losing packets") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     REQUIRE(core.start({}, error));
     CHECK(adapter.loads == 1);
     CHECK(adapter.plays == 0); // Play stays owned by the LOADCOMPLETED path
     CHECK(adapter.lastSpec.videoCodec == "H264");
     CHECK(adapter.lastSpec.needAudio);
 
+    scriptClip(io, 40);
     runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Done; });
     const auto& snap = core.snapshot();
     REQUIRE(snap.state == player::CoreState::Done);
     CHECK(snap.error.empty());
     CHECK(adapter.eosCalls == 1);
     CHECK(snap.fedVideo > 0);
+    CHECK(snap.fedAudio > 0);
     CHECK(snap.hasPresentation);
     CHECK(snap.firstFrameSeen);
+    // Packet conservation: every packet the producer handed off was fed or
+    // counted, none vanished.
+    CHECK(snap.fedVideo + snap.fedAudio + snap.skipped + snap.stale == 80);
     // Nothing outside the declared route ever reached the adapter.
     for (size_t i = 0; i < adapter.fedKinds.size(); ++i) {
         const bool okVideo = adapter.fedKinds[i] == player::StreamKind::Video &&
@@ -231,62 +295,232 @@ TEST_CASE("m3 core plays a fixture to settled EOS without losing packets") {
                              adapter.fedStreams[i] == core.route().audio.streamIndex;
         CHECK((okVideo || okAudio));
     }
-    // H.264 was converted to Annex-B before submission.
-    CHECK(adapter.firstVideoBytes == std::string("\x00\x00\x00\x01", 4));
+    // The producer's bytes reach the pipeline unchanged: this layer does not
+    // convert a second time.
+    CHECK(adapter.firstVideoBytes == std::string("\x02\x02\x02\x02", 4));
+    // Teardown is cancel + one close, and it reports the acknowledged close.
+    std::string cleanupError;
+    CHECK(core.stop(cleanupError));
+    CHECK(cleanupError.empty());
+    CHECK(io.cancels == 1);
+    CHECK(io.closes == 1);
+}
+
+TEST_CASE("m3 core ignores packets from a stale attempt") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    // Evidence the producer produced for a superseded attempt.
+    player::Packet stale;
+    stale.kind = player::StreamKind::Video;
+    stale.streamIndex = 0;
+    stale.ptsNs = 1000000000;
+    stale.hasPts = true;
+    stale.data = std::make_shared<const std::string>(32, '\x07');
+    io.pushPacket(std::move(stale), attemptKey(6, 1));
+
+    scriptClip(io, 5);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Done; });
+    REQUIRE(core.snapshot().state == player::CoreState::Done);
+    CHECK(core.snapshot().stale == 1);
+    CHECK(core.snapshot().fedVideo == 5);
+    // The stale packet never reached the pipeline.
+    CHECK(adapter.firstVideoBytes == std::string("\x02\x02\x02\x02", 4));
+}
+
+TEST_CASE("m3 core waits for every packet up to the EOF watermark") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    // EOF is published while its last packets are still in the handoff: the
+    // core must not finish ahead of media that already left the producer.
+    for (int i = 0; i < 3; ++i) io.pushVideo(0, i * 100000000LL);
+    const uint64_t watermark = io.lastSequence() + 2;
+    io.publishEndOfInput(watermark);
+    for (int i = 0; i < 30; ++i) core.tick(clock.step());
+    CHECK(adapter.eosCalls == 0);
+    CHECK(core.snapshot().state != player::CoreState::Done);
+
+    io.pushVideo(0, 300000000);
+    io.pushVideo(0, 400000000);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Done; });
+    CHECK(core.snapshot().state == player::CoreState::Done);
+    CHECK(core.snapshot().fedVideo == 5);
+    CHECK(adapter.eosCalls == 1);
+}
+
+TEST_CASE("m3 core lands a seek only after the producer acknowledges the new segment") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    io.publishSeekCompleted = false; // the seek has not reached the new segment
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.landingTimeoutNs = 400000000; // 400 ms of active playback
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
+    REQUIRE(core.snapshot().firstFrameSeen);
+
+    REQUIRE(core.seek(2000000000, error));
+    CHECK(io.seeks == 1);
+    CHECK(io.seekTargetNs == 2000000000);
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+
+    // The pipeline flushes and presents from a newer frame count, but the
+    // producer never confirmed the new segment: that is not a landing.
+    for (int i = 0; i < 20; ++i) core.tick(clock.step());
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK(core.snapshot().state != player::CoreState::Done);
+
+    // The acknowledgement arrives, the new segment's packets follow, and only
+    // then does a fresh presentation land.
+    io.completeSeek();
+    io.pushVideo(0, 2000000000);
+    io.pushAudio(1, 2000000000);
+    io.pushVideo(0, 2100000000);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; });
+    REQUIRE(core.snapshot().hasLanding);
+    CHECK(core.snapshot().landingTargetNs == 2000000000);
+    CHECK(core.snapshot().landingNs >= 1900000000);
+    CHECK(adapter.st.generation > 1); // the flush began a new segment
+    CHECK(core.snapshot().hasVerifiedPosition);
+}
+
+TEST_CASE("m3 core fails a seek the producer never acknowledges") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    io.publishSeekCompleted = false;
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.landingTimeoutNs = 50000000; // 50 ms of active playback
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
+    REQUIRE(core.snapshot().firstFrameSeen);
+    REQUIRE(core.seek(1000000000, error));
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Failed; }, 500);
+    CHECK(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("land") != std::string::npos);
+}
+
+TEST_CASE("m3 core reports cancellation as Cancelled, never as a natural end") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 40);
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
+    REQUIRE(core.snapshot().firstFrameSeen);
+
+    io.publish(player::IoEvent::Kind::Cancelled, attemptKey());
+    core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().cancelled);
+    CHECK(core.snapshot().state != player::CoreState::Done);
+    CHECK(adapter.eosCalls == 0);
+}
+
+TEST_CASE("m3 core reports a producer failure as Failed, never as a natural end") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    io.pushVideo(0, 0);
+    core.tick(clock.step());
+    io.publishFailed("read failed: truncated stream");
+    core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("truncated stream") != std::string::npos);
+    CHECK_FALSE(core.snapshot().cancelled);
 }
 
 TEST_CASE("m3 core submits only the selected video and audio from a mixed stream") {
-    player::Demuxer demux;
-    std::string error;
-    // spike-clear.mkv carries two AAC tracks and an SRT subtitle track.
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     REQUIRE(core.start({}, error));
-    runUntil(core, clock, [&] {
-        return core.snapshot().state == player::CoreState::Done ||
-               core.snapshot().state == player::CoreState::Failed;
-    });
+
+    // The other audio track is handed off (a producer may publish more than
+    // the selection); the core never submits it.
+    player::Packet other;
+    other.kind = player::StreamKind::Audio;
+    other.streamIndex = 2;
+    other.ptsNs = 0;
+    other.hasPts = true;
+    other.data = std::make_shared<const std::string>(16, '\x03');
+    io.pushPacket(std::move(other), attemptKey());
+    scriptClip(io, 20);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Done; });
     REQUIRE(core.snapshot().state == player::CoreState::Done);
-    CHECK(core.snapshot().skipped > 0); // the other audio + subtitle packets
-    for (int stream : adapter.fedStreams) CHECK(stream != 3); // subtitle
+    CHECK(core.snapshot().skipped == 1);
+    for (int stream : adapter.fedStreams) CHECK(stream != 2);
 }
 
-TEST_CASE("m3 core resume seeks the demuxer before loading and lands") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+TEST_CASE("m3 core resume seeks through the producer before loading and lands") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
     player::PlaybackCore::StartSpec spec;
     spec.startNs = 2000000000; // 2 s into the clip
+    std::string error;
     REQUIRE(core.start(spec, error));
+    CHECK(io.selection.has_value());
+    CHECK(io.selection->startNs == 2000000000); // the producer positions, not the core
     CHECK(adapter.lastSpec.ptsToDecodeNs == 2000000000);
     CHECK(core.snapshot().requestedStartNs == 2000000000);
     CHECK_FALSE(core.snapshot().hasPresentation); // requested is not observed
     CHECK_FALSE(core.snapshot().firstFrameSeen);
+
+    scriptClip(io, 30, 2000000000);
     runUntil(core, clock, [&] { return core.snapshot().hasLanding; });
     REQUIRE(core.snapshot().hasLanding);
     // A keyframe seek lands at or before the target but never at the start.
-    CHECK(core.snapshot().landingNs > 1000000000);
+    CHECK(core.snapshot().landingNs >= 1900000000);
 }
 
 TEST_CASE("m3 core deadlines hold at a realistic monotonic epoch") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
     REQUIRE(clock.nowNs > 100000000000000LL);
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
     player::PlaybackCore::StartSpec spec;
     spec.startNs = 1000000000;
+    std::string error;
     REQUIRE(core.start(spec, error));
     // Immediate ticks at the same instant must not be read as elapsed time.
     for (int i = 0; i < 3; ++i) core.tick(clock.nowNs);
     CHECK(core.snapshot().state != player::CoreState::Failed);
+    scriptClip(io, 30, 1000000000);
     runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Done; });
     CHECK(core.snapshot().state == player::CoreState::Done);
 }
@@ -355,37 +589,17 @@ TEST_CASE("m3 core carries HDR metadata into the route and the HDR payload") {
     CHECK(player::buildHdrInfoPayload(player::HdrMetadata{}).empty());
 }
 
-TEST_CASE("m3 core fails a post-conversion oversized packet") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
-    // Largest raw and converted packet: a cap at the largest RAW size still
-    // rejects after conversion, so the check cannot be pre-conversion.
-    size_t maxRaw = 0, maxConverted = 0;
-    {
-        player::Demuxer scan;
-        REQUIRE(scan.open(fixture("spike-clear.mkv"), error));
-        const player::StreamInfo* v = scan.findStream(player::StreamKind::Video);
-        REQUIRE(v != nullptr);
-        player::AnnexBConverter converter;
-        REQUIRE(converter.open(v->codecName, v->extradata));
-        player::Packet p;
-        while (scan.readNext(p)) {
-            if (p.kind != player::StreamKind::Video) continue;
-            player::Packet out;
-            REQUIRE(converter.convert(p, out));
-            if (p.size() > maxRaw) maxRaw = p.size();
-            if (out.size() > maxConverted) maxConverted = out.size();
-        }
-    }
-    REQUIRE(maxConverted > maxRaw);
-
+TEST_CASE("m3 core fails an oversized handed-off packet") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
-    cfg.maxPacketBytes = maxRaw;
-    player::PlaybackCore core(demux, adapter, cfg);
+    cfg.maxPacketBytes = 128; // the producer hands off a larger packet
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    io.pushVideo(0, 0, 256);
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
     }, 500);
@@ -394,9 +608,8 @@ TEST_CASE("m3 core fails a post-conversion oversized packet") {
 }
 
 TEST_CASE("m3 core never reports Done with zero frames") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.publishFrames = false; // EOS settles, but nothing was ever decoded
     FakeClock clock;
@@ -405,8 +618,10 @@ TEST_CASE("m3 core never reports Done with zero frames") {
     // it so the run reaches its EOS and the completion guard is what decides.
     cfg.feed.maxFeedAheadNs = 60LL * 1000 * 1000 * 1000;
     cfg.firstFrameTimeoutNs = 2000000000; // long enough to reach drain first
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 10);
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed ||
                core.snapshot().state == player::CoreState::Done;
@@ -417,16 +632,17 @@ TEST_CASE("m3 core never reports Done with zero frames") {
 }
 
 TEST_CASE("m3 core fails when presentation freezes while feeds keep being accepted") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.frameBudget = 2; // two frames, then sticky presentation only
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.stallTimeoutNs = 50000000; // 50 ms
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 40);
     const int ticks = runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
     }, 500);
@@ -437,16 +653,17 @@ TEST_CASE("m3 core fails when presentation freezes while feeds keep being accept
 }
 
 TEST_CASE("m3 core fails permanent BufferFull within the first-frame budget") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.bufferFullForever = true;
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.firstFrameTimeoutNs = 50000000; // 50 ms
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 40);
     const int ticks = runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
     }, 500);
@@ -457,15 +674,16 @@ TEST_CASE("m3 core fails permanent BufferFull within the first-frame budget") {
 }
 
 TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when paused") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.landingTimeoutNs = 50000000; // 50 ms of active playback
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
     runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
     REQUIRE(core.snapshot().firstFrameSeen);
 
@@ -476,6 +694,7 @@ TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when 
     CHECK(core.snapshot().state == player::CoreState::Paused);
 
     adapter.publishFrames = false; // the new segment never presents
+    io.pushVideo(0, 500000000);
     REQUIRE(core.resume(error));
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
@@ -485,34 +704,55 @@ TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when 
 }
 
 TEST_CASE("m3 core fails loudly on pipeline refusal and separates cleanup failure") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
     {
+        ScriptedMediaIo io;
+        io.inventory = mediaInventory();
         RecordingAdapter adapter;
         adapter.feedFailAfter = 3;
         FakeClock clock;
-        player::PlaybackCore core(demux, adapter, clock.config());
+        player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+        std::string error;
         REQUIRE(core.start({}, error));
+        scriptClip(io, 20);
         runUntil(core, clock, [&] {
             return core.snapshot().state == player::CoreState::Failed;
         }, 100);
         CHECK(core.snapshot().state == player::CoreState::Failed);
         CHECK(core.snapshot().error.find("refused") != std::string::npos);
     }
-    player::Demuxer demux2;
-    REQUIRE(demux2.open(fixture("spike-clear.mkv"), error));
+    {
+        ScriptedMediaIo io;
+        io.inventory = mediaInventory();
+        RecordingAdapter adapter;
+        adapter.unloadOk = false;
+        FakeClock clock;
+        player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+        std::string error;
+        REQUIRE(core.start({}, error));
+        std::string cleanupError;
+        CHECK_FALSE(core.stop(cleanupError));
+        CHECK(cleanupError.find("unload") != std::string::npos);
+        // The teardown result is separate: it never rewrites the playback
+        // outcome.
+        CHECK(core.snapshot().state == player::CoreState::Done);
+        CHECK(core.snapshot().error.empty());
+    }
+}
+
+TEST_CASE("m3 core reports a close the producer never acknowledged") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    io.publishClosed = false;
     RecordingAdapter adapter;
-    adapter.unloadOk = false;
     FakeClock clock;
-    player::PlaybackCore core(demux2, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     REQUIRE(core.start({}, error));
     std::string cleanupError;
     CHECK_FALSE(core.stop(cleanupError));
-    CHECK(cleanupError.find("unload") != std::string::npos);
-    // The teardown result is separate: it never rewrites the playback outcome.
-    CHECK(core.snapshot().state == player::CoreState::Done);
-    CHECK(core.snapshot().error.empty());
+    CHECK(cleanupError.find("close") != std::string::npos);
+    CHECK(io.closes == 1); // asked once, never twice
+    CHECK(adapter.unloads == 1); // the pipeline is still unloaded
 }
 
 TEST_CASE("m3 route never selects a commentary track as the programme") {
@@ -586,16 +826,16 @@ TEST_CASE("m3 route refuses audio that reports no channels") {
 }
 
 TEST_CASE("m3 core never reports Playing without an accepted Play") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.reportPlayAccepted = false; // PLAYING observed, Play never accepted
     adapter.reportPlayingObserved = true;
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.startingTimeoutNs = 100000000; // 100 ms
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
     const int ticks = runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
@@ -609,22 +849,24 @@ TEST_CASE("m3 core never reports Playing without an accepted Play") {
 }
 
 TEST_CASE("m3 core rejects a seek whose new segment presents the old position") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-long-aac.mkv"), error)); // ~20 s
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     FakeClock clock;
     player::CoreConfig cfg = clock.config();
     cfg.landingTimeoutNs = 100000000; // 100 ms of active playback
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
     runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
     REQUIRE(core.snapshot().firstFrameSeen);
 
-    // The demux seek runs, but the pipeline keeps presenting PTS 0: a newer
+    // The producer seeks, but the pipeline keeps presenting PTS 0: a newer
     // frame count is not evidence that a 15 s seek landed.
     adapter.forcedPresentationNs = 0;
     REQUIRE(core.seek(15000000000LL, error));
+    io.pushVideo(0, 15000000000LL);
     CHECK_FALSE(core.snapshot().hasLanding);
     CHECK_FALSE(core.snapshot().hasVerifiedPosition); // not checkpoint eligible
     runUntil(core, clock, [&] {
@@ -637,9 +879,8 @@ TEST_CASE("m3 core rejects a seek whose new segment presents the old position") 
 }
 
 TEST_CASE("m3 core diagnoses frozen media time while frame callbacks continue") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     // 20 s of frame callbacks with a presentation that never advances: the
     // exact review scenario. Backpressure keeps the attempt Playing.
@@ -652,8 +893,10 @@ TEST_CASE("m3 core diagnoses frozen media time while frame callbacks continue") 
     cfg.presentationStallTimeoutNs = 50000000; // 50 ms
     cfg.stallTimeoutNs = 50000000;
     cfg.feed.maxFeedAheadNs = 60LL * 1000 * 1000 * 1000;
-    player::PlaybackCore core(demux, adapter, cfg);
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 40);
     const int ticks = runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed;
     }, 500);
@@ -664,14 +907,15 @@ TEST_CASE("m3 core diagnoses frozen media time while frame callbacks continue") 
 }
 
 TEST_CASE("m3 core reports a decoder error during Draining as Failed, never Done") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.errorOnEos = true; // EOS settles, then the decoder reports an error
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 20);
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Failed ||
                core.snapshot().state == player::CoreState::Done;
@@ -683,12 +927,14 @@ TEST_CASE("m3 core reports a decoder error during Draining as Failed, never Done
 }
 
 TEST_CASE("m3 core never guesses HDR for a stream with no colour metadata") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-hdr10.mkv"), error));
+    auto inventory = mediaInventory();
+    inventory->streams[0] = videoStream(0, "hevc", "hvc1"); // no colour metadata
+    ScriptedMediaIo io;
+    io.inventory = inventory;
     RecordingAdapter adapter;
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     CHECK(core.start({}, error));
     // Unknown stays unknown: no transfer characteristics means no HDR claim.
     CHECK(adapter.hdrPayload.empty());
@@ -698,15 +944,21 @@ TEST_CASE("m3 core never guesses HDR for a stream with no colour metadata") {
 }
 
 TEST_CASE("m3 core fails the route when HDR signalling is refused") {
-    player::Demuxer demux;
-    std::string error;
-    // HDR10 HEVC: the MP4 actually carries transfer=PQ + content light, so the
-    // route must declare it (the .mkv fixture has no colour metadata at all).
-    REQUIRE(demux.open(fixture("spike-hdr10.mp4"), error));
+    // HDR10 HEVC: PQ transfer + content light, so the route must declare it.
+    auto inventory = mediaInventory();
+    player::StreamInfo hdr = videoStream(0, "hevc", "hvc1");
+    hdr.colorTransfer = 16;
+    hdr.hasContentLight = true;
+    hdr.maxCLL = 1000;
+    hdr.maxFALL = 400;
+    inventory->streams[0] = hdr;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
     RecordingAdapter adapter;
     adapter.hdrOk = false; // the pipeline refuses setHdrInfo
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     const bool startedHdr = core.start({}, error);
     CAPTURE(error);
     CHECK_FALSE(startedHdr);
@@ -716,12 +968,19 @@ TEST_CASE("m3 core fails the route when HDR signalling is refused") {
 }
 
 TEST_CASE("m3 core keeps four independent HDR evidence levels") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-hdr10.mp4"), error));
+    auto inventory = mediaInventory();
+    player::StreamInfo hdr = videoStream(0, "hevc", "hvc1");
+    hdr.colorTransfer = 16;
+    hdr.hasContentLight = true;
+    hdr.maxCLL = 1000;
+    hdr.maxFALL = 400;
+    inventory->streams[0] = hdr;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
     RecordingAdapter adapter;
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     const bool startedLevels = core.start({}, error);
     CAPTURE(error);
     REQUIRE(startedLevels);
@@ -730,6 +989,7 @@ TEST_CASE("m3 core keeps four independent HDR evidence levels") {
     CHECK(core.snapshot().hdr.signallingAccepted);   // setHdrInfo accepted it
     CHECK_FALSE(core.snapshot().hdr.decodingObserved);
     CHECK_FALSE(core.snapshot().hdr.outputModeConfirmed.has_value()); // never inferred
+    scriptClip(io, 20);
     runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
     REQUIRE(core.snapshot().firstFrameSeen);
     CHECK(core.snapshot().hdr.decodingObserved);
@@ -737,14 +997,15 @@ TEST_CASE("m3 core keeps four independent HDR evidence levels") {
 }
 
 TEST_CASE("m3 core refuses a seek while draining") {
-    player::Demuxer demux;
-    std::string error;
-    REQUIRE(demux.open(fixture("spike-clear.mkv"), error));
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
     RecordingAdapter adapter;
     adapter.settleEos = false; // EOS reserved, still draining
     FakeClock clock;
-    player::PlaybackCore core(demux, adapter, clock.config());
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
     REQUIRE(core.start({}, error));
+    scriptClip(io, 10);
     runUntil(core, clock, [&] {
         return core.snapshot().state == player::CoreState::Draining;
     }, 5000);
