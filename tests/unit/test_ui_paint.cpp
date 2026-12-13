@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include "platform/frame_png.hpp"
 #include "platform/software_frame.hpp"
 #include "ui/layout.hpp"
 #include "ui/paint.hpp"
@@ -51,4 +52,19 @@ TEST_CASE("m2 software frame: rasterizes clipped opaque rects in order") {
     CHECK(at(3, 3)[3] == 255);
     // A zero-size frame is empty, never negative-sized.
     CHECK(platform::rasterizeFrame(cmds, 0, 0).empty());
+}
+
+TEST_CASE("m2 frame png: valid signature, dimensions and chunk trailer") {
+    const std::vector<uint8_t> px(2 * 2 * 4, 0x7F);
+    const std::string png = platform::encodePng(px, 2, 2);
+    REQUIRE(png.size() > 8);
+    CHECK(png.compare(0, 8, std::string("\x89PNG\r\n\x1a\n", 8)) == 0);
+    CHECK(png.find("IHDR") == 12);
+    // IHDR width/height are big-endian at bytes 16..23.
+    CHECK((uint8_t)png[19] == 2);
+    CHECK((uint8_t)png[23] == 2);
+    CHECK(png.find("IEND") != std::string::npos);
+    // Invalid geometry or a short buffer yields nothing, never a bad PNG.
+    CHECK(platform::encodePng(px, 0, 2).empty());
+    CHECK(platform::encodePng({}, 2, 2).empty());
 }
