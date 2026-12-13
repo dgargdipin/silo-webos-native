@@ -141,7 +141,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
-    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp
+    src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)

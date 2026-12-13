@@ -1,6 +1,8 @@
 #include <doctest.h>
 
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <string>
 
 #include <httplib/httplib.h>
@@ -191,4 +193,57 @@ TEST_CASE("m2 debug input is bounded") {
     rt.step(t0);
     CHECK(ui::findElement(rt.shell().root(), "shell-status")->text == "Enter Two");
     srv.stop();
+}
+
+TEST_CASE("m3 runtime routes between shell and sources and hands off open requests") {
+    namespace fs = std::filesystem;
+    const fs::path mediaPath = fs::temp_directory_path() / "silo-route-media.mkv";
+    std::ofstream(mediaPath) << "x";
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-route-sources.json";
+    {
+        media::SourcesModel model;
+        std::string error;
+        REQUIRE(model.add(mediaPath.string(), error));
+        REQUIRE(model.add("http://host/b.mkv", error));
+        REQUIRE(model.save(sourcesPath.string(), error));
+    }
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    CHECK(rt.route() == "sources");
+    CHECK(rt.focusedId() == "source-0");
+    CHECK(ui::findElement(rt.root(), "sources-title") != nullptr);
+    {
+        const auto st = rt.snapshot(0, 0);
+        CHECK(st.route == "sources");
+        CHECK(st.focusedElement == "source-0");
+    }
+    REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+    rt.step(t0);
+    CHECK(rt.focusedId() == "source-1");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    const auto open = rt.takePendingOpen();
+    REQUIRE(open.has_value());
+    CHECK(open->uri == "http://host/b.mkv");
+    CHECK_FALSE(rt.takePendingOpen().has_value()); // consumed once
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    rt.step(t0);
+    CHECK(rt.route() == "shell");
+    CHECK(rt.focusedId() == "shell-one");
+    CHECK(ui::findElement(rt.root(), "shell-title") != nullptr);
+
+    // Empty sources list: honest empty state, Enter opens nothing.
+    const fs::path emptyPath = fs::temp_directory_path() / "silo-route-empty.json";
+    std::ofstream(emptyPath) << "{\"version\":1,\"sources\":[],\"selected\":-1}";
+    platform::ShellRuntime emptyRt(t0, emptyPath.string());
+    CHECK(emptyRt.route() == "sources");
+    CHECK(emptyRt.focusedId().empty());
+    REQUIRE(emptyRt.enqueue(ui::RemoteKey::Enter));
+    emptyRt.step(t0);
+    CHECK_FALSE(emptyRt.takePendingOpen().has_value());
+
+    std::error_code ec;
+    fs::remove(mediaPath, ec);
+    fs::remove(sourcesPath, ec);
+    fs::remove(emptyPath, ec);
 }

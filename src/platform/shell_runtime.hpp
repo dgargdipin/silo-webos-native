@@ -10,7 +10,9 @@
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "ui/focus.hpp"
+#include "media/sources_model.hpp"
 #include "ui/shell.hpp"
+#include "ui/sources_screen.hpp"
 
 namespace platform {
 
@@ -41,17 +43,31 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
 class ShellRuntime {
 public:
     static constexpr std::size_t kMaxQueued = 64;
-    explicit ShellRuntime(ui::FrameTime now);
+    // sourcesPath: when set, the Sources screen is the initial route (its
+    // model is loaded from that JSON file); otherwise the M2 shell runs.
+    explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "");
 
     bool enqueue(ui::RemoteKey key);
     void step(ui::FrameTime now);
     const ui::Shell& shell() const { return shell_; }
+    // Current route root/focus (shell fixture or Sources screen).
+    const ui::Element& root() const;
+    const std::string& focusedId() const;
+    const std::string& route() const { return route_; }
+    // An OpenSelected request from the Sources screen, consumed once by the
+    // playback owner (main creates the PlayerSession; the runtime owns UI).
+    std::optional<media::MediaSource> takePendingOpen();
     void setPlayerDiagnostics(PlayerDiagnostics diagnostics);
     void setPipelineStats(const player::PipelineStats& stats);
     debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors);
 
 private:
     ui::Shell shell_;
+    std::string route_ = "shell";
+    std::string sourcesPath_;
+    std::optional<media::SourcesModel> sourcesModel_;
+    std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
+    std::optional<media::MediaSource> pendingOpen_;
     mutable std::mutex queueMutex_;
     std::deque<ui::RemoteKey> queued_;
     PlayerDiagnostics diagnostics_;

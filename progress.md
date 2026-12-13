@@ -666,3 +666,11 @@ vendoring manifest/README (final review)`):
   and an honest empty state with no focus. Exact rects asserted
   (source rows at y=160/240, 1744x72). Host-tested. Next: wire it into the
   device shell route and start PlayerSession on OpenSelected.
+- M3.2 sixth slice: ShellRuntime gained a route stack boundary - with a
+  sources path it starts on the Sources screen, Down/Up move focus,
+  Enter publishes a one-shot pending OpenSelected request for the
+  playback owner (takePendingOpen), and Back returns to the M2 shell
+  route. /state reports the current route/focus/tree from whichever
+  screen is active. Host-tested both routes, one-shot handoff, and the
+  empty-sources case. Next: main creates a PlayerSession from the
+  pending request and plays it while the shell route owns the UI.

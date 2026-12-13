@@ -49,7 +49,30 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
     return player.dump();
 }
 
-ShellRuntime::ShellRuntime(ui::FrameTime now) : shell_(now) {}
+ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath)
+    : shell_(now), sourcesPath_(std::move(sourcesPath)) {
+    if (!sourcesPath_.empty()) {
+        sourcesModel_.emplace();
+        std::string error;
+        sourcesModel_->load(sourcesPath_, error); // missing file = empty list
+        sourcesScreen_ = std::make_unique<ui::SourcesScreen>(*sourcesModel_, now);
+        route_ = "sources";
+    }
+}
+
+const ui::Element& ShellRuntime::root() const {
+    return sourcesScreen_ ? sourcesScreen_->root() : shell_.root();
+}
+
+const std::string& ShellRuntime::focusedId() const {
+    return sourcesScreen_ ? sourcesScreen_->focusedId() : shell_.focusedId();
+}
+
+std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
+    std::optional<media::MediaSource> out = pendingOpen_;
+    pendingOpen_.reset();
+    return out;
+}
 
 bool ShellRuntime::enqueue(ui::RemoteKey key) {
     std::lock_guard<std::mutex> lock(queueMutex_);
@@ -64,7 +87,20 @@ void ShellRuntime::step(ui::FrameTime now) {
         std::lock_guard<std::mutex> lock(queueMutex_);
         batch.swap(queued_);
     }
-    for (ui::RemoteKey key : batch) shell_.handleKey(key, now);
+    for (ui::RemoteKey key : batch) {
+        if (sourcesScreen_) {
+            const auto action = sourcesScreen_->handleKey(key, now);
+            if (action == ui::SourcesScreen::Action::Back) {
+                sourcesScreen_.reset();
+                route_ = "shell";
+            } else if (action == ui::SourcesScreen::Action::OpenSelected) {
+                if (const media::MediaSource* selected = sourcesModel_->selected())
+                    pendingOpen_ = *selected;
+            }
+            continue;
+        }
+        shell_.handleKey(key, now);
+    }
 }
 
 void ShellRuntime::setPlayerDiagnostics(PlayerDiagnostics diagnostics) {
@@ -75,14 +111,14 @@ void ShellRuntime::setPipelineStats(const player::PipelineStats& stats) { stats_
 
 debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t presentErrors) {
     debugapi::State s;
-    s.route = "shell";
-    s.state = "shell";
-    s.focusedElement = shell_.focusedId();
+    s.route = route_;
+    s.state = route_;
+    s.focusedElement = focusedId();
     s.width = 1920;
     s.height = 1080;
     s.frames = frames;
     s.presentErrors = presentErrors;
-    ui::visitPreorder(shell_.root(), [&](const ui::Element& e, const ui::Element* parent) {
+    ui::visitPreorder(root(), [&](const ui::Element& e, const ui::Element* parent) {
         debugapi::Element out;
         out.type = std::string(ui::elementTypeName(e.type));
         out.id = e.id;
