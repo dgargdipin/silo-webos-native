@@ -32,11 +32,13 @@ player::AttemptKey makeKey(uint64_t session, uint64_t segment, uint64_t trackRev
     return key;
 }
 
-// read == pushed + filtered + refused + failed: a read packet is never silently
-// dropped, whether it was converted, filtered out, refused or failed.
+// read == pushed + subtitle cues + filtered + refused + failed: a read packet is
+// never silently dropped, whether it was converted, handed to the subtitle lane,
+// filtered out, refused or failed.
 bool accountingBalances(const player::MediaIoWorker::Stats& stats) {
-    return stats.packetsRead == stats.packetsPushed + stats.packetsFiltered +
-                                  stats.packetsRefused + stats.packetsFailed;
+    return stats.packetsRead == stats.packetsPushed + stats.subtitlePacketsPushed +
+                                  stats.packetsFiltered + stats.packetsRefused +
+                                  stats.packetsFailed;
 }
 
 std::string fixture(const std::string& name) {
@@ -968,6 +970,235 @@ TEST_CASE("m3 media worker accounts an oversized packet instead of hanging") {
     const player::MediaIoWorker::Stats stats = worker.stats();
     CHECK(stats.packetsFailed == 1);
     CHECK(accountingBalances(stats));
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+namespace {
+
+// Drains the A/V lanes the way the playback core does, so a producer parked on
+// a full lane keeps reading and the subtitle lane is actually filled. Collected
+// A/V sequences are kept so a test can prove nothing was flushed.
+bool drainAvUntil(player::MediaIoWorker& worker, const std::function<bool()>& done,
+                  std::vector<uint64_t>& avSequences,
+                  std::chrono::milliseconds timeout = 10000ms) {
+    return waitFor(
+        [&] {
+            while (auto packet = worker.pollPacket(player::StreamKind::Video))
+                avSequences.push_back(packet->packet.seq);
+            while (auto packet = worker.pollPacket(player::StreamKind::Audio))
+                avSequences.push_back(packet->packet.seq);
+            return done();
+        },
+        timeout);
+}
+
+// Collects the cues the subtitle lane delivered, draining A/V so the producer
+// is never parked.
+struct SubtitleRun {
+    std::vector<player::IoSubtitlePacket> cues;
+    std::vector<uint64_t> avSequences;
+};
+
+bool collectSubtitles(player::MediaIoWorker& worker, SubtitleRun& run,
+                      const std::function<bool()>& done, std::chrono::milliseconds timeout = 10000ms) {
+    const auto drain = [&] {
+        while (auto cue = worker.pollSubtitlePacket()) run.cues.push_back(std::move(*cue));
+        while (auto packet = worker.pollPacket(player::StreamKind::Video))
+            run.avSequences.push_back(packet->packet.seq);
+        while (auto packet = worker.pollPacket(player::StreamKind::Audio))
+            run.avSequences.push_back(packet->packet.seq);
+    };
+    const bool reached = waitFor(
+        [&] {
+            drain();
+            return done();
+        },
+        timeout);
+    // End of input is published after the last push, but the each-lane polls are
+    // separate: one final pass collects what arrived between them.
+    drain();
+    return reached;
+}
+
+} // namespace
+
+TEST_CASE("m4 media worker extracts the selected subtitle into a lane of its own") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(40, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    // A subtitle-only selection: no A/V identity change, so no lane is flushed.
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    // The A/V prepare carries subtitle -1 and still must not disable the chosen
+    // track: subtitles belong to selectSubtitle() alone.
+    CHECK(worker.subtitleState().streamIndex == opened->subtitle);
+    const player::SubtitleIoState state = worker.subtitleState();
+    CHECK(state.streamIndex == opened->subtitle);
+    CHECK(state.key.session == key.session);
+    CHECK(state.key.segment == key.segment);
+    CHECK(state.key.revision > 0);
+
+    SubtitleRun run;
+    const bool settled =
+        collectSubtitles(worker, run, [&] { return worker.subtitleState().endOfInput; });
+    const player::SubtitleIoState ioState = worker.subtitleState();
+    const player::MediaIoWorker::Stats dbg = worker.stats();
+    const bool enough = settled && run.cues.size() >= 2;
+    REQUIRE_MESSAGE(enough,
+                    "cues=" << run.cues.size() << " settle=" << settled << " subStream="
+                            << ioState.streamIndex << " subSeq=" << ioState.lastSequence
+                            << " subDropped=" << ioState.dropped << " pushed=" << dbg.packetsPushed
+                            << " filtered=" << dbg.packetsFiltered
+                            << " refused=" << dbg.packetsRefused
+                            << " failed=" << dbg.packetsFailed << " read=" << dbg.packetsRead);
+    for (const player::IoSubtitlePacket& cue : run.cues) {
+        CHECK(cue.key == worker.subtitleState().key);
+        CHECK(cue.packet.kind == player::StreamKind::Subtitle);
+        CHECK(cue.packet.streamIndex == opened->subtitle);
+        CHECK(cue.packet.data != nullptr);
+        CHECK_FALSE(cue.packet.data->empty());
+    }
+    // The lane has its own sequence space, starting at 1 for the attempt.
+    CHECK(run.cues.front().packet.seq == 1);
+    CHECK(run.cues.front().packet.seq < run.cues.back().packet.seq);
+
+    const player::MediaIoWorker::Stats stats = worker.stats();
+    CHECK(stats.subtitlePacketsPushed == run.cues.size());
+    CHECK(stats.subtitleDropped == 0);
+    CHECK(stats.packetsPushed > 0); // video/audio still crossed the handoff
+    CHECK(accountingBalances(stats));
+
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m4 media worker subtitle selection does not flush video") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 4; // a small window keeps packets in flight
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(41, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    // The selection is admitted while video/audio is queued: the healthy A/V
+    // packets in flight must survive, so no A/V identity is invalidated.
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    REQUIRE(worker.prepare(key, selection));
+    const uint64_t buffered = waitSettled([&] { return worker.stats().packetsPushed; });
+    REQUIRE(buffered > 0);
+    CHECK(worker.subtitleState().key.revision > 0);
+
+    // Every packet pushed for this attempt must still be retrievable: a
+    // revision advance would have discarded what was buffered before it, so
+    // the count would fall short of the producer's own record.
+    std::vector<uint64_t> avSequences;
+    REQUIRE(drainAvUntil(worker, [&] { return worker.subtitleState().endOfInput; }, avSequences));
+    // End of input is published after the last push, so this final pass is exact.
+    while (auto packet = worker.pollPacket(player::StreamKind::Video))
+        avSequences.push_back(packet->packet.seq);
+    while (auto packet = worker.pollPacket(player::StreamKind::Audio))
+        avSequences.push_back(packet->packet.seq);
+
+    const player::MediaIoWorker::Stats stats = worker.stats();
+    CHECK(avSequences.size() == stats.packetsPushed);
+    std::sort(avSequences.begin(), avSequences.end());
+    bool contiguous = !avSequences.empty() && avSequences.front() == 1;
+    for (size_t i = 1; i < avSequences.size(); ++i)
+        if (avSequences[i] != avSequences[i - 1] + 1) contiguous = false;
+    CHECK(contiguous);
+
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m4 media worker subtitle pressure cannot stall A/V") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.subtitleCapacity = 1; // one cue of slack, then the lane starts dropping
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(42, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    REQUIRE(worker.prepare(key, selection));
+
+    // Nothing polls the subtitle lane: the A/V media must still reach its end.
+    std::vector<uint64_t> avSequences;
+    REQUIRE(drainAvUntil(worker, [&] { return worker.subtitleState().endOfInput; }, avSequences,
+                         15000ms));
+    const player::MediaIoWorker::Stats stats = worker.stats();
+    CHECK(stats.packetsPushed > 0);
+    CHECK(stats.packetsFailed == 0);
+    CHECK(stats.packetsRefused == 0);
+    CHECK(stats.packetsConverted > 0);
+    CHECK(accountingBalances(stats));
+    // The dropped cues are counted, not silently lost.
+    CHECK(worker.subtitleState().dropped > 0);
+    CHECK(stats.subtitleDropped > 0);
+
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m4 media worker subtitle cues cannot satisfy the A/V eof watermark") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(43, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    REQUIRE(worker.prepare(key, selection));
+
+    SubtitleRun run;
+    std::optional<player::IoEvent> eof;
+    REQUIRE(collectSubtitles(worker, run,
+                             [&] {
+                                 while (auto event = worker.pollControl()) {
+                                     if (event->kind == player::IoEvent::Kind::EndOfInput)
+                                         eof = event;
+                                     drained.events.push_back(std::move(*event));
+                                 }
+                                 return eof.has_value();
+                             }));
+    REQUIRE(eof.has_value());
+    REQUIRE_FALSE(run.cues.empty());
+
+    // The watermark is the last *A/V* packet, even though cues were read after
+    // it: cue sequence numbers belong to another lane and never raise it.
+    uint64_t lastAv = 0;
+    for (const uint64_t seq : run.avSequences) lastAv = std::max(lastAv, seq);
+    CHECK(eof->lastSequence == lastAv);
+    CHECK(worker.stats().subtitlePacketsPushed > 0);
+    CHECK(worker.subtitleState().lastSequence == worker.stats().subtitlePacketsPushed);
+    CHECK(worker.subtitleState().endOfInput);
+
     worker.close(key);
     CHECK(worker.waitClosed(key, 10000ms));
 }

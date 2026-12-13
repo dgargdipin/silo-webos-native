@@ -53,6 +53,36 @@ struct IoSelection {
     int64_t startNs = 0;
 };
 
+// Identity of one subtitle extraction. It has a revision of its own because a
+// subtitle-only change must never invalidate A/V media in flight: the A/V
+// AttemptKey keeps its trackRevision and its handoff lanes, while this one
+// advances and makes every cue of the previous selection stale.
+struct SubtitleKey {
+    uint64_t session = 0;
+    uint64_t segment = 0;
+    uint64_t revision = 0;
+    bool operator==(const SubtitleKey&) const = default;
+};
+
+// One elementary subtitle packet with the subtitle identity that produced it.
+// `Packet.seq` is this lane's own counter, never the A/V sequence, so a cue can
+// neither be ordered against A/V media nor satisfy the A/V EOF watermark.
+struct IoSubtitlePacket {
+    SubtitleKey key;
+    Packet packet;
+};
+
+// What the subtitle lane knows about itself. Polled instead of pushed: a
+// subtitle backlog is disposable, so its evidence must never block the thread
+// that also reads video and audio.
+struct SubtitleIoState {
+    SubtitleKey key;
+    int streamIndex = -1;        // track now extracted (-1 = off)
+    bool endOfInput = false;     // this lane's own end, not the A/V one
+    uint64_t lastSequence = 0;   // last cue pushed on this lane
+    uint64_t dropped = 0;        // cues dropped because the lane was full
+};
+
 // One elementary packet together with the attempt that produced it.
 // `Packet.seq` is assigned by the producer before handoff and is the only
 // ordering identity downstream (see IoEvent::lastSequence).
@@ -111,6 +141,19 @@ public:
 
     virtual std::optional<IoEvent> pollControl() = 0;
     virtual std::optional<IoPacket> pollPacket(StreamKind kind) = 0;
+
+    // Subtitle extraction is a lane of its own: decoded where they are
+    // rendered, never as handoff packets. `key` names the A/V attempt as it is
+    // (a subtitle-only change must not flush healthy video/audio) and
+    // streamIndex -1 turns extraction off. The new subtitle identity is
+    // published through subtitleState().
+    virtual bool selectSubtitle(AttemptKey key, int streamIndex) {
+        (void)key;
+        (void)streamIndex;
+        return false;
+    }
+    virtual std::optional<IoSubtitlePacket> pollSubtitlePacket() { return std::nullopt; }
+    virtual SubtitleIoState subtitleState() const { return {}; }
 
     // Wake blocked work immediately; resource reclamation follows close().
     virtual void cancel(AttemptKey key) noexcept = 0;

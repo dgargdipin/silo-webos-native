@@ -9,6 +9,7 @@
 #include "player/media_io.hpp"
 #include "player/playback_core.hpp"
 #include "player/pipeline_adapter.hpp"
+#include "player/subtitle_service.hpp"
 
 namespace media {
 
@@ -63,6 +64,10 @@ struct SessionConfig {
     // continueOpen(), which uses the same demux attempt. Off by default, so a
     // caller that does not ask keeps automatic startup.
     bool awaitStartDecision = false;
+    // Face the subtitle renderer falls back to when the container carries no
+    // font attachment (the app ships one). Empty: a text cue then reports
+    // SubtitleError::NoFont instead of drawing nothing.
+    std::string subtitleFontPath;
 };
 
 struct SessionSnapshot {
@@ -184,6 +189,22 @@ public:
     // producer publishes it (and after a new open starts).
     std::shared_ptr<const player::OpenedMedia> inventory() const { return inventory_; }
 
+    // Subtitles are selected independently of the A/V attempt (its own
+    // revision in addition to the session/segment identity), so a
+    // subtitle-only change never flushes healthy video/audio. What the request
+    // became is observable in subtitleSelection(); a selection that cannot be
+    // initialized leaves the previous one applied and reports why.
+    bool selectSubtitle(int streamIndex);
+    bool disableSubtitles();
+    const player::SelectionResult& subtitleSelection() const { return subtitleSelection_; }
+    // The verified clock the subtitle worker composes against. Only a
+    // presentation that belongs to the current segment is published: a
+    // pre-seek sample is not a position and is never used as one.
+    player::SubtitleClockSample subtitleClock() const;
+    // The subtitle state `/state` publishes (see player::subtitleStateJson).
+    player::SubtitleService::State subtitleState() const;
+    std::string subtitleStateJson() const;
+
 private:
     bool begin(const PlaybackRequest& request, int audioStreamIndex, std::string& error);
     // Consume the producer's open evidence and start once the inventory exists.
@@ -193,6 +214,9 @@ private:
     void terminalFailure(const std::string& why);
     void publish();
     void publishRoute();
+    // Publish the verified clock to the subtitle worker; nothing is composed on
+    // the frame thread.
+    void syncSubtitles();
 
     player::MediaIo& io_;
     player::AttemptKey key_;
@@ -211,6 +235,10 @@ private:
     SessionSnapshot terminalSnapshot_;
     player::PipelineStats terminalStats_;
     bool hasTerminalSample_ = false;
+    // Created on the first subtitle selection, so an attempt that never uses
+    // subtitles pays for nothing.
+    std::unique_ptr<player::SubtitleService> subtitle_;
+    player::SelectionResult subtitleSelection_;
 };
 
 } // namespace media

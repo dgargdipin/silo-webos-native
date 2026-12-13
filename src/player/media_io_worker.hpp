@@ -35,6 +35,11 @@ namespace player {
 // - Video conversion (AVCC -> Annex-B) runs on the worker thread. A
 //   conversion failure is Failed evidence, never a pass-through of the
 //   unconverted bytes.
+// - The selected subtitle track is extracted on this same thread into a bounded
+//   lane of its own (see SubtitleKey). A full subtitle lane drops its oldest cue
+//   instead of parking the producer, so a subtitle backlog can never stall
+//   video/audio, and the lane's sequence is not the A/V one, so a cue can never
+//   satisfy the A/V EndOfInput watermark.
 // - EndOfInput is published only after the demuxer is drained and every read
 //   packet was pushed or counted (filtered/refused), and it carries the last
 //   pushed sequence as watermark.
@@ -50,6 +55,10 @@ public:
         // source can never read ahead of the consumer's packet capacity.
         QueueLimits limits{};
         size_t controlCapacity = 64;
+        // Subtitle lane bound. A cue above the byte budget is dropped rather
+        // than stalling the read loop that also feeds video and audio.
+        size_t subtitleCapacity = 64;
+        size_t subtitleMaxBytes = 1u * 1024u * 1024u;
         // Host fixtures are well-formed, so the conversion failure path cannot
         // be produced from them. Set only by the test that pins "a failed
         // conversion is Failed, never a pass-through".
@@ -57,11 +66,13 @@ public:
     };
 
     // Honest accounting for one worker. packetsRead == packetsPushed +
-    // packetsFiltered + packetsRefused + packetsFailed once an attempt stops;
-    // none of these ever counts a packet that was silently discarded.
+    // subtitlePacketsPushed + packetsFiltered + packetsRefused + packetsFailed
+    // once an attempt stops; none of these ever counts a packet that was
+    // silently discarded.
     struct Stats {
         uint64_t packetsRead = 0;      // read from the demuxer
         uint64_t packetsPushed = 0;    // handed to the consumer
+        uint64_t subtitlePacketsPushed = 0; // cues handed to the subtitle lane
         uint64_t packetsFiltered = 0;  // non-selected streams, never pushed
         uint64_t packetsRefused = 0;   // handoff refused the push (attempt ended)
         uint64_t packetsFailed = 0;    // conversion failure or over the byte budget
@@ -69,6 +80,8 @@ public:
         uint64_t bytesPushed = 0;      // payload bytes handed off
         uint64_t staleDropped = 0;     // packets/events from a superseded attempt
         uint64_t controlsDropped = 0;  // control evidence nobody could receive
+        uint64_t subtitleDropped = 0;  // cues dropped because the subtitle lane was full
+        uint64_t subtitleStaleDropped = 0; // cues from a superseded subtitle identity
     };
 
     MediaIoWorker();
@@ -95,6 +108,9 @@ public:
 
     std::optional<IoEvent> pollControl() override;
     std::optional<IoPacket> pollPacket(StreamKind kind) override;
+    bool selectSubtitle(AttemptKey key, int streamIndex) override;
+    std::optional<IoSubtitlePacket> pollSubtitlePacket() override;
+    SubtitleIoState subtitleState() const override;
 
     void cancel(AttemptKey key) noexcept override;
     void close(AttemptKey key) noexcept override;

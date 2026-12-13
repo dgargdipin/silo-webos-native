@@ -52,7 +52,7 @@ struct MediaIoWorker::Impl {
     };
 
     struct Command {
-        enum class Kind { Open, Prepare, Seek, Select };
+        enum class Kind { Open, Prepare, Seek, Select, SelectSubtitle };
         Kind kind = Kind::Open;
         std::shared_ptr<Attempt> attempt;
         // The identity the command was admitted with. A queued seek/select for
@@ -156,6 +156,37 @@ struct MediaIoWorker::Impl {
         return true;
     }
 
+    // A subtitle-only selection names the attempt exactly as it is: it never
+    // advances the A/V identity, so the video/audio already handed off stays
+    // valid and no lane is flushed.
+    bool admitSubtitle(AttemptKey key, int streamIndex) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopping || !current) return false;
+        Attempt& attempt = *current;
+        if (attempt.cancelled || attempt.closing || attempt.failed) return false;
+        if (key != attempt.key) return false;
+        if (streamIndex >= 0) {
+            // Validated against the probed inventory here: the demuxer belongs
+            // to the worker thread, so the caller never reads it.
+            bool found = false;
+            for (const StreamInfo& info : streams)
+                if (info.index == streamIndex && info.kind == StreamKind::Subtitle) found = true;
+            if (!found) return false;
+        }
+        // The identity advances at admission, not when the worker gets to the
+        // command: from the instant a selection is admitted, a cue of the
+        // previous one is stale and can never be composited.
+        advanceSubtitle(key, streamIndex);
+        Command command;
+        command.kind = Command::Kind::SelectSubtitle;
+        command.attempt = current;
+        command.key = key;
+        command.selection.subtitle = streamIndex;
+        commands.push_back(std::move(command));
+        commandCv.notify_all();
+        return true;
+    }
+
     // ---- worker thread ----
 
     void run(std::stop_token stop) {
@@ -208,6 +239,9 @@ struct MediaIoWorker::Impl {
         case Command::Kind::Prepare: prepareAttempt(key, command.selection, attempt, stop); break;
         case Command::Kind::Seek: seekAttempt(key, command.targetNs, attempt, stop); break;
         case Command::Kind::Select: selectAttempt(key, command.selection, attempt, stop); break;
+        case Command::Kind::SelectSubtitle:
+            subtitleAttempt(key, command.selection.subtitle, attempt, stop);
+            break;
         }
     }
 
@@ -221,6 +255,11 @@ struct MediaIoWorker::Impl {
         reading = false;
         sequence = 0;
         lastPushed = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            streams.clear();
+        }
+        beginSubtitle(key);
         // Both cancellation paths observe the same attempt: the predicate for
         // FFmpeg's interrupt callback, the stop_source for curl's transfers.
         const CancelCheck cancelled = [live = attempt] {
@@ -240,6 +279,11 @@ struct MediaIoWorker::Impl {
         auto inventory = std::make_shared<OpenedMedia>();
         inventory->resourceIdentity = demuxer.resourceIdentity();
         inventory->streams = demuxer.streams();
+        {
+            // The probed inventory the caller-side subtitle admission reads.
+            std::lock_guard<std::mutex> lock(mutex);
+            streams = inventory->streams;
+        }
         inventory->chapters = demuxer.chapters();
         inventory->durationNs = demuxer.durationNs();
         IoEvent event;
@@ -337,8 +381,26 @@ struct MediaIoWorker::Impl {
                 converter = std::move(made);
             }
         }
+        // The subtitle lane is controlled by selectSubtitle() alone: an A/V
+        // selection never changes it, so prepare()/select() can neither disable
+        // a chosen track nor flush its cues. The reported selection keeps what
+        // the lane actually extracts.
         selection = requested;
+        selection.subtitle = currentSubtitleStream();
         return true;
+    }
+
+    void subtitleAttempt(AttemptKey key, int streamIndex, Attempt& attempt, std::stop_token stop) {
+        if (!demuxer.isOpen()) {
+            publishFailed(key, attempt, "subtitle selection without an opened source");
+            return;
+        }
+        // A subtitle-only change never touches the A/V selection (so no video
+        // or audio is re-read or flushed). The identity already advanced when
+        // the command was admitted; this only makes the read loop pick the new
+        // track up.
+        selection.subtitle = streamIndex;
+        if (reading) readLoop(key, attempt, stop);
     }
 
     bool seekTo(AttemptKey key, int64_t targetNs, Attempt& attempt) {
@@ -351,7 +413,64 @@ struct MediaIoWorker::Impl {
             publishFailed(key, attempt, "bitstream reset failed");
             return false;
         }
+        // A new segment invalidates every cue of the one it left: nothing from
+        // before the seek may be composited onto the new picture. The track
+        // stays selected, with a new revision.
+        advanceSubtitle(key, currentSubtitleStream());
         return true;
+    }
+
+    // ---- subtitle lane ----
+    // Never blocks the read loop: a full lane drops its oldest cue (a subtitle
+    // backlog is disposable, video/audio is not).
+
+    void beginSubtitle(AttemptKey key) {
+        std::lock_guard<std::mutex> lock(subtitleMutex);
+        subtitleKey = SubtitleKey{key.session, key.segment, 0};
+        subtitleStream = -1;
+        subtitleEndOfInput = false;
+        subtitleSequence = 0;
+        subtitleLane.clear();
+        subtitleBytes = 0;
+    }
+
+    void advanceSubtitle(AttemptKey key, int streamIndex) {
+        std::lock_guard<std::mutex> lock(subtitleMutex);
+        subtitleKey = SubtitleKey{key.session, key.segment, subtitleKey.revision + 1};
+        subtitleStream = streamIndex;
+        subtitleEndOfInput = false;
+        // The identity already left: its queued cues are stale, not pending.
+        subtitleStaleDropped += subtitleLane.size();
+        subtitleLane.clear();
+        subtitleBytes = 0;
+    }
+
+    int currentSubtitleStream() const {
+        std::lock_guard<std::mutex> lock(subtitleMutex);
+        return subtitleStream;
+    }
+
+    void pushSubtitle(Packet&& packet) {
+        std::lock_guard<std::mutex> lock(subtitleMutex);
+        const size_t bytes = packet.size();
+        if (bytes > cfg.subtitleMaxBytes) {
+            // A cue that cannot fit even an empty lane would park the thread
+            // that also reads video and audio.
+            ++subtitleDropped;
+            return;
+        }
+        while (!subtitleLane.empty() && (subtitleLane.size() >= cfg.subtitleCapacity ||
+                                         subtitleBytes + bytes > cfg.subtitleMaxBytes)) {
+            subtitleBytes -= subtitleLane.front().packet.size();
+            subtitleLane.pop_front();
+            ++subtitleDropped;
+        }
+        IoSubtitlePacket out;
+        out.key = subtitleKey;
+        out.packet = std::move(packet);
+        out.packet.seq = ++subtitleSequence;
+        subtitleBytes += bytes;
+        subtitleLane.push_back(std::move(out));
     }
 
     bool isSelected(const Packet& packet) const {
@@ -386,6 +505,18 @@ struct MediaIoWorker::Impl {
                 return;
             }
             ++packetsRead;
+            if (packet.kind == StreamKind::Subtitle) {
+                // Cues are decoded where they are rendered, so they never cross
+                // the A/V handoff: the selected track goes to the subtitle lane
+                // and an unselected one is filtered like any other stream.
+                if (packet.streamIndex == currentSubtitleStream()) {
+                    pushSubtitle(std::move(packet));
+                    ++subtitlePacketsPushed;
+                } else {
+                    ++packetsFiltered;
+                }
+                continue;
+            }
             if (!isSelected(packet)) {
                 ++packetsFiltered;
                 continue;
@@ -431,6 +562,12 @@ struct MediaIoWorker::Impl {
     void publishEndOfInput(AttemptKey key, const Attempt& attempt) {
         // Every read packet was pushed or counted above, so the watermark is
         // the honest last sequence and the demuxer is drained.
+        {
+            // The subtitle lane has its own end: it is reported next to the
+            // lane, never as part of the A/V watermark below.
+            std::lock_guard<std::mutex> lock(subtitleMutex);
+            subtitleEndOfInput = true;
+        }
         IoEvent event;
         event.kind = IoEvent::Kind::EndOfInput;
         event.key = key;
@@ -512,6 +649,13 @@ struct MediaIoWorker::Impl {
             converter.reset();
             owner.reset();
         }
+        {
+            std::lock_guard<std::mutex> lock(subtitleMutex);
+            subtitleEndOfInput = true;
+            subtitleStaleDropped += subtitleLane.size();
+            subtitleLane.clear();
+            subtitleBytes = 0;
+        }
         IoEvent event;
         event.kind = IoEvent::Kind::Closed;
         event.key = key;
@@ -547,6 +691,20 @@ struct MediaIoWorker::Impl {
     bool reading = false;
     uint64_t sequence = 0;
     uint64_t lastPushed = 0;
+
+    // Subtitle lane: written by the worker thread, read by the subtitle
+    // consumer, always under its own mutex so neither waits for the other.
+    // `streams` is the probed inventory the caller-side admission reads.
+    std::vector<StreamInfo> streams;
+    mutable std::mutex subtitleMutex;
+    SubtitleKey subtitleKey;
+    int subtitleStream = -1;
+    bool subtitleEndOfInput = false;
+    uint64_t subtitleSequence = 0;
+    size_t subtitleBytes = 0;
+    uint64_t subtitleDropped = 0;
+    uint64_t subtitleStaleDropped = 0;
+    std::deque<IoSubtitlePacket> subtitleLane;
     std::atomic<uint64_t> packetsRead{0};
     std::atomic<uint64_t> packetsPushed{0};
     std::atomic<uint64_t> packetsFiltered{0};
@@ -556,6 +714,7 @@ struct MediaIoWorker::Impl {
     std::atomic<uint64_t> bytesPushed{0};
     std::atomic<uint64_t> staleDropped{0};
     std::atomic<uint64_t> controlsDropped{0};
+    std::atomic<uint64_t> subtitlePacketsPushed{0};
 
     // Declared last so it is destroyed first: the thread must be joined before
     // the handoff and the demuxer it touches are gone.
@@ -617,6 +776,30 @@ bool MediaIoWorker::select(AttemptKey key, IoSelection selection) {
     return impl_->admit(Impl::Command::Kind::Select, key, selection, 0);
 }
 
+bool MediaIoWorker::selectSubtitle(AttemptKey key, int streamIndex) {
+    return impl_->admitSubtitle(key, streamIndex);
+}
+
+std::optional<IoSubtitlePacket> MediaIoWorker::pollSubtitlePacket() {
+    std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
+    if (impl_->subtitleLane.empty()) return std::nullopt;
+    IoSubtitlePacket out = std::move(impl_->subtitleLane.front());
+    impl_->subtitleLane.pop_front();
+    impl_->subtitleBytes -= out.packet.size();
+    return out;
+}
+
+SubtitleIoState MediaIoWorker::subtitleState() const {
+    std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
+    SubtitleIoState out;
+    out.key = impl_->subtitleKey;
+    out.streamIndex = impl_->subtitleStream;
+    out.endOfInput = impl_->subtitleEndOfInput;
+    out.lastSequence = impl_->subtitleSequence;
+    out.dropped = impl_->subtitleDropped + impl_->subtitleStaleDropped;
+    return out;
+}
+
 std::optional<IoEvent> MediaIoWorker::pollControl() {
     for (;;) {
         std::optional<IoEvent> event = impl_->handoff.pollControl();
@@ -644,6 +827,13 @@ void MediaIoWorker::cancel(AttemptKey key) noexcept {
             attempt->cancelled = true;
             attempt->stop.request_stop();
         }
+    }
+    {
+        // A cancelled attempt's cues belong to a delivery that ended.
+        std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
+        impl_->subtitleStaleDropped += impl_->subtitleLane.size();
+        impl_->subtitleLane.clear();
+        impl_->subtitleBytes = 0;
     }
     impl_->handoff.cancel(key);
     impl_->commandCv.notify_all();
@@ -689,6 +879,12 @@ MediaIoWorker::Stats MediaIoWorker::stats() const {
     out.bytesPushed = impl_->bytesPushed.load();
     out.staleDropped = impl_->staleDropped.load();
     out.controlsDropped = impl_->controlsDropped.load();
+    out.subtitlePacketsPushed = impl_->subtitlePacketsPushed.load();
+    {
+        std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
+        out.subtitleDropped = impl_->subtitleDropped;
+        out.subtitleStaleDropped = impl_->subtitleStaleDropped;
+    }
     return out;
 }
 

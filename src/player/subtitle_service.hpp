@@ -1,0 +1,125 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "player/media_io.hpp"
+#include "player/subtitle_compositor.hpp"
+
+namespace player {
+
+struct StreamInfo;
+
+// What the frame thread publishes to the subtitle worker: the verified player
+// clock and whether it is advancing. A paused sample freezes the overlay where
+// it is (karaoke included), because the worker only recomposes when
+// presentation moves.
+struct SubtitleClockSample {
+    bool hasPresentation = false;
+    int64_t presentationNs = 0;
+    bool playing = false;
+};
+
+// What a subtitle selection request actually became. `applied` is the state the
+// producer/service published, never the request echoed back, so a refused
+// initialization is visible instead of looking selected.
+struct SelectionResult {
+    int requested = -1;
+    int applied = -1;
+    uint64_t revision = 0;
+    bool appliedKnown = false;
+    std::string error; // empty = no error
+};
+
+// Decodes and composes subtitles off the frame thread and publishes one ready
+// overlay frame keyed by the subtitle identity it belongs to.
+//
+// - The worker thread owns the FFmpeg subtitle decoder (bitmap codecs) and the
+//   libass track (styled text: fonts, sizes, colours, outlines, positioning and
+//   karaoke timing all come from the script, never from a plain-text shim),
+//   feeds cue history from the MediaIo subtitle lane and composes frames.
+// - Nothing is composed for a superseded identity: a cue from an older segment
+//   or selection revision is counted as stale and dropped, so a seek can never
+//   show the previous cue on the new picture.
+// - The frame thread only publishes the clock and takes the newest frame, so no
+//   decode, font layout or pixel work happens there.
+// - A plain-text fallback is never silent: without libass a text cue fails as
+//   SubtitleError::NoDecoder and the error is published in the state.
+class SubtitleService {
+public:
+    struct Config {
+        // Video canvas the overlay is composed against.
+        int canvasWidth = 1920;
+        int canvasHeight = 1080;
+        // Bounds on every input the worker accepts: oversized or malformed
+        // input is classified, never silently truncated.
+        size_t maxCodecPrivateBytes = 256u * 1024u;
+        size_t maxChunkBytes = 64u * 1024u;
+        size_t maxCues = 4096;
+        size_t maxFonts = 16;
+        size_t maxFontBytes = 4u * 1024u * 1024u;
+        // Face used when the container carries no font attachment (the app
+        // ships one). Empty: no face is registered, and a text cue then reports
+        // SubtitleError::NoFont instead of drawing nothing.
+        std::string defaultFontPath;
+        // Recompose cadence while the clock advances. Karaoke needs finer than
+        // the frame thread's own sampling, and 40 ms is bounded work per second
+        // on the two cores this device has.
+        int64_t recomposeIntervalNs = 40LL * 1000 * 1000;
+        // Worker wake with no packet and no clock activity.
+        int64_t idleWaitNs = 20LL * 1000 * 1000;
+    };
+
+    // The published subtitle state. Every unknown fact stays unknown:
+    // backend is "none" and the error is None until something is selected.
+    struct State {
+        int selected = -1;
+        std::string backend = "none"; // "ass" | "bitmap" | "none"
+        uint64_t revision = 0;
+        SubtitleKey key;
+        SubtitleClockSample clock;
+        int64_t cueStartNs = 0;
+        int64_t cueEndNs = 0;
+        bool visible = false;
+        uint64_t renderSerial = 0;
+        uint64_t staleRejected = 0;
+        size_t cues = 0; // cue history the compositor holds
+        SubtitleError error = SubtitleError::None;
+        std::string errorDetail;
+    };
+
+    explicit SubtitleService(MediaIo& io);
+    SubtitleService(MediaIo& io, Config cfg);
+    ~SubtitleService();
+    SubtitleService(const SubtitleService&) = delete;
+    SubtitleService& operator=(const SubtitleService&) = delete;
+
+    // Frame-thread commands. `key` names the A/V attempt as it is: a
+    // subtitle-only selection never invalidates video/audio in flight. A
+    // selection that cannot be initialized leaves the previous one applied.
+    bool select(AttemptKey key, const StreamInfo& stream, SelectionResult& result);
+    bool disable(AttemptKey key, SelectionResult& result);
+    // Container font attachment. Refused (classified) beyond the bounds.
+    bool addFont(const std::string& name, const std::string& data, SubtitleError& error);
+
+    // Frame-thread clock publication; the worker composes off this sample.
+    void setClock(const SubtitleClockSample& sample);
+
+    // The newest composed frame. Bounded to one entry: an overlay is a state,
+    // not a queue, and a newer frame always supersedes a consumable one.
+    bool takeFrame(SubtitleFrame& out);
+    SubtitleFrame frame() const;
+    State state() const;
+
+    void stop();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// The `subtitles` object of /state: a fact not observed is null, never invented.
+std::string subtitleStateJson(const SubtitleService::State& state);
+
+} // namespace player

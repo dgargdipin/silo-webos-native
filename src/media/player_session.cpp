@@ -26,6 +26,7 @@ PlayerSession::PlayerSession(player::MediaIo& io,
     : io_(io), pipeline_(std::move(pipeline)), cfg_(cfg) {}
 
 PlayerSession::~PlayerSession() {
+    if (subtitle_) subtitle_->stop();
     if (pipelineLoaded_ && pipeline_) {
         std::string err;
         pipeline_->unload(500, err);
@@ -405,8 +406,85 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
     return true;
 }
 
-player::PipelineStats PlayerSession::pipelineStats() const {
-    if (core_) return core_->pipelineStats();
+bool PlayerSession::selectSubtitle(int streamIndex) {
+    player::SelectionResult result;
+    result.requested = streamIndex;
+    if (!inventory_ || !ioOpen_) {
+        result.applied = subtitleSelection_.applied;
+        result.appliedKnown = subtitleSelection_.appliedKnown;
+        result.revision = subtitleSelection_.revision;
+        result.error = "no media is open for a subtitle selection";
+        subtitleSelection_ = result;
+        return false;
+    }
+    const player::StreamInfo* stream = nullptr;
+    for (const player::StreamInfo& info : inventory_->streams)
+        if (info.index == streamIndex) stream = &info;
+    if (!stream) {
+        // The previous selection stays applied: a refused request never becomes
+        // an unobserved "off".
+        result.applied = subtitleSelection_.applied;
+        result.appliedKnown = subtitleSelection_.appliedKnown;
+        result.revision = subtitleSelection_.revision;
+        result.error = "stream " + std::to_string(streamIndex) + " is not in the open media";
+        subtitleSelection_ = result;
+        return false;
+    }
+    if (!subtitle_) {
+        player::SubtitleService::Config config;
+        if (route_.width > 0) config.canvasWidth = route_.width;
+        if (route_.height > 0) config.canvasHeight = route_.height;
+        config.defaultFontPath = cfg_.subtitleFontPath;
+        subtitle_ = std::make_unique<player::SubtitleService>(io_, config);
+    }
+    const bool selected = subtitle_->select(key_, *stream, result);
+    subtitleSelection_ = result;
+    syncSubtitles();
+    return selected;
+}
+
+bool PlayerSession::disableSubtitles() {
+    if (!subtitle_ || !ioOpen_) {
+        subtitleSelection_ = player::SelectionResult{};
+        return true;
+    }
+    player::SelectionResult result;
+    const bool disabled = subtitle_->disable(key_, result);
+    subtitleSelection_ = result;
+    return disabled;
+}
+
+player::SubtitleClockSample PlayerSession::subtitleClock() const {
+    player::SubtitleClockSample sample;
+    // Only a presentation of the current segment is a clock; after a seek the
+    // retained sample belongs to the segment the attempt already left.
+    sample.hasPresentation = snapshot_.hasPosition && snapshot_.positionVerified;
+    sample.presentationNs = snapshot_.positionNs;
+    sample.playing = snapshot_.phase == SessionPhase::Playing;
+    return sample;
+}
+
+player::SubtitleService::State PlayerSession::subtitleState() const {
+    if (!subtitle_) return {};
+    return subtitle_->state();
+}
+
+std::string PlayerSession::subtitleStateJson() const {
+    return player::subtitleStateJson(subtitleState());
+}
+
+void PlayerSession::syncSubtitles() {
+    if (!subtitle_) return;
+    player::SelectionResult observed = subtitleSelection_;
+    const player::SubtitleService::State state = subtitle_->state();
+    observed.applied = state.selected;
+    observed.appliedKnown = state.selected >= 0;
+    observed.revision = state.revision;
+    subtitleSelection_ = observed;
+    subtitle_->setClock(subtitleClock());
+}
+
+player::PipelineStats PlayerSession::pipelineStats() const {    if (core_) return core_->pipelineStats();
     // After teardown the core is gone: the retained sample is the last real
     // adapter evidence. The adapter itself outlives the core, so it is the
     // fallback when a stop path did not record a sample.
@@ -418,11 +496,18 @@ bool PlayerSession::tick(int64_t nowNs) {
     if (snapshot_.phase == SessionPhase::Opening) {
         pumpOpen(nowNs);
         publish();
-        if (snapshot_.phase == SessionPhase::Terminal) return false;
+        if (snapshot_.phase == SessionPhase::Terminal) {
+            syncSubtitles();
+            return false;
+        }
     }
-    if (!core_) return snapshot_.phase == SessionPhase::Playing;
+    if (!core_) {
+        syncSubtitles();
+        return snapshot_.phase == SessionPhase::Playing;
+    }
     core_->tick(nowNs);
     publish();
+    syncSubtitles();
     return snapshot_.phase == SessionPhase::Playing;
 }
 
@@ -449,6 +534,9 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
     if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = reason;
     snapshot_.phase = SessionPhase::Unloading;
     snapshot_.cleanup = CleanupResult::Pending;
+    // The subtitle worker is joined before the media attempt it reads from is
+    // torn down; its last state stays readable for /state.
+    if (subtitle_) subtitle_->stop();
 
     std::string unloadError;
     bool mediaClosed = true;

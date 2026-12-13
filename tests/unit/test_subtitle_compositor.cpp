@@ -1,0 +1,270 @@
+#include <doctest.h>
+
+#ifdef SILO_HAVE_LIBASS
+
+#include <cstdio>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include "player/subtitle_compositor.hpp"
+
+#ifndef SILO_FIXTURE_DIR
+#define SILO_FIXTURE_DIR "tests/fixtures"
+#endif
+
+namespace {
+
+constexpr int kWidth = 640;
+constexpr int kHeight = 360;
+
+std::string fixturePath(const std::string& name) {
+    return std::string(SILO_FIXTURE_DIR) + "/" + name;
+}
+
+std::string readFixture(const std::string& name) {
+    std::ifstream file(fixturePath(name), std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+}
+
+std::string assHeader(const std::string& fontFamily) {
+    return "[Script Info]\nScriptType: v4.00+\nPlayResX: 640\nPlayResY: 360\n\n"
+           "[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
+           "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
+           "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
+           "Encoding\n"
+           "Style: Default," +
+           fontFamily +
+           ",32,&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1\n"
+           "\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, "
+           "Text\n";
+}
+
+// A compositor rendering with the face the build ships, the way the device
+// resolves an embedded/subtitle font.
+struct Fixture {
+    player::SubtitleCompositor compositor;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+
+    explicit Fixture(const std::string& header) {
+        REQUIRE(compositor.open(openConfig(), error, detail));
+        compositor.addFont("DejaVuSans.ttf", readFixture("DejaVuSans.ttf"));
+        std::vector<uint8_t> script(header.begin(), header.end());
+        REQUIRE(compositor.processCodecPrivate(script, error, detail));
+    }
+
+    static player::SubtitleCompositor::Config openConfig() {
+        player::SubtitleCompositor::Config config;
+        config.width = kWidth;
+        config.height = kHeight;
+        config.sourceWidth = kWidth;
+        config.sourceHeight = kHeight;
+        config.defaultFontFamily = "DejaVu Sans";
+        return config;
+    }
+};
+
+// Alpha coverage of a composed frame: proves the cue actually rasterised
+// instead of only reporting a rectangle.
+int opaquePixels(const player::SubtitleFrame& frame) {
+    int count = 0;
+    for (size_t i = 3; i < frame.rgba.size(); i += 4)
+        if (frame.rgba[i] > 0) ++count;
+    return count;
+}
+
+// Pixels wearing the style's yellow secondary colour (karaoke not yet sung).
+int karaokeSecondaryPixels(const player::SubtitleFrame& frame) {
+    int count = 0;
+    for (size_t i = 0; i + 3 < frame.rgba.size(); i += 4)
+        if (frame.rgba[i + 3] > 0 && frame.rgba[i] > 200 && frame.rgba[i + 1] > 200 &&
+            frame.rgba[i + 2] < 60)
+            ++count;
+    return count;
+}
+
+const uint8_t* pixelAt(const player::SubtitleFrame& frame, int x, int y) {
+    const int localX = x - frame.x;
+    const int localY = y - frame.y;
+    if (localX < 0 || localY < 0 || localX >= frame.width || localY >= frame.height) return nullptr;
+    return frame.rgba.data() + ((size_t)localY * frame.width + localX) * 4u;
+}
+
+player::SubtitleBitmapRect solidRect(int x, int y, int w, int h, uint8_t r, uint8_t g, uint8_t b,
+                                    int64_t startMs, int64_t durationMs) {
+    player::SubtitleBitmapRect rect;
+    rect.x = x;
+    rect.y = y;
+    rect.w = w;
+    rect.h = h;
+    rect.startMs = startMs;
+    rect.durationMs = durationMs;
+    rect.rgba.assign((size_t)w * h * 4u, 0);
+    for (size_t i = 0; i < (size_t)w * h; ++i) {
+        rect.rgba[i * 4 + 0] = r;
+        rect.rgba[i * 4 + 1] = g;
+        rect.rgba[i * 4 + 2] = b;
+        rect.rgba[i * 4 + 3] = 255;
+    }
+    return rect;
+}
+
+} // namespace
+
+TEST_CASE("subtitle compositor: styled ass top and bottom cues produce different regions") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+    // Bottom cue 0-2 s, {\an8} top cue 4-6 s: the position comes from the
+    // script's own alignment tag, not from a placement this code invents.
+    player::SubtitleTextChunk bottom{"0,0,Default,,0,0,0,,BOTTOMCUE", 0, 2000};
+    player::SubtitleTextChunk top{"1,0,Default,,0,0,0,,{\\an8}TOPCUE", 4000, 2000};
+    REQUIRE(fixture.compositor.addTextChunk(bottom, fixture.error, fixture.detail));
+    REQUIRE(fixture.compositor.addTextChunk(top, fixture.error, fixture.detail));
+
+    const player::SubtitleFrame bottomFrame = fixture.compositor.render(1000000000);
+    const player::SubtitleFrame topFrame = fixture.compositor.render(5000000000);
+
+    CHECK(bottomFrame.visible);
+    CHECK(topFrame.visible);
+    CHECK(bottomFrame.width > 0);
+    CHECK(topFrame.width > 0);
+    // Different regions: the bottom cue lives in the lower half, the {\an8} cue
+    // in the upper half. A single fixed placement could not produce both.
+    CHECK(bottomFrame.y > kHeight / 2);
+    CHECK(topFrame.y < kHeight / 2);
+    CHECK(bottomFrame.y != topFrame.y);
+    CHECK(opaquePixels(bottomFrame) > 0);
+    CHECK(opaquePixels(topFrame) > 0);
+    // The reported cue span is the cue that produced the picture.
+    CHECK(bottomFrame.cueStartMs == 0);
+    CHECK(bottomFrame.cueEndMs == 2000);
+    CHECK(topFrame.cueStartMs == 4000);
+    CHECK(topFrame.cueEndMs == 6000);
+    // Nothing is visible between the two cues.
+    const player::SubtitleFrame gap = fixture.compositor.render(3000000000);
+    CHECK_FALSE(gap.visible);
+    CHECK(gap.rgba.empty());
+}
+
+TEST_CASE("subtitle compositor: karaoke changes with presentation time") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+    // Two syllables of 50 cs each: the sung half switches to the style's
+    // primary colour while the unsung half stays secondary.
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,{\\k50}FIRST{\\k50}SECOND", 0, 4000};
+    REQUIRE(fixture.compositor.addTextChunk(cue, fixture.error, fixture.detail));
+
+    // Before the first syllable is due, the whole line still wears the style's
+    // secondary colour; once both syllables are sung it is the primary colour.
+    const player::SubtitleFrame early = fixture.compositor.render(100000000);
+    const player::SubtitleFrame late = fixture.compositor.render(1600000000);
+    CHECK(early.visible);
+    CHECK(late.visible);
+    CHECK(early.renderSerial < late.renderSerial);
+    CHECK(karaokeSecondaryPixels(early) > 0);
+    CHECK(karaokeSecondaryPixels(late) == 0);
+    // Karaoke timing is libass's: the same cue paints differently as it plays.
+    CHECK(early.rgba != late.rgba);
+    CHECK(opaquePixels(early) > 0);
+    CHECK(opaquePixels(late) > 0);
+}
+
+TEST_CASE("subtitle compositor: multiple bitmap rectangles composite correctly") {
+    player::SubtitleCompositor compositor;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    REQUIRE(compositor.open(Fixture::openConfig(), error, detail));
+
+    // Two rectangles of one display set, far apart, in different colours.
+    REQUIRE(compositor.addBitmapCue(solidRect(10, 10, 20, 10, 0, 255, 0, 1000, 2000), error, detail));
+    REQUIRE(compositor.addBitmapCue(solidRect(100, 50, 20, 10, 0, 0, 255, 1000, 2000), error, detail));
+
+    const player::SubtitleFrame frame = compositor.render(1500000000);
+    REQUIRE(frame.visible);
+    // The composed canvas is the union of both rects, not one of them.
+    CHECK(frame.x == 10);
+    CHECK(frame.y == 10);
+    CHECK(frame.width == 110);
+    CHECK(frame.height == 50);
+
+    const uint8_t* first = pixelAt(frame, 15, 15);
+    REQUIRE(first != nullptr);
+    CHECK(first[0] == 0);
+    CHECK(first[1] == 255);
+    CHECK(first[2] == 0);
+    CHECK(first[3] == 255);
+
+    const uint8_t* second = pixelAt(frame, 105, 55);
+    REQUIRE(second != nullptr);
+    CHECK(second[0] == 0);
+    CHECK(second[1] == 0);
+    CHECK(second[2] == 255);
+    CHECK(second[3] == 255);
+
+    // Between the two rectangles nothing was painted: the composite is a
+    // blend of the layers, not a filled bounding box.
+    const uint8_t* gap = pixelAt(frame, 60, 30);
+    REQUIRE(gap != nullptr);
+    CHECK(gap[3] == 0);
+
+    // Outside the cue window the overlay is empty.
+    const player::SubtitleFrame after = compositor.render(4000000000);
+    CHECK_FALSE(after.visible);
+}
+
+TEST_CASE("subtitle compositor: flushes every cue of the previous identity") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,STALECUE", 0, 6000};
+    REQUIRE(fixture.compositor.addTextChunk(cue, fixture.error, fixture.detail));
+    REQUIRE(fixture.compositor.render(1000000000).visible);
+
+    fixture.compositor.flush();
+    // Seek/selection: the cue is gone before the next picture, and the overlay
+    // is reported as cleared rather than showing the old cue.
+    const player::SubtitleFrame cleared = fixture.compositor.render(1000000000);
+    CHECK_FALSE(cleared.visible);
+    CHECK(cleared.rgba.empty());
+}
+
+TEST_CASE("subtitle compositor: oversized or malformed input is a classified error") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+
+    // A cue beyond the bound is refused as oversized, not truncated.
+    std::string huge(70u * 1024u, 'x');
+    player::SubtitleTextChunk oversized{"0,0,Default,,0,0,0,," + huge, 0, 1000};
+    CHECK_FALSE(fixture.compositor.addTextChunk(oversized, error, detail));
+    CHECK(error == player::SubtitleError::Oversized);
+    CHECK_FALSE(detail.empty());
+
+    // A cue with impossible timing is malformed.
+    player::SubtitleTextChunk negative{"0,0,Default,,0,0,0,,CUE", -5, 1000};
+    CHECK_FALSE(fixture.compositor.addTextChunk(negative, error, detail));
+    CHECK(error == player::SubtitleError::Malformed);
+
+    // A header libass would silently ignore is refused as malformed instead.
+    std::string notAHeader = "1\n00:00:01,000 --> 00:00:02,000\nhello\n";
+    std::vector<uint8_t> bytes(notAHeader.begin(), notAHeader.end());
+    CHECK_FALSE(fixture.compositor.processCodecPrivate(bytes, error, detail));
+    CHECK(error == player::SubtitleError::Malformed);
+
+    // A bitmap whose payload does not match its dimensions is malformed.
+    player::SubtitleBitmapRect broken;
+    broken.x = 0;
+    broken.y = 0;
+    broken.w = 4;
+    broken.h = 4;
+    broken.rgba.assign(3, 0);
+    CHECK_FALSE(fixture.compositor.addBitmapCue(broken, error, detail));
+    CHECK(error == player::SubtitleError::Malformed);
+
+    // A bitmap larger than the canvas can carry is oversized.
+    player::SubtitleBitmapRect tooBig = solidRect(0, 0, 4, 4, 255, 255, 255, 0, 1000);
+    tooBig.w = kWidth * 8;
+    tooBig.h = kHeight * 8;
+    tooBig.rgba.assign((size_t)tooBig.w * tooBig.h * 4u, 255);
+    CHECK_FALSE(fixture.compositor.addBitmapCue(tooBig, error, detail));
+    CHECK(error == player::SubtitleError::Oversized);
+}
+
+#endif // SILO_HAVE_LIBASS

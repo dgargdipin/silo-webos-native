@@ -1,0 +1,116 @@
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "player/media_io.hpp"          // SubtitleKey
+#include "player/subtitle_decoder.hpp"  // SubtitleTextChunk, SubtitleBitmapRect
+
+namespace player {
+
+// Why a subtitle input or a render was refused. Reported, never guessed: an
+// unrecognised failure is DecoderFailed/RenderFailed, not "malformed".
+enum class SubtitleError {
+    None,
+    NoStream,        // the requested index is not a subtitle stream
+    NoDecoder,       // no FFmpeg decoder, or no libass for a text cue
+    NoFont,          // a text cue with no face to rasterise it (visible, not silent)
+    Oversized,       // beyond the bounded input limits, refused instead of truncated
+    Malformed,       // a header/cue the compositor cannot represent
+    DecoderFailed,   // the decoder refused a selected packet
+    RenderFailed,    // the compositor could not produce the frame
+};
+const char* subtitleErrorName(SubtitleError error);
+
+// The composed overlay for one presentation time. `rgba` is the union of the
+// visible cue layers (straight alpha, width*height*4) placed at (x, y) inside
+// the video frame, so the overlay submission is one quad per frame.
+struct SubtitleFrame {
+    SubtitleKey key;             // subtitle identity the frame was composed for
+    uint64_t renderSerial = 0;   // advances once per composed frame
+    bool visible = false;        // false = clear the overlay
+    int x = 0, y = 0;            // canvas placement inside the video frame
+    int width = 0, height = 0;
+    std::vector<uint8_t> rgba;
+    // Span of the cues that produced the frame (0/0 when nothing is visible).
+    int64_t cueStartMs = 0, cueEndMs = 0;
+};
+
+// Composes styled text cues (libass: fonts, sizes, colours, outlines,
+// positioning and karaoke timing come from the script, never from a text shim)
+// and bitmap cues (already-decoded paletted rects) into one overlay frame.
+//
+// It owns no thread and no I/O: SubtitleService feeds it decoded cues and asks
+// for a frame at a presentation time. Without SILO_HAVE_LIBASS it still places
+// bitmap cues; a text cue then fails as NoDecoder, which is a visible error
+// state, not a silent plain-text fallback.
+class SubtitleCompositor {
+public:
+    struct Config {
+        // Video canvas the overlay is composed against.
+        int width = 1920;
+        int height = 1080;
+        // Canvas the bitmap cues are authored on (scaled to width/height).
+        int sourceWidth = 1920;
+        int sourceHeight = 1080;
+        // Family the built-in style asks for (external subtitles carry no
+        // style of their own). Matches the face shipped with the app.
+        std::string defaultFontFamily = "DejaVu Sans";
+        // Bound on retained bitmap cues: a display set is placed by its own
+        // start/duration, so history only has to cover what can still show.
+        size_t maxBitmapCues = 256;
+    };
+
+    SubtitleCompositor();
+    ~SubtitleCompositor();
+    SubtitleCompositor(const SubtitleCompositor&) = delete;
+    SubtitleCompositor& operator=(const SubtitleCompositor&) = delete;
+
+    bool open(const Config& cfg, SubtitleError& error, std::string& detail);
+    void close();
+    bool isOpen() const;
+
+    // Font attachment (container-provided face). Call before the first render.
+    void addFont(const std::string& name, const std::string& data);
+
+    // ASS/SSA codec-private header: styles, fonts, play resolution. Without it
+    // a plain-text cue falls back to the built-in style below, which is what an
+    // external SRT track uses.
+    bool processCodecPrivate(const std::vector<uint8_t>& data, SubtitleError& error,
+                            std::string& detail);
+    bool useDefaultStyle(SubtitleError& error, std::string& detail);
+    // `chunk.ass` carries its own ReadOrder, and libass treats a repeated
+    // ReadOrder as the same event: a track's chunks must number their events.
+    bool addTextChunk(const SubtitleTextChunk& chunk, SubtitleError& error, std::string& detail);
+    bool addBitmapCue(const SubtitleBitmapRect& cue, SubtitleError& error, std::string& detail);
+
+    // Seek / new selection: every buffered cue belongs to the old identity.
+    void flush();
+
+    // Compose the overlay at a presentation time. Never fails: a render failure
+    // is published as an empty (invisible) frame and the error is kept for the
+    // next frame, so the overlay is cleared instead of showing a stale cue.
+    SubtitleFrame render(int64_t presentationNs);
+
+    size_t textCues() const { return textSpans_.size(); }
+    size_t bitmapCues() const { return bitmapCues_.size(); }
+    uint64_t renders() const { return renderSerial_; }
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    Config cfg_;
+    std::vector<SubtitleBitmapRect> bitmapCues_;
+    // Presentation span of every text cue fed to libass: libass answers with
+    // the glyphs visible at a time, not with the cues that produced them.
+    std::vector<std::pair<int64_t, int64_t>> textSpans_;
+    // Bitmaps copied out of the libass frame, reused between renders.
+    std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_;
+    uint64_t renderSerial_ = 0;
+    bool open_ = false;
+};
+
+} // namespace player
