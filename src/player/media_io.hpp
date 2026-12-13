@@ -11,10 +11,20 @@
 
 namespace player {
 
-// Identity of one I/O attempt: a session opens a segment per open/seek/audio
-// switch, and a track change bumps the revision. Every packet and control
-// event carries the attempt it was produced for, so a message from an
-// invalidated attempt is rejected instead of being delivered to the new one.
+// Identity of one I/O attempt. The components move independently, so a
+// command is admitted against the session it belongs to instead of requiring
+// the whole key to repeat:
+//
+// - `session` names one opened source. It never repeats within a worker, so a
+//   reopen is a new session and a superseded attempt stays identifiable.
+// - `segment` advances on every seek: a seek carries the new segment, and
+//   media from the previous segment is stale at once.
+// - `trackRevision` advances on every track selection: a selection carries
+//   the new revision, and media from the previous revision is stale at once.
+//
+// Every packet and control event carries the key it was produced for, so a
+// message from an invalidated segment or revision is rejected instead of
+// being delivered as the new one.
 struct AttemptKey {
     uint64_t session = 0;
     uint64_t segment = 0;
@@ -52,6 +62,7 @@ struct IoEvent {
         Opened,
         Prepared,
         SeekCompleted,
+        SelectCompleted,
         EndOfInput,
         Failed,
         Cancelled,
@@ -63,6 +74,12 @@ struct IoEvent {
     // Opened: the immutable inventory (immutable because the consumer keeps
     // it while the worker continues with the selected streams).
     std::shared_ptr<const OpenedMedia> inventory;
+    // Prepared/SelectCompleted: the selection the worker now applies, so a
+    // controller can wait for the selection it asked for instead of inferring
+    // it from the packets that follow. A selected subtitle stream is part of
+    // this evidence: subtitle cues are produced where they are rendered, never
+    // as handoff packets, so the selection would otherwise be unobservable.
+    IoSelection selection;
     // EndOfInput: the last sequence number the producer pushed. Delivery must
     // not precede packets at or below it, so a consumer cannot finish ahead
     // of media that already left the producer.
@@ -81,7 +98,10 @@ public:
 
     virtual bool open(AttemptKey key, std::string resource) = 0;
     virtual bool prepare(AttemptKey key, IoSelection selection) = 0;
+    // Must carry the attempt's new segment (see AttemptKey); a repeated or
+    // older segment is refused rather than retargeted at the old one.
     virtual bool seek(AttemptKey key, int64_t targetNs) = 0;
+    // Must carry the attempt's new trackRevision; publishes SelectCompleted.
     virtual bool select(AttemptKey key, IoSelection selection) = 0;
 
     virtual std::optional<IoEvent> pollControl() = 0;

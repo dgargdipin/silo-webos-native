@@ -3,15 +3,27 @@
 #ifdef SILO_HAVE_FFMPEG
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <fstream>
 #include <functional>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(SILO_HAVE_LIBCURL)
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "player/demuxer.hpp"
 #include "player/media_io_worker.hpp"
@@ -24,10 +36,11 @@ using namespace std::chrono_literals;
 
 namespace {
 
-player::AttemptKey makeKey(uint64_t session, uint64_t segment) {
+player::AttemptKey makeKey(uint64_t session, uint64_t segment, uint64_t trackRevision = 0) {
     player::AttemptKey key;
     key.session = session;
     key.segment = segment;
+    key.trackRevision = trackRevision;
     return key;
 }
 
@@ -156,6 +169,7 @@ struct Opened {
     player::IoEvent event;
     int video = -1;
     int audio = -1;
+    int subtitle = -1;
 };
 
 std::optional<Opened> openFixture(player::MediaIoWorker& worker, const player::AttemptKey& key,
@@ -166,9 +180,146 @@ std::optional<Opened> openFixture(player::MediaIoWorker& worker, const player::A
     Opened out;
     out.video = firstStreamOf(*event->inventory, player::StreamKind::Video);
     out.audio = firstStreamOf(*event->inventory, player::StreamKind::Audio);
+    out.subtitle = firstStreamOf(*event->inventory, player::StreamKind::Subtitle);
     out.event = std::move(*event);
     return out;
 }
+
+bool accountingBalances(const player::MediaIoWorker::Stats& stats) {
+    return stats.packetsRead == stats.packetsPushed + stats.packetsFiltered +
+                                     stats.packetsRefused + stats.packetsFailed;
+}
+
+#if defined(SILO_HAVE_LIBCURL)
+// A loopback HTTP server that answers ranged requests but withholds its first
+// response until release(): the audit's stalled-open fixture, so an attempt can
+// be in flight while another attempt replaces it.
+class StallServer {
+public:
+    explicit StallServer(std::vector<uint8_t> bytes) : data_(std::move(bytes)) {}
+    ~StallServer() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        if (thread_.joinable()) thread_.join();
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    bool start() {
+        if (data_.empty()) return false;
+        fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd_ < 0) return false;
+        int one = 1;
+        ::setsockopt(fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fd_, (sockaddr*)&addr, sizeof(addr)) < 0 || ::listen(fd_, 8) < 0) return false;
+        socklen_t len = sizeof(addr);
+        ::getsockname(fd_, (sockaddr*)&addr, &len);
+        port_ = ntohs(addr.sin_port);
+        thread_ = std::thread([this] { serve(); });
+        return true;
+    }
+
+    std::string url() const {
+        return "http://127.0.0.1:" + std::to_string(port_) + "/stalled.mkv";
+    }
+
+    bool waitForRequest(std::chrono::milliseconds timeout = 10000ms) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        return wake_.wait_for(lock, timeout, [&] { return requests_ > 0; });
+    }
+
+    void release() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            released_ = true;
+        }
+        wake_.notify_all();
+    }
+
+private:
+    void serve() {
+        for (;;) {
+            fd_set readable;
+            FD_ZERO(&readable);
+            FD_SET(fd_, &readable);
+            timeval tv{0, 100000};
+            if (::select(fd_ + 1, &readable, nullptr, nullptr, &tv) <= 0) {
+                if (stopping_) return;
+                continue;
+            }
+            const int client = ::accept(fd_, nullptr, nullptr);
+            if (client < 0) continue;
+            respond(client);
+            ::close(client);
+        }
+    }
+
+    void respond(int client) {
+        std::string request;
+        char buffer[2048];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            const ssize_t n = ::recv(client, buffer, sizeof(buffer), 0);
+            if (n <= 0) return;
+            request.append(buffer, (size_t)n);
+        }
+        int64_t begin = 0, end = static_cast<int64_t>(data_.size()) - 1;
+        if (const auto at = request.find("bytes="); at != std::string::npos)
+            std::sscanf(request.c_str() + at + 6, "%lld-%lld", (long long*)&begin, (long long*)&end);
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ++requests_;
+            wake_.notify_all();
+            // Hold the response so the caller's open stays in flight.
+            wake_.wait_for(lock, 30s, [&] { return released_; });
+        }
+        if (begin < 0) begin = 0;
+        if (end >= static_cast<int64_t>(data_.size()))
+            end = static_cast<int64_t>(data_.size()) - 1;
+        if (end < begin) return;
+        const std::string head =
+            "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+            std::to_string(end - begin + 1) + "\r\nContent-Range: bytes " + std::to_string(begin) +
+            "-" + std::to_string(end) + "/" + std::to_string(data_.size()) +
+            "\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+        sendAll(client, head);
+        sendAll(client, std::string((const char*)data_.data() + begin, (size_t)(end - begin + 1)));
+    }
+
+    static void sendAll(int client, const std::string& bytes) {
+        size_t offset = 0;
+        while (offset < bytes.size()) {
+            const ssize_t n =
+                ::send(client, bytes.data() + offset, bytes.size() - offset, MSG_NOSIGNAL);
+            if (n <= 0) return;
+            offset += (size_t)n;
+        }
+    }
+
+    std::vector<uint8_t> data_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    bool released_ = false;
+    bool stopping_ = false;
+    int requests_ = 0;
+    int fd_ = -1;
+    uint16_t port_ = 0;
+    std::thread thread_;
+};
+
+std::vector<uint8_t> fixtureBytes(const std::string& name) {
+    const std::string path = fixture(name);
+    if (path.empty()) return {};
+    std::ifstream file(path, std::ios::binary);
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+#endif
 
 } // namespace
 
@@ -278,8 +429,9 @@ TEST_CASE("m3 media worker pushes only the selected streams in decode order") {
     CHECK(stats.packetsPushed == drained.packets.size());
     CHECK(stats.packetsConverted == static_cast<uint64_t>(video));
     CHECK(stats.packetsRefused == 0);
+    CHECK(stats.packetsFailed == 0);
     CHECK(stats.packetsFiltered > 0); // the second audio track and the subtitle track
-    CHECK(stats.packetsRead == stats.packetsPushed + stats.packetsFiltered);
+    CHECK(accountingBalances(stats));
     CHECK(stats.bytesPushed > 0);
 
     // The watermark is the last packet the producer pushed, and EOF comes
@@ -492,9 +644,9 @@ TEST_CASE("m3 media worker drops a superseded attempt on both boundaries") {
     // A second attempt replaces the first before any of its packets are
     // consumed, so the lanes still hold media that must never be delivered
     // as the new attempt's.
-    const player::AttemptKey second = makeKey(6, 2);
+    const player::AttemptKey second = makeKey(7, 1);
     REQUIRE(worker.open(second, path));
-    CHECK_FALSE(worker.prepare(first, selection)); // stale key: refused at admission
+    CHECK_FALSE(worker.prepare(first, selection)); // stale session: refused at admission
     Drained next;
     const auto reopened = waitEvent(worker, player::IoEvent::Kind::Opened, next);
     REQUIRE(reopened.has_value());
@@ -517,11 +669,400 @@ TEST_CASE("m3 media worker drops a superseded attempt on both boundaries") {
     CHECK(worker.waitClosed(second, 10000ms));
 }
 
+TEST_CASE("m3 media worker admits a seek only with a new segment") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(20, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->video >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    // Consume the first segment completely, so everything that follows belongs
+    // to the seek and nothing else.
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::EndOfInput, drained));
+
+    // A seek repeats nothing: the attempt's current key describes no new
+    // segment, and an older segment or another session is not this attempt.
+    CHECK_FALSE(worker.seek(key, 0));
+    CHECK_FALSE(worker.seek(makeKey(20, 0), 0));
+    CHECK_FALSE(worker.seek(makeKey(21, 2), 0));
+
+    // The seek that carries the new segment is admitted, and its completion
+    // carries that identity.
+    const player::AttemptKey next = makeKey(20, 2);
+    const int64_t target = opened->event.inventory->durationNs / 2;
+    REQUIRE(worker.seek(next, target));
+    Drained after;
+    const auto completed = waitControl(worker, player::IoEvent::Kind::SeekCompleted, after);
+    REQUIRE(completed.has_value());
+    CHECK(completed->key == next);
+
+    // Every packet and event produced after the seek carries it.
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::EndOfInput, after));
+    int stalePackets = 0, staleEvents = 0;
+    for (const player::IoPacket& packet : after.packets)
+        if (packet.key != next) ++stalePackets;
+    for (const player::IoEvent& event : after.events)
+        if (event.key != next) ++staleEvents;
+    CHECK(stalePackets == 0);
+    CHECK(staleEvents == 0);
+    CHECK(after.packets.size() > 0);
+    CHECK(accountingBalances(worker.stats()));
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("m3 media worker drops the segment before a seek") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 4; // the previous segment owns media in flight
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(21, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    const uint64_t pushedBefore = waitSettled([&] { return worker.stats().packetsPushed; });
+    REQUIRE(pushedBefore > 0);
+    CHECK(pushedBefore <= 2 * config.limits.maxPackets);
+
+    // The seek arrives with the previous segment's media still queued: that
+    // media belongs to the segment the viewer left and is never delivered.
+    const player::AttemptKey next = makeKey(21, 2);
+    REQUIRE(worker.seek(next, opened->event.inventory->durationNs / 2));
+    Drained after;
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::EndOfInput, after));
+    int stale = 0;
+    for (const player::IoPacket& packet : after.packets)
+        if (packet.key != next) ++stale;
+    for (const player::IoEvent& event : after.events)
+        if (event.key != next) ++stale;
+    CHECK(stale == 0);
+    CHECK(reachedKind(after, player::IoEvent::Kind::SeekCompleted));
+    CHECK(after.packets.size() > 0);
+    CHECK(worker.stats().packetsPushed >= pushedBefore);
+    CHECK(accountingBalances(worker.stats()));
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("m3 media worker completes a seek while the packet lane stays full") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 1; // one packet per lane, then the producer blocks
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(22, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    const uint64_t pushedWhileBlocked = waitSettled([&] { return worker.stats().packetsPushed; });
+    REQUIRE(pushedWhileBlocked > 0);
+    CHECK(pushedWhileBlocked <= 2 * config.limits.maxPackets);
+
+    // The audit's deadlock probe: the producer is parked inside pushPacket, so
+    // the seek completion can only arrive if the identity advance wakes it. No
+    // media is consumed here, so the lane stays full.
+    const player::AttemptKey next = makeKey(22, 2);
+    REQUIRE(worker.seek(next, opened->event.inventory->durationNs / 2));
+    const auto completed = waitControl(worker, player::IoEvent::Kind::SeekCompleted, drained, 5000ms);
+    REQUIRE_MESSAGE(completed.has_value(), "seek was admitted but never completed");
+    CHECK(completed->key == next);
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("m3 media worker publishes a selection and keeps the selected subtitle") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 2; // the previous revision owns media in flight
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(23, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    REQUIRE(waitControl(worker, player::IoEvent::Kind::Prepared, drained).has_value());
+    // The producer reaches the lane bound with the old revision's media queued;
+    // none of it is consumed here, so a delivered stale packet would be visible.
+    REQUIRE(waitSettled([&] { return worker.stats().packetsPushed; }) > 0);
+
+    // A selection carries the new track revision; repeating the current one
+    // describes no change and is refused.
+    player::IoSelection withSubtitle = selection;
+    withSubtitle.subtitle = opened->subtitle;
+    CHECK_FALSE(worker.select(key, withSubtitle));
+    const player::AttemptKey next = makeKey(23, 1, 1);
+    REQUIRE(worker.select(next, withSubtitle));
+
+    Drained after;
+    const auto completed = waitControl(worker, player::IoEvent::Kind::SelectCompleted, after);
+    REQUIRE(completed.has_value());
+    CHECK(completed->key == next);
+    // The selected subtitle is positive evidence, not a validation that is then
+    // silently filtered: subtitle cues are produced where they are rendered.
+    CHECK(completed->selection.subtitle == opened->subtitle);
+    CHECK(completed->selection.video == opened->video);
+
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::EndOfInput, after));
+    int stale = 0;
+    bool subtitlePacket = false;
+    for (const player::IoPacket& packet : after.packets) {
+        if (packet.key != next) ++stale;
+        if (packet.packet.kind == player::StreamKind::Subtitle) subtitlePacket = true;
+    }
+    for (const player::IoEvent& event : after.events)
+        if (event.key != next) ++stale;
+    CHECK(stale == 0);
+    CHECK_FALSE(subtitlePacket);
+    CHECK(after.packets.size() > 0);
+    CHECK(worker.stats().packetsFiltered > 0); // the subtitle stream is counted, not lost
+    CHECK(accountingBalances(worker.stats()));
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("m3 media worker acknowledges a close after the superseding attempt opened") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey first = makeKey(24, 1);
+    const player::AttemptKey second = makeKey(25, 1);
+
+#if defined(SILO_HAVE_LIBCURL)
+    // The audit's probe: attempt A stalls in its initial HTTP transfer, close A
+    // is requested, B opens, and A's reclamation must still be acknowledged.
+    StallServer server(fixtureBytes("spike-clear.mkv"));
+    REQUIRE(server.start());
+    REQUIRE(worker.open(first, server.url()));
+    REQUIRE(server.waitForRequest());
+#else
+    REQUIRE(worker.open(first, path));
+    Drained opened;
+    REQUIRE(waitEvent(worker, player::IoEvent::Kind::Opened, opened).has_value());
+#endif
+
+    worker.close(first);
+    Drained drained;
+    REQUIRE(worker.open(second, path));
+    const auto reopened = waitEvent(worker, player::IoEvent::Kind::Opened, drained);
+    REQUIRE(reopened.has_value());
+    CHECK(reopened->key == second);
+
+    // Reclamation belongs to the attempt that owns the resources: the close of
+    // the superseded attempt is acknowledged for that attempt, not lost. Its
+    // Closed event is refused by the handoff (that attempt is no longer the
+    // consumer's), so the acknowledgement is the evidence that matters.
+    CHECK(worker.waitClosed(first, 10000ms));
+    CHECK(worker.closed(first));
+    CHECK_FALSE(worker.closed(second));
+    // Nothing of A is retrievable after its close was acknowledged.
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Audio).has_value());
+#if defined(SILO_HAVE_LIBCURL)
+    server.release();
+#endif
+    // B is unaffected: it is still the current attempt and can be closed.
+    worker.close(second);
+    CHECK(worker.waitClosed(second, 10000ms));
+}
+
+TEST_CASE("m3 media worker retrieves no packet after close") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(26, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    REQUIRE(waitFor([&] { return worker.stats().packetsPushed >= 1; }));
+
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+    // Queued delivery is invalidated with the close: nothing is retrievable.
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Audio).has_value());
+    // Reclamation is published as evidence, and only once.
+    Drained closed;
+    REQUIRE(waitControl(worker, player::IoEvent::Kind::Closed, closed).has_value());
+    int closings = 0;
+    for (const player::IoEvent& event : closed.events)
+        if (event.kind == player::IoEvent::Kind::Closed) ++closings;
+    CHECK(closings == 1);
+}
+
+TEST_CASE("m3 media worker settles a cancel after a failed open") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey failed = makeKey(27, 1);
+    REQUIRE(worker.open(failed, path + ".missing"));
+    Drained drained;
+    REQUIRE(waitEvent(worker, player::IoEvent::Kind::Failed, drained).has_value());
+
+    // Cancellation of an already failed attempt settles once: Failed is the
+    // attempt's terminal evidence, and no wait predicate stays true (a
+    // continuously true predicate spins a core for the process's lifetime).
+    const auto start = std::chrono::steady_clock::now();
+    worker.cancel(failed);
+    CHECK_FALSE(reachedKind(drained, player::IoEvent::Kind::Cancelled));
+    worker.close(failed);
+    CHECK(worker.waitClosed(failed, 5000ms));
+
+    // Liveness: the worker is reusable immediately, so the bounded work below
+    // completes well inside the wall clock instead of waiting on a busy thread.
+    const player::AttemptKey next = makeKey(28, 1);
+    Drained reopened;
+    const auto opened = openFixture(worker, next, path, reopened);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(next, selection));
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::EndOfInput, reopened));
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    CHECK_MESSAGE(elapsed < 10000ms,
+                  "cancelled failed attempt blocked the worker for "
+                      << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count() << " ms");
+    // No cancellation evidence was invented for the failed attempt.
+    CHECK_FALSE(reachedKind(reopened, player::IoEvent::Kind::Cancelled));
+}
+
+TEST_CASE("m3 media worker accounts a conversion failure") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.failConversion = true; // a well-formed fixture cannot fail conversion on demand
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(29, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::Failed, drained));
+    REQUIRE(reachedKind(drained, player::IoEvent::Kind::Failed));
+    bool reasonPresent = false;
+    for (const player::IoEvent& event : drained.events)
+        if (event.kind == player::IoEvent::Kind::Failed) {
+            CHECK(event.key == key);
+            reasonPresent = event.error.find("conversion") != std::string::npos;
+        }
+    CHECK(reasonPresent);
+    // Never a pass-through: no video packet was handed off as if converted.
+    bool noVideo = true;
+    for (const player::IoPacket& packet : drained.packets)
+        if (packet.packet.kind == player::StreamKind::Video) noVideo = false;
+    CHECK(noVideo);
+    const player::MediaIoWorker::Stats stats = worker.stats();
+    CHECK(stats.packetsConverted == 0);
+    // The packet that failed conversion was read and is accounted for.
+    CHECK(stats.packetsFailed == 1);
+    CHECK(accountingBalances(stats));
+    CHECK_FALSE(reachedKind(drained, player::IoEvent::Kind::EndOfInput));
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m3 media worker accounts an oversized packet instead of hanging") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxBytes = 512; // smaller than any video packet of the fixture
+    player::MediaIoWorker worker(config);
+    const player::AttemptKey key = makeKey(30, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+
+    REQUIRE(drainUntil(worker, player::IoEvent::Kind::Failed, drained));
+    bool budgetReason = false;
+    for (const player::IoEvent& event : drained.events)
+        if (event.kind == player::IoEvent::Kind::Failed)
+            budgetReason = event.error.find("byte budget") != std::string::npos;
+    CHECK(budgetReason);
+    const player::MediaIoWorker::Stats stats = worker.stats();
+    CHECK(stats.packetsFailed == 1);
+    CHECK(accountingBalances(stats));
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m3 media worker reports an unopenable resource as failed") {
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(31, 1);
+    const std::string missing = fixture("spike-clear.mkv") + ".missing";
+    REQUIRE(worker.open(key, missing));
+    Drained drained;
+    const auto failed = waitEvent(worker, player::IoEvent::Kind::Failed, drained);
+    REQUIRE(failed.has_value());
+    CHECK(failed->key == key);
+    CHECK_FALSE(failed->error.empty());
+    // A resource name can carry credentials: the evidence names the failure,
+    // never the resource.
+    CHECK(failed->error.find(".missing") == std::string::npos);
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m3 media worker refuses a selection whose stream kind is wrong") {
+    const std::string path = fixture("spike-clear.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(32, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->audio >= 0);
+    player::IoSelection selection;
+    selection.video = opened->audio; // an audio stream is not the video track
+    REQUIRE(worker.prepare(key, selection));
+    const auto failed = waitEvent(worker, player::IoEvent::Kind::Failed, drained);
+    REQUIRE(failed.has_value());
+    CHECK(failed->error.find("not a video stream") != std::string::npos);
+    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
+    CHECK(worker.stats().packetsPushed == 0);
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
 TEST_CASE("m3 media worker acknowledges close exactly once") {
     const std::string path = fixture("spike-clear.mkv");
     REQUIRE_FALSE(path.empty());
     player::MediaIoWorker worker;
-    const player::AttemptKey key = makeKey(7, 1);
+    const player::AttemptKey key = makeKey(33, 1);
     Drained drained;
     const auto opened = openFixture(worker, key, path, drained);
     REQUIRE(opened.has_value());
@@ -558,7 +1099,8 @@ TEST_CASE("m3 media worker acknowledges close exactly once") {
             while (auto event = worker.pollControl())
                 if (event->kind != player::IoEvent::Kind::Opened &&
                     event->kind != player::IoEvent::Kind::Prepared &&
-                    event->kind != player::IoEvent::Kind::SeekCompleted)
+                    event->kind != player::IoEvent::Kind::SeekCompleted &&
+                    event->kind != player::IoEvent::Kind::SelectCompleted)
                     ++laterTerminals;
             return false; // poll for the whole window
         },
@@ -566,87 +1108,13 @@ TEST_CASE("m3 media worker acknowledges close exactly once") {
     CHECK(laterTerminals == 0);
 
     // Reclamation is real: the worker serves the next attempt afterwards.
-    const player::AttemptKey next = makeKey(7, 2);
+    const player::AttemptKey next = makeKey(34, 1);
     Drained reopened;
     const auto reopenedMedia = openFixture(worker, next, path, reopened);
     REQUIRE(reopenedMedia.has_value());
     CHECK(reopenedMedia->event.key == next);
     worker.close(next);
     CHECK(worker.waitClosed(next, 10000ms));
-}
-
-TEST_CASE("m3 media worker reports an unopenable resource as failed") {
-    player::MediaIoWorker worker;
-    const player::AttemptKey key = makeKey(8, 1);
-    const std::string missing = fixture("spike-clear.mkv") + ".missing";
-    REQUIRE(worker.open(key, missing));
-    Drained drained;
-    const auto failed = waitEvent(worker, player::IoEvent::Kind::Failed, drained);
-    REQUIRE(failed.has_value());
-    CHECK(failed->key == key);
-    CHECK_FALSE(failed->error.empty());
-    // A resource name can carry credentials: the evidence names the failure,
-    // never the resource.
-    CHECK(failed->error.find(".missing") == std::string::npos);
-    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
-    worker.close(key);
-    CHECK(worker.waitClosed(key, 10000ms));
-}
-
-TEST_CASE("m3 media worker refuses a selection whose stream kind is wrong") {
-    const std::string path = fixture("spike-clear.mkv");
-    REQUIRE_FALSE(path.empty());
-    player::MediaIoWorker worker;
-    const player::AttemptKey key = makeKey(9, 1);
-    Drained drained;
-    const auto opened = openFixture(worker, key, path, drained);
-    REQUIRE(opened.has_value());
-    REQUIRE(opened->audio >= 0);
-    player::IoSelection selection;
-    selection.video = opened->audio; // an audio stream is not the video track
-    REQUIRE(worker.prepare(key, selection));
-    const auto failed = waitEvent(worker, player::IoEvent::Kind::Failed, drained);
-    REQUIRE(failed.has_value());
-    CHECK(failed->error.find("not a video stream") != std::string::npos);
-    CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
-    CHECK(worker.stats().packetsPushed == 0);
-    worker.close(key);
-    CHECK(worker.waitClosed(key, 10000ms));
-}
-
-TEST_CASE("m3 media worker reports a conversion failure instead of passing it through") {
-    const std::string path = fixture("spike-clear.mkv");
-    REQUIRE_FALSE(path.empty());
-    player::MediaIoWorker::Config config;
-    config.failConversion = true; // a well-formed fixture cannot fail conversion on demand
-    player::MediaIoWorker worker(config);
-    const player::AttemptKey key = makeKey(10, 1);
-    Drained drained;
-    const auto opened = openFixture(worker, key, path, drained);
-    REQUIRE(opened.has_value());
-    player::IoSelection selection;
-    selection.video = opened->video;
-    selection.audio = opened->audio;
-    REQUIRE(worker.prepare(key, selection));
-
-    REQUIRE(drainUntil(worker, player::IoEvent::Kind::Failed, drained));
-    REQUIRE(reachedKind(drained, player::IoEvent::Kind::Failed));
-    bool reasonPresent = false;
-    for (const player::IoEvent& event : drained.events)
-        if (event.kind == player::IoEvent::Kind::Failed) {
-            CHECK(event.key == key);
-            reasonPresent = event.error.find("conversion") != std::string::npos;
-        }
-    CHECK(reasonPresent);
-    // Never a pass-through: no video packet was handed off as if converted.
-    bool noVideo = true;
-    for (const player::IoPacket& packet : drained.packets)
-        if (packet.packet.kind == player::StreamKind::Video) noVideo = false;
-    CHECK(noVideo);
-    CHECK(worker.stats().packetsConverted == 0);
-    CHECK_FALSE(reachedKind(drained, player::IoEvent::Kind::EndOfInput));
-    worker.close(key);
-    CHECK(worker.waitClosed(key, 10000ms));
 }
 
 #endif // SILO_HAVE_FFMPEG
