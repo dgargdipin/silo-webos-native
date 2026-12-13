@@ -1003,3 +1003,18 @@ vendoring manifest/README (final review)`):
   unavailable rows are recoverable (Retry/Remove), route generations are real.
   Added the Ether settings route (server URL + masked token) and the standalone
   player QA script.
+- Wave 8 merged (host + cross green):
+  * WK2: attempt identity is component-wise (IoHandoff::advanceAttempt owns the
+    forward-only step; seek = new segment, selection = new revision; the
+    previous segment's lanes and queued EOF are discarded, a parked producer
+    wakes), MediaIoWorker admits only session + a forward step and stamps the
+    new key on every command/packet/event, selection publishes SelectCompleted
+    with the selection, close ownership is per attempt (A and B cannot
+    overwrite each other, no packet retrievable after an acknowledged close),
+    cancellation of a failed open no longer spins, and accounting covers
+    conversion failure and oversized packets.
+  * CH: Kodi-style chapters - ChapterNavigation (sorted/clamped chapters,
+    duplicate and zero-length collapse, timestamp labels for unnamed chapters,
+    current/next/prev without wrap, keyframe-tolerant isCurrent, jumpTarget
+    clamping) and ChapterMenu (focusable list overlay, current chapter marked,
+    8-row scrolling window, Enter selects, Back closes).
