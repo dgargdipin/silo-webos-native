@@ -782,3 +782,18 @@ vendoring manifest/README (final review)`):
     root (symlinked, world-writable or third-party gates refused), staged
     spike config is consulted only after the gate validates, SILO_QA can
     veto but never grant, and the refusal is published in /state.
+- Wave 1 batch B merged (host + cross green):
+  * R: exact-version resolution - a requested version is resolved or the
+    open fails with a redacted reason; first-available substitution is
+    gone, identity (canonical path+size+mtime locally, unknown remotely
+    until observed) is separate from the delivery URI, unknown schemes are
+    never probed as local paths.
+  * B: Annex-B conversion is honest - a filter that could not parse the
+    extradata no longer passes AVCC bytes through mislabeled as converted,
+    malformed/empty/oversized packets fail without poisoning the filter,
+    reset() reopens with identical parameters or reports failure, and
+    post-conversion growth is measurable.
+  * T1: scripted test doubles wired through the production
+    CallbackDispatch/EosTracker/SeekSetup, with delayed/duplicate/missing
+    callbacks, stale registration identity, a PacketLedger that pins exact
+    packet conservation, and a VirtualClock on a realistic device epoch.
