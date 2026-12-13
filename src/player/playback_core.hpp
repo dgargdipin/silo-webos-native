@@ -232,6 +232,10 @@ public:
     bool stop(std::string& cleanupError);
 
     const CoreSnapshot& snapshot() const { return snap_; }
+    // The adapter's observed statistics for this attempt. /state publishes
+    // these instead of an assumed default, so an unobserved counter is never
+    // reported as zero-from-the-firmware.
+    PipelineStats pipelineStats() const { return pipe_.stats(); }
     // The attempt identity this core currently posts commands with (advances on
     // seek). The owner uses it for the close it requests and waits for.
     AttemptKey attemptKey() const { return key_; }

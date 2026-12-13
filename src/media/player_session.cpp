@@ -348,6 +348,10 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
     return true;
 }
 
+player::PipelineStats PlayerSession::pipelineStats() const {
+    return core_ ? core_->pipelineStats() : player::PipelineStats{};
+}
+
 bool PlayerSession::tick(int64_t nowNs) {
     if (snapshot_.phase == SessionPhase::Opening) {
         pumpOpen(nowNs);

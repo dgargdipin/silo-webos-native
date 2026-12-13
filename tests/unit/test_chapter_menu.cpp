@@ -7,6 +7,7 @@
 
 #include "player/chapter_navigation.hpp"
 #include "ui/chapter_menu.hpp"
+#include "ui/player_hud.hpp"
 
 using namespace std::chrono_literals;
 
@@ -215,4 +216,35 @@ TEST_CASE("ChapterMenu: the tree is an overlay, not a full-canvas replacement") 
     const ui::Element* longList = ui::findElement(longMenu.root(), "chapter-menu-list");
     REQUIRE(longList != nullptr);
     CHECK(longList->rect.h == shortListHeight);
+}
+
+// The playback HUD owns the chapter list, so the wiring that matters is the
+// HUD's: opening the menu and picking a row must seek to that chapter's start
+// through the ordinary seek path.
+TEST_CASE("ChapterMenu: a HUD selection seeks to the selected chapter's start") {
+    const auto chapters = numberedChapters(3);
+    ui::PlayerHudModel model;
+    model.title = "Movie";
+    model.positionNs = 65 * kSecond;
+    model.durationNs = 180 * kSecond;
+    model.chapters = chapters;
+
+    ui::PlayerHud hud(model, frameAt(0));
+    for (int i = 0; i < 8; ++i) hud.handleKey(ui::RemoteKey::Up, frameAt(0));
+    for (int i = 0; i < 8 && hud.focusedId() != "player-hud-chapters"; ++i)
+        hud.handleKey(ui::RemoteKey::Down, frameAt(0));
+    REQUIRE(hud.focusedId() == "player-hud-chapters");
+
+    CHECK(hud.handleKey(ui::RemoteKey::Enter, frameAt(0)).kind ==
+          ui::PlayerHud::Result::Kind::OpenChapterMenu);
+    REQUIRE(hud.chapterMenu() != nullptr);
+    CHECK(hud.chapterMenu()->focusedIndex() == 1); // opens on the chapter being watched
+
+    hud.handleKey(ui::RemoteKey::Down, frameAt(0));
+    hud.handleKey(ui::RemoteKey::Down, frameAt(0));
+    const ui::PlayerHud::Result result = hud.handleKey(ui::RemoteKey::Enter, frameAt(0));
+    CHECK(result.kind == ui::PlayerHud::Result::Kind::SeekTo);
+    CHECK(result.positionNs == chapters.jumpTarget(2));
+    CHECK(result.positionNs == 120 * kSecond);
+    CHECK(hud.chapterMenu() == nullptr);
 }

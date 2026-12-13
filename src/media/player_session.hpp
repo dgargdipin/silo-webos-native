@@ -137,6 +137,8 @@ public:
     // Frame-loop service (open evidence + ingest + feed + lifecycle).
     bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
+    // Observed adapter statistics for the live attempt (all zero before open).
+    player::PipelineStats pipelineStats() const;
     const player::RoutePlan& route() const { return route_; }
 
 private:

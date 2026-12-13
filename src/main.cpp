@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
         // The attempt's record is frozen with its terminal outcome; /state keeps
         // answering what happened after the session object is gone.
-        evidence.observe(terminal, session->route(), player::PipelineStats{});
+        evidence.observe(terminal, session->route(), session->pipelineStats());
         sessionPlayerJson = evidence.json(diagForEvidence);
         session.reset();
         sessionPlaying.store(false);
@@ -758,9 +758,13 @@ int main(int argc, char** argv) {
                     // The route is the player while a session owns the screen.
                     st.route = "player";
                     st.state = "player";
-                    st.player = sessionPlayerJson;
-                    return st;
                 }
+                if (!sessionPlayerJson.empty()) {
+                    // Retained terminal evidence: after the attempt ends the
+                    // outcome, error and EOS identity must still be answerable.
+                    st.player = sessionPlayerJson;
+                }
+                if (sessionActive) return st;
                 try {
                     auto pj = nlohmann::json::parse(st.player);
                     pj["remote"] = {{"rawEvents", surface.rawKeyEvents()},
@@ -1236,7 +1240,7 @@ int main(int argc, char** argv) {
             // the shared schema (nullable unknowns, no inferred facts).
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
-                evidence.observe(snap, session->route(), player::PipelineStats{});
+                evidence.observe(snap, session->route(), session->pipelineStats());
                 platform::EvidenceDiagnostics diag;
                 diag.mode = "production";
                 diag.exportedReady = surface.exportedReady();
