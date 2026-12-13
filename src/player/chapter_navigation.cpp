@@ -85,10 +85,10 @@ int64_t ChapterNavigation::jumpTarget(int index) const {
 }
 
 bool ChapterNavigation::isCurrent(int index, int64_t positionNs) const {
-    if (index < 0 || index >= count()) return false;
-    if (index == currentIndex(positionNs)) return true;
-    const int64_t start = entries_[index].startNs;
-    return start > positionNs && start - positionNs <= kLandingToleranceNs;
+    // One answer only: the chapter the position is inside. A landing tolerance
+    // on top of that marked two chapters at once, so a position just before a
+    // start reported both the chapter it is in and the one it nearly reached.
+    return index >= 0 && index == currentIndex(positionNs);
 }
 
 } // namespace player

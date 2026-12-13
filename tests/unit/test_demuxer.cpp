@@ -9,6 +9,7 @@
 #include <fstream>
 #include <set>
 
+#include <libavutil/avutil.h>
 #include <libavutil/dovi_meta.h>
 #include <string>
 #include <vector>
@@ -307,6 +308,74 @@ TEST_CASE("loadChapters: Kodi DVDDemuxUtils table") {
     };
     for (const auto& c : kCases) CHECK(player::loadChapters(c.in) == c.want);
     CHECK(player::loadChapters({}).empty());
+}
+
+TEST_CASE("loadChapters: long starts rescale exactly, never through an overflow") {
+    const int64_t S = 1000000000LL;
+    using player::Chapter;
+    // Matroska stores chapter timestamps in nanoseconds, so `start * num * 1e9`
+    // overflowed int64 and a 60 s chapter landed at 4.66 s (Astra P0).
+    const std::vector<Chapter> minute =
+        player::loadChapters({{1, 1000000000, 60 * S, 120 * S, "Credits"}});
+    REQUIRE(minute.size() == 2); // leading synthesized chapter at 0
+    CHECK(minute[1].startNs == 60 * S);
+    CHECK(minute[1].endNs == 120 * S);
+    CHECK(minute[1].name == "Credits");
+
+    // A four-hour film's last chapter, in nanoseconds and in milliseconds.
+    const std::vector<Chapter> hours = player::loadChapters(
+        {{1, 1000000000, 0, 14400 * S, "One"}, {1, 1000000000, 10800 * S, 14400 * S, "Last"}});
+    REQUIRE(hours.size() == 2);
+    CHECK(hours[1].startNs == 10800 * S);
+    CHECK(hours[1].endNs == 14400 * S);
+    const std::vector<Chapter> millis = player::loadChapters(
+        {{1, 1000, 0, 14400000, "A"}, {1, 1000, 10800000, 14400000, "Last"}});
+    REQUIRE(millis.size() == 2);
+    CHECK(millis[1].startNs == 10800 * S);
+    CHECK(millis[1].endNs == 14400 * S);
+
+    // Matroska's usual 1/1000 time base with a two-hour chapter start.
+    const std::vector<Chapter> twoHours = player::loadChapters({{1, 1000, 7200000, 7200000, "Cue"}});
+    REQUIRE(twoHours.size() == 2);
+    CHECK(twoHours[1].startNs == 7200 * S);
+    CHECK(twoHours[1].endNs == 7200 * S); // zero length kept, not invented
+}
+
+TEST_CASE("loadChapters: refuses a chapter whose timestamp cannot be represented") {
+    using player::Chapter;
+    using player::RawChapter;
+    std::vector<RawChapter> refused;
+    const std::vector<RawChapter> input = {
+        {1, 1, 0, 10, "Good"},                    // valid
+        {1, 1, -1, 10, "Negative start"},          // before the timeline starts
+        {1, 1, 10, -5, "Negative end"},            // end before zero
+        {1, 1, INT64_MAX, INT64_MAX, "Huge"},     // 9.2e18 s: overflows nanoseconds
+        {1, 0, 10, 20, "Zero denominator"},        // invalid time base
+        {1, 1000000000, 45 * 1000000000LL, 50 * 1000000000LL, "Survivor"},
+    };
+    const std::vector<Chapter> out = player::loadChapters(input, &refused);
+    // The two good chapters survive, in start order, with the leading 0 chapter.
+    const std::vector<Chapter> want = {{0, 10 * 1000000000LL, "Good"},
+                                      {45 * 1000000000LL, 50 * 1000000000LL, "Survivor"}};
+    CHECK(out == want);
+    // Explicit evidence: the refused entries are reported, not silently wrong.
+    REQUIRE(refused.size() == 4);
+    CHECK(refused[0].title == "Negative start");
+    CHECK(refused[1].title == "Negative end");
+    CHECK(refused[2].title == "Huge");
+    CHECK(refused[3].title == "Zero denominator");
+    CHECK(refused[2].start == INT64_MAX);
+
+    // An absent end is not a bad timestamp: FFmpeg stores AV_NOPTS_VALUE for
+    // chapters whose end the container does not record, so the chapter stays
+    // with endNs 0 ("no end known") instead of being refused.
+    std::vector<RawChapter> openRefused;
+    const std::vector<Chapter> openEnded = player::loadChapters(
+        {{1, 1000000000, 600 * 1000000000LL, AV_NOPTS_VALUE, "Open"}}, &openRefused);
+    const std::vector<Chapter> openWant = {{0, 0, ""},
+                                           {600 * 1000000000LL, 0, "Open"}};
+    CHECK(openEnded == openWant);
+    CHECK(openRefused.empty());
 }
 
 TEST_CASE("pickFpsRateScale: avg preferred, r_frame_rate fallback (VP9/AV1)") {

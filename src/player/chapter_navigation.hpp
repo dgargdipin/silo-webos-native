@@ -28,13 +28,6 @@ struct ChapterEntry {
 // as the requested chapter start).
 class ChapterNavigation {
 public:
-    // A seek lands on the keyframe at or before its target, so the observed
-    // position can sit before the start the viewer picked. Up to this far
-    // earlier still marks that chapter; further back is the earlier chapter,
-    // which is what the position honestly says. 10 s covers a typical long-GOP
-    // interval; raise it only with a fixture that proves a longer one.
-    static constexpr int64_t kLandingToleranceNs = 10'000'000'000LL;
-
     // durationNs <= 0 means the duration is unknown: starts are not clamped
     // to it. Chapters are sorted by start, clamped into [0, durationNs],
     // deduplicated by start (a name wins over a fallback timestamp label) and
@@ -45,8 +38,9 @@ public:
     bool empty() const { return entries_.empty(); }
     int count() const { return static_cast<int>(entries_.size()); }
 
-    // Chapter whose span contains the position; -1 before the first start (and
-    // for an empty list).
+    // Chapter whose span contains the position: the latest start at or before
+    // it, so a chapter owns its start instant and the boundary belongs to the
+    // later chapter. -1 before the first start (and for an empty list).
     int currentIndex(int64_t positionNs) const;
     // First chapter starting after the position, -1 when there is none; never
     // wraps.
@@ -58,9 +52,11 @@ public:
     // Start of `index` clamped to [0, durationNs]; -1 when index is not a
     // chapter. This is the requested seek target, not a landing.
     int64_t jumpTarget(int index) const;
-    // True when `index` is where the observed position is, or where a seek to
-    // that chapter start can still honestly have landed (see
-    // kLandingToleranceNs). At most one chapter ahead of currentIndex().
+    // True when `index` is the chapter containing the position — the same
+    // answer as currentIndex(), so at most one chapter is ever current. A seek
+    // that lands on an earlier keyframe therefore keeps the chapter the
+    // position is actually inside current until presentation reaches the new
+    // start; the caller shows the requested target separately while seeking.
     bool isCurrent(int index, int64_t positionNs) const;
 
 private:

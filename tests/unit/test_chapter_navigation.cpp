@@ -180,29 +180,82 @@ TEST_CASE("ChapterNavigation: unsorted container order is sorted by start") {
     CHECK(nav.entries()[2].label == "0:10:00 - B");
 }
 
-TEST_CASE("ChapterNavigation: isCurrent tolerates a landing on an earlier keyframe") {
+TEST_CASE("ChapterNavigation: exactly one chapter is current at any position") {
     const ChapterNavigation nav({chapter(0, 300, "A"), chapter(300, 1800, "B")},
                                 1800 * kSecond);
-    const int64_t start = 300 * kSecond;
-    const int64_t tolerance = ChapterNavigation::kLandingToleranceNs;
+    const IndexRow rows[] = {
+        {0, 0}, {1, 0}, {299 * kSecond, 0}, {300 * kSecond, 1}, {1799 * kSecond, 1},
+        {1800 * kSecond, 1}, {9999 * kSecond, 1}, // a position past the last chapter
+    };
+    for (const auto& row : rows) {
+        CAPTURE(row.positionNs);
+        int marked = 0;
+        for (int i = -1; i <= nav.count(); ++i) marked += nav.isCurrent(i, row.positionNs);
+        CHECK(marked == 1);
+        CHECK(nav.isCurrent(row.expected, row.positionNs));
+        CHECK(nav.currentIndex(row.positionNs) == row.expected);
+    }
+    // Not a chapter: never current.
+    CHECK_FALSE(nav.isCurrent(-1, 0));
+    CHECK_FALSE(nav.isCurrent(2, 0));
+}
 
-    // Landed on the chapter start itself.
-    CHECK(nav.currentIndex(start) == 1);
-    CHECK(nav.isCurrent(1, start));
-    CHECK_FALSE(nav.isCurrent(0, start));
+TEST_CASE("ChapterNavigation: an early keyframe landing keeps the observed chapter current") {
+    const ChapterNavigation nav({chapter(0, 300, "A"), chapter(300, 1800, "B")},
+                                1800 * kSecond);
+    // A jump to 5:00 that lands on a keyframe at 4:55 is still inside A: one
+    // chapter is current, and it is the one presentation is actually in.
+    CHECK(nav.isCurrent(0, 295 * kSecond));
+    CHECK_FALSE(nav.isCurrent(1, 295 * kSecond));
+    // Presentation crossing the start moves the single marker to B.
+    CHECK_FALSE(nav.isCurrent(0, 300 * kSecond));
+    CHECK(nav.isCurrent(1, 300 * kSecond));
+}
 
-    // Landed on a keyframe before the start: the observed chapter stands, and
-    // the chapter the viewer picked is still marked as landing there.
-    CHECK(nav.currentIndex(start - 5 * kSecond) == 0);
-    CHECK(nav.isCurrent(0, start - 5 * kSecond));
-    CHECK(nav.isCurrent(1, start - 5 * kSecond));
+TEST_CASE("ChapterNavigation: a four-hour chapter list marks one long chapter") {
+    const int64_t h4 = 4 * 3600 * kSecond;
+    const ChapterNavigation nav({chapter(0, 3600, "One"), chapter(3600, 7200, "Two"),
+                                 chapter(7200, 14400, "Three")},
+                                h4);
+    REQUIRE(nav.count() == 3);
+    CHECK(nav.jumpTarget(2) == 2 * 3600 * kSecond);
+    // Deep inside the four-hour file, exactly one chapter is current and the
+    // arithmetic has not wrapped.
+    CHECK(nav.currentIndex(h4 - 1) == 2);
+    CHECK(nav.isCurrent(2, h4 - 1));
+    CHECK(nav.isCurrent(2, 3 * 3600 * kSecond));
+    CHECK_FALSE(nav.isCurrent(1, 3 * 3600 * kSecond));
+    CHECK(nav.nextIndex(h4 - 1) == -1);
+    CHECK(nav.prevIndex(h4 - 1) == 2);
+}
 
-    // The tolerance is the documented boundary, not a guess.
-    CHECK(nav.isCurrent(1, start - tolerance));
-    CHECK_FALSE(nav.isCurrent(1, start - tolerance - 1));
-    CHECK(nav.isCurrent(0, start - tolerance - 1)); // the observed chapter still is one
+TEST_CASE("ChapterNavigation: a zero duration chapter still marks exactly one chapter") {
+    // A container chapter with start == end (no length) is an ordinary chapter
+    // for navigation: its start places it, the next start ends it, and it never
+    // adds a second current marker.
+    const ChapterNavigation nav({chapter(0, 0, "Lead"), chapter(500, 500, "Cue"),
+                                 chapter(900, 900, "Main")},
+                                1800 * kSecond);
+    REQUIRE(nav.count() == 3);
+    CHECK(nav.entries()[1].label == "0:08:20 - Cue");
+    CHECK(nav.currentIndex(499 * kSecond) == 0);
+    CHECK(nav.currentIndex(500 * kSecond) == 1);
+    CHECK(nav.currentIndex(899 * kSecond) == 1);
+    CHECK(nav.currentIndex(900 * kSecond) == 2);
+    CHECK(nav.isCurrent(1, 500 * kSecond));
+    CHECK_FALSE(nav.isCurrent(0, 500 * kSecond));
+    CHECK_FALSE(nav.isCurrent(2, 500 * kSecond));
+    CHECK(nav.prevIndex(500 * kSecond) == 0);
+}
 
-    // Never mark a chapter more than one ahead, nor an index that is not one.
-    CHECK_FALSE(nav.isCurrent(2, start));
-    CHECK_FALSE(nav.isCurrent(-1, start));
+TEST_CASE("ChapterNavigation: duplicate timestamps keep one current chapter") {
+    const ChapterNavigation nav({chapter(0, 600, "A"), chapter(600, 900, "B"),
+                                 chapter(600, 900, "B again")},
+                                900 * kSecond);
+    REQUIRE(nav.count() == 2);
+    CHECK(nav.entries()[1].label == "0:10:00 - B");
+    CHECK(nav.currentIndex(600 * kSecond) == 1);
+    CHECK(nav.isCurrent(1, 600 * kSecond));
+    CHECK_FALSE(nav.isCurrent(0, 600 * kSecond));
+    CHECK(nav.nextIndex(600 * kSecond) == -1);
 }

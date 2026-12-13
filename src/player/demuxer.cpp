@@ -53,6 +53,19 @@ int cancelInterrupt(void* opaque) {
     return 0;
 }
 
+// Container timestamp -> absolute nanoseconds. av_rescale_q multiplies 64-bit
+// values safely and returns INT64_MIN when the result does not fit, so a
+// chapter that cannot be placed is refused instead of landing at a wrong time:
+// the plain `value * num * 1e9 / den` product overflows int64 for ordinary
+// files (a 60 s Matroska chapter with its 1/1000000000 time base already does).
+// Chapter timestamps are never negative; `value < 0` also covers
+// AV_NOPTS_VALUE (INT64_MIN), which is not a position on the timeline.
+bool chapterTimeNs(int64_t value, AVRational timeBase, int64_t& ns) {
+    if (value < 0 || timeBase.num <= 0 || timeBase.den <= 0) return false;
+    ns = av_rescale_q(value, timeBase, AVRational{1, 1000000000});
+    return ns >= 0;
+}
+
 } // namespace
 
 struct Demuxer::Impl {
@@ -133,14 +146,23 @@ bool Demuxer::failOpen(DemuxError cls, const std::string& message, std::string& 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,
 // DVDDemuxUtils.cpp @ eb23114): convert via time_base, sort by start,
 // synthesize a leading empty chapter at 0 when the first starts later.
-std::vector<Chapter> loadChapters(std::vector<RawChapter> input) {
+std::vector<Chapter> loadChapters(std::vector<RawChapter> input,
+                                  std::vector<RawChapter>* refused) {
     std::vector<Chapter> result;
     result.reserve(input.size());
     for (const auto& c : input) {
-        const int64_t den = c.timeBaseDen == 0 ? 1 : c.timeBaseDen;
+        const AVRational timeBase{c.timeBaseNum, c.timeBaseDen};
         Chapter out;
-        out.startNs = (c.start * (int64_t)c.timeBaseNum * 1000000000LL) / den;
-        out.endNs = (c.end * (int64_t)c.timeBaseNum * 1000000000LL) / den;
+        // An absent end is not a bad timestamp: FFmpeg stores AV_NOPTS_VALUE
+        // for chapters whose end the container does not record, which keeps
+        // endNs 0 ("no end known").
+        int64_t endNs = 0;
+        if (!chapterTimeNs(c.start, timeBase, out.startNs) ||
+            (c.end != AV_NOPTS_VALUE && !chapterTimeNs(c.end, timeBase, endNs))) {
+            if (refused) refused->push_back(c);
+            continue;
+        }
+        out.endNs = endNs;
         out.name = c.title;
         result.push_back(std::move(out));
     }

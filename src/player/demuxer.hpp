@@ -95,7 +95,8 @@ struct StreamInfo {
     StreamRole role = StreamRole::Main;
 };
 
-// One demuxer chapter in nanoseconds (loadChapters output).
+// One demuxer chapter in nanoseconds (loadChapters output). endNs 0 means the
+// container stores no end for this chapter (FFmpeg's AV_NOPTS_VALUE).
 struct Chapter {
     int64_t startNs = 0;
     int64_t endNs = 0;
@@ -117,7 +118,13 @@ struct RawChapter {
 // 00:00:00). Adapted from Kodi CDVDDemuxUtils::LoadChapters
 // (GPL-2.0-or-later, xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
 // @ eb23114; see docs/kodi-reference.md).
-std::vector<Chapter> loadChapters(std::vector<RawChapter> input);
+// Timestamps are converted with FFmpeg's checked rescale, so a long chapter
+// comes out exact. A chapter whose start/end cannot be represented — negative,
+// overflowing int64 nanoseconds, or with an invalid time base — is refused
+// (left out of the result) and reported in `refused` when that is given,
+// rather than published at a wrong time.
+std::vector<Chapter> loadChapters(std::vector<RawChapter> input,
+                                  std::vector<RawChapter>* refused = nullptr);
 
 // Effective frame rate for esInfo videoFpsValue/videoFpsScale: prefer
 // avg_frame_rate; when it is 0/0 (common for VP9/AV1 in MKV) fall back
