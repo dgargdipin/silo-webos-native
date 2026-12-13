@@ -46,6 +46,8 @@ extern "C" {
 #include "platform/surface.hpp"
 #include "ui/shell_paint.hpp"
 #ifdef SILO_HAVE_FFMPEG
+#include "media/library_store.hpp"
+#include "media/player_session.hpp"
 #include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
@@ -611,9 +613,53 @@ int main(int argc, char** argv) {
 
     // Route selection (M2): an explicit spike (spike.enabled + fixture)
     // keeps the legacy hello/spike route; a normal launch is the shell.
+    // M3: state (sources, resume) lives beside the staged media, not in the
+    // root-owned app dir.
+    const std::string sourcesPath = spikeDir + "/sources.json";
     std::unique_ptr<platform::ShellRuntime> shellRuntime;
+#ifdef TARGET_WEBOS
     if (!spike.active)
-        shellRuntime = std::make_unique<platform::ShellRuntime>(std::chrono::steady_clock::now());
+        shellRuntime = std::make_unique<platform::ShellRuntime>(std::chrono::steady_clock::now(),
+                                                               sourcesPath);
+    // One direct-play attempt at a time. The session drives demux -> feed on
+    // the frame thread; the UI below it is the Sources screen.
+    std::unique_ptr<media::PlayerSession> session;
+    player::Demuxer sessionDemux;
+    bool sessionPlaying = false;
+    std::atomic<bool> stopRequested{false};
+    std::atomic<bool> pauseRequested{false};
+    std::string sessionUri;
+    const std::string libraryPath = spikeDir + "/library.json";
+    media::LibraryStore library;
+    {
+        std::string libError;
+        if (!library.load(libraryPath, libError))
+            std::cout << "silo: " << libError << std::endl;
+    }
+    auto persistProgress = [&]() {
+        if (!session || sessionUri.empty()) return;
+        const auto& snap = session->snapshot();
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+        library.recordProgress(sessionUri, "", sessionUri, snap.positionNs, snap.durationNs, nowMs);
+        std::string saveError;
+        if (!library.save(libraryPath, saveError))
+            std::cout << "silo: " << saveError << std::endl;
+    };
+    auto endSession = [&](const std::string& status) {
+        if (!session) return;
+        persistProgress();
+        std::string stopError;
+        session->stop(stopError);
+        if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
+        session.reset();
+        sessionDemux.close();
+        sessionPlaying = false;
+        sessionUri.clear();
+        if (shellRuntime && !status.empty()) shellRuntime->setSourceStatus(status);
+    };
+#endif
 
     // Debug API (Task 6): flag+token gated, loopback unless the LAN flag
     // is also set. Files live in the dev-mode app dir (override with
@@ -901,12 +947,29 @@ int main(int argc, char** argv) {
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
         // One handler for both input sources (debug API and the physical
         // remote through the Wayland keyboard listener).
-        auto handleRemoteKey = [&shellRuntime](ui::RemoteKey key) {
+        auto handleRemoteKey = [&shellRuntime, &sessionPlaying, &stopRequested,
+                                &pauseRequested](ui::RemoteKey key) {
+            if (sessionPlaying) {
+                // The player owns input while it is the visible surface.
+                if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
+                    stopRequested.store(true);
+                    return true;
+                }
+                if (key == ui::RemoteKey::Enter) pauseRequested.store(true);
+                return true;
+            }
             if (shellRuntime) return shellRuntime->enqueue(key);
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
             return true;
         };
         server.setKeyHandler(handleRemoteKey);
+        if (shellRuntime) {
+            server.setSourceHandler(
+                [rt = shellRuntime.get()](const std::string& uri, std::string& error) {
+                    return rt->addSource(uri, error);
+                },
+                [rt = shellRuntime.get()](const std::string& uri) { return rt->removeSource(uri); });
+        }
         surface.setRemoteKeyHandler([handleRemoteKey](ui::RemoteKey key) { handleRemoteKey(key); });
         // Publish the first real snapshot BEFORE the server accepts
         // requests: a poller that reads the default empty player would see a
@@ -924,10 +987,57 @@ int main(int argc, char** argv) {
         surface.dispatchEvents(spike.nextWaitMs);
         if (shellRuntime) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
+            const int64_t monoNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            // Open request from the Sources screen: one direct-play attempt.
+            if (!sessionPlaying) {
+                if (const auto open = shellRuntime->takePendingOpen()) {
+                    session = std::make_unique<media::PlayerSession>(
+                        sessionDemux, player::makeStarfishPipeline());
+                    media::PlaybackRequest req;
+                    req.source.uri = open->uri;
+                    if (const media::LibraryEntry* entry = library.find(open->uri))
+                        req.startPositionNs = entry->positionNs;
+                    std::string openError;
+                    if (session->open(req, openError) && session->play()) {
+                        sessionUri = open->uri;
+                        sessionPlaying = true;
+                        shellRuntime->setSourceStatus("Playing " + open->uri);
+                        std::cout << "silo: session playing " << open->uri << std::endl;
+                    } else {
+                        session->stop(openError);
+                        session.reset();
+                        sessionDemux.close();
+                        shellRuntime->setSourceStatus("Cannot play: " + openError);
+                        std::cout << "silo: session open failed: " << openError << std::endl;
+                    }
+                }
+            } else if (session) {
+                if (pauseRequested.exchange(false)) {
+                    if (session->snapshot().state == media::SessionState::Paused)
+                        session->play();
+                    else
+                        session->pause();
+                }
+                if (stopRequested.exchange(false)) {
+                    endSession("");
+                } else if (!session->pump(monoNs) &&
+                           session->snapshot().state != media::SessionState::Failed) {
+                    endSession("Finished"); // demuxer drained
+                } else if (session->snapshot().state == media::SessionState::Failed) {
+                    endSession("Playback failed: " + session->snapshot().error);
+                }
+            }
             shellRuntime->step(now);
-            const std::vector<ui::PaintRect> paint =
-                ui::buildShellPaint(shellRuntime->shell(), now, ui::Rgb{0x12, 0x34, 0x56});
-            surface.renderFrame(paint);
+            // While a direct-play session owns the video plane the shell must
+            // not paint over it: present the pipeline output untouched.
+            if (!sessionPlaying) {
+                const std::vector<ui::PaintRect> paint =
+                    shellRuntime->paint(now, ui::Rgb{0x12, 0x34, 0x56});
+                surface.renderFrame(paint);
+            } else {
+                surface.renderFrame();
+            }
         } else {
             surface.renderFrame();
         }

@@ -20,6 +20,7 @@ SourcesScreen::SourcesScreen(media::SourcesModel& model, FrameTime now) : model_
     (void)now;
     build();
     focus_.reconcile(root_, graph_);
+    animator_.reset(focus_.focusedId());
 }
 
 void SourcesScreen::build() {
@@ -59,7 +60,7 @@ void SourcesScreen::build() {
         list.children.push_back(std::move(empty));
     }
     root_.children.push_back(std::move(list));
-    root_.children.push_back(label("sources-status", "", 32));
+    root_.children.push_back(label("sources-status", status_, 32));
 
     // Chain up/down through the rows.
     for (std::size_t i = 0; i < graph_.landingOrder.size(); ++i) {
@@ -70,6 +71,11 @@ void SourcesScreen::build() {
     }
     solveLayout(root_, LayoutConstraints{1920, 1080});
     (void)keep;
+}
+
+void SourcesScreen::setStatus(const std::string& text) {
+    status_ = text;
+    if (Element* e = findElement(root_, "sources-status")) e->text = status_;
 }
 
 int SourcesScreen::focusedIndex() const {
@@ -87,17 +93,20 @@ void SourcesScreen::refresh(FrameTime now) {
     (void)now;
     build();
     focus_.reconcile(root_, graph_);
+    animator_.reset(focus_.focusedId());
     model_.select(focusedIndex());
 }
 
 SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
-    (void)now;
     switch (key) {
         case RemoteKey::Up:
         case RemoteKey::Down: {
             const bool moved = focus_.move(root_, graph_, key == RemoteKey::Up ? Direction::Up
                                                                               : Direction::Down);
-            if (moved) model_.select(focusedIndex());
+            if (moved) {
+                animator_.retarget(focus_.focusedId(), now);
+                model_.select(focusedIndex());
+            }
             return Action::None;
         }
         case RemoteKey::Enter:

@@ -13,6 +13,7 @@
 #include "media/sources_model.hpp"
 #include "ui/shell.hpp"
 #include "ui/sources_screen.hpp"
+#include "ui/shell_paint.hpp"
 
 namespace platform {
 
@@ -54,6 +55,14 @@ public:
     const ui::Element& root() const;
     const std::string& focusedId() const;
     const std::string& route() const { return route_; }
+    // Ordered paint list for the active route (shell fixture or Sources).
+    std::vector<ui::PaintRect> paint(ui::FrameTime now, ui::Rgb clear) const;
+    // Source management for the debug API / tests: validates through
+    // SourcesModel, persists on success, and refreshes the screen.
+    bool addSource(const std::string& uri, std::string& error);
+    bool removeSource(const std::string& uri);
+    // Playback failures/status surface on the screen's own status line.
+    void setSourceStatus(const std::string& text);
     // An OpenSelected request from the Sources screen, consumed once by the
     // playback owner (main creates the PlayerSession; the runtime owns UI).
     std::optional<media::MediaSource> takePendingOpen();

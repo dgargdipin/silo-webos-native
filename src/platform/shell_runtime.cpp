@@ -68,6 +68,37 @@ const std::string& ShellRuntime::focusedId() const {
     return sourcesScreen_ ? sourcesScreen_->focusedId() : shell_.focusedId();
 }
 
+bool ShellRuntime::addSource(const std::string& uri, std::string& error) {
+    if (!sourcesModel_) {
+        error = "sources route is not active";
+        return false;
+    }
+    if (!sourcesModel_->add(uri, error)) return false;
+    if (!sourcesPath_.empty()) sourcesModel_->save(sourcesPath_, error); // best effort
+    if (sourcesScreen_) sourcesScreen_->refresh(std::chrono::steady_clock::now());
+    return true;
+}
+
+bool ShellRuntime::removeSource(const std::string& uri) {
+    if (!sourcesModel_ || !sourcesModel_->remove(uri)) return false;
+    std::string ignored;
+    if (!sourcesPath_.empty()) sourcesModel_->save(sourcesPath_, ignored);
+    if (sourcesScreen_) sourcesScreen_->refresh(std::chrono::steady_clock::now());
+    return true;
+}
+
+void ShellRuntime::setSourceStatus(const std::string& text) {
+    if (sourcesScreen_) sourcesScreen_->setStatus(text);
+}
+
+std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear) const {
+    if (sourcesScreen_)
+        return ui::buildScreenPaint(
+            sourcesScreen_->root(), sourcesScreen_->focusedId(),
+            [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); }, clear);
+    return ui::buildShellPaint(shell_, now, clear);
+}
+
 std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
     std::optional<media::MediaSource> out = pendingOpen_;
     pendingOpen_.reset();

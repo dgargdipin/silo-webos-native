@@ -91,6 +91,8 @@ bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
 
 bool PlayerSession::play() {
     if (!pipelineLoaded_ || !pipeline_ || !pipeline_->play()) return false;
+    sched_.onSeek(); // first play starts a fresh feed segment
+    started_ = true;
     snapshot_.state = SessionState::Playing;
     return true;
 }
@@ -112,6 +114,11 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
         return false;
     }
     pipeline_->armSeek();
+    sched_.onSeek();
+    videoQ_.clear();
+    audioQ_.clear();
+    started_ = true;
+    eofSeen_ = false;
     snapshot_.positionNs = targetNs;
     return true;
 }
@@ -126,6 +133,70 @@ bool PlayerSession::stop(std::string& error) {
     snapshot_.state = unloaded ? SessionState::Stopped : SessionState::Failed;
     if (!unloaded) snapshot_.error = "unload failed: " + error;
     return unloaded;
+}
+
+namespace {
+
+// Bounded reads per pump: enough to keep both queues fed without turning a
+// frame into an unbounded demux burst.
+constexpr int kMaxReadsPerPump = 32;
+
+} // namespace
+
+bool PlayerSession::pump(int64_t nowNs) {
+    if (!pipelineLoaded_ || !pipeline_) return false;
+    const auto infos = demux_.streams();
+    (void)infos;
+    int reads = 0;
+    while (reads < kMaxReadsPerPump && !eofSeen_) {
+        // Stop reading while either queue is at its byte cap; the scheduler
+        // is the authority on how much lead to keep.
+        if (videoQ_.size() >= videoQ_.limits().maxPackets ||
+            audioQ_.size() >= audioQ_.limits().maxPackets)
+            break;
+        player::Packet pkt;
+        if (!demux_.readNext(pkt)) {
+            eofSeen_ = demux_.eof();
+            break;
+        }
+        ++reads;
+        player::PacketQueue& q = pkt.kind == player::StreamKind::Audio ? audioQ_ : videoQ_;
+        q.push(std::move(pkt)); // queue-rejected packets are re-read next call
+    }
+
+    const player::FeedPumpResult r = sched_.pump(
+        nowNs, videoQ_, audioQ_,
+        [this](player::FeedChoice, const player::Packet& p) -> player::FeedOutcome {
+            const player::FeedResult res = pipeline_->feed(p);
+            player::FeedOutcome out;
+            if (res == player::FeedResult::Ok) {
+                out.attempt = player::FeedAttempt::Accepted;
+                // Feed() returns after the packet is submitted, so the
+                // elapsed time is unknown here; the scheduler's per-wake
+                // attempt cap still bounds the work.
+            } else if (res == player::FeedResult::BufferFull) {
+                out.attempt = player::FeedAttempt::Refused;
+            } else {
+                out.attempt = player::FeedAttempt::Failed;
+            }
+            return out;
+        });
+    // Pipeline-reported presentation paces the feed horizon; without it the
+    // scheduler would stop at the lead target and starve.
+    const player::PipelineStats st = pipeline_->stats();
+    if (st.hasPresentationPts) sched_.onPresentation(st.presentationPtsNs);
+    if (r.failed) {
+        fail("pipeline rejected a packet");
+        return false;
+    }
+    if (st.hasPresentationPts) snapshot_.positionNs = st.presentationPtsNs;
+    // Done when the demuxer is drained and neither queue retains work.
+    return !(eofSeen_ && videoQ_.empty() && audioQ_.empty());
+}
+
+int64_t PlayerSession::presentedNs() const {
+    if (!sched_.hasAccepted(player::StreamKind::Video)) return -1;
+    return sched_.lastAcceptedPtsNs(player::StreamKind::Video);
 }
 
 } // namespace media

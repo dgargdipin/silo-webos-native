@@ -162,6 +162,40 @@ bool Server::start(const Config& cfg) {
         res.set_content(nlohmann::json{{"ok", true}, {"key", key}}.dump(), "application/json");
     });
 
+    svr.Post("/sources", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        std::string url, remove;
+        try {
+            const auto body = nlohmann::json::parse(req.body);
+            url = body.value("url", "");
+            remove = body.value("remove", "");
+        } catch (const std::exception&) {
+            res.status = 400;
+            res.set_content("{\"error\":\"bad body\"}", "application/json");
+            return;
+        }
+        if (!remove.empty()) {
+            if (!removeSource_ || !removeSource_(remove)) {
+                res.status = 404;
+                res.set_content("{\"error\":\"source not found\"}", "application/json");
+                return;
+            }
+            logLine("sources: removed " + remove);
+            res.set_content(nlohmann::json{{"ok", true}, {"removed", remove}}.dump(),
+                            "application/json");
+            return;
+        }
+        std::string error;
+        if (!addSource_ || !addSource_(url, error)) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", error.empty() ? "source refused" : error}}.dump(),
+                            "application/json");
+            return;
+        }
+        logLine("sources: added " + url);
+        res.set_content(nlohmann::json{{"ok", true}, {"url", url}}.dump(), "application/json");
+    });
+
     // 127.0.0.1 unless lan && tokenSet (bindAny).
     const char* host = cfg.bindAny() ? "0.0.0.0" : "127.0.0.1";
     int port = cfg.port == 0 ? svr.bind_to_any_port(host) : (svr.bind_to_port(host, cfg.port) ? cfg.port : -1);

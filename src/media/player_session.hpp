@@ -6,6 +6,7 @@
 
 #include "media/media_source.hpp"
 #include "player/demuxer.hpp"
+#include "player/packet_queue.hpp"
 #include "player/pipeline_adapter.hpp"
 
 namespace media {
@@ -37,6 +38,14 @@ public:
     bool pause();
     bool seekToNs(int64_t targetNs);
     bool stop(std::string& error);
+    // Frame-loop service: read a bounded number of packets from the demuxer
+    // and feed them through the existing FeedScheduler (lead targets, decode
+    // order, per-stream BufferFull backoff). Returns true while the session
+    // still wants another call; false once playing has ended.
+    bool pump(int64_t nowNs);
+    // Presentation time of the last packet the pipeline accepted (-1 before
+    // any) - the only position this layer can observe honestly.
+    int64_t presentedNs() const;
     const SessionSnapshot& snapshot() const { return snapshot_; }
 
 private:
@@ -45,6 +54,11 @@ private:
     std::unique_ptr<player::PipelineAdapter> pipeline_;
     SessionSnapshot snapshot_;
     bool pipelineLoaded_ = false;
+    player::FeedScheduler sched_;
+    player::PacketQueue videoQ_;
+    player::PacketQueue audioQ_;
+    bool started_ = false;
+    bool eofSeen_ = false;
 };
 
 } // namespace media

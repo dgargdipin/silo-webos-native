@@ -247,3 +247,34 @@ TEST_CASE("m3 runtime routes between shell and sources and hands off open reques
     fs::remove(sourcesPath, ec);
     fs::remove(emptyPath, ec);
 }
+
+TEST_CASE("m3 runtime adds and removes sources, persisting them") {
+    namespace fs = std::filesystem;
+    const fs::path mediaPath = fs::temp_directory_path() / "silo-add-media.mkv";
+    std::ofstream(mediaPath) << "x";
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-add-sources.json";
+    {
+        std::error_code ec;
+        fs::remove(sourcesPath, ec);
+    }
+    const ui::FrameTime t0{};
+    {
+        platform::ShellRuntime rt(t0, sourcesPath.string());
+        CHECK(rt.focusedId().empty());
+        std::string error;
+        REQUIRE(rt.addSource(mediaPath.string(), error));
+        CHECK(rt.focusedId() == "source-0");
+        CHECK(rt.addSource(mediaPath.string(), error) == false); // duplicate refused
+        CHECK(rt.addSource("smb://nas/x.mkv", error) == false);   // unsupported scheme
+        REQUIRE(rt.addSource("http://host/b.mkv", error));
+        REQUIRE(rt.removeSource("http://host/b.mkv"));
+        CHECK(rt.removeSource("http://host/b.mkv") == false);
+    }
+    // Survives a restart: the JSON file holds the remaining source.
+    platform::ShellRuntime reloaded(t0, sourcesPath.string());
+    CHECK(reloaded.focusedId() == "source-0");
+    CHECK(ui::findElement(reloaded.root(), "source-1") == nullptr);
+    std::error_code ec;
+    fs::remove(mediaPath, ec);
+    fs::remove(sourcesPath, ec);
+}

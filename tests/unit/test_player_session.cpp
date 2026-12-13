@@ -21,7 +21,16 @@ struct FakeAdapter : player::PipelineAdapter {
         if (!loadOk) { error = "fake load"; return false; }
         return true;
     }
-    player::FeedResult feed(const player::Packet&) override { ++feeds; return player::FeedResult::Ok; }
+    int refuseNext = 0;   // BufferFull this many times, then accept
+    bool feedFails = false;
+    player::FeedResult feed(const player::Packet&) override {
+        ++feeds;
+        if (feedFails) return player::FeedResult::Error;
+        if (refuseNext > 0) { --refuseNext; return player::FeedResult::BufferFull; }
+        // Model a pipeline that consumes media as it accepts it.
+        presentationNs = presentationNs < 0 ? 0 : presentationNs + 33000000;
+        return player::FeedResult::Ok;
+    }
     bool unload(int, std::string& error) override {
         ++unloads;
         if (!unloadOk) { error = "fake unload"; return false; }
@@ -32,7 +41,15 @@ struct FakeAdapter : player::PipelineAdapter {
     bool pause() override { ++pauses; return pauseOk; }
     bool pushEos() override { return true; }
     void armSeek() override { ++arms; }
-    player::PipelineStats stats() const override { return {}; }
+    int64_t presentationNs = -1; // -1 = pipeline reports no presentation yet
+    player::PipelineStats stats() const override {
+        player::PipelineStats st;
+        if (presentationNs >= 0) {
+            st.hasPresentationPts = true;
+            st.presentationPtsNs = presentationNs;
+        }
+        return st;
+    }
 };
 
 std::string fixture(const char* name) { return std::string(SILO_FIXTURE_DIR) + "/" + name; }
@@ -120,4 +137,54 @@ TEST_CASE("m3 session unload failure is reported") {
     CHECK_FALSE(session.stop(error));
     CHECK(session.snapshot().state == media::SessionState::Failed);
     CHECK(session.snapshot().error.find("unload") != std::string::npos);
+}
+
+TEST_CASE("m3 session pump feeds the whole fixture in bounded calls") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+    REQUIRE(session.play());
+
+    int calls = 0;
+    int64_t now = 0;
+    bool more = true;
+    while (more && calls < 10000) {
+        more = session.pump(now);
+        now += 1000000; // 1 ms of modelled pipeline work per call
+        ++calls;
+    }
+    CHECK(calls < 10000);       // bounded work per call, no infinite loop
+    CHECK_FALSE(more);          // drained to EOS
+    CHECK(fake->feeds > 0);
+    CHECK(session.presentedNs() >= 0);              // accepted-packets position
+    CHECK(session.snapshot().positionNs >= 0);      // published from the pipeline
+    CHECK(session.snapshot().state == media::SessionState::Playing);
+}
+
+TEST_CASE("m3 session pump backs off on BufferFull and fails on real refusal") {
+    player::Demuxer demux;
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(demux, std::move(adapter));
+    media::PlaybackRequest req;
+    req.source.uri = fixture("spike-clear.mkv");
+    std::string error;
+    REQUIRE(session.open(req, error));
+    REQUIRE(session.play());
+
+    fake->refuseNext = 3;
+    const bool more = session.pump(0);
+    CHECK(more);                 // BufferFull is backoff, not a failure
+    CHECK(session.snapshot().state == media::SessionState::Playing);
+    CHECK(session.snapshot().error.empty());
+
+    fake->feedFails = true;
+    session.pump(2000000000); // past the BufferFull backoff window
+    CHECK(session.snapshot().state == media::SessionState::Failed);
+    CHECK(session.snapshot().error.find("rejected") != std::string::npos);
 }

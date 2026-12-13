@@ -20,19 +20,24 @@ public:
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
+    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
     // Rebuild rows after the model changes (keeps focus when possible).
     void refresh(FrameTime now);
 
     Action handleKey(RemoteKey key, FrameTime now);
+    // Status line under the list (open failures, "Opening ...", empty note).
+    void setStatus(const std::string& text);
 
 private:
     void build();
     int focusedIndex() const;
+    std::string status_;
 
     media::SourcesModel& model_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;
+    FocusAnimator animator_;
 };
 
 } // namespace ui

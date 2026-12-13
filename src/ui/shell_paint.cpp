@@ -54,18 +54,24 @@ void appendText(std::vector<PaintRect>& paint, const Element& e) {
 } // namespace
 
 std::vector<PaintRect> buildShellPaint(const Shell& shell, FrameTime now, Rgb clear) {
+    return buildScreenPaint(shell.root(), shell.focusedId(),
+                            [&shell, now](std::string_view id) { return shell.pose(id, now); }, clear);
+}
+
+std::vector<PaintRect> buildScreenPaint(const Element& root, std::string_view focusedId,
+                                        const PoseSource& poseFor, Rgb clear) {
     std::vector<PaintRect> paint;
     paint.push_back(PaintRect{Rect{0, 0, 1920, 1080}, clear});
-    visitPreorder(shell.root(), [&](const Element& e, const Element*) {
+    visitPreorder(root, [&](const Element& e, const Element*) {
         if (!e.visible) return;
         if (!e.focusable) {
             appendText(paint, e);
             return;
         }
-        const bool focused = e.id == shell.focusedId();
+        const bool focused = e.id == focusedId;
         // Every focusable element animates: the outgoing target eases back
         // to neutral while the incoming one lifts (never only the focused one).
-        const FocusPose pose = shell.pose(e.id, now);
+        const FocusPose pose = poseFor(e.id);
         Rect r = e.rect;
         const int cx = r.x + r.w / 2;
         const int cy = r.y + r.h / 2;

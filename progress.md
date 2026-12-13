@@ -674,3 +674,20 @@ vendoring manifest/README (final review)`):
   screen is active. Host-tested both routes, one-shot handoff, and the
   empty-sources case. Next: main creates a PlayerSession from the
   pending request and plays it while the shell route owns the UI.
+- M3.2 seventh slice: the session is now real playback machinery.
+  PlayerSession::pump(nowNs) reads bounded packets from the demuxer and
+  feeds them through the existing player::FeedScheduler (lead targets,
+  decode order, per-stream BufferFull backoff), pacing off the
+  pipeline-reported presentation PTS so the horizon advances instead of
+  starving. Pump results are honest: BufferFull is backoff, FeedResult::
+  Error fails the session with a reason, and position is published only
+  from observed pipeline presentation. Host tests cover a full drain of
+  the fixture in bounded calls, BufferFull backoff, and refusal failure.
+- M3.2 eighth slice: device wiring. ShellRuntime starts on the Sources
+  route with state files beside the staged media (/tmp/silo-<uid>/
+  sources.json, library.json), add/remove sources persist and refresh the
+  screen, and the debug API gained POST /sources {"url"|"remove"}. The
+  frame loop turns an OpenSelected request into a PlayerSession over the
+  Starfish adapter, resumes from LibraryStore, pumps each frame, stops on
+  Back, persists progress on stop/end, and skips shell painting while the
+  pipeline owns the video plane. Host + cross builds green.
