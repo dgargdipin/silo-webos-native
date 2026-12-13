@@ -16,6 +16,7 @@
 #include "version.hpp"
 #include "platform/debug_server.hpp"
 #include "platform/headless_shell.hpp"
+#include "platform/qa_launch.hpp"
 
 #ifdef SILO_HAVE_FFMPEG
 #define __STDC_CONSTANT_MACROS // FFmpeg headers require this in C++ (Kodi patch 002)
@@ -191,14 +192,17 @@ int main(int argc, char** argv) {
 
     // QA staging dir: the installed app dir can be root-owned, so QA fixtures
     // and files land in a per-uid /tmp dir instead. The QA gate itself stays
-    // in appDir (root-owned), so only a deliberate QA install can turn the
-    // spike harness on. Production keeps its staging dir private (0700).
-    const bool qaGate = std::filesystem::exists(appDir + "/spike.enabled");
-    std::string spikeDir = appDir;
+    // in appDir, so only a deliberate QA install can turn the spike harness
+    // on. Production keeps its staging dir private (0700).
+    const char* qaEnv = std::getenv("SILO_QA");
+    const platform::LaunchDecision launch =
+        platform::decideLaunch(appDir, qaEnv ? qaEnv : "");
+    if (!launch.refusal.empty()) std::cerr << "silo: " << launch.refusal << std::endl;
+    const bool qaGate = launch.mode == platform::LaunchMode::Qa;
+    std::string spikeDir = launch.stagingDir;
     {
         std::error_code ec;
-        if (access(appDir.c_str(), W_OK) != 0) {
-            spikeDir = "/tmp/silo-" + std::to_string(getuid());
+        if (spikeDir != appDir) {
             std::filesystem::create_directories(spikeDir, ec);
             // QA only: the dev-mode shell runs as a different uid and must be
             // able to stage media. Never widen permissions in production.
@@ -351,8 +355,8 @@ int main(int argc, char** argv) {
             return value && *value ? std::string(value) : std::string();
         };
         player::RunIdentity staged;
-        std::ifstream in(spikeDir + "/spike.identity.json", std::ios::binary);
-        if (!in) in.open(appDir + "/spike.identity.json", std::ios::binary);
+        std::ifstream in;
+        if (qaGate) in.open(launch.identityPath, std::ios::binary);
         if (in) {
             const std::string text((std::istreambuf_iterator<char>(in)),
                                    std::istreambuf_iterator<char>());
@@ -369,29 +373,13 @@ int main(int argc, char** argv) {
     }
 #ifdef SILO_HAVE_FFMPEG
     {
-        std::error_code ec;
-        // Range mode (M1 task 12): spike.mode=range + spike.url ->
-        // openUrl (libcurl range AVIO) instead of fixture.mkv; the
-        // fixture file need not exist in that mode.
-        std::string rangeUrl;
-        {
-            std::ifstream modeFile(spikeDir + "/spike.mode");
-            std::string m;
-            if (modeFile && std::getline(modeFile, m)) {
-                while (!m.empty() && (m.back() == '\r' || m.back() == '\n' || m.back() == ' ')) m.pop_back();
-                if (m == "overwrite" || m == "pressure" || m == "switch" || m == "seek" || m == "hdr" || m == "range" || m == "subs" || m == "transcode" || m == "vfirst" || m == "noaudio" || m == "declonly" || m == "lateaudio") spike.mode = m;
-            }
-            if (spike.mode == "range") {
-                std::ifstream urlFile(spikeDir + "/spike.url");
-                if (urlFile && std::getline(urlFile, rangeUrl)) {
-                    while (!rangeUrl.empty() && (rangeUrl.back() == '\r' || rangeUrl.back() == '\n' || rangeUrl.back() == ' ')) rangeUrl.pop_back();
-                }
-            }
-        }
-        const std::string fixturePath = spikeDir + "/fixture.mkv";
-        const bool enabled = std::filesystem::exists(spikeDir + "/spike.enabled", ec) &&
-                             (std::filesystem::exists(fixturePath, ec) ||
-                              (spike.mode == "range" && !rangeUrl.empty()));
+        // Staged scenario: decided only behind the trusted gate (a production
+        // launch keeps "retain" and stays inactive). "range" opens spike.url
+        // via range AVIO and needs no fixture file.
+        spike.mode = launch.scenario;
+        const std::string& rangeUrl = launch.rangeUrl;
+        const std::string fixturePath = launch.fixturePath;
+        const bool enabled = qaGate;
         if (enabled) {
             std::string err;
             const bool opened = spike.mode == "range"
@@ -703,7 +691,7 @@ int main(int argc, char** argv) {
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
     auto buildState = [&surface, &spike, &shellRuntime, &sessionPlayerJson,
-                       &sessionActive]() -> debugapi::State {
+                       &sessionActive, &launch]() -> debugapi::State {
             if (shellRuntime) {
                 debugapi::State st = shellRuntime->snapshot(surface.frames(), surface.presentErrors());
                 if (sessionActive) {
@@ -725,6 +713,7 @@ int main(int argc, char** argv) {
                                     {"lastKeySeat", surface.lastKeySeat()},
                                     {"keyMask", surface.keyMaskUsed()},
                                     {"keyboardPresent", surface.keyboardPresent()}};
+                    if (!launch.refusal.empty()) pj["qaRefusal"] = launch.refusal;
                     st.player = pj.dump();
                 } catch (...) {
                 }
@@ -732,6 +721,7 @@ int main(int argc, char** argv) {
             }
             debugapi::State s;
             s.route = spike.active ? "spike" : "hello";
+            if (!launch.refusal.empty()) s.player = nlohmann::json{{"qaRefusal", launch.refusal}}.dump();
             s.focusedElement = "hello";
             s.elements = {{"surface", "hello", "hello", 0, 0, surface.width(), surface.height(), true}};
             s.width = surface.width();
