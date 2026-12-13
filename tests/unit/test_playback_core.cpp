@@ -65,6 +65,8 @@ struct RecordingAdapter : player::PipelineAdapter {
         // separate transport observation.
         st.playing = reportPlayAccepted;
         st.playingObserved = reportPlayingObserved;
+        // The same observation, cumulatively: a resume baselines this count.
+        if (reportPlayingObserved) ++st.playingCallbacks;
         st.generation = 1;
         return true;
     }
@@ -109,7 +111,10 @@ struct RecordingAdapter : player::PipelineAdapter {
         return true;
     }
     // The firmware raised PLAYING (the genuine observation).
-    void observePlaying() { st.playingObserved = true; }
+    void observePlaying() {
+        st.playingObserved = true;
+        ++st.playingCallbacks;
+    }
     bool pause() override { return true; }
     bool setHdrInfo(const std::string& payload) override {
         hdrPayload = payload;
@@ -709,6 +714,43 @@ TEST_CASE("m3 core fails permanent BufferFull within the first-frame budget") {
     CHECK(core.snapshot().error.find("first frame") != std::string::npos);
     CHECK(core.snapshot().refused > 0);
     CHECK(ticks < 500); // bounded work per tick, no spin
+}
+
+TEST_CASE("m3 core resumes a paused seek on a PLAYING callback that follows the resume [qa-f002]") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+
+    // QA F002: pause, seek to 1 s, press Play. The pre-pause PLAYING is still
+    // the adapter's observation, and it is not evidence about the resume.
+    REQUIRE(core.pause(error));
+    REQUIRE(core.seek(1000000000, error));
+    CHECK(adapter.stats().playingObserved);
+    CHECK(adapter.stats().playingCallbacks == 1);
+
+    io.pushVideo(0, 1000000000);
+    REQUIRE(core.resume(error));
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+    // A resume keeps the ordinary startup budget: one second without a PLAYING
+    // callback is pending, never a failure.
+    for (int i = 0; i < 1000; ++i) core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+    CHECK(core.snapshot().error.empty());
+
+    // The adapter publishes the genuine callback for the resumed transport.
+    adapter.observePlaying();
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().error.empty());
+    CHECK(core.snapshot().hasLanding);
+    CHECK(core.snapshot().landingTargetNs == 1000000000);
 }
 
 TEST_CASE("m3 core fails a seek that never lands and suspends the deadline when paused") {

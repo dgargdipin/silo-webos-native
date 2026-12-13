@@ -230,6 +230,11 @@ struct PipelineStats {
     bool startupFailed = false; // Play() was rejected for this Load
     bool playAccepted = false;  // Play() itself succeeded for this Load
     bool playingObserved = false; // a PLAYING callback was seen (independent of Play())
+    // Genuine PLAYING callbacks, cumulative. A resume baselines this count and
+    // needs a later increment: the pre-pause callback is not evidence about the
+    // resumed transport. Never reset by a load or flush -- a reset would move
+    // the baseline of an in-flight resume.
+    uint64_t playingCallbacks = 0;
     bool eosSettled = false;     // an ENDOFSTREAM arrived after the last accepted pushEos
     bool eosRearmBlocked = false; // prior-generation callback not quiesced yet
     bool eosHardFenced = false;   // a settled callback may still duplicate: teardown only

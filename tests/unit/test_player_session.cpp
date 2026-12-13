@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "../support/scripted_media_io.hpp"
+#include "../support/scripted_pipeline.hpp"
 #include "media/player_session.hpp"
 #include "player/media_io_worker.hpp"
 
@@ -562,6 +563,54 @@ TEST_CASE("m3 session admits a resume after a paused seek and lands") {
     CHECK(f.session->snapshot().state != media::SessionState::Playing);
 }
 
+TEST_CASE("m3 session resumes a paused seek on the PLAYING callback that follows it [qa-f002]") {
+    // QA F002 end to end: open, wait for a frame, pause, deliver PAUSED, seek to
+    // 1 s, press Play. The seek lands and playback resumes; the pre-pause
+    // PLAYING callback is not evidence about the resumed transport.
+    testsupport::VirtualClock clock;
+    testsupport::ScriptedPipelineBehavior behavior;
+    behavior.inlineLoadCompleted = 1;          // the firmware owns the initial Play
+    behavior.playingBeforePlayReturns = true;  // PLAYING raised from inside Play()
+    behavior.framePerAcceptedVideo = true;     // an accepted packet presents
+    auto adapter = std::make_unique<testsupport::ScriptedPipeline>(clock, behavior);
+    auto* pipeline = adapter.get();
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    media::PlayerSession session(io, std::move(adapter));
+    std::string error;
+    REQUIRE_MESSAGE(session.open(SessionFixture::request(), error), error);
+    session.tick(clock.advance(20000000));
+    REQUIRE(io.selection.has_value());
+    io.pushVideo(io.selection->video, 0);
+    for (int i = 0; i < 50 && !session.snapshot().firstFrameSeen; ++i)
+        session.tick(clock.advance(20000000));
+    REQUIRE(session.snapshot().firstFrameSeen);
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Playing);
+
+    REQUIRE(session.pause());
+    pipeline->schedule({clock.nowNs(), 1, player::CallbackEvent::Paused, 0, {}});
+    REQUIRE(pipeline->deliverDue() == 1);
+    session.tick(clock.advance(20000000));
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Paused);
+
+    REQUIRE(session.seekToNs(1000000000));
+    CHECK(session.snapshot().phase == media::SessionPhase::Paused);
+    io.pushVideo(io.selection->video, 1000000000);
+    REQUIRE(session.play());
+    // An accepted resume is readiness, not observation: Starting until the
+    // genuine callback for this transport arrives.
+    CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+    for (int i = 0; i < 50 && session.snapshot().phase != media::SessionPhase::Playing; ++i)
+        session.tick(clock.advance(20000000));
+    CAPTURE(session.snapshot().error);
+    CHECK(session.snapshot().phase == media::SessionPhase::Playing);
+    CHECK(session.snapshot().state == media::SessionState::Playing);
+    CHECK(session.snapshot().error.empty());
+    CHECK(session.snapshot().hasLanding);
+    CHECK(session.snapshot().landingTargetNs == 1000000000);
+    CHECK(session.snapshot().positionVerified);
+}
+
 TEST_CASE("m3 session never reports a failed cleanup as success on a repeated stop") {
     SessionFixture f;
     REQUIRE(f.session->open(SessionFixture::request(), f.error));
@@ -599,8 +648,8 @@ TEST_CASE("m3 session pause_resume_requires_current_transport_evidence [resume-a
         f.nowNs += 1000000;
     }
     // Still pending: the pre-pause PLAYING is not evidence about the resumed
-    // transport. [resume-a9] the positive path needs A9's cumulative
-    // PipelineStats::playingCallbacks, which a fresh PLAYING callback advances.
+    // transport. The positive path is the fresh PLAYING callback that follows
+    // the resume, covered by the [qa-f002] test above.
     CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
     CHECK(f.session->snapshot().state != media::SessionState::Playing);
 }

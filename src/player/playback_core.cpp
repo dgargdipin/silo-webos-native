@@ -3,32 +3,17 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
-#include <type_traits>
 #include <utility>
 
 namespace player {
 namespace {
 
-// PipelineStats::playingCallbacks is A9's cumulative count of genuine PLAYING
-// callbacks. It is not in this tree yet, so this lane compiles alone against
-// the readiness latch; the detection makes the A9 merge a no-op here.
-template <typename T, typename = void>
-struct HasPlayingCallbacks : std::false_type {};
-template <typename T>
-struct HasPlayingCallbacks<T, std::void_t<decltype(T::playingCallbacks)>>
-    : std::true_type {};
-
-// Transport observation count for one adapter sample. Without A9's counter it
-// is 0, so a resume can never mistake an accepted Play for a fresh callback.
-template <typename Stats>
-uint64_t snapshotTransport(const Stats& st) {
-    if constexpr (HasPlayingCallbacks<Stats>::value) return st.playingCallbacks;
-    return 0;
-}
-
-// A resume is observed only by a PLAYING callback that arrived after it.
+// A resume is observed only by a PLAYING callback that arrived after it: the
+// adapter publishes the cumulative count of genuine PLAYING callbacks, and every
+// callback from before the resume is already part of the baseline. An accepted
+// Play is readiness, never transport observation.
 bool freshTransportObserved(uint64_t baseline, const PipelineStats& now) {
-    return snapshotTransport(now) != baseline;
+    return now.playingCallbacks != baseline;
 }
 
 int64_t distanceTo(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
@@ -861,7 +846,7 @@ bool PlaybackCore::resume(std::string& error) {
     }
     // Baseline before the call: a PLAYING callback raised from inside Play() is
     // fresh evidence for this resume; the pre-pause callback is not.
-    const uint64_t transport = snapshotTransport(pipe_.stats());
+    const uint64_t transport = pipe_.stats().playingCallbacks;
     if (!pipe_.play()) {
         error = "pipeline refused resume";
         return false;

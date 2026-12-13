@@ -191,6 +191,7 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
             // elementary data was submitted must not gate the first feed:
             // feedReady decides that, from Play acceptance.
             state_.stats.playingObserved = true;
+            state_.stats.playingCallbacks++;
             state_.stats.lastEvent = "playingObserved";
             state_.stats.startup.record(nowMs, state_.stats.generation, "playingCallback");
             break;
@@ -369,6 +370,7 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["startupFailed"] = s.startupFailed;
     j["playAccepted"] = s.playAccepted;
     j["playingObserved"] = s.playingObserved;
+    j["playingCallbacks"] = s.playingCallbacks;
     j["transportAllowsFeed"] = s.transportAllowsFeed;
     j["feedReady"] = s.feedReady;
     j["setupFailed"] = s.setupFailed;
