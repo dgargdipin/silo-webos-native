@@ -341,6 +341,9 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
         publish();
         return false;
     }
+    // The seek is a new segment of the same session: the close this attempt
+    // still owes is requested and awaited with the key the core now posts.
+    key_ = core_->attemptKey();
     publish();
     return true;
 }

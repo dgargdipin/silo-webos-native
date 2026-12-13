@@ -222,6 +222,8 @@ public:
     bool pause(std::string& error);
     bool resume(std::string& error);
     // Refused while draining or terminal (only a current segment can seek).
+    // Admitted: advances the attempt's segment, so the seek command, its
+    // evidence and every later filter carry the new one.
     bool seek(int64_t targetNs, std::string& error);
     // Cancel + close the media attempt (the producer owns reclamation; this
     // never joins it), wait bounded for the close acknowledgement, then unload
@@ -230,6 +232,9 @@ public:
     bool stop(std::string& cleanupError);
 
     const CoreSnapshot& snapshot() const { return snap_; }
+    // The attempt identity this core currently posts commands with (advances on
+    // seek). The owner uses it for the close it requests and waits for.
+    AttemptKey attemptKey() const { return key_; }
     const RoutePlan& route() const { return route_; }
 
 private:

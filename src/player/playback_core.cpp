@@ -462,11 +462,9 @@ bool PlaybackCore::drainFromIo(int64_t nowNs) {
 }
 
 void PlaybackCore::discardHandedOff() {
-    // shortcut: the producer may still have one packet in flight across the
-    // seek command, and Contract A carries no per-segment identity to reject
-    // it; the landing fence (new generation + tolerance + fresh frame) is what
-    // qualifies such a packet. Upgrade when the producer keys packets by
-    // segment.
+    // Anything the superseded segment's producer already handed off must not
+    // reach the flushed pipeline; the handoff discards what it still holds, and
+    // this drains what the consumer had already adopted.
     for (StreamKind kind : {StreamKind::Video, StreamKind::Audio}) {
         while (auto packet = io_.pollPacket(kind)) {
             if (packet->key == key_ && packet->packet.seq > lastSeq_)
@@ -487,6 +485,10 @@ void PlaybackCore::serviceIo() {
             case IoEvent::Kind::Opened:
                 // The probe inventory was consumed before this attempt started;
                 // a second one is not something this layer acts on.
+                break;
+            case IoEvent::Kind::SelectCompleted:
+                // The producer applied a track selection; a controller waits for
+                // this through the producer it posted it to, not through here.
                 break;
             case IoEvent::Kind::Prepared:
             case IoEvent::Kind::SeekCompleted:
@@ -834,6 +836,9 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     awaitingLanding_ = false;
     landingGateOpen_ = false;
     setupTargetNs_ = targetNs;
+    // The seek moves the attempt to a new segment; the producer admits only the
+    // new segment and drops everything already handed off for the old one.
+    ++key_.segment;
     if (!io_.seek(key_, targetNs)) {
         error = "media seek was refused for this attempt";
         fail(error);
