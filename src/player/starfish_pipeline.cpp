@@ -156,6 +156,11 @@ public:
             playFailed_ = false;
             stats_.startupFailed = false;
             stats_.playAccepted = false;
+            // A new Load has reserved no Play and declared no HDR metadata yet;
+            // start() submits the signalling call after this.
+            stats_.playRequests = 0;
+            stats_.playDuplicates = 0;
+            stats_.hdrState = HdrSignalling::NotRequested;
             stats_.generation++;
             loadContext = stats_.generation;
             // New load generation: no pending or settled EOS may survive.
@@ -270,6 +275,7 @@ public:
         pendingStart_ = true;
         seek_.onLoad(); // a new Load has no pending seek fence
         pendingSeg_ = false;
+        setupFailed_ = false;
         return true;
     }
 
@@ -284,19 +290,21 @@ public:
         {
             // Kodi feeds only once the pipeline is playing. Retain the
             // packet (BufferFull semantics) until Play() succeeded; a
-            // rejected Play is terminal for this Load.
+            // rejected Play, or a startup/seek setup that never applied, is
+            // terminal for this Load.
             std::lock_guard<std::mutex> lock(mutex_);
-            if (playFailed_) return FeedResult::Error;
+            if (playFailed_ || setupFailed_) return FeedResult::Error;
             if (!(playOk_ && stats_.playing)) return FeedResult::BufferFull;
         }
         if (packet.kind == StreamKind::Video) {
             const SeekSetup::Action action = seek_.onVideoFeed();
+            SetupOutcome setup = SetupOutcome::Applied;
             if (action == SeekSetup::Action::ApplySequence) {
-                applySeekSequence(api.get(), packet.feedPtsNs());
+                setup = applySeekSequence(api.get(), packet.feedPtsNs());
             } else if (action == SeekSetup::Action::RetrySegment) {
-                retryPendingSegmentEvent(api.get());
+                setup = retryPendingSegmentEvent(api.get());
             } else if (pendingSeg_) {
-                retryPendingSegmentEvent(api.get());
+                setup = retryPendingSegmentEvent(api.get());
             } else if (pendingStart_) {
                 bool loaded = false;
                 {
@@ -305,8 +313,20 @@ public:
                 }
                 if (loaded) { // Kodi runs this from the LOADCOMPLETED state
                     pendingStart_ = false;
-                    applyStartSequence(api.get(), packet.feedPtsNs());
+                    setup = applyStartSequence(api.get(), packet.feedPtsNs());
                 }
+            }
+            // No packet reaches a pipeline whose decode-time/segment setup did
+            // not apply: a deferred one retains it, a rejected one ends the
+            // attempt instead of feeding into an unprepared decoder.
+            const FeedResult admission = feedAdmission(setup);
+            if (admission != FeedResult::Ok) {
+                if (admission == FeedResult::Error) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    setupFailed_ = true;
+                    stats_.feedErrors++;
+                }
+                return admission;
             }
         }
         const std::string payload = buildFeedPayload(packet);
@@ -420,6 +440,7 @@ public:
         // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
         pendingSeg_ = false;
+        setupFailed_ = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // A flush starts a new segment generation: fence every older
@@ -541,6 +562,9 @@ public:
             loaded = stats_.loaded;
             if (!loaded) {
                 pendingHdr_ = payloadJson;
+                // Stored, not accepted: the firmware call happens on
+                // LOADCOMPLETED and can still be refused.
+                stats_.hdrState = HdrSignalling::Pending;
                 stats_.lastEvent = "hdrInfo-deferred";
             }
         }
@@ -613,23 +637,25 @@ private:
         }
     }
 
-    void retryPendingSegmentEvent(StarfishMediaAPIs* api) {
+    SetupOutcome retryPendingSegmentEvent(StarfishMediaAPIs* api) {
         bool loaded = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             loaded = stats_.loaded;
         }
-        if (!loaded) return; // still waiting for LOADCOMPLETED
+        if (!loaded) return SetupOutcome::Deferred; // still waiting for LOADCOMPLETED
         // Retry the decode-time setup too when it failed: the deferred
         // sequence is only applied when BOTH operations succeed.
         if (!pendingSegTtdOk_) pendingSegTtdOk_ = applyTimeToDecode(api, pendingSegPts_);
         const SegResult r = trySendSegmentEvent(api);
-        if (r == SegResult::NullPipeline) return; // stay deferred, retry next video feed
+        const SetupOutcome outcome =
+            classifySetup(pendingSegTtdOk_, r == SegResult::Ok, r == SegResult::NullPipeline);
+        if (outcome == SetupOutcome::Deferred) return outcome; // retry next video feed
         pendingSeg_ = false;
         if (!pendingSegIsStart_)
             seek_.onRetryResult(pendingSegTtdOk_, r == SegResult::Ok);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (r == SegResult::Ok) {
+        if (outcome == SetupOutcome::Applied) {
             // A deferred STARTUP segment is not a seek: keep the counters
             // honest about which sequence actually completed.
             if (pendingSegIsStart_) {
@@ -645,18 +671,21 @@ private:
             }
             std::fprintf(stderr, "silo-player: sendSegmentEvent deferred retry ok pts=%lld start=%d\n",
                          (long long)pendingSegPts_, (int)pendingSegIsStart_);
-        } else if (!pendingSegIsStart_) {
-            // Final failure: the fence stays closed, the seek is not applied.
-            stats_.lastError = "sendSegmentEvent failed on seek retry";
+        } else {
+            // Startup and seek share this deferred retry.
+            stats_.lastError = pendingSegTtdOk_ ? "sendSegmentEvent failed on setup retry"
+                                                : "setTimeToDecode failed on setup retry";
             if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
-            stats_.lastEvent = "seek-segment-failed";
+            stats_.lastEvent = "setup-retry-failed";
         }
+        return outcome;
     }
 
     bool fireHdrPayload(StarfishMediaAPIs* api, const std::string& payload) {
         if (!api) {
             std::lock_guard<std::mutex> lock(mutex_);
             pendingHdr_ = payload;
+            stats_.hdrState = HdrSignalling::Pending;
             stats_.lastError = "setHdrInfo failed: api null (deferred)";
             return false;
         }
@@ -667,8 +696,10 @@ private:
             stats_.hdrInfoSent++;
             if (ok) {
                 stats_.hdrInfoOk++;
+                stats_.hdrState = HdrSignalling::Accepted;
                 stats_.lastEvent = "hdrInfo-ok";
             } else {
+                stats_.hdrState = HdrSignalling::Failed;
                 stats_.lastError = "setHdrInfo failed";
             }
         }
@@ -711,23 +742,31 @@ private:
         return ttd;
     }
 
-    // Kodi first-feed path (:1171): no flush, ttd + segment event.
-    void applyStartSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+    // Kodi first-feed path (:1171): no flush, ttd + segment event. Only a
+    // fully applied sequence starts the segment: an accepted segment event
+    // with a failed decode-time setup is not a started segment.
+    SetupOutcome applyStartSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
         const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
+        const SetupOutcome outcome =
+            classifySetup(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (seg == SegResult::Ok) {
+        if (outcome == SetupOutcome::Applied) {
             stats_.startSegmentAccepted++;
             stats_.lastEvent = "start-applied";
-        } else if (seg == SegResult::NullPipeline) {
+        } else if (outcome == SetupOutcome::Deferred) {
             pendingSeg_ = true;
             pendingSegTtdOk_ = ttd;
             pendingSegPts_ = ptsNs;
             pendingSegIsStart_ = true;
             stats_.lastEvent = "start-deferred";
         } else {
-            stats_.lastEvent = "start-segment-failed";
+            stats_.lastError = ttd ? "sendSegmentEvent failed during startup"
+                                   : "setTimeToDecode failed during startup";
+            if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+            stats_.lastEvent = "start-setup-failed";
         }
+        return outcome;
     }
 
     // Kodi order (contract §3): setTimeToDecode(packetPts) -> <11
@@ -735,10 +774,12 @@ private:
     // the first post-flush video packet. If getPipeline() is null at
     // seek time, the segment event is deferred and retried on the
     // next video feed (see retryPendingSegmentEvent).
-    void applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+    SetupOutcome applySeekSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
         const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
         seek_.onSequenceResult(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
+        const SetupOutcome outcome =
+            classifySetup(ttd, seg == SegResult::Ok, seg == SegResult::NullPipeline);
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
         if (seg == SegResult::Ok) {
@@ -763,6 +804,7 @@ private:
             if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
             stats_.lastEvent = "seek-segment-failed";
         }
+        return outcome;
     }
 
     void onEvent(int type, int64_t numValue, const char* strValue, uint64_t callbackContext) {
@@ -804,7 +846,10 @@ private:
                              api ? "sent" : "deferred", (int)ok);
             }
         }
-        if (actions.wantPlay) {
+        // The deferred HDR dispatch above ran first: Play is admitted only once
+        // the signalling call was accepted, never while it is pending or after
+        // it was refused.
+        if (actions.wantPlay && dispatch.admitPlay(callbackContext)) {
             const auto api = pinCurrentApi(callbackContext);
             if (api) {
                 bool ok = false;
@@ -824,6 +869,7 @@ private:
     bool pendingSeg_ = false; // main-thread only (feed path)
     bool pendingSegTtdOk_ = false;
     bool pendingSegIsStart_ = false;
+    bool setupFailed_ = false; // main-thread only (feed path): a rejected setup refuses further feeds
     bool playOk_ = false;     // guarded by mutex_
     bool playFailed_ = false; // guarded by mutex_
     int64_t pendingSegPts_ = 0;

@@ -20,6 +20,9 @@ using testsupport::ScriptedMediaIo;
 // and EOS request/settled identity from EosTracker's contract.
 struct RecordingAdapter : player::PipelineAdapter {
     bool loadOk = true, unloadOk = true, eosOk = true, hdrOk = true;
+    // The deferred signalling path: setHdrInfo() stores the payload and the
+    // firmware answers later (the real adapter's LOADCOMPLETED dispatch).
+    bool hdrDeferred = false;
     // The firmware's LOADCOMPLETED path submits Play and observes PLAYING;
     // these two flags let a test report one without the other.
     bool reportPlayAccepted = true;
@@ -98,7 +101,18 @@ struct RecordingAdapter : player::PipelineAdapter {
     bool pause() override { return true; }
     bool setHdrInfo(const std::string& payload) override {
         hdrPayload = payload;
+        if (hdrDeferred) {
+            st.hdrState = player::HdrSignalling::Pending;
+            return true; // stored, not accepted
+        }
+        st.hdrState = hdrOk ? player::HdrSignalling::Accepted : player::HdrSignalling::Failed;
+        if (!hdrOk) st.lastError = "setHdrInfo failed";
         return hdrOk;
+    }
+    // The deferred firmware call answered later and refused the payload.
+    void resolveHdrFailure() {
+        st.hdrState = player::HdrSignalling::Failed;
+        st.lastError = "setHdrInfo failed";
     }
     // EosTracker: reserve an id before the ABI call, settle exactly that one.
     bool pushEos() override {
@@ -589,6 +603,18 @@ TEST_CASE("m3 core carries HDR metadata into the route and the HDR payload") {
     CHECK(player::buildHdrInfoPayload(player::HdrMetadata{}).empty());
 }
 
+TEST_CASE("m3 route refuses a malformed Dolby Vision record") {
+    // A container without the dvhe/dvh1 tag whose DOVI side-data record could
+    // not be parsed used to become hasDovi=false and play as plain HEVC.
+    player::StreamInfo hevc = videoStream(0, "hevc", "hvc1");
+    hevc.doviRecordMalformed = true;
+    const player::RoutePlan plan = player::planPlaybackRoute(
+        {hevc, audioStream(1, "aac")}, 60000000000);
+    CHECK(plan.disposition == player::RouteDisposition::Unsupported);
+    CHECK_FALSE(plan.playable());
+    CHECK(plan.error.find("Dolby Vision") != std::string::npos);
+}
+
 TEST_CASE("m3 core fails an oversized handed-off packet") {
     ScriptedMediaIo io;
     io.inventory = mediaInventory();
@@ -791,6 +817,72 @@ TEST_CASE("m3 route never selects a commentary track as the programme") {
     CHECK(onlyFlagged.audio.streamIndex == -1);
 }
 
+TEST_CASE("m3 route never replaces a lossless default track with its AC-3 companion") {
+    // The reproduced P0.8 file: a lossless programme track (ALAC, marked
+    // DEFAULT by the container) plus an AC-3 compatibility track. ALAC used to
+    // rank 0 and lose to AC-3's 1, so the companion played automatically.
+    player::StreamInfo alac = audioStream(1, "alac");
+    alac.defaultTrack = true;
+    player::StreamInfo ac3 = audioStream(2, "ac3");
+    const std::vector<player::StreamInfo> inventory = {
+        videoStream(0, "h264", "avc1"), alac, ac3};
+
+    const player::RoutePlan plan = player::planPlaybackRoute(inventory, 60000000000);
+    // The intended programme has no route: the viewer chooses, and nothing is
+    // routed automatically.
+    CHECK(plan.disposition == player::RouteDisposition::AudioChoiceRequired);
+    CHECK_FALSE(plan.playable());
+    CHECK(plan.audio.streamIndex == -1);
+    REQUIRE(plan.audioCandidates.size() == 2);
+    CHECK(plan.audioCandidates[0].codec == "alac");
+    CHECK(plan.audioCandidates[0].defaultTrack);
+    CHECK_FALSE(plan.audioCandidates[0].supported);
+    CHECK(plan.audioCandidates[1].supported); // offered, never auto-selected
+
+    // A PCM default track behaves the same way: no silent demotion.
+    player::StreamInfo pcm = audioStream(1, "pcm_s24le");
+    pcm.defaultTrack = true;
+    const player::RoutePlan pcmPlan =
+        player::planPlaybackRoute({videoStream(0, "h264", "avc1"), pcm, ac3}, 60000000000);
+    CHECK(pcmPlan.disposition == player::RouteDisposition::AudioChoiceRequired);
+    CHECK(pcmPlan.audio.streamIndex == -1);
+}
+
+TEST_CASE("m3 route prefers the container's DEFAULT disposition between equal programme tracks") {
+    player::StreamInfo first = audioStream(1, "eac3");
+    player::StreamInfo second = audioStream(2, "eac3");
+    second.defaultTrack = true; // same rank: the container names the programme
+    const player::RoutePlan plan = player::planPlaybackRoute(
+        {videoStream(0, "h264", "avc1"), first, second}, 60000000000);
+    REQUIRE(plan.playable());
+    CHECK(plan.audio.streamIndex == 2);
+
+    // DEFAULT never outranks a higher-fidelity programme track: a DEFAULT AC-3
+    // companion does not beat E-AC3.
+    player::StreamInfo defaultAc3 = audioStream(1, "ac3");
+    defaultAc3.defaultTrack = true;
+    player::StreamInfo eac3 = audioStream(4, "eac3");
+    const player::RoutePlan quality = player::planPlaybackRoute(
+        {videoStream(0, "h264", "avc1"), defaultAc3, eac3}, 60000000000);
+    REQUIRE(quality.playable());
+    CHECK(quality.audio.streamIndex == 4);
+}
+
+TEST_CASE("m3 route never treats a visual-impaired track as the programme") {
+    player::StreamInfo description = audioStream(1, "eac3");
+    description.visualImpaired = true;
+    description.role = player::StreamRole::AudioDescription;
+    player::StreamInfo programme = audioStream(2, "aac");
+    const player::RoutePlan plan = player::planPlaybackRoute(
+        {videoStream(0, "h264", "avc1"), description, programme}, 60000000000);
+    // E-AC3 outranks AAC on rank, but an audio description is never the
+    // programme an automatic selection falls back to.
+    REQUIRE(plan.playable());
+    CHECK(plan.audio.streamIndex == 2);
+    REQUIRE(plan.audioCandidates.size() == 2);
+    CHECK(plan.audioCandidates[0].role == player::StreamRole::AudioDescription);
+}
+
 TEST_CASE("m3 route declares DTS profile 61 as DTSX and plain DTS as DTS") {
     player::StreamInfo dtsx = audioStream(1, "dts");
     dtsx.profile = 61;
@@ -876,6 +968,37 @@ TEST_CASE("m3 core rejects a seek whose new segment presents the old position") 
     CHECK(core.snapshot().error.find("land") != std::string::npos);
     CHECK_FALSE(core.snapshot().hasLanding);
     CHECK(core.snapshot().requestedStartNs == 15000000000LL);
+}
+
+TEST_CASE("m3 core refuses to certify a short seek whose position did not move") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.landingTimeoutNs = 100000000; // 100 ms of active playback
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; });
+    REQUIRE(core.snapshot().hasPresentation);
+
+    // A 3 s seek: inside the 5 s tolerance of the unchanged position, but the
+    // pipeline keeps presenting exactly the pre-seek sample.
+    const int64_t before = core.snapshot().presentationNs;
+    adapter.forcedPresentationNs = before;
+    REQUIRE(core.seek(before + 3000000000LL, error));
+    io.pushVideo(0, before + 3000000000LL);
+    for (int i = 0; i < 20; ++i) core.tick(clock.step());
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 500);
+    REQUIRE(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("land") != std::string::npos);
+    CHECK_FALSE(core.snapshot().hasLanding);
 }
 
 TEST_CASE("m3 core diagnoses frozen media time while frame callbacks continue") {
@@ -965,6 +1088,72 @@ TEST_CASE("m3 core fails the route when HDR signalling is refused") {
     CHECK(core.snapshot().state == player::CoreState::Failed);
     CHECK(core.snapshot().error.find("HDR") != std::string::npos);
     CHECK(adapter.fedKinds.empty()); // refused before any packet was fed
+}
+
+TEST_CASE("m3 core fails a deferred HDR refusal before feeding any packet") {
+    // HDR10 HEVC: the route must declare it. The adapter stores the payload
+    // (setHdrInfo returns true) and the firmware answer arrives later, exactly
+    // like the real LOADCOMPLETED dispatch.
+    auto inventory = mediaInventory();
+    player::StreamInfo hdr = videoStream(0, "hevc", "hvc1");
+    hdr.colorTransfer = 16;
+    hdr.hasContentLight = true;
+    hdr.maxCLL = 1000;
+    hdr.maxFALL = 400;
+    inventory->streams[0] = hdr;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
+    RecordingAdapter adapter;
+    adapter.hdrDeferred = true;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    // Stored is not accepted, and nothing may be fed while it is pending.
+    CHECK(adapter.st.hdrState == player::HdrSignalling::Pending);
+    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    scriptPackets(io, 20);
+    for (int i = 0; i < 50; ++i) core.tick(clock.step());
+    CHECK(adapter.fedKinds.empty());
+
+    // The deferred call is refused: the failure is visible in the same attempt
+    // and terminal, still before a single packet was fed.
+    adapter.resolveHdrFailure();
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Failed; }, 50);
+    CHECK(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("HDR signalling failed") != std::string::npos);
+    CHECK(adapter.fedKinds.empty());
+    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+}
+
+TEST_CASE("m3 core feeds once a deferred HDR declaration is accepted") {
+    auto inventory = mediaInventory();
+    player::StreamInfo hdr = videoStream(0, "hevc", "hvc1");
+    hdr.colorTransfer = 16;
+    hdr.hasContentLight = true;
+    hdr.maxCLL = 1000;
+    hdr.maxFALL = 400;
+    inventory->streams[0] = hdr;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
+    RecordingAdapter adapter;
+    adapter.hdrDeferred = true;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 20);
+    for (int i = 0; i < 5; ++i) core.tick(clock.step());
+    CHECK(adapter.fedKinds.empty());
+
+    // The firmware accepted the stored payload: feeding is admitted and the
+    // evidence says accepted, never assumed from the earlier return value.
+    adapter.st.hdrState = player::HdrSignalling::Accepted;
+    runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; }, 50);
+    CHECK(core.snapshot().firstFrameSeen);
+    CHECK(core.snapshot().hdr.signallingAccepted);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
 }
 
 TEST_CASE("m3 core keeps four independent HDR evidence levels") {

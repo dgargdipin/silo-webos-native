@@ -34,11 +34,14 @@ DoviRoute classifyDovi(const DoviConfig& dv, const std::string& codecName, int v
 // the audio/subtitle chooser can rank the main programme first. A flagged
 // track must never outrank the programme (an E-AC3 commentary track otherwise
 // beats a lower-ranked main track).
-enum class StreamRole { Main, Commentary, HearingImpaired };
-// Precedence when a track carries both flags: commentary first, because that
-// is the difference the chooser must surface.
-inline StreamRole classifyStreamRole(bool commentary, bool hearingImpaired) {
+enum class StreamRole { Main, Commentary, AudioDescription, HearingImpaired };
+// Precedence when a track carries several flags: commentary first, because that
+// is the difference the chooser must surface. A visual-impaired track is an
+// audio description of the picture, never the programme.
+inline StreamRole classifyStreamRole(bool commentary, bool hearingImpaired,
+                                     bool visualImpaired = false) {
     if (commentary) return StreamRole::Commentary;
+    if (visualImpaired) return StreamRole::AudioDescription;
     if (hearingImpaired) return StreamRole::HearingImpaired;
     return StreamRole::Main;
 }
@@ -59,6 +62,10 @@ struct StreamInfo {
     std::vector<uint8_t> extradata; // codecpar extradata (for Annex-B bsf)
     DoviConfig dovi;               // profile/layer flags (profile -1 = none)
     bool hasDovi = false;
+    // A DOVI side-data record was present but unparseable: the container
+    // declares Dolby Vision without a usable configuration. Routing it as
+    // plain HEVC/AV1 would drop the declaration, so it is refused explicitly.
+    bool doviRecordMalformed = false;
     // Colour description (BT601/BT709/BT2020..., SMPTE2084=16 PQ, ARIB_STD_B67=18 HLG)
     int colorPrimaries = 2;  // AVCOL_PRI_UNSPECIFIED
     int colorTransfer = 2;   // AVCOL_TRC_UNSPECIFIED
@@ -84,6 +91,7 @@ struct StreamInfo {
     bool forced = false;          // AV_DISPOSITION_FORCED
     bool commentary = false;      // AV_DISPOSITION_COMMENT
     bool hearingImpaired = false; // AV_DISPOSITION_HEARING_IMPAIRED
+    bool visualImpaired = false;  // AV_DISPOSITION_VISUAL_IMPAIRED (audio description)
     StreamRole role = StreamRole::Main;
 };
 

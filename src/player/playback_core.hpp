@@ -127,7 +127,9 @@ enum class CoreState { Idle, Loading, Playing, Paused, Draining, Done, Failed };
 // unknown until something observes the display mode itself.
 struct HdrEvidence {
     bool metadataPreserved = false;  // route carries the stream's metadata
-    bool signallingAccepted = false; // setHdrInfo() accepted this attempt
+    // The firmware accepted the signalling call (HdrSignalling::Accepted). A
+    // payload merely stored for a later callback is Pending, not accepted.
+    bool signallingAccepted = false;
     bool decodingObserved = false;   // a frame was observed on an HDR route
     std::optional<bool> outputModeConfirmed; // null = unobserved
 };
@@ -287,6 +289,11 @@ private:
     int64_t activeNs_ = 0; // active playback only (paused time excluded)
     int64_t landingArmedActiveNs_ = 0;
     int64_t landingTargetNs_ = 0;
+    // Pre-seek presentation, when one was observed: a new segment's sample must
+    // be nearer the requested target than this, so a short seek cannot certify
+    // an unchanged position.
+    int64_t landingBaselineNs_ = 0;
+    bool landingBaselineValid_ = false;
     uint64_t landingFrameBase_ = 0;
     uint64_t landingGeneration_ = 0;
     uint64_t lastFrameReady_ = 0;

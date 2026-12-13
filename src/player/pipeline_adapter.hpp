@@ -15,6 +15,29 @@
 
 namespace player {
 
+// HDR signalling is a route precondition, so its state is explicit instead of
+// being inferred from setHdrInfo()'s return value: that call returns true when
+// the payload was merely STORED for the next LOADCOMPLETED, and the firmware
+// call behind it can still fail afterwards.
+//  - NotRequested: the route declared no HDR metadata;
+//  - Pending: the payload is stored, no firmware call has succeeded yet;
+//  - Accepted: setHdrInfo() was accepted by the firmware for this Load;
+//  - Failed: the firmware refused it. A required route must not feed or Play.
+enum class HdrSignalling { NotRequested, Pending, Accepted, Failed };
+// Feeding or playing now would start a picture the pipeline has not accepted.
+inline bool hdrSignallingBlocks(HdrSignalling state) { return state == HdrSignalling::Pending; }
+// The refusal is terminal for the attempt, before any packet is fed.
+inline bool hdrSignallingFailed(HdrSignalling state) { return state == HdrSignalling::Failed; }
+inline const char* hdrSignallingName(HdrSignalling state) {
+    switch (state) {
+        case HdrSignalling::NotRequested: return "notRequested";
+        case HdrSignalling::Pending: return "pending";
+        case HdrSignalling::Accepted: return "accepted";
+        case HdrSignalling::Failed: return "failed";
+    }
+    return "notRequested";
+}
+
 // One bounded callback event for the typed schema group (memo §5): the
 // flat recentEvents strings stay for compatibility, these carry the
 // structured facts.
@@ -52,6 +75,11 @@ struct PipelineStats {
     uint64_t seekOkCount = 0;
     uint64_t hdrInfoSent = 0;
     uint64_t hdrInfoOk = 0;
+    HdrSignalling hdrState = HdrSignalling::NotRequested;
+    // Play is reserved once per Load generation: a duplicate LOADCOMPLETED
+    // seen before the first Play committed used to request a second Play.
+    uint64_t playRequests = 0;   // reservations for this Load (reset by load)
+    uint64_t playDuplicates = 0; // LOADCOMPLETED ignored: Play was already reserved
     int maxResWidth = 0; // firmware getMaxVideoResolution(videoCodec) at load
     int maxResHeight = 0;
     int maxResFps = 0;
@@ -525,6 +553,16 @@ inline void publishEosStats(PipelineStats& stats, const EosTracker& eos) {
 bool recordCallbackErrorIfCurrent(PipelineStats& stats, const EosTracker& eos,
                                   uint64_t callbackContext, const std::string& raw);
 
+// Startup/seek setup outcome. Kodi needs BOTH decode-time setup and the
+// segment event; a segment event alone does not make a sequence applied, so
+// an accepted segment with a failed decode-time call is Failed, not started.
+// A merely unavailable pipeline (getPipeline() null) is Deferred and retried.
+enum class SetupOutcome { Applied, Deferred, Failed };
+inline SetupOutcome classifySetup(bool ttdOk, bool segmentOk, bool segmentDeferred) {
+    if (ttdOk && segmentOk) return SetupOutcome::Applied;
+    if (segmentDeferred) return SetupOutcome::Deferred;
+    return SetupOutcome::Failed;
+}
 // Post-flush seek setup fence. flush() closes it and it opens only once the
 // seek sequence (setTimeToDecode + sendSegmentEvent) has actually been
 // applied. A deferred or failed segment event keeps it closed, so a late
@@ -633,6 +671,13 @@ public:
     Actions onEvent(uint64_t callbackContext, CallbackEvent event, int rawType,
                     const char* rawName, int64_t numValue, const std::string& text,
                     int64_t nowMs);
+
+    // Admit the Play that follows a LOADCOMPLETED, after the deferred HDR
+    // dispatch ran: Pending means the payload was only stored (Play would
+    // start an unsignalled picture) and Failed means the firmware refused it.
+    // Returns false, changing nothing, when the Load registration is no longer
+    // current.
+    bool admitPlay(uint64_t callbackContext);
 
     // Commit the result of an unlocked Play(). Returns false (and changes
     // nothing) when the callback's Load registration is no longer current;
@@ -801,6 +846,18 @@ private:
 };
 
 enum class FeedResult { Ok, BufferFull, Error };
+
+// Feed admission for a setup outcome: only an applied sequence lets the packet
+// through; a deferred one retains it (BufferFull) and a rejected one refuses it
+// (Error), because the pipeline has no decode-time state for this segment.
+inline FeedResult feedAdmission(SetupOutcome outcome) {
+    switch (outcome) {
+        case SetupOutcome::Applied: return FeedResult::Ok;
+        case SetupOutcome::Deferred: return FeedResult::BufferFull;
+        case SetupOutcome::Failed: return FeedResult::Error;
+    }
+    return FeedResult::Error;
+}
 
 // The firmware answers Feed() with a status string. Only the documented
 // statuses are accepted: the previous substring match turned "NotOk",

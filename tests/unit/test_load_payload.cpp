@@ -174,6 +174,24 @@ TEST_CASE("audio codec priority: Kodi StreamUtils table") {
     CHECK(player::audioCodecPriority("opus") == 0);
 }
 
+TEST_CASE("audio codec priority: lossless families never rank below lossy") {
+    // Kodi's table omits ALAC and PCM, which used to rank 0 and lose to an
+    // AC-3 compatibility track in the same file (Astra P0.8).
+    const int lossyMax = player::audioCodecPriority("eac3_ddp_atmos");
+    const int ac3 = player::audioCodecPriority("ac3");
+    CHECK(player::audioCodecPriority("alac") >= lossyMax);
+    CHECK(player::audioCodecPriority("pcm_s16le") >= lossyMax);
+    CHECK(player::audioCodecPriority("pcm_s24le") >= lossyMax);
+    CHECK(player::audioCodecPriority("pcm_f32le") >= lossyMax);
+    CHECK(player::audioCodecPriority("pcm_bluray") >= lossyMax);
+    CHECK(player::audioCodecPriority("flac") >= lossyMax);
+    CHECK(player::audioCodecPriority("truehd") >= lossyMax);
+    CHECK(player::audioCodecPriority("dtshd_ma") >= lossyMax);
+    // And above the AC-3 companion they used to lose to.
+    CHECK(player::audioCodecPriority("alac") > ac3);
+    CHECK(player::audioCodecPriority("pcm_s24le") > ac3);
+}
+
 TEST_CASE("load payload: DolbyHdrInfo + pipeline names VP9/AV1") {
     player::LoadSpec spec;
     spec.videoCodec = "H265";

@@ -33,13 +33,18 @@ std::string pipelineCodecName(const std::string& ffmpegCodecName) {
 
 // Adapted from Kodi StreamUtils::GetCodecPriority (GPL-2.0-or-later,
 // xbmc/utils/StreamUtils.cpp @ eb23114). Lossless formats rank above
-// lossy passthrough codecs; unknown codecs rank 0.
+// lossy passthrough codecs. Kodi's table omits ALAC and PCM, whose former
+// rank 0 put a lossless default track BELOW an AC-3 compatibility track; both
+// now share the DTS-HD MA tier, above every lossy entry. Still-unknown codecs
+// stay 0: nothing here claims they are lossless.
 int audioCodecPriority(const std::string& ffmpegCodecName) {
     if (ffmpegCodecName == "truehd_atmos") return 11;
     if (ffmpegCodecName == "dtshd_ma_x_imax") return 10;
     if (ffmpegCodecName == "dtshd_ma_x") return 9;
     if (ffmpegCodecName == "flac") return 8;
     if (ffmpegCodecName == "truehd") return 7;
+    if (ffmpegCodecName == "alac") return 6;
+    if (ffmpegCodecName.rfind("pcm_", 0) == 0) return 6;
     if (ffmpegCodecName == "dtshd_ma") return 6;
     if (ffmpegCodecName == "dtshd_hra") return 5;
     if (ffmpegCodecName == "eac3_ddp_atmos") return 4;

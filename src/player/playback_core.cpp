@@ -7,6 +7,8 @@
 namespace player {
 namespace {
 
+int64_t distanceTo(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
+
 int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -121,6 +123,13 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
         plan.hdr.dvBlPresent = v.dovi.blPresent;
         plan.hdr.dvElPresent = v.dovi.elPresent;
         plan.hdr.dvRpuPresent = v.dovi.rpuPresent;
+    } else if (v.doviRecordMalformed) {
+        // The container declared Dolby Vision but the record could not be
+        // parsed. Only the dvhe/dvh1 tag used to guard this, so another
+        // container's malformed record silently played as plain HEVC/AV1.
+        plan.disposition = RouteDisposition::Unsupported;
+        plan.error = "malformed Dolby Vision record (declared without a usable configuration)";
+        return plan;
     } else if (hasDolbyVisionTag(v.codecTag)) {
         // The tag alone is a DV declaration whose configuration was not
         // parsed (missing or malformed record): playing it as plain HEVC
@@ -172,7 +181,11 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
     for (const StreamInfo* a : audios) {
         if (!programmeEligible(*a)) continue;
         const int priority = audioStreamPriority(*a);
-        if (priority > bestPriority) {
+        // The container's DEFAULT disposition names the intended programme, so
+        // it breaks a rank tie; it never outranks a higher-fidelity track.
+        const bool defaultTieBreak =
+            priority == bestPriority && a->defaultTrack && preferred && !preferred->defaultTrack;
+        if (priority > bestPriority || defaultTieBreak) {
             bestPriority = priority;
             preferred = a;
         }
@@ -265,6 +278,13 @@ void PlaybackCore::armLanding(int64_t targetNs) {
     landingFrameBase_ = st.frameReady;
     // The fence is the segment the setup produced, not the pre-flush one.
     landingGeneration_ = st.generation;
+    // The pre-seek sample is the baseline a landing must have moved away from.
+    // Re-arming the same target (the producer acknowledging the setup) keeps
+    // it: the flush already dropped the pipeline's published sample.
+    if (!awaitingLanding_ || landingTargetNs_ != targetNs) {
+        landingBaselineValid_ = havePresentation_;
+        landingBaselineNs_ = lastPresentationNs_;
+    }
     landingTargetNs_ = targetNs;
     landingArmedActiveNs_ = activeNs_;
     awaitingLanding_ = true;
@@ -339,7 +359,15 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
             fail(error);
             return false;
         }
-        snap_.hdr.signallingAccepted = true;
+        // setHdrInfo() returning true only means the payload was taken for a
+        // later callback: only the adapter's explicit state can say accepted.
+        const HdrSignalling signal = pipe_.stats().hdrState;
+        if (hdrSignallingFailed(signal)) {
+            error = "HDR signalling failed: the pipeline refused the declaration";
+            fail(error);
+            return false;
+        }
+        snap_.hdr.signallingAccepted = signal == HdrSignalling::Accepted;
     }
     const PipelineStats afterLoad = pipe_.stats();
     snap_.segment = afterLoad.generation;
@@ -554,6 +582,16 @@ void PlaybackCore::enterDraining(int64_t nowNs) {
 void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     const PipelineStats st = pipe_.stats();
 
+    // A deferred signalling failure is visible in this attempt, not just as a
+    // string: the firmware refused the HDR declaration the route requires, so
+    // nothing may be fed or played.
+    if (hdrSignallingFailed(st.hdrState)) {
+        fail("HDR signalling failed: " +
+             (st.lastError.empty() ? std::string("pipeline refusal") : st.lastError));
+        return;
+    }
+    if (st.hdrState == HdrSignalling::Accepted) snap_.hdr.signallingAccepted = true;
+
     // Failure precedence is global: a decoder/pipeline error is terminal in
     // every phase (Loading, Playing, Paused, Draining). Completion can never
     // outrun an observed error, so an error during drain is not a natural end.
@@ -612,7 +650,14 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
         snap_.state != CoreState::Paused) {
         const int64_t delta = st.presentationPtsNs - landingTargetNs_;
-        if (delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs) {
+        // The sample must also be nearer the requested target than the pre-seek
+        // sample was: an unchanged position inside the tolerance (a short seek)
+        // is not movement.
+        const bool moved =
+            !landingBaselineValid_ ||
+            distanceTo(st.presentationPtsNs, landingTargetNs_) <
+                distanceTo(landingBaselineNs_, landingTargetNs_);
+        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs) {
             awaitingLanding_ = false;
             snap_.hasLanding = true;
             snap_.landingNs = st.presentationPtsNs;
@@ -722,6 +767,9 @@ void PlaybackCore::tick(int64_t nowNs) {
     serviceIo();
     serviceLifecycle(nowNs);
     if (snap_.state != CoreState::Playing) return;
+    // The picture is not yet signalled: feeding it would play an undeclared
+    // transfer, so the scheduler waits for the adapter to accept the call.
+    if (hdrSignallingBlocks(pipe_.stats().hdrState)) return;
 
     if (!drainFromIo(nowNs)) return;
     feedQueues(nowNs);

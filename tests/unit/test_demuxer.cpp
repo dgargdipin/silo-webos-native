@@ -571,6 +571,11 @@ TEST_CASE("demuxer: classifyStreamRole keeps flagged tracks off the programme") 
     CHECK(player::classifyStreamRole(false, false) == StreamRole::Main);
     CHECK(player::classifyStreamRole(true, false) == StreamRole::Commentary);
     CHECK(player::classifyStreamRole(false, true) == StreamRole::HearingImpaired);
+    // A visual-impaired track describes the picture: it is never the programme
+    // an automatic audio selection falls back to.
+    CHECK(player::classifyStreamRole(false, false, true) == StreamRole::AudioDescription);
+    CHECK(player::classifyStreamRole(false, true, true) == StreamRole::AudioDescription);
+    CHECK(player::classifyStreamRole(true, false, true) == StreamRole::Commentary);
     // Both flags: commentary is the difference the chooser must show.
     CHECK(player::classifyStreamRole(true, true) == StreamRole::Commentary);
 }

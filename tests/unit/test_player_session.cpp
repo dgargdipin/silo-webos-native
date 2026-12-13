@@ -293,9 +293,13 @@ TEST_CASE("m3 session transport transitions and refusals are explicit") {
     CHECK(f.io.seeks == 1);
     CHECK(f.session->snapshot().requestedPositionNs == 1000000000);
 
-    // A play request is only admissible from Paused: refused, not reported
-    // as success, in any other phase.
-    CHECK_FALSE(f.session->play());
+    // A paused seek stays Paused: Seeking used to publish a phase that play()
+    // then refused, trapping the session. Resume is admitted and the landing
+    // it owes is still pending.
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Paused);
+    CHECK_FALSE(f.session->snapshot().hasLanding);
+    CHECK_FALSE(f.session->snapshot().positionVerified); // not checkpoint eligible
+    REQUIRE(f.session->play());
     CHECK(f.session->snapshot().phase == media::SessionPhase::Seeking);
     f.fake->flushOk = false;
     CHECK_FALSE(f.session->seekToNs(0));
@@ -497,4 +501,44 @@ TEST_CASE("m3 session refuses to turn a missing Play acceptance into playback") 
     CHECK(f.session->snapshot().phase != media::SessionPhase::Playing);
     CHECK_FALSE(f.session->snapshot().playAccepted);
     CHECK(f.fake->feeds == 0);
+}
+
+TEST_CASE("m3 session admits a resume after a paused seek and lands") {
+    SessionFixture f;
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    REQUIRE(f.session->pause());
+    REQUIRE(f.session->seekToNs(2000000000));
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Paused);
+
+    // Resume is the only operation that moves a paused pipeline: it must be
+    // admitted, and the pending seek must still land afterwards.
+    REQUIRE(f.session->play());
+    CHECK(f.session->snapshot().hasLanding == false);
+    f.io.pushVideo(0, 2000000000);
+    f.io.pushVideo(0, 2100000000);
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    CHECK(f.session->snapshot().hasLanding);
+    CHECK(f.session->snapshot().landingTargetNs == 2000000000);
+    CHECK(f.session->snapshot().positionVerified);
+    CHECK(f.session->snapshot().state == media::SessionState::Playing);
+}
+
+TEST_CASE("m3 session never reports a failed cleanup as success on a repeated stop") {
+    SessionFixture f;
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.session->tick(f.nowNs));
+    f.fake->unloadOk = false;
+    CHECK_FALSE(f.session->stop(f.error));
+    CHECK(f.fake->unloads == 1);
+    CHECK(f.session->snapshot().cleanup == media::CleanupResult::Failed);
+
+    // Nothing since the failure observed a teardown and a second Unload is
+    // forbidden, so a repeat must not turn it into a successful cleanup.
+    std::string secondError;
+    CHECK_FALSE(f.session->stop(secondError));
+    CHECK(f.fake->unloads == 1); // one call, still one
+    CHECK(f.session->snapshot().cleanup == media::CleanupResult::Failed);
+    CHECK_FALSE(secondError.empty());
+    CHECK(secondError == f.session->snapshot().cleanupError);
 }

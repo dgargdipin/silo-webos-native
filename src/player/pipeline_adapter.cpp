@@ -119,12 +119,21 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
         case CallbackEvent::LoadCompleted:
             state_.stats.loadCompleted++;
             state_.stats.loaded = true;
-            if (!state_.playOk) { // a duplicate callback must not unlatch Play
+            if (state_.stats.playRequests > 0) {
+                // A duplicate LOADCOMPLETED before the first Play committed:
+                // this generation already reserved its single Play.
+                state_.stats.playDuplicates++;
+                state_.stats.lastEvent = "loadCompleted-duplicate";
+            } else {
+                state_.stats.playRequests++;
                 state_.stats.playing = false;
                 actions.wantPlay = true;
+                state_.stats.lastEvent = "loadCompleted";
             }
-            state_.stats.lastEvent = "loadCompleted";
             actions.notify = true;
+            // A duplicate is still the callback that resolves a parked HDR
+            // payload (the earlier one may have found no pipeline); only Play
+            // is reserved once.
             if (!state_.pendingHdr.empty()) {
                 actions.wantHdr = state_.pendingHdr;
                 state_.pendingHdr.clear();
@@ -192,6 +201,19 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
     return actions;
 }
 
+bool CallbackDispatch::admitPlay(uint64_t callbackContext) {
+    std::lock_guard<std::mutex> lock(state_.mutex);
+    if (!state_.eos.acceptsContext(callbackContext)) {
+        state_.stats.staleCallbacks++;
+        return false;
+    }
+    // The deferred HDR dispatch of this same LOADCOMPLETED ran first: Pending
+    // here means the firmware only stored the payload, Failed that it refused
+    // it. Neither may start the pipeline.
+    return !hdrSignallingBlocks(state_.stats.hdrState) &&
+           !hdrSignallingFailed(state_.stats.hdrState);
+}
+
 bool CallbackDispatch::commitPlay(uint64_t callbackContext, bool ok) {
     std::lock_guard<std::mutex> lock(state_.mutex);
     // The callback may have blocked in Play() while a newer Load registered:
@@ -221,14 +243,17 @@ bool CallbackDispatch::commitHdr(uint64_t callbackContext, const std::string& pa
     }
     if (!apiPresent) {
         state_.pendingHdr = payload;
+        state_.stats.hdrState = HdrSignalling::Pending;
         state_.stats.lastError = "setHdrInfo failed: api null (deferred)";
         return true;
     }
     state_.stats.hdrInfoSent++;
     if (ok) {
         state_.stats.hdrInfoOk++;
+        state_.stats.hdrState = HdrSignalling::Accepted;
         state_.stats.lastEvent = "hdrInfo-ok";
     } else {
+        state_.stats.hdrState = HdrSignalling::Failed;
         state_.stats.lastError = "setHdrInfo failed";
     }
     return true;
@@ -259,6 +284,9 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["seekOkCount"] = s.seekOkCount;
     j["hdrInfoSent"] = s.hdrInfoSent;
     j["hdrInfoOk"] = s.hdrInfoOk;
+    j["hdrState"] = hdrSignallingName(s.hdrState);
+    j["playRequests"] = s.playRequests;
+    j["playDuplicates"] = s.playDuplicates;
     j["maxResOk"] = s.maxResOk;
     j["maxResWidth"] = s.maxResWidth;
     j["maxResHeight"] = s.maxResHeight;

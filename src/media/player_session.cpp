@@ -93,7 +93,10 @@ void PlayerSession::publish() {
             snapshot_.phase = c.seekPending ? SessionPhase::Seeking : SessionPhase::Playing;
             break;
         case player::CoreState::Paused:
-            snapshot_.phase = c.seekPending ? SessionPhase::Seeking : SessionPhase::Paused;
+            // A paused seek stays Paused: Seeking would refuse the resume that
+            // is the only way a paused pipeline moves again. The pending
+            // landing stays visible as hasLanding/hasPosition being false.
+            snapshot_.phase = SessionPhase::Paused;
             break;
         case player::CoreState::Draining:
             snapshot_.phase = SessionPhase::Draining;
@@ -363,6 +366,14 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
         snapshot_.cleanup = CleanupResult::NotRequired;
         return true;
     }
+    if (snapshot_.phase == SessionPhase::Terminal &&
+        snapshot_.cleanup == CleanupResult::Failed) {
+        // A failed teardown stays failed: the Unload already reached the ABI
+        // once and its completion never arrived (a second call is forbidden),
+        // so a repeat can neither observe new evidence nor claim success.
+        cleanupError = snapshot_.cleanupError;
+        return false;
+    }
     // The playback outcome is what was observed; `reason` only names a
     // teardown that started before any completion, failure or cancellation
     // was seen.
@@ -392,6 +403,9 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
 
     snapshot_.phase = SessionPhase::Terminal;
     const bool cleaned = mediaClosed && unloaded;
+    // A close that was never acknowledged is a teardown failure of its own and
+    // needs its own reason; the unload error may be empty in that case.
+    if (!cleaned && unloadError.empty()) unloadError = "media close was not acknowledged";
     snapshot_.cleanup = cleaned ? CleanupResult::Succeeded : CleanupResult::Failed;
     snapshot_.cleanupError = cleaned ? std::string() : unloadError;
     cleanupError = cleaned ? std::string() : unloadError;

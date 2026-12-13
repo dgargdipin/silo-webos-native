@@ -338,7 +338,9 @@ bool Demuxer::finishOpen(std::string& error) {
         info.forced = (disposition & AV_DISPOSITION_FORCED) != 0;
         info.commentary = (disposition & AV_DISPOSITION_COMMENT) != 0;
         info.hearingImpaired = (disposition & AV_DISPOSITION_HEARING_IMPAIRED) != 0;
-        info.role = classifyStreamRole(info.commentary, info.hearingImpaired);
+        info.visualImpaired = (disposition & AV_DISPOSITION_VISUAL_IMPAIRED) != 0;
+        info.role = classifyStreamRole(info.commentary, info.hearingImpaired,
+                                       info.visualImpaired);
         info.colorPrimaries = par->color_primaries;
         info.colorTransfer = par->color_trc;
         info.colorSpace = par->color_space;
@@ -377,6 +379,10 @@ bool Demuxer::finishOpen(std::string& error) {
                 par->coded_side_data, par->nb_coded_side_data, AV_PKT_DATA_DOVI_CONF)) {
             info.dovi = parseDoviConfig(dv->data, dv->size);
             info.hasDovi = info.dovi.profile > 0;
+            // Present but unparseable is a DV declaration without a usable
+            // record, not an SDR stream: only an existing dvhe/dvh1 tag used
+            // to catch that, so every other container lost it silently.
+            info.doviRecordMalformed = !info.hasDovi;
         }
         if (par->extradata && par->extradata_size > 0)
             info.extradata.assign(par->extradata, par->extradata + par->extradata_size);
