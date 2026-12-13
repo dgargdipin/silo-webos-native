@@ -59,6 +59,15 @@ Owner scope: playback from Ether (his Go server; contract in docs/ether/api.md)
 or plain HTTP/HTTPS links such as TorBox. SMB/USB/DLNA/NFS/WebDAV are out of
 scope. The owner is offline; you are the decision authority.
 
+STANDING OWNER REQUESTS to incorporate into your plan (they are requirements,
+not suggestions):
+- Kodi-parity CHAPTER support: chapter list from the container, current/next
+  chapter in the HUD, jump next/previous with the remote, a chapter menu with
+  names/timestamps, seeks through the ordinary seek path, and honest handling of
+  missing/clamped/duplicate chapters (spec §2.9).
+- Direct playback of Ether originals and plain HTTP/HTTPS links remains the only
+  content scope (no SMB/USB/DLNA).
+
 Deliver, in this order:
 1. VERDICT: MERGE OK / CONTINUE (do not merge) / STOP-AND-FIX, one line, then a
    short paragraph on what changed in your judgement since the last review.

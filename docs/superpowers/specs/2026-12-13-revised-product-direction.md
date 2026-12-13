@@ -441,3 +441,21 @@ Once that works, build the library and discovery experience around it. Integrate
 The previous owner checkpoint remains in force. Continue autonomous, reversible implementation and qualification. Reserve irreversible fidelity compromises, acceptance waivers, material product-default changes and final cutover for the owner.
 
 This memo proposes the revised scope and sequence. Hardware-dependent capabilities remain subject to qualification. No repository files were changed.
+
+### 2.9 Chapters (owner request 2026-12-13)
+
+Chapters are a required Kodi-parity feature, not a nice-to-have. The TV must:
+
+- read the container's chapter list (name + start, `player::loadChapters()` already
+  parses it) and keep it with the playback attempt's inventory;
+- show the current chapter and its name in the playback HUD, and the remaining
+  time to the next chapter;
+- let the viewer jump to the next/previous chapter with a dedicated remote
+  action and pick any chapter from a chapter list overlay with names and
+  timestamps;
+- seek to the exact chapter start through the ordinary seek path (no separate
+  player, no restart), and stay honest about the landing: if the demuxer lands
+  on an earlier keyframe, report the observed position, not the requested one;
+- handle files with no chapters (feature simply absent, never a fake chapter),
+  chapters beyond the duration (clamped), duplicate/zero-length chapters
+  (deduplicated), and unknown chapter names (show the timestamp instead).

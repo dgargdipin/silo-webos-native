@@ -47,8 +47,9 @@ they expose APIs and platform wires them.
   Ether catalog over its `apiv2` plus exact `original_http` resolution,
   with direct URLs as a first-class source. SMB, USB, DLNA, NFS, WebDAV are
   explicitly out of scope; do not build them.
-- **M5 playback depth**: chapters, sidecar/embedded subtitles, audio
-  switching, DV/HDR qualification matrix.
+- **M5 playback depth**: chapters (owner request: Kodi-style chapter list, jump
+  next/previous, HUD chapter name - see spec §2.9), sidecar/embedded subtitles,
+  audio switching, DV/HDR qualification matrix.
 - **M6 playback depth**: audio track switching, embedded+sidecar subtitles,
   HDR/DV mode verification matrix on the TV, chapters.
 - **M7 hardening**: soak tests, error taxonomy UI, OpenWiki + docs refresh,
