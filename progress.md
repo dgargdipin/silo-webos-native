@@ -944,3 +944,9 @@ vendoring manifest/README (final review)`):
   a completion upsert, and failed/uncertain/rejected writes are logged instead
   of being reported as saved. With no verified directory the app runs
   session-only and says so.
+- Astra periodic review 02 (STOP-AND-FIX) recorded, and the coordinator-side
+  fixes it named are in: status text and logs use redacted URIs, resume and
+  history use the stable media identity instead of the URL, and /state's
+  player object is built through the shared playback-evidence schema (nullable
+  unknowns) with the terminal attempt record retained after teardown instead of
+  being blanked.

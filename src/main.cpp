@@ -15,6 +15,7 @@
 
 #include "version.hpp"
 #include "platform/debug_server.hpp"
+#include "platform/playback_evidence.hpp"
 #include "platform/headless_shell.hpp"
 #include "platform/qa_launch.hpp"
 
@@ -43,11 +44,13 @@ extern "C" {
 #include <nlohmann/json.hpp>
 
 #include "platform/debug_server.hpp"
+#include "platform/playback_evidence.hpp"
 #include "platform/shell_runtime.hpp"
 #include "platform/surface.hpp"
 #include "ui/shell_paint.hpp"
 #ifdef SILO_HAVE_FFMPEG
 #include "media/library_store.hpp"
+#include "media/redact.hpp"
 #include "media/state_directory.hpp"
 #include "media/state_worker.hpp"
 #include "media/player_session.hpp"
@@ -653,6 +656,7 @@ int main(int argc, char** argv) {
     constexpr int kWindowReadyTimeoutMs = 5000;
     // Last frame-thread state published to /state (frame thread only reads
     // and writes it; the server keeps its own immutable copy).
+    platform::PlaybackEvidence evidence;
     std::string sessionPlayerJson = "{}";
     bool sessionActive = false;
     int64_t lastProgressPersistNs = 0;
@@ -671,13 +675,14 @@ int main(int argc, char** argv) {
     auto saveProgress = [&](const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri) {
         if (uri.empty() || !snap.hasPosition) return;
+        const std::string id = media::mediaIdentity(uri);
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
         ++progressRevision;
         if (naturalEnd) {
             media::CompletionUpdate update;
-            update.id = uri;
+            update.id = id;
             update.sourceUri = uri;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
@@ -685,7 +690,7 @@ int main(int argc, char** argv) {
             stateWorker.complete(std::move(update));
         } else {
             media::ProgressUpdate update;
-            update.id = uri;
+            update.id = id;
             update.sourceUri = uri;
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
@@ -707,18 +712,23 @@ int main(int argc, char** argv) {
         // Natural completion is only committed after a successful unload:
         // a teardown that did not happen must not retire the resume point.
         const media::SessionSnapshot terminal = session->snapshot();
+        platform::EvidenceDiagnostics diagForEvidence;
+        diagForEvidence.mode = "production";
         const std::string uri = sessionUri;
         std::string stopError;
         const bool stopped = session->stop(stopError);
         // A teardown that did not happen must not retire the resume point.
         saveProgress(terminal, naturalEnd && stopped, uri);
         if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
+        // The attempt's record is frozen with its terminal outcome; /state keeps
+        // answering what happened after the session object is gone.
+        evidence.observe(terminal, session->route(), player::PipelineStats{});
+        sessionPlayerJson = evidence.json(diagForEvidence);
         session.reset();
         sessionDemux.close();
         sessionPlaying.store(false);
         sessionActive = false;
         sessionUri.clear();
-        sessionPlayerJson = "{}";
         if (shellRuntime) {
             if (!stopped)
                 shellRuntime->setSourceStatus("Stop failed: " + stopError);
@@ -1138,7 +1148,9 @@ int main(int argc, char** argv) {
             if (const auto open = shellRuntime->takePendingOpen()) {
                 pendingOpenUri = open->uri;
                 pendingOpenAt = now;
-                shellRuntime->setSourceStatus("Opening " + open->uri);
+                // A signed link's path can carry credentials: status text is
+                // diagnostics, so it only ever shows the redacted form.
+                shellRuntime->setSourceStatus("Opening " + media::redactUri(open->uri));
             }
             if (!session && !pendingOpenUri.empty()) {
                 const bool windowReady = surface.exportedReady() && !surface.exportedWindowId().empty();
@@ -1160,17 +1172,20 @@ int main(int argc, char** argv) {
                     media::PlaybackRequest req;
                     req.source.uri = uri;
                     req.windowId = surface.exportedWindowId();
-                    if (const media::LibraryEntry* entry = libraryFind(uri)) {
+                    // Identity is stable (path+size+mtime locally, catalogue id
+                    // for network); the URI is only the current locator.
+                    if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
                         if (!entry->watched) req.startPositionNs = entry->positionNs;
                     }
                     std::string openError;
+                    const std::string sessionId = media::mediaIdentity(uri);
                     if (session->open(req, openError)) {
                         sessionUri = uri;
                         sessionPlaying.store(true);
                         sessionActive = true;
                         lastProgressPersistNs = monoNs;
-                        shellRuntime->setSourceStatus("Playing " + uri);
-                        std::cout << "silo: session playing " << uri << std::endl;
+                        shellRuntime->setSourceStatus("Playing " + media::redactUri(uri));
+                        std::cout << "silo: session playing " << media::redactText(uri) << std::endl;
                     } else {
                         std::string ignored;
                         session->stop(ignored);
@@ -1214,47 +1229,16 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            // Publish the session's immutable evidence once per frame: /state
-            // must describe the production attempt, not a stale default.
+            // Publish the session's immutable evidence once per frame through
+            // the shared schema (nullable unknowns, no inferred facts).
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
-                const auto& route = session->route();
-                nlohmann::json j;
-                j["active"] = true;
-                j["state"] = static_cast<int>(snap.state);
-                j["error"] = snap.error.empty() ? nlohmann::json(nullptr)
-                                                : nlohmann::json(snap.error);
-                j["position"] = snap.hasPosition ? nlohmann::json(snap.positionNs)
-                                                 : nlohmann::json(nullptr);
-                j["requestedPosition"] = snap.requestedPositionNs;
-                j["duration"] = snap.durationNs;
-                j["firstFrame"] = snap.firstFrameSeen;
-                j["videoStream"] = snap.videoStream;
-                j["audioStream"] = snap.audioStream;
-                j["poll"] = {{"fedVideo", snap.fedVideo}, {"fedAudio", snap.fedAudio},
-                             {"skipped", snap.skipped}, {"refused", snap.refused}};
-                j["route"] = {{"videoCodec", route.videoCodec},
-                              {"width", route.width},
-                              {"height", route.height},
-                              {"dolbyProfile", route.dolbyProfile},
-                              {"dolbyDualTrack", route.dolbyDualTrack},
-                              {"audioCodec", route.audio.wireCodec},
-                              {"audioPassthrough", !route.audio.softwareOutput}};
-                sessionPlayerJson = j.dump(-1, ' ', false,
-                                           nlohmann::json::error_handler_t::replace);
-            }
-            // Apply bounded state-worker results on the frame thread. The
-            // published library is the committed snapshot, never a guess.
-            for (int i = 0; i < 8; ++i) {
-                std::optional<media::StateResult> result = stateWorker.poll();
-                if (!result) break;
-                if (result->library) library = result->library;
-                if (result->outcome == media::StateOutcome::Failed ||
-                    result->outcome == media::StateOutcome::Uncertain ||
-                    result->outcome == media::StateOutcome::Rejected) {
-                    std::cout << "silo: state " << static_cast<int>(result->outcome)
-                              << ": " << result->error << std::endl;
-                }
+                evidence.observe(snap, session->route(), player::PipelineStats{});
+                platform::EvidenceDiagnostics diag;
+                diag.mode = "production";
+                diag.exportedReady = surface.exportedReady();
+                sessionPlayerJson = evidence.json(diag);
+                sessionActive = snap.phase != media::SessionPhase::Terminal;
             }
             shellRuntime->step(now);
             // While a direct-play session owns the video plane the shell must
