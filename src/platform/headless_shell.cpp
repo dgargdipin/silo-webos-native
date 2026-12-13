@@ -1,7 +1,11 @@
 #include "platform/headless_shell.hpp"
 
 #include <chrono>
+#include <cstdlib>
+#include <string>
 #include <thread>
+
+#include <nlohmann/json.hpp>
 
 #include "platform/frame_png.hpp"
 #include "platform/shell_runtime.hpp"
@@ -14,7 +18,13 @@ namespace platform {
 int runHeadlessShell(const debugapi::Config& config) {
     using namespace std::chrono_literals;
     ui::FrameTime frameNow = std::chrono::steady_clock::now();
-    ShellRuntime runtime(frameNow);
+    // Mirror production: when a state directory is configured, the headless
+    // app opens the same sources route instead of the M2 fixture shell, so the
+    // QA rehearsal exercises the real navigation.
+    std::string sourcesPath;
+    if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir)
+        sourcesPath = std::string(dir) + "/sources.json";
+    ShellRuntime runtime(frameNow, sourcesPath);
     debugapi::Server server;
     // A valid snapshot exists before the listener starts (pollers must
     // never observe the default empty state).
@@ -27,11 +37,39 @@ int runHeadlessShell(const debugapi::Config& config) {
         ack.error = error;
         return ack;
     });
+    // Same admission path as the device: /sources queues a frame-owned command
+    // and answers 202 + id, never "saved".
+    server.setSourceHandler([&runtime](const std::string& uri, bool add) {
+        debugapi::Server::CommandAck ack;
+        std::string error;
+        ack.id = runtime.submit(add ? ShellRuntime::CommandOp::AddSource
+                                    : ShellRuntime::CommandOp::RemoveSource,
+                                ui::RemoteKey::Enter, uri, error);
+        ack.accepted = ack.id != 0;
+        ack.error = error;
+        return ack;
+    });
+    server.setCommandLookup([&runtime](std::uint64_t id) -> std::string {
+        std::string error;
+        std::uint64_t generation = 0;
+        const auto state = runtime.completion(id, error, generation);
+        const char* name = "pending";
+        switch (state) {
+            case ShellRuntime::CommandResult::State::Applied: name = "applied"; break;
+            case ShellRuntime::CommandResult::State::Rejected: name = "rejected"; break;
+            case ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
+            case ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
+            default: break;
+        }
+        return nlohmann::json{{"id", id}, {"state", name}, {"error", error},
+                              {"routeGeneration", generation}}
+            .dump();
+    });
     server.setScreenshotProvider([&runtime, &frameNow](std::string& png) {
         // Same paint list the GLES backend draws on device; the host
         // reference rasterizes it deterministically.
-        const std::vector<ui::PaintRect> paint = ui::buildShellPaint(
-            runtime.shell(), frameNow, ui::Rgb{0x12, 0x34, 0x56});
+        const std::vector<ui::PaintRect> paint =
+            runtime.paint(frameNow, ui::Rgb{0x12, 0x34, 0x56});
         png = encodeFramePng(rasterizeShell(1920, 1080, paint), 1920, 1080);
         return !png.empty();
     });
