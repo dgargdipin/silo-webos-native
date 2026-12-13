@@ -17,6 +17,7 @@
 #include "ui/add_source_screen.hpp"
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
+#include "ui/text_engine.hpp"
 
 namespace platform {
 
@@ -134,6 +135,20 @@ public:
     const std::string& route() const { return route_; }
     // Ordered paint list for the active route (shell fixture or Sources).
     std::vector<ui::PaintRect> paint(ui::FrameTime now, ui::Rgb clear) const;
+    // One frame the production renderer draws: the same route paint plus the
+    // glyph quads a textured painter samples from the atlas. The full-canvas
+    // clear is the first rectangle, so a playback overlay (which never clears)
+    // is built by the overlay painter instead.
+    struct RouteFrame {
+        std::vector<ui::PaintRect> rectangles;
+        std::vector<ui::GlyphQuad> glyphs;
+        bool textOk = true;
+        std::string textError;
+    };
+    RouteFrame paintFrame(ui::FrameTime now, ui::Rgb clear);
+    // The production text face. A null or unloaded engine keeps the baked
+    // bitmap font, and /state publishes which one painted and why.
+    void setTextEngine(const ui::TextEngine* engine) { textEngine_ = engine; }
     // Source management for the debug API / tests: validates through
     // SourcesModel and only then changes the visible list, so a mutation is
     // never reported Applied when its write failed.
@@ -196,6 +211,9 @@ private:
     std::function<bool(ui::RemoteKey, ui::FrameTime)> playerInput_;
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
+    const ui::TextEngine* textEngine_ = nullptr;
+    // Retained frame buffers: a warm frame allocates nothing.
+    ui::FramePainter painter_;
 };
 
 } // namespace platform

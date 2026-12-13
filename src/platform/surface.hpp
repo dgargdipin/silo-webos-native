@@ -10,6 +10,8 @@
 
 #include "platform/remote_input.hpp"
 #include "platform/rolling_timing.hpp"
+#include "ui/glyph_atlas.hpp"
+#include "ui/shell_paint.hpp"
 #include "ui/paint.hpp"
 
 namespace platform {
@@ -38,19 +40,23 @@ enum class FrameSource { Hello, Shell, Playback };
 struct CaptureRedraw {
     bool versionText = false;
     std::vector<ui::PaintRect> paint;
+    std::vector<ui::GlyphQuad> glyphs; // textured text of the same shell frame
 };
 
-// Capture replays the shell paint list and re-renders the hello frame.
-// Playback has nothing to redraw: the exported video plane cannot be
-// reproduced, and the version texture must never come back over it.
-inline CaptureRedraw captureRedraw(FrameSource source, std::span<const ui::PaintRect> shellPaint) {
+// Capture replays the shell paint list (rectangles and glyph quads) and
+// re-renders the hello frame. Playback has nothing to redraw: the exported
+// video plane cannot be reproduced, and the version texture must never come
+// back over it.
+inline CaptureRedraw captureRedraw(FrameSource source, std::span<const ui::PaintRect> shellPaint,
+                                   std::span<const ui::GlyphQuad> shellGlyphs) {
     switch (source) {
         case FrameSource::Shell:
-            return {false, std::vector<ui::PaintRect>(shellPaint.begin(), shellPaint.end())};
+            return {false, std::vector<ui::PaintRect>(shellPaint.begin(), shellPaint.end()),
+                    std::vector<ui::GlyphQuad>(shellGlyphs.begin(), shellGlyphs.end())};
         case FrameSource::Playback: return {};
         case FrameSource::Hello: break;
     }
-    return {true, {}};
+    return {true, {}, {}};
 }
 
 // GL clip-space bounds of a pixel rect on a frameW x frameH canvas (y down).
@@ -72,12 +78,19 @@ public:
     // Split render/present so capture can run before swap (Task 5).
     bool renderFrame(); // existing hello render + subtitle overlay, no swap
     bool renderFrame(std::span<const ui::PaintRect> paint); // shell paint + overlay
+    // Production text: the atlas sheet is uploaded once per revision and every
+    // text run is drawn as textured quads instead of per-pixel rectangles.
+    void setGlyphSource(const ui::GlyphAtlas* atlas) { glyphAtlas_ = atlas; }
+    bool renderFrame(std::span<const ui::PaintRect> paint,
+                     std::span<const ui::GlyphQuad> glyphs);
     // Production playback: transparent clear + overlay only. The hello/version
     // texture must never be composited over the exported video plane.
     bool renderFramePlayback();
     // Playback composite with UI overlay rects between the video plane and the
     // subtitle overlay (bounded entry for later HUD work).
     bool renderFramePlayback(std::span<const ui::PaintRect> paint);
+    bool renderFramePlayback(std::span<const ui::PaintRect> paint,
+                             std::span<const ui::GlyphQuad> glyphs);
     void presentFrame(); // eglSwapBuffers + present timing
     // Render (no swap) and read back the frame as an in-memory PNG.
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
@@ -127,6 +140,7 @@ public:
 private:
     bool render(); // clear + text quad + overlay, no swap
     GlesShellPainter* shellPainter(); // lazily created device painter
+    void drawGlyphs(std::span<const ui::GlyphQuad> glyphs); // textured text
     void drawOverlayQuad(); // sets its own program, blend and vertex attribs
 
     int width_ = 1920;
@@ -159,7 +173,10 @@ private:
     void* compositor_ = nullptr;
     void* exported_ = nullptr;
     void* shellPainter_ = nullptr; // GlesShellPainter* (device only)
+    void* textPainter_ = nullptr; // GlesTextPainter* (device only)
+    const ui::GlyphAtlas* glyphAtlas_ = nullptr;
     std::vector<ui::PaintRect> lastPaint_; // shell paint, replayed by capture
+    std::vector<ui::GlyphQuad> lastGlyphs_; // shell text, replayed by capture
     FrameSource frameSource_ = FrameSource::Hello;
     mutable std::mutex exportedMutex_;
     std::string exportedWindowId_;

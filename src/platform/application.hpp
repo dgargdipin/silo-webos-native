@@ -3,12 +3,18 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include "platform/debug_server.hpp"
 #include "platform/shell_runtime.hpp"
 #include "ui/player_hud.hpp"
+#include "ui/resume_prompt.hpp"
+
+namespace ui {
+class TextEngine;
+}
 
 namespace platform {
 
@@ -41,26 +47,56 @@ struct CommandAck {
 // routes into it, so it publishes the same result type.
 using CommandResult = ShellRuntime::CommandResult;
 
+// What the probe proved about the opened resource. A resource that proved no
+// identity may still play; it may never be resumed against.
+struct ProbeFacts {
+    std::string resourceIdentity; // empty: the source proved none (a signed URL)
+    // The immutable chapter list of the probed resource, null when it has none.
+    std::shared_ptr<const player::ChapterNavigation> chapters;
+};
+
+// What durable storage remembers about one source, keyed by its stable
+// identity. An empty `identity` means none could be observed: no resume.
+struct ResumeFacts {
+    std::string identity;
+    bool watched = false;
+    std::int64_t positionNs = 0;
+};
+
 // What the application may ask of one playback attempt. The device binds these
 // to media::PlayerSession; a test binds them to a recording stub, so the
 // controller itself contains no media, Wayland or EGL call.
 struct PlayerBinding {
     enum class OpenState {
-        Probing, // result still pending: poll() answers
-        Opened,  // the attempt owns the video plane now
-        Failed,  // the attempt is over; error says why
+        Probing,              // the probe is still running: poll() answers
+        AwaitingStartDecision, // the inventory exists and nothing is playing yet
+        Opened,               // the attempt is playing (a synchronous caller)
+        Failed,               // the attempt is over; error says why
     };
-    // Admit one attempt into the exported window.
+    // Admit one attempt into the exported window. The probe only; the start
+    // position is decided in start() so a resume is never taken by default.
     std::function<OpenState(const std::string& uri, const std::string& windowId,
-                            std::string& error)> open;
+                            std::string& error)>
+        open;
     // While open() reported Probing: this frame's answer. A late Opened for an
     // abandoned attempt must be stopped by the binding, never revived here.
     std::function<OpenState(std::string& error)> poll;
+    // Facts of the probed resource, available once the probe reported
+    // AwaitingStartDecision (and until the attempt is torn down).
+    std::function<ProbeFacts()> probe;
+    // Start the probed resource at `startNs` on the same demux attempt. The
+    // value comes from the viewer's answer, never from the stored checkpoint.
+    std::function<bool(std::int64_t startNs, std::string& error)> start;
     std::function<bool(std::string& error)> pause;
+    // Admit a paused attempt: the transport resume, not the resume offer.
     std::function<bool(std::string& error)> resume;
     // Cancel a probing attempt or stop a playing one.
     std::function<bool(std::string& error)> stop;
     std::function<bool(std::int64_t targetNs, std::string& error)> seekTo;
+    // Jump to chapter `index` through the ordinary seek path.
+    std::function<bool(int index, std::string& error)> seekChapter;
+    // Library lookup for one source URI (identity, watched flag, position).
+    std::function<ResumeFacts(const std::string& uri)> resumeFacts;
     // True while the attempt exists, probing or playing.
     std::function<bool()> active;
     std::function<ui::PlayerHudModel()> hudModel;
@@ -75,12 +111,23 @@ struct AppSnapshot {
 };
 
 // Frame-owned application service: the one bounded command FIFO for physical
-// and debug input, the pending-open lifecycle (window wait, probing, timeout,
-// cancellation) and the player's input and transport. The HUD is applied but
-// not yet composited: overlay composition stays the current paint path.
+// and debug input, the pending-open lifecycle (window wait, the probe, the
+// resume decision, cancellation) and the player's input and transport. It owns
+// the playback overlay (HUD, chapter menu, resume offer); the video plane and
+// the screens below stay with their owners.
 class Application {
 public:
     static constexpr int kWindowReadyTimeoutMs = 5000;
+    // Resume policy: an offer from 10 s onward, retirement on a confirmed
+    // natural end or verified progress reaching 95% of a KNOWN duration. An
+    // unknown duration retires only on a confirmed natural end.
+    static constexpr std::int64_t kResumeOfferMinNs = 10'000'000'000LL;
+    static constexpr int kResumeRetirePercent = 95;
+    static bool shouldOfferResume(bool identityKnown, bool watched, std::int64_t positionNs);
+    // `naturalEnd` must be observed, never assumed: a failed seek or a
+    // cancelled open cannot retire progress.
+    static bool shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
+                                     bool naturalEnd);
 
     // An empty `player` binding means no playback route (headless shell).
     Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player = {});
@@ -96,32 +143,57 @@ public:
     const AppSnapshot& snapshot() const { return snapshot_; }
     // The player overlay while an attempt owns the surface, null otherwise.
     const ui::PlayerHud* hud() const { return hud_.get(); }
+    // The resume offer on screen, null when the viewer is not being asked.
+    const ui::ResumePrompt* resumePrompt() const { return resumePrompt_.get(); }
+    // Production text: the FreeType face every route paints with. A null or
+    // unloaded engine keeps the baked bitmap font, and /state says why.
+    void setTextEngine(const ui::TextEngine* engine);
+    const ui::TextEngine* textEngine() const { return textEngine_; }
     // The list's status line: the player binding reports terminal outcomes
     // through it (playback failures, stop failures, finished).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
-    std::vector<ui::PaintRect> paint(ui::FrameTime now, ui::Rgb clear) const;
+    // Screen route paint list plus glyph quads for a textured painter.
+    ShellRuntime::RouteFrame paintFrame(ui::FrameTime now, ui::Rgb clear);
+    // What the player route paints over the exported video plane: nothing when
+    // the chrome is hidden, never a full-canvas clear.
+    ShellRuntime::RouteFrame overlayFrame(ui::FrameTime now);
 
 private:
     enum class Phase {
         Idle,           // the list owns the input
         AwaitingWindow, // pending open, waiting for the exported plane
-        Probing,        // attempt admitted, result not yet known
+        Probing,        // attempt admitted, inventory not published yet
+        Deciding,       // the resume offer is on screen, nothing is playing
         Playing,
     };
     // Offers one admitted key to the player; false = the screen below owns it.
     bool handleKey(ui::RemoteKey key, ui::FrameTime now);
     void applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now);
     void beginAttempt(const WindowState& window, ui::FrameTime now);
+    // The probe finished: validate the resource identity, then offer the
+    // remembered position or start the attempt at zero.
+    void openDecision(ui::FrameTime now);
+    // The viewer's answer (or the absence of an offer) becomes the request.
+    void beginPlayback(std::int64_t startNs, ui::FrameTime now);
+    int chapterIndexForTarget(std::int64_t targetNs) const;
     void cancelPending(const std::string& status);
     void finishAttempt();
     void refreshSnapshot();
 
     std::unique_ptr<ShellRuntime> shell_;
     PlayerBinding player_;
+    const ui::TextEngine* textEngine_ = nullptr;
     Phase phase_ = Phase::Idle;
     std::string pendingUri_;
     ui::FrameTime pendingAt_{};
     std::unique_ptr<ui::PlayerHud> hud_;
+    std::unique_ptr<ui::ResumePrompt> resumePrompt_;
+    ProbeFacts probe_;
+    debugapi::ResumeState resume_;
+    std::shared_ptr<const player::ChapterNavigation> chapters_;
+    int requestedChapter_ = -1;
+    std::optional<std::int64_t> positionNs_;
+    ui::FramePainter painter_;
     AppSnapshot snapshot_;
 };
 

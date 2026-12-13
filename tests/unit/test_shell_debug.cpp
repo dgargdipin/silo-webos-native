@@ -78,6 +78,19 @@ TEST_CASE("m2 debug publishes a complete shell tree") {
     CHECK(j["player"]["trackStates"]["audioStreamIndex"].is_null());
     CHECK(j["player"]["trackStates"]["subtitleStreamIndex"].is_null());
 
+    // Typed playback-loop additions: an unknown fact is null, never a zero.
+    CHECK_FALSE(j["resume"]["identityKnown"]);
+    CHECK(j["resume"]["offeredPositionNs"].is_null());
+    CHECK(j["resume"]["decision"].is_null());
+    CHECK_FALSE(j["resume"]["watched"]);
+    CHECK(j["ui"]["chapter"].is_null());
+    CHECK_FALSE(j["ui"]["hud"]["visible"]);
+    // No text engine on the headless runtime: the baked font is the fallback,
+    // and the reason is published instead of silently substituted.
+    CHECK(j["font"]["backend"] == "bitmap");
+    REQUIRE_FALSE(j["font"]["fallbackReason"].is_null());
+    CHECK(j["font"]["fallbackReason"] == "no text engine");
+
     // Nonempty diagnostics flow into the same player object.
     platform::PlayerDiagnostics diag;
     diag.subtitleInventory = {{2, "ass"}};

@@ -3,8 +3,12 @@
 // over the exported video plane.
 #include <doctest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <vector>
 
+#include "media/sources_model.hpp"
+#include "platform/application.hpp"
 #include "platform/surface.hpp"
 
 namespace {
@@ -47,20 +51,104 @@ TEST_CASE("v1 capture after playback redraws nothing") {
     // The shell frame is still the stored paint when playback starts; capture
     // must not replay it (or the version texture) over the video plane.
     const platform::CaptureRedraw redraw =
-        platform::captureRedraw(platform::FrameSource::Playback, kShellPaint);
+        platform::captureRedraw(platform::FrameSource::Playback, kShellPaint, {});
     CHECK_FALSE(redraw.versionText);
     CHECK(redraw.paint.empty());
 }
 
 TEST_CASE("v1 capture keeps the M2 shell and hello redraw paths") {
     const platform::CaptureRedraw shell =
-        platform::captureRedraw(platform::FrameSource::Shell, kHudPaint);
+        platform::captureRedraw(platform::FrameSource::Shell, kHudPaint, {});
     CHECK_FALSE(shell.versionText);
     REQUIRE(shell.paint.size() == kHudPaint.size());
     for (size_t i = 0; i < kHudPaint.size(); ++i) CHECK(shell.paint[i] == kHudPaint[i]);
 
     const platform::CaptureRedraw hello =
-        platform::captureRedraw(platform::FrameSource::Hello, kHudPaint);
+        platform::captureRedraw(platform::FrameSource::Hello, kHudPaint, {});
     CHECK(hello.versionText);
     CHECK(hello.paint.empty());
+}
+
+namespace {
+
+constexpr int kCanvasW = 1920;
+constexpr int kCanvasH = 1080;
+
+// A rectangle that paints every pixel of the canvas: what must never appear on
+// the playback route, because the exported video plane sits below this surface.
+bool coversCanvas(const std::vector<ui::PaintRect>& rects) {
+    for (const ui::PaintRect& r : rects)
+        if (r.rect.x <= 0 && r.rect.y <= 0 && r.rect.w >= kCanvasW && r.rect.h >= kCanvasH)
+            return true;
+    return false;
+}
+
+std::filesystem::path oneSource() {
+    namespace fs = std::filesystem;
+    const fs::path media = fs::temp_directory_path() / "silo-capture-playback.mkv";
+    std::ofstream(media) << "x";
+    const fs::path list = fs::temp_directory_path() / "silo-capture-playback.json";
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add(media.string(), error));
+    REQUIRE(model.save(list.string(), error));
+    return list;
+}
+
+// The minimum playback binding: one opened attempt and a running HUD.
+platform::PlayerBinding playbackBinding() {
+    platform::PlayerBinding b;
+    b.open = [](const std::string&, const std::string&, std::string&) {
+        return platform::PlayerBinding::OpenState::Opened;
+    };
+    b.poll = [](std::string&) { return platform::PlayerBinding::OpenState::Opened; };
+    b.pause = [](std::string&) { return true; };
+    b.resume = [](std::string&) { return true; };
+    b.stop = [](std::string&) { return true; };
+    b.seekTo = [](std::int64_t, std::string&) { return true; };
+    b.active = [] { return true; };
+    b.hudModel = [] {
+        ui::PlayerHudModel model;
+        model.title = "Fixture";
+        model.positionNs = 60'000'000'000LL;
+        model.durationNs = 600'000'000'000LL;
+        return model;
+    };
+    b.evidence = [] { return std::string("{}"); };
+    return b;
+}
+
+} // namespace
+
+TEST_CASE("no full-screen opaque clear during playback") {
+    const auto list = oneSource();
+    // enableSources: the real Sources route even without a durable list.
+    auto shell = std::make_unique<platform::ShellRuntime>(ui::FrameTime{}, "",
+                                                          /*enableSources=*/true);
+    // The Sources route with the fixture row focused: Enter opens it.
+    const platform::SourceResult added = shell->addSource(
+        (std::filesystem::temp_directory_path() / "silo-capture-playback.mkv").string());
+    REQUIRE(added.outcome == platform::SourceOutcome::SessionOnly);
+    platform::Application app(std::move(shell), playbackBinding());
+    REQUIRE(app.submit({platform::AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(ui::FrameTime{}, platform::WindowState{true, "win-1"});
+    REQUIRE(app.snapshot().playerOwnsSurface);
+    // The screen route paints its clear first: the checker below is not vacuous.
+    const platform::ShellRuntime::RouteFrame screen =
+        app.paintFrame(ui::FrameTime{}, ui::Rgb{0x12, 0x34, 0x56});
+    CHECK(coversCanvas(screen.rectangles));
+    // The playback route never does: the HUD panel and the chapter list are the
+    // only things above the video plane.
+    const platform::ShellRuntime::RouteFrame overlay = app.overlayFrame(ui::FrameTime{});
+    CHECK_FALSE(coversCanvas(overlay.rectangles));
+    CHECK_FALSE(overlay.rectangles.empty());
+    // And a capture of that frame redraws neither the shell paint nor the clear.
+    const platform::CaptureRedraw redraw = platform::captureRedraw(
+        platform::FrameSource::Playback, screen.rectangles, screen.glyphs);
+    CHECK_FALSE(redraw.versionText);
+    CHECK(redraw.paint.empty());
+    CHECK(redraw.glyphs.empty());
+    std::error_code ec;
+    std::filesystem::remove(std::filesystem::path(list).replace_extension(".mkv"), ec);
+    std::filesystem::remove(list, ec);
 }

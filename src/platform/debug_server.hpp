@@ -64,6 +64,39 @@ struct Element {
     std::optional<std::string> parentId; // nullopt for the root
 };
 
+// Resume state of the current attempt. An offer is a request the viewer has
+// not answered yet, never a decision already taken: `decision` is null until
+// an offer exists, "pending" while it is on screen and the chosen answer after
+// that. A remembered position is only ever used when the resource identity is
+// known (`identityKnown`), so an unproven source never resumes.
+struct ResumeState {
+    bool identityKnown = false;
+    std::optional<std::int64_t> offeredPositionNs;
+    std::optional<std::string> decision;
+    bool watched = false;
+};
+
+// Chapter position of the current attempt. `currentIndex` is the chapter the
+// observed position is inside, `requestedIndex` the chapter the viewer last
+// asked for; they stay separate facts (a seek lands on a keyframe).
+struct ChapterState {
+    int count = 0;
+    std::optional<int> currentIndex;
+    std::optional<int> requestedIndex;
+};
+
+struct UiState {
+    bool hudVisible = false;
+    std::optional<ChapterState> chapter; // null when the attempt has no chapters
+};
+
+// Which text backend actually painted the last frame, and why the baked
+// bitmap font was used instead (`fallbackReason` is null when FreeType drew).
+struct FontState {
+    std::string backend = "bitmap";
+    std::optional<std::string> fallbackReason = "no text engine";
+};
+
 // Snapshot the (future) UI fills; M0 fills the hello state. `player` is a
 // raw JSON object string ({} in M0). Backward-compatible Task 5 fields
 // (state/width/height/frames/presentErrors) ride along.
@@ -78,6 +111,9 @@ struct State {
     int height = 1080;
     uint64_t frames = 0;
     uint64_t presentErrors = 0;
+    ResumeState resume;
+    UiState ui;
+    FontState font;
 };
 
 class Server {

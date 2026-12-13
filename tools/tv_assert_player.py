@@ -116,6 +116,33 @@ def command_outcome(final, allow_session_only):
     raise AssertionError("source add did not settle as applied (state=%r)" % (state,))
 
 
+def resume_decision_of(state):
+    """The resume decision of the current attempt: null, "pending", "resume",
+    "startOver" or "cancel". An offer is a request, never a decision."""
+    resume = (state or {}).get("resume")
+    if not isinstance(resume, dict):
+        return None
+    decision = resume.get("decision")
+    return decision if isinstance(decision, str) else None
+
+
+def resume_offer_is_honest(state):
+    """A pending offer must name a position; identity is reported separately."""
+    resume = (state or {}).get("resume")
+    if not isinstance(resume, dict):
+        return True
+    if resume.get("decision") != "pending":
+        return True
+    position = resume.get("offeredPositionNs")
+    return isinstance(position, int) and not isinstance(position, bool) and position >= 0
+
+
+def font_backend_of(state):
+    """Which text backend painted the last frame, or None when unpublished."""
+    font = (state or {}).get("font")
+    return font.get("backend") if isinstance(font, dict) else None
+
+
 def attempt_advances(attempt, previous):
     """A newer attempt id is required: a stale record cannot satisfy it."""
     if attempt is None:
@@ -186,10 +213,19 @@ def open_and_settle(api, previous_attempt, timeout_s=40):
     every attempt this run already inspected.
     """
     api.key("enter")
+    answered = [False]
 
     def player_ready():
         state = api.state()
         if not str(state.get("route", "")).startswith("player"):
+            return None
+        if resume_decision_of(state) == "pending":
+            # The resume offer is a request: answer it with the ordinary Enter
+            # key, once, and keep waiting for the attempt to start.
+            expect(resume_offer_is_honest(state), "a pending offer names no position", state)
+            if not answered[0]:
+                answered[0] = True
+                api.key("enter")
             return None
         player = player_of(state)
         return (state, player) if attempt_of(player) is not None else None
@@ -242,9 +278,20 @@ def leave_player(api, timeout_s=25):
     return wait_for(on_list, timeout_s, "return to the list")
 
 
-def run_flow(api, uri, allow_session_only):
+def run_flow(api, uri, allow_session_only, require_freetype=False):
     st = api.state()
     expect(st.get("route") in ("sources", "home"), "cold launch is not on a list route", st)
+    # Production typography: the packaged face is the backend, and a bitmap
+    # fallback must name its reason instead of substituting silently.
+    font = st.get("font") if isinstance(st.get("font"), dict) else {}
+    expect(font.get("backend") in ("freetype", "bitmap"),
+           "font backend is not published", st)
+    if require_freetype:
+        expect(font.get("backend") == "freetype",
+               "the packaged FreeType face did not load (backend=%r reason=%r)"
+               % (font.get("backend"), font.get("fallbackReason")), st)
+    if font.get("backend") == "bitmap":
+        expect(bool(font.get("fallbackReason")), "bitmap fallback names no reason", st)
 
     # 1. Add a source; admission is not success, and session-only is not
     #    durability unless this run explicitly requested it.
@@ -324,6 +371,21 @@ def self_test():
     expect(not attempt_advances(3, 4), "a stale attempt id must be refused")
     expect(not attempt_advances(None, None), "a missing attempt id must be refused")
 
+    # Resume decisions are nullable, and a pending offer must name a position.
+    expect(resume_decision_of({}) is None, "a missing resume group has no decision")
+    expect(resume_decision_of({"resume": {"decision": None}}) is None,
+           "a null decision must stay null")
+    expect(resume_decision_of({"resume": {"decision": "pending"}}) == "pending",
+           "a pending decision was not read")
+    expect(resume_offer_is_honest({"resume": {"decision": "pending",
+                                              "offeredPositionNs": 60000000000}}),
+           "an offered position is honest")
+    expect(not resume_offer_is_honest({"resume": {"decision": "pending",
+                                                  "offeredPositionNs": None}}),
+           "a pending offer without a position must fail")
+    expect(font_backend_of({"font": {"backend": "freetype"}}) == "freetype",
+           "font backend not read")
+
     # Terminal evidence requires the cleanup to be resolved.
     pending = {"session": {"phase": "terminal", "cleanup": "pending"}}
     expect(not terminal_resolved(pending), "pending cleanup must not be terminal evidence")
@@ -385,7 +447,8 @@ def main():
                     break
             expect(base, "headless shell never reported its port")
             api = Api(base, args.token)
-        run_flow(api, args.uri, args.allow_session_only)
+        run_flow(api, args.uri, args.allow_session_only,
+                 require_freetype=bool(args.base_url))
         print("PLAYER QA: PASS")
         return 0
     except AssertionError as e:

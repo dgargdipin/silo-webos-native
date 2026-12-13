@@ -5,6 +5,7 @@
 #include <utility>
 
 #include "media/redact.hpp"
+#include "ui/text_engine.hpp"
 
 namespace platform {
 namespace {
@@ -12,6 +13,22 @@ namespace {
 const char* const kOpening = "Opening ";
 
 } // namespace
+
+bool Application::shouldOfferResume(bool identityKnown, bool watched,
+                                    std::int64_t positionNs) {
+    // A watched item has no resume point, and an unproven identity is never
+    // resumed against.
+    return identityKnown && !watched && positionNs >= kResumeOfferMinNs;
+}
+
+bool Application::shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
+                                       bool naturalEnd) {
+    if (naturalEnd) return true; // the only retirement an unknown duration has
+    if (durationNs <= 0) return false;
+    // 95% of a known duration. Both operands stay far below the int64 range a
+    // 1080p runtime can reach (a 100-minute film is 6e12 ns).
+    return positionNs * 100 >= durationNs * kResumeRetirePercent;
+}
 
 Application::Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player)
     : shell_(std::move(shell)), player_(std::move(player)) {
@@ -37,8 +54,57 @@ bool Application::enqueue(ui::RemoteKey key) { return shell_->enqueue(key); }
 
 CommandResult Application::completion(std::uint64_t id) const { return shell_->completion(id); }
 
-std::vector<ui::PaintRect> Application::paint(ui::FrameTime now, ui::Rgb clear) const {
-    return shell_->paint(now, clear);
+void Application::setTextEngine(const ui::TextEngine* engine) {
+    textEngine_ = engine;
+    shell_->setTextEngine(engine);
+}
+
+ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clear) {
+    return shell_->paintFrame(now, clear);
+}
+
+ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
+    ShellRuntime::RouteFrame frame;
+    if (resumePrompt_) {
+        // The offer covers the plane: it is decided before anything plays.
+        painter_.beginFrame();
+        ui::PaintContext context;
+        context.engine = textEngine_;
+        context.focusedId = resumePrompt_->focusedId();
+        const ui::PoseSource pose = [this, now](std::string_view id) {
+            return resumePrompt_->pose(id, now);
+        };
+        context.pose = &pose;
+        painter_.append(resumePrompt_->root(), context);
+    } else if (hud_) {
+        painter_.beginFrame();
+        ui::PaintContext context;
+        context.engine = textEngine_;
+        context.focusedId = hud_->focusedId();
+        const ui::PoseSource pose = [this, now](std::string_view id) {
+            return hud_->pose(id, now);
+        };
+        context.pose = &pose;
+        // appendTo() emits nothing at all while the chrome is hidden.
+        hud_->appendTo(painter_, context);
+        // The chapter list is its own overlay with its own focus.
+        if (const ui::ChapterMenu* menu = hud_->chapterMenu()) {
+            context.focusedId = menu->focusedId();
+            const ui::PoseSource menuPose = [menu, now](std::string_view id) {
+                return menu->pose(id, now);
+            };
+            context.pose = &menuPose;
+            painter_.append(menu->root(), context);
+        }
+    } else {
+        return frame;
+    }
+    const ui::UiFrame painted = painter_.finish();
+    frame.rectangles.assign(painted.rectangles.begin(), painted.rectangles.end());
+    frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
+    frame.textOk = painter_.textOk();
+    frame.textError = painter_.textError();
+    return frame;
 }
 
 bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
@@ -58,6 +124,28 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
             if (back) cancelPending("Cancelled");
             else applyKeyToPlayer(key, now);
             return true;
+        case Phase::Deciding: {
+            if (!resumePrompt_) return false;
+            // Every key belongs to the offer while it is on screen: the
+            // remembered position is only ever applied by the answer below.
+            switch (resumePrompt_->handleKey(key, now)) {
+                case ui::ResumePrompt::Choice::Resume:
+                    resume_.decision = "resume";
+                    beginPlayback(resumePrompt_->positionNs(), now);
+                    return true;
+                case ui::ResumePrompt::Choice::StartOver:
+                    resume_.decision = "startOver";
+                    beginPlayback(0, now);
+                    return true;
+                case ui::ResumePrompt::Choice::Cancel:
+                    resume_.decision = "cancel";
+                    cancelPending("Cancelled");
+                    return true;
+                case ui::ResumePrompt::Choice::None:
+                    return true;
+            }
+            return true;
+        }
         case Phase::Playing:
             applyKeyToPlayer(key, now);
             return true;
@@ -67,11 +155,12 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
 
 void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     if (!hud_) return;
+    const ui::PlayerHudModel model = player_.hudModel();
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
     switch (result.kind) {
         case ui::PlayerHud::Result::Kind::TogglePause: {
-            const bool paused = player_.hudModel().paused;
+            const bool paused = model.paused;
             const bool ok = paused ? player_.resume(error) : player_.pause(error);
             if (!ok) {
                 shell_->setSourceStatus(paused ? "Resume refused" : "Pause refused");
@@ -80,15 +169,36 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             }
             return;
         }
-        case ui::PlayerHud::Result::Kind::SeekTo:
-            if (!player_.seekTo(result.positionNs, error)) shell_->setSourceStatus("Seek refused");
+        case ui::PlayerHud::Result::Kind::SeekTo: {
+            // The chapter menu seeks by chapter: the index is what the session
+            // records as requested, the target is only the jump it lands on.
+            const int index = chapterIndexForTarget(result.positionNs);
+            const bool ok = index >= 0 ? player_.seekChapter(index, error)
+                                       : player_.seekTo(result.positionNs, error);
+            if (!ok) shell_->setSourceStatus("Seek refused");
             return;
+        }
         case ui::PlayerHud::Result::Kind::SeekRelative: {
-            const std::optional<std::int64_t> position = player_.hudModel().positionNs;
+            const std::optional<std::int64_t> position = model.positionNs;
             if (position && !player_.seekTo(*position + result.positionNs, error))
                 shell_->setSourceStatus("Seek refused");
             return;
         }
+        case ui::PlayerHud::Result::Kind::NextChapter:
+        case ui::PlayerHud::Result::Kind::PrevChapter: {
+            if (!chapters_) return;
+            const std::int64_t position = model.positionNs.value_or(0);
+            const int index = result.kind == ui::PlayerHud::Result::Kind::NextChapter
+                                  ? chapters_->nextIndex(position)
+                                  : chapters_->prevIndex(position);
+            if (index < 0) return; // the ends never wrap
+            requestedChapter_ = index;
+            if (!player_.seekChapter(index, error)) shell_->setSourceStatus("Chapter seek refused");
+            return;
+        }
+        case ui::PlayerHud::Result::Kind::OpenChapterMenu:
+            // The HUD owns the list; overlayFrame() paints it.
+            return;
         case ui::PlayerHud::Result::Kind::Back:
             // The HUD was hidden, so Back leaves playback.
             player_.stop(error);
@@ -96,11 +206,6 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             shell_->setSourceStatus("Stopped");
             return;
         case ui::PlayerHud::Result::Kind::None:
-        case ui::PlayerHud::Result::Kind::NextChapter:
-        case ui::PlayerHud::Result::Kind::PrevChapter:
-        case ui::PlayerHud::Result::Kind::OpenChapterMenu:
-            // Chapters are not offered by the player route this wave: the HUD
-            // only reports them when its model carries a chapter list.
             return;
     }
 }
@@ -108,34 +213,105 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
 void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     std::string error;
     const PlayerBinding::OpenState state = player_.open(pendingUri_, window.windowId, error);
-    pendingUri_.clear();
     hud_.reset();
+    resumePrompt_.reset();
+    probe_ = ProbeFacts{};
+    chapters_.reset();
+    requestedChapter_ = -1;
+    resume_ = debugapi::ResumeState{};
     if (state == PlayerBinding::OpenState::Failed) {
+        pendingUri_.clear();
         phase_ = Phase::Idle;
         shell_->setSourceStatus("Cannot play: " + error);
         return;
     }
-    phase_ = state == PlayerBinding::OpenState::Probing ? Phase::Probing : Phase::Playing;
     // The player owns the input from here: work admitted for the list is
     // cancelled instead of running against the player's screen.
     shell_->playerInputChanged();
+    if (state == PlayerBinding::OpenState::Opened) {
+        phase_ = Phase::Playing;
+        hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+        return;
+    }
+    phase_ = state == PlayerBinding::OpenState::AwaitingStartDecision ? Phase::Deciding
+                                                                     : Phase::Probing;
+    if (phase_ == Phase::Deciding) {
+        openDecision(now);
+        return;
+    }
+    // Probing: the attempt owns the plane before it plays, so its chrome is up
+    // while the inventory is still being read.
     hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
 }
 
+void Application::openDecision(ui::FrameTime now) {
+    hud_.reset(); // the decision replaces playback chrome with the offer
+    probe_ = player_.probe ? player_.probe() : ProbeFacts{};
+    const ResumeFacts stored =
+        player_.resumeFacts ? player_.resumeFacts(pendingUri_) : ResumeFacts{};
+    resume_ = debugapi::ResumeState{};
+    // A remembered position is only meaningful for the resource the probe
+    // proved: with no stored identity (a signed URL) nothing may resume, and a
+    // probe that proved a different identity is not the stored resource.
+    resume_.identityKnown = !stored.identity.empty() &&
+                            (probe_.resourceIdentity.empty() ||
+                             probe_.resourceIdentity == stored.identity);
+    resume_.watched = stored.watched;
+    if (!shouldOfferResume(resume_.identityKnown, stored.watched, stored.positionNs)) {
+        beginPlayback(0, now);
+        return;
+    }
+    resume_.offeredPositionNs = stored.positionNs;
+    resume_.decision = "pending";
+    resumePrompt_ = std::make_unique<ui::ResumePrompt>(stored.positionNs, now);
+    phase_ = Phase::Deciding;
+}
+
+void Application::beginPlayback(std::int64_t startNs, ui::FrameTime now) {
+    std::string error;
+    resumePrompt_.reset();
+    if (player_.start && !player_.start(startNs, error)) {
+        shell_->setSourceStatus("Cannot start: " + error);
+        cancelPending("Cannot play");
+        return;
+    }
+    phase_ = Phase::Playing;
+    chapters_ = probe_.chapters;
+    requestedChapter_ = -1;
+    positionNs_.reset();
+    hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+    // The chapter list is one shared immutable snapshot: a per-frame update
+    // never copies it.
+    hud_->setChapters(chapters_);
+}
+
+int Application::chapterIndexForTarget(std::int64_t targetNs) const {
+    if (!chapters_) return -1;
+    for (int i = 0; i < chapters_->count(); ++i)
+        if (chapters_->jumpTarget(i) == targetNs) return i;
+    return -1;
+}
+
 void Application::cancelPending(const std::string& status) {
-    if (phase_ == Phase::Probing) {
+    if (phase_ == Phase::Probing || phase_ == Phase::Playing || phase_ == Phase::Deciding) {
         std::string error;
         player_.stop(error); // a late probing result must not keep the plane
         shell_->playerInputChanged();
     }
     pendingUri_.clear();
     hud_.reset();
+    resumePrompt_.reset();
+    chapters_.reset();
+    requestedChapter_ = -1;
     phase_ = Phase::Idle;
     shell_->setSourceStatus(status);
 }
 
 void Application::finishAttempt() {
     hud_.reset();
+    resumePrompt_.reset();
+    chapters_.reset();
+    requestedChapter_ = -1;
     phase_ = Phase::Idle;
     pendingUri_.clear();
     shell_->playerInputChanged();
@@ -189,9 +365,17 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 finishAttempt();
                 break;
             }
+            if (state == PlayerBinding::OpenState::AwaitingStartDecision) {
+                openDecision(now);
+                break;
+            }
             phase_ = Phase::Playing;
+            hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
             break;
         }
+        case Phase::Deciding:
+            // Nothing advances until the viewer answers the offer.
+            break;
         case Phase::Playing: {
             // An attempt can end on its own (natural end, failure): the
             // retained evidence must stay answerable after the plane is gone.
@@ -200,9 +384,19 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         }
     }
     // The HUD follows the observed attempt every frame; a key is the only
-    // activity, so this is what auto-hides idle chrome.
-    if (hud_ && (phase_ == Phase::Probing || phase_ == Phase::Playing))
-        hud_->update(player_.hudModel(), now);
+    // activity, so this is what auto-hides idle chrome. The chapter list rides
+    // setChapters() once, so this per-frame update never copies it.
+    if (hud_ && (phase_ == Phase::Playing || phase_ == Phase::Probing)) {
+        const ui::PlayerHudModel model = player_.hudModel();
+        positionNs_ = model.positionNs;
+        ui::HudPlaybackState state;
+        state.title = model.title;
+        state.positionNs = model.positionNs;
+        state.durationNs = model.durationNs;
+        state.paused = model.paused;
+        state.chapterName = model.chapterName;
+        hud_->updatePlayback(state, now);
+    }
     refreshSnapshot();
 }
 
@@ -214,11 +408,27 @@ void Application::refreshSnapshot() {
         // attempt is gone, so the last non-empty evidence is never cleared.
         if (!evidence.empty()) snapshot_.state.player = evidence;
     }
-    snapshot_.playerOwnsSurface = phase_ == Phase::Probing || phase_ == Phase::Playing;
+    // Resume facts belong to the attempt that is being decided, never to the
+    // list underneath; both are cleared when no attempt exists.
+    snapshot_.state.resume = resume_;
+    snapshot_.state.ui.hudVisible = hud_ && hud_->visible();
+    if (chapters_ && !chapters_->empty()) {
+        debugapi::ChapterState chapter;
+        chapter.count = chapters_->count();
+        if (positionNs_) chapter.currentIndex = chapters_->currentIndex(*positionNs_);
+        if (requestedChapter_ >= 0) chapter.requestedIndex = requestedChapter_;
+        snapshot_.state.ui.chapter = chapter;
+    }
+    snapshot_.playerOwnsSurface =
+        phase_ == Phase::Probing || phase_ == Phase::Deciding || phase_ == Phase::Playing;
     if (!snapshot_.playerOwnsSurface) return;
     snapshot_.state.route = "player";
-    snapshot_.state.state = "player";
-    snapshot_.state.focusedElement = hud_ && hud_->visible() ? hud_->focusedId() : std::string();
+    snapshot_.state.state = phase_ == Phase::Deciding ? "resume" : "player";
+    if (resumePrompt_) {
+        snapshot_.state.focusedElement = resumePrompt_->focusedId();
+    } else {
+        snapshot_.state.focusedElement = hud_ && hud_->visible() ? hud_->focusedId() : std::string();
+    }
 }
 
 } // namespace platform

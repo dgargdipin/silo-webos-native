@@ -446,11 +446,34 @@ std::string Server::stateJson() {
         for (const std::string& l : log_) lines.push_back(l);
     }
     while (lines.size() > 50) lines.erase(lines.begin());
+    // Nullable on purpose: an unknown fact is null, never a comfortable zero.
+    json chapter = nullptr;
+    if (s.ui.chapter)
+        chapter = json{{"count", s.ui.chapter->count},
+                       {"currentIndex", s.ui.chapter->currentIndex
+                                            ? json(*s.ui.chapter->currentIndex)
+                                            : json(nullptr)},
+                       {"requestedIndex", s.ui.chapter->requestedIndex
+                                              ? json(*s.ui.chapter->requestedIndex)
+                                              : json(nullptr)}};
     json out = {{"route", s.route},
                 {"focusedElement", s.focusedElement},
                 {"elements", elements},
                 {"player", player},
                 {"log", lines},
+                {"resume",
+                 {{"identityKnown", s.resume.identityKnown},
+                  {"offeredPositionNs", s.resume.offeredPositionNs
+                                            ? json(*s.resume.offeredPositionNs)
+                                            : json(nullptr)},
+                  {"decision", s.resume.decision ? json(*s.resume.decision) : json(nullptr)},
+                  {"watched", s.resume.watched}}},
+                {"ui",
+                 {{"chapter", std::move(chapter)}, {"hud", {{"visible", s.ui.hudVisible}}}}},
+                {"font",
+                 {{"backend", s.font.backend},
+                  {"fallbackReason", s.font.fallbackReason ? json(*s.font.fallbackReason)
+                                                           : json(nullptr)}}},
                 // Backward-compatible Task 5 fields.
                 {"state", s.state},
                 {"width", s.width},

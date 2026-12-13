@@ -49,6 +49,8 @@ extern "C" {
 #include "platform/shell_runtime.hpp"
 #include "platform/surface.hpp"
 #include "ui/shell_paint.hpp"
+#include "ui/text_engine.hpp"
+#include "ui/theme.hpp"
 #ifdef SILO_HAVE_FFMPEG
 #include "media/library_store.hpp"
 #include "media/redact.hpp"
@@ -196,6 +198,18 @@ int main(int argc, char** argv) {
     const std::string appDir = (dirEnv && *dirEnv)
                                    ? dirEnv
                                    : "/media/developer/apps/usr/palm/applications/dev.ether.silowebos.native";
+
+    // Production typography: one FreeType face loaded from the app bundle and
+    // rasterized into the shared glyph atlas the GLES painter samples. A font
+    // that cannot be loaded keeps the baked bitmap font, and /state publishes
+    // that fallback with its reason instead of substituting it silently.
+    ui::TextEngine textEngine;
+    textEngine.setPixelSize(ui::theme::kTextBody);
+    const bool fontLoaded =
+        textEngine.setFontInSearchPath("DejaVuSans.ttf", {appDir, appDir + "/fonts"});
+    std::cout << "silo: font " << (fontLoaded ? textEngine.fontPath() : textEngine.error())
+              << std::endl;
+    surface.setGlyphSource(fontLoaded ? &textEngine.atlas() : nullptr);
 
     // QA staging dir: the installed app dir can be root-owned, so QA fixtures
     // and files land in a per-uid /tmp dir instead. The QA gate itself stays
@@ -645,7 +659,9 @@ int main(int argc, char** argv) {
     // and writes it; the server keeps its own immutable copy).
     platform::PlaybackEvidence evidence;
     std::string sessionPlayerJson = "{}";
-    int64_t lastProgressPersistNs = 0;
+    // The last position a checkpoint committed for this attempt: a checkpoint
+    // is 15 s of VERIFIED advancing playback, never elapsed wall time.
+    int64_t lastCheckpointPositionNs = 0;
     // One playback attempt identity per open, allocated here so a stale record
     // can never answer for a newer attempt (the session and the media worker
     // both use exactly this id).
@@ -667,15 +683,28 @@ int main(int argc, char** argv) {
     auto libraryFind = [&](const std::string& id) -> const media::LibraryEntry* {
         return library ? library->find(id) : nullptr;
     };
+    // Writes one resume fact. Progress is only ever written from a position the
+    // session qualified for the current segment, and only under a stable
+    // identity; a confirmed natural end (or verified progress at 95% of a KNOWN
+    // duration) retires the point through the completion update. An unknown
+    // duration retires only on that confirmed end.
     auto saveProgress = [&](const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri) {
-        if (uri.empty() || !snap.hasPosition) return;
+        if (uri.empty()) return;
         const std::string id = media::mediaIdentity(uri);
+        // A signed URL has no stable identity: nothing durable may be keyed to
+        // it, and it can never be resumed against.
+        if (id.empty()) return;
+        const bool retire =
+            platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
+                                                        naturalEnd) &&
+            (naturalEnd || (snap.hasPosition && snap.positionVerified));
+        if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
         ++progressRevision;
-        if (naturalEnd) {
+        if (retire) {
             media::CompletionUpdate update;
             update.id = id;
             update.sourceUri = uri;
@@ -694,9 +723,15 @@ int main(int argc, char** argv) {
             stateWorker.checkpoint(std::move(update));
         }
     };
-    auto persistProgress = [&]() {
+    // force: a pause or a user stop is a checkpoint of its own; the periodic
+    // one waits for another 15 s of verified advance.
+    auto persistProgress = [&](bool force) {
         if (!session) return;
-        saveProgress(session->snapshot(), false, sessionUri);
+        const media::SessionSnapshot snap = session->snapshot();
+        if (!snap.hasPosition || !snap.positionVerified) return;
+        if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
+        lastCheckpointPositionNs = snap.positionNs;
+        saveProgress(snap, false, sessionUri);
     };
 
     // Publishes this attempt's evidence in the typed v1 schema with the run's
@@ -762,27 +797,25 @@ int main(int argc, char** argv) {
             media::SessionConfig sessionConfig;
             // The attempt identity is allocated here, once per open.
             sessionConfig.attemptId = nextPlaybackAttempt++;
+            // The probe publishes its inventory and waits: the start position
+            // is the viewer's answer (Resume/Start over), never an assumption,
+            // so a remembered position is not applied here.
+            sessionConfig.awaitStartDecision = true;
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
-            // Identity is stable (path+size+mtime locally, catalogue id for
-            // network); the URI is only the current locator.
-            const std::string sessionId = media::mediaIdentity(uri);
             media::PlaybackRequest req;
             req.source.uri = uri;
             req.windowId = windowId;
-            if (const media::LibraryEntry* entry = libraryFind(sessionId)) {
-                if (!entry->watched) req.startPositionNs = entry->positionNs;
-            }
             attemptStartedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count();
             if (session->open(req, error)) {
                 sessionUri = uri;
-                lastProgressPersistNs = attemptStartedNs;
-                // Admission is not playback: the phase only becomes Playing
-                // when the pipeline observes it.
-                std::cout << "silo: session opening " << media::redactText(uri) << std::endl;
-                return platform::PlayerBinding::OpenState::Opened;
+                lastCheckpointPositionNs = 0;
+                // Admission is not playback: the inventory and the phase come
+                // from observed evidence.
+                std::cout << "silo: session probing " << media::redactText(uri) << std::endl;
+                return platform::PlayerBinding::OpenState::Probing;
             }
             // A refused open is a terminal attempt like any other: its evidence
             // is published and frozen by the single teardown path, never
@@ -791,15 +824,49 @@ int main(int argc, char** argv) {
             endSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
         };
-        // This binding's open() is synchronous, so it never reports Probing;
-        // poll() is only the interface's honest answer if it were asked.
-        playbackBinding.poll = [](std::string& error) {
-            error = "no probing attempt";
-            return platform::PlayerBinding::OpenState::Failed;
+        // The probe reports only what the session observed: the inventory is
+        // published (awaiting the start decision), still opening, or terminal.
+        playbackBinding.poll = [&](std::string& error) {
+            if (!session) {
+                error = "no probing attempt";
+                return platform::PlayerBinding::OpenState::Failed;
+            }
+            const media::SessionSnapshot snap = session->snapshot();
+            switch (snap.phase) {
+                case media::SessionPhase::AwaitingStartDecision:
+                    return platform::PlayerBinding::OpenState::AwaitingStartDecision;
+                case media::SessionPhase::Terminal:
+                    error = snap.error.empty() ? std::string("the probe ended") : snap.error;
+                    return platform::PlayerBinding::OpenState::Failed;
+                default:
+                    return platform::PlayerBinding::OpenState::Probing;
+            }
+        };
+        // The immutable inventory of the probed resource: identity, duration
+        // and the chapter list built once by the session.
+        playbackBinding.probe = [&]() {
+            platform::ProbeFacts facts;
+            if (!session) return facts;
+            if (const auto inventory = session->inventory())
+                facts.resourceIdentity = inventory->resourceIdentity;
+            if (const player::ChapterNavigation* chapters = session->chapters())
+                facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
+            return facts;
+        };
+        // The viewer's answer becomes the start request on the same demux
+        // attempt (continueOpen never reopens the resource).
+        playbackBinding.start = [&](std::int64_t startNs, std::string& error) {
+            if (!session) {
+                error = "no probed attempt";
+                return false;
+            }
+            if (session->continueOpen(startNs)) return true;
+            error = "the session refused the start";
+            return false;
         };
         playbackBinding.pause = [&](std::string&) {
             if (!session || !session->pause()) return false;
-            persistProgress(); // a pause is a safe checkpoint
+            persistProgress(/*force=*/true); // a pause is a checkpoint of its own
             return true;
         };
         playbackBinding.resume = [&](std::string&) {
@@ -811,6 +878,21 @@ int main(int argc, char** argv) {
         };
         playbackBinding.seekTo = [&](std::int64_t targetNs, std::string&) {
             return session && session->seekToNs(targetNs);
+        };
+        playbackBinding.seekChapter = [&](int index, std::string&) {
+            return session && session->seekChapter(index);
+        };
+        // Durable facts of one source, keyed by its stable identity only. An
+        // unknown identity (a signed URL) has nothing to resume from.
+        playbackBinding.resumeFacts = [&](const std::string& uri) {
+            platform::ResumeFacts facts;
+            facts.identity = media::mediaIdentity(uri);
+            if (facts.identity.empty()) return facts;
+            if (const media::LibraryEntry* entry = libraryFind(facts.identity)) {
+                facts.watched = entry->watched;
+                facts.positionNs = entry->positionNs;
+            }
+            return facts;
         };
         playbackBinding.active = [&] { return session != nullptr; };
         playbackBinding.hudModel = [&]() -> ui::PlayerHudModel {
@@ -830,9 +912,11 @@ int main(int argc, char** argv) {
         // after the attempt is gone.
         playbackBinding.evidence = [&] { return sessionPlayerJson; };
     }
-    if (shellRuntime)
+    if (shellRuntime) {
         application = std::make_unique<platform::Application>(std::move(shellRuntime),
                                                               std::move(playbackBinding));
+        application->setTextEngine(fontLoaded ? &textEngine : nullptr);
+    }
 #endif
 
     // Debug API (Task 6): flag+token gated, loopback unless the LAN flag
@@ -1194,11 +1278,8 @@ int main(int argc, char** argv) {
             // frame's evidence, and a terminal outcome retires the attempt.
             if (session) {
                 session->tick(monoNs);
-                // Periodic checkpoint from observed progress only.
-                if (monoNs - lastProgressPersistNs > 5000000000LL) {
-                    lastProgressPersistNs = monoNs;
-                    persistProgress();
-                }
+                // Periodic checkpoint: 15 s of verified advancing playback.
+                persistProgress(/*force=*/false);
                 // The observed outcome decides the terminal path: a cancelled
                 // attempt is never reported as a natural end.
                 const media::SessionSnapshot snap = session->snapshot();
@@ -1237,11 +1318,14 @@ int main(int argc, char** argv) {
             // over it: playback presents overlay-only.
             const auto renderStart = std::chrono::steady_clock::now();
             if (application->snapshot().playerOwnsSurface) {
-                surface.renderFramePlayback();
+                // Playback clears fully transparent and paints only the chrome:
+                // the exported video plane below this surface stays visible.
+                const platform::ShellRuntime::RouteFrame overlay = application->overlayFrame(now);
+                surface.renderFramePlayback(overlay.rectangles, overlay.glyphs);
             } else {
-                const std::vector<ui::PaintRect> paint =
-                    application->paint(now, ui::Rgb{0x12, 0x34, 0x56});
-                surface.renderFrame(paint);
+                const platform::ShellRuntime::RouteFrame frame =
+                    application->paintFrame(now, ui::Rgb{0x12, 0x34, 0x56});
+                surface.renderFrame(frame.rectangles, frame.glyphs);
             }
             evidenceDiag.renderMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now() - renderStart)

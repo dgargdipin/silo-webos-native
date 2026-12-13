@@ -9,6 +9,7 @@
 #include "surface.hpp"
 
 #include "platform/gles_shell.hpp"
+#include "platform/gles_text.hpp"
 #include "ui/bitmap_font.hpp"
 
 #include <unistd.h>
@@ -473,10 +474,29 @@ bool Surface::renderFrame() {
 bool Surface::renderFramePlayback() { return renderFramePlayback({}); }
 
 bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint) {
+    return renderFramePlayback(paint, {});
+}
+
+void Surface::drawGlyphs(std::span<const ui::GlyphQuad> glyphs) {
+    if (glyphs.empty() || glyphAtlas_ == nullptr) return;
+    auto* painter = static_cast<GlesTextPainter*>(textPainter_);
+    if (painter == nullptr) {
+        painter = new GlesTextPainter();
+        textPainter_ = painter;
+    }
+    // A failed atlas upload leaves the frame without text rather than with
+    // stale quads; /state's font.backend still reports FreeType.
+    if (!painter->sync(*glyphAtlas_)) return;
+    painter->draw(width_, height_, glyphs);
+}
+
+bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint,
+                                  std::span<const ui::GlyphQuad> glyphs) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     frameSource_ = FrameSource::Playback;
     lastPaint_.clear(); // the shell paint no longer describes the back buffer
+    lastGlyphs_.clear();
     glClearColor(kPlaybackClearR / 255.0f, kPlaybackClearG / 255.0f,
                  kPlaybackClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -489,6 +509,7 @@ bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint) {
             painter->draw(width_, height_, paint);
         }
     }
+    drawGlyphs(glyphs); // real type above the panel rectangles
     drawOverlayQuad(); // subtitle above the UI rects
     glDisable(GL_BLEND);
     renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
@@ -496,10 +517,16 @@ bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint) {
 }
 
 bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
+    return renderFrame(paint, {});
+}
+
+bool Surface::renderFrame(std::span<const ui::PaintRect> paint,
+                          std::span<const ui::GlyphQuad> glyphs) {
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     frameSource_ = FrameSource::Shell;
     lastPaint_.assign(paint.begin(), paint.end());
+    lastGlyphs_.assign(glyphs.begin(), glyphs.end());
     glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     GlesShellPainter* painter = shellPainter();
@@ -507,6 +534,7 @@ bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
     if (ok) {
         glDisable(GL_DEPTH_TEST);
         painter->draw(width_, height_, paint);
+        drawGlyphs(glyphs);
         drawOverlayQuad();
         glDisable(GL_BLEND);
         glDisableVertexAttribArray(0);
@@ -563,10 +591,10 @@ bool Surface::captureFramePNG(std::string& pngOut) {
     // Playback is read from the frame already in the back buffer: main captures
     // between render and present. Redrawing here would put the shell paint or
     // the version texture back over the video plane.
-    const CaptureRedraw redraw = captureRedraw(frameSource_, lastPaint_);
+    const CaptureRedraw redraw = captureRedraw(frameSource_, lastPaint_, lastGlyphs_);
     if (redraw.versionText) {
         render();
-    } else if (!redraw.paint.empty() && !renderFrame(redraw.paint)) {
+    } else if (!redraw.paint.empty() && !renderFrame(redraw.paint, redraw.glyphs)) {
         return false;
     }
     return readGlesFramePng(width_, height_, pngOut);

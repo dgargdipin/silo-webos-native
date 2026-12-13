@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace platform {
 namespace {
@@ -151,6 +152,36 @@ std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
     return out;
 }
 
+ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb clear) {
+    RouteFrame frame;
+    // The clear comes first, exactly like the software paint list: a screen
+    // route owns the whole canvas, a playback overlay never does.
+    frame.rectangles.push_back(ui::PaintRect{{0, 0, ui::theme::kCanvasWidth,
+                                              ui::theme::kCanvasHeight}, clear});
+    ui::PaintContext context;
+    context.focusedId = focusedId();
+    context.engine = textEngine_;
+    // The add screen owns its own focus visuals: it paints with no focus pose
+    // (its TextEntry already marks the caret).
+    const ui::PoseSource addPose = [](std::string_view) { return ui::FocusPose{}; };
+    const ui::PoseSource sourcePose = [this, now](std::string_view id) {
+        return sourcesScreen_->pose(id, now);
+    };
+    const ui::PoseSource shellPose = [this, now](std::string_view id) {
+        return shell_.pose(id, now);
+    };
+    const ui::PoseSource& pose = addScreen_ ? addPose : route_ == "sources" ? sourcePose : shellPose;
+    context.pose = &pose;
+    painter_.beginFrame();
+    painter_.append(root(), context);
+    const ui::UiFrame painted = painter_.finish();
+    frame.rectangles.insert(frame.rectangles.end(), painted.rectangles.begin(),
+                            painted.rectangles.end());
+    frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
+    frame.textOk = painter_.textOk();
+    frame.textError = painter_.textError();
+    return frame;
+}
 std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
                                   std::string& error) {
     constexpr std::size_t kMaxUriBytes = 2048;
@@ -388,6 +419,18 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
         s.elements.push_back(std::move(out));
     });
     s.player = playerSnapshotJson(stats_, diagnostics_);
+    if (textEngine_ != nullptr && textEngine_->ready()) {
+        s.font = debugapi::FontState{"freetype", std::nullopt};
+    } else {
+        // The baked bitmap font is the fallback, and the reason is published
+        // instead of a silent substitution.
+        const std::string reason =
+            textEngine_ == nullptr
+                ? std::string("no text engine")
+                : (textEngine_->error().empty() ? std::string("font not loaded")
+                                                : textEngine_->error());
+        s.font = debugapi::FontState{"bitmap", reason};
+    }
     return s;
 }
 
