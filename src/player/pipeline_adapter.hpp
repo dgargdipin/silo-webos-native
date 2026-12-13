@@ -139,9 +139,16 @@ inline std::string sanitizeUtf8(const std::string& text, size_t maxBytes) {
 //    prove it will not, so a post-settlement reset is hard-fenced too: only
 //    pipeline teardown (unload) proves quiescence. Teardown proof survives
 //    the reset, so the next load can rearm.
+//  - teardown proof applies to EVERY reset branch: once unload proved no
+//    callback remains, a consumed callback or its duplicate from before the
+//    teardown must not hard-fence the next load.
+//  - the callback registration context (one per Load) identifies the source:
+//    a callback delivered for an older Load is rejected by identity, not
+//    attributed by ordering.
 //
-// Residual limit, no request id in the event: a duplicate that arrives after
-// quiescence was proven is indistinguishable from the genuine callback.
+// Residual limit, no request id in the event: a duplicate from the CURRENT
+// context that arrives after quiescence was proven is indistinguishable from
+// the genuine callback.
 class EosTracker {
 public:
     // Reserve a request before the ABI call; returns its id. Returns 0 while a
@@ -156,12 +163,27 @@ public:
         ++generationRequests_;
         return pending_;
     }
+    // The registration context of the callback source (one per Load). A
+    // callback delivered for an older Load carries that older context and is
+    // rejected even after rearming: identity, not ordering.
+    void setCallbackContext(uint64_t context) { context_ = context; }
+    uint64_t callbackContext() const { return context_; }
+
+    bool onCallback() { return onCallbackFrom(context_); }
+
     // A callback settles only the reserved request, exactly once. The first
     // callback after a soft fence is attributed to the prior generation and
     // discarded (the firmware delivers ENDOFSTREAM in order and the event
     // carries no request id, so this is the only attribution available).
-    bool onCallback() {
+    bool onCallbackFrom(uint64_t context) {
         ++callbacks_;
+        if (context != context_) {
+            // A callback from another Load's registration: it cannot belong to
+            // this context, so it settles nothing here and says nothing about
+            // this context's quiescence.
+            ++staleRejected_;
+            return false;
+        }
         // A callback after teardown disproves its quiescence proof.
         teardownProven_ = false;
         if (fenced_) {
@@ -189,24 +211,28 @@ public:
     // session snapshot publishes) and fence every older callback. Settled
     // evidence is NOT cleared here on unload -- the caller decides.
     void reset(uint64_t generation) {
-        if (settled_) {
-            // The settled callback may still duplicate and nothing but
-            // teardown can prove otherwise. Teardown proof is per generation:
-            // after UNLOADCOMPLETED the next load must be able to rearm.
-            if (!teardownProven_) hardFenced_ = true;
-        } else if (pending_ != 0) {
-            // Exactly one callback is still owed for the in-flight request.
-            // A frame from the new segment does NOT prove it already arrived.
-            fenced_ = true;
-            callbackOwed_ = true;
-            // And consuming it proves nothing either: a duplicate can follow.
-            // Only teardown (or an isolated callback context) can prove the
-            // old generation is gone, so no request may be armed before that.
-            hardFenced_ = true;
-        } else if (generationCallbacks_ > 0) {
-            // A duplicate of an already rejected callback may still arrive.
-            fenced_ = true;
-            hardFenced_ = true;
+        // Teardown proved no callback from any prior generation remains, so
+        // no earlier activity (settled, consumed or duplicated) fences this
+        // one. The proof is consumed by this reset.
+        if (!teardownProven_) {
+            if (settled_) {
+                // The settled callback may still duplicate and nothing but
+                // teardown can prove otherwise.
+                hardFenced_ = true;
+            } else if (pending_ != 0) {
+                // Exactly one callback is still owed for the in-flight request.
+                // A frame from the new segment does NOT prove it already arrived.
+                fenced_ = true;
+                callbackOwed_ = true;
+                // And consuming it proves nothing either: a duplicate can follow.
+                // Only teardown (or an isolated callback context) can prove the
+                // old generation is gone, so no request may be armed before that.
+                hardFenced_ = true;
+            } else if (generationCallbacks_ > 0) {
+                // A duplicate of an already rejected callback may still arrive.
+                fenced_ = true;
+                hardFenced_ = true;
+            }
         }
         pending_ = 0;
         settled_ = false;
@@ -256,6 +282,7 @@ private:
     // Per-generation callback/request balance, cleared by reset().
     uint64_t generationRequests_ = 0;
     uint64_t generationCallbacks_ = 0;
+    uint64_t context_ = 0; // registration context of the callback source
     bool settled_ = false;
     bool fenced_ = false;      // a callback from before the last reset may still arrive
     bool callbackOwed_ = false; // reset over an in-flight request: exactly one is due
@@ -383,6 +410,33 @@ private:
     ProgressWatchdog watchdog_;
     EosDrainPolicy eos_;
     bool draining_ = false;
+};
+
+// Seek-mode landing evidence. Seek 1 and seek 2 land in different segments:
+// the seek-2 PTS says nothing about seek 1, so each landing is latched when it
+// is observed instead of being recomputed from the current presentation (a
+// valid 333 ms seek-2 landing used to un-prove seek 1 and block until 1 s).
+class SeekLanding {
+public:
+    void reset() { seek1_ = seek2_ = false; }
+    // Fresh post-seek-1 presentation sample (the caller proves freshness with
+    // its seek frame baseline).
+    void observeSeek1(bool freshPresentation, int64_t ptsNs, int64_t landingPtsNs) {
+        if (freshPresentation && ptsNs >= landingPtsNs) seek1_ = true;
+    }
+    // Seek 1 landed by the feed stage's frame-progress dispatch proof.
+    void markSeek1() { seek1_ = true; }
+    // Fresh post-seek-2 presentation sample; the caller only observes it once
+    // seek 2 was dispatched (its baseline moved).
+    void observeSeek2(bool freshPresentation) {
+        if (freshPresentation) seek2_ = true;
+    }
+    bool seek1Landed() const { return seek1_; }
+    bool seek2Landed() const { return seek2_; }
+
+private:
+    bool seek1_ = false;
+    bool seek2_ = false;
 };
 
 // Seek-mode drain sequencing. EOS is never sent while a required seek is

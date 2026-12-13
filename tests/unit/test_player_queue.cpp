@@ -765,28 +765,46 @@ TEST_CASE("eos tracker: an old duplicate after the consumed callback cannot arm 
     CHECK(eos.completedGeneration() == 2);
 }
 
-TEST_CASE("eos tracker: an old duplicate after rearming cannot yield a second completion") {
-    // Teardown is the isolation proof, so a callback after it is a firmware
-    // contract violation and is indistinguishable from the genuine one (the
-    // event carries no request id; documented on EosTracker). What is
-    // guaranteed: it settles at most one request, the genuine callback is
-    // rejected, and no further request is armed without teardown again.
+TEST_CASE("eos tracker: an old duplicate after rearming is rejected by its load context") {
+    // The registration context (one per Load) identifies the callback source:
+    // after rearming, a duplicate from the prior Load's context is rejected
+    // instead of settling request 2, and the genuine callback still settles it.
+    player::EosTracker eos;
+    eos.setCallbackContext(1);
+    eos.reset(1);
+    REQUIRE(eos.request() == 1);
+    REQUIRE(eos.onCallbackFrom(1));
+    eos.quiesceTeardown();
+    eos.setCallbackContext(2);
+    eos.reset(2);
+    REQUIRE(eos.request() == 2);
+    CHECK_FALSE(eos.onCallbackFrom(1)); // old context: stale, settles nothing
+    CHECK(eos.completed() == 1);
+    CHECK(eos.onCallbackFrom(2)); // genuine callback from the current context
+    CHECK(eos.completed() == 2);
+    CHECK(eos.completedGeneration() == 2);
+    CHECK_FALSE(eos.onCallbackFrom(2)); // duplicate cannot re-settle
+    CHECK(eos.requested() == 2);
+}
+
+TEST_CASE("eos tracker: teardown proof outlives a callback and its duplicate") {
+    // Reproduced: reset -> old callback -> duplicate -> teardown -> next load
+    // stayed permanently hard-fenced because the pre-teardown callback count
+    // outlived the teardown proof.
     player::EosTracker eos;
     eos.reset(1);
     REQUIRE(eos.request() == 1);
-    REQUIRE(eos.onCallback());
-    eos.quiesceTeardown();
-    eos.reset(2);
+    eos.reset(2);                  // flush/load while request 1 is in flight
+    CHECK_FALSE(eos.onCallback()); // the owed callback from request 1
+    CHECK_FALSE(eos.onCallback()); // its duplicate
+    eos.quiesceTeardown();          // UNLOADCOMPLETED: no callback can remain
+    eos.reset(3);                  // next load
+    CHECK_FALSE(eos.hardFenced());
+    CHECK(eos.quiescent());
     REQUIRE(eos.request() == 2);
-    CHECK(eos.onCallback()); // the old duplicate: unavoidable settle of request 2
-    CHECK_FALSE(eos.onCallback()); // the genuine callback is the over-count
-    CHECK(eos.requested() == 2);
+    CHECK(eos.onCallback());
     CHECK(eos.completed() == 2);
-    CHECK(eos.request() == 0); // no request 3 from unproven quiescence
-    eos.quiesceTeardown();
-    CHECK(eos.request() == 0); // request 2 is settled: a new generation is needed
-    eos.reset(3);
-    CHECK(eos.request() == 3);
+    CHECK(eos.completedGeneration() == 3);
 }
 
 TEST_CASE("eos tracker: a new-segment frame is not proof the old callback is gone") {
@@ -1046,6 +1064,33 @@ TEST_CASE("seek drain sequencing: eos waits until both required seeks complete")
     // Both seeks landed: EOS may proceed.
     CHECK(player::seekDrainAction(true, true, true, true, true) == SeekDrainAction::SendEos);
     CHECK(player::seekDrainAction(true, true, true, false, true) == SeekDrainAction::WaitSeek2);
+}
+
+TEST_CASE("seek landing latch: a seek-2 sample cannot un-prove seek 1") {
+    player::SeekLanding landing;
+    landing.reset();
+    // The landing threshold is checked on a fresh seek-1 sample; a 333 ms
+    // sample is not a 1 s landing.
+    landing.observeSeek1(true, 333000000LL, 1000000000LL);
+    CHECK_FALSE(landing.seek1Landed());
+    landing.observeSeek1(true, 1200000000LL, 1000000000LL);
+    CHECK(landing.seek1Landed());
+    // Seek 2 lands at 333 ms: seek 1 stays latched (the reproduced blocker
+    // was recomputing seek-1 landing from this seek-2 PTS).
+    landing.observeSeek2(true);
+    CHECK(landing.seek2Landed());
+    CHECK(landing.seek1Landed());
+    CHECK(player::seekDrainAction(true, true, true, landing.seek1Landed(),
+                                  landing.seek2Landed()) == player::SeekDrainAction::SendEos);
+    // The feed stage's frame-progress dispatch proof latches seek 1 too, and
+    // a reset (seek-1 dispatch) clears both.
+    landing.reset();
+    CHECK_FALSE(landing.seek1Landed());
+    CHECK_FALSE(landing.seek2Landed());
+    landing.markSeek1();
+    CHECK(landing.seek1Landed());
+    landing.observeSeek2(false); // not a fresh second-segment sample
+    CHECK_FALSE(landing.seek2Landed());
 }
 
 TEST_CASE("audio switch reprime window: only a latched in-window acceptance proves the switch") {

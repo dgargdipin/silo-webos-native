@@ -111,6 +111,21 @@ inline DecodeOrder compareDecodeOrder(int64_t pktPos, bool pktHasDts, int64_t pk
     return DecodeOrder::Unknown;
 }
 
+// Arming decision for the video dedupe cursor. No cursor (nothing was
+// returned on this track) means there is nothing to deduplicate. A cursor
+// with neither exact key cannot order any re-read packet: arming would
+// silently disable dedupe and return possible duplicates, so it is rejected
+// as ambiguous when ARMING instead of on the first packet.
+struct DedupeArm {
+    bool active = false;
+    bool ambiguous = false;
+};
+inline DedupeArm dedupeArmDecision(bool haveCursor, int64_t cursorPos, bool cursorHasDts) {
+    if (!haveCursor) return {};
+    const bool orderable = cursorPos >= 0 || cursorHasDts;
+    return DedupeArm{orderable, !orderable};
+}
+
 // Local-file FFmpeg demuxer (M1 spike path). Owns I/O + timestamps;
 // packets are copied into immutable Packet payloads. Compiled only
 // when FFmpeg is found (SILO_HAVE_FFMPEG); the Impl hides FFmpeg types.
@@ -125,9 +140,15 @@ public:
     bool openUrl(const std::string& url, std::string& error); // libcurl range AVIO; SILO_HAVE_LIBCURL-guarded impl
     void close();
     bool isOpen() const;
-    // The exact path/URL handed to FFmpeg by open()/openUrl(): artifact
-    // identity hashes THIS descriptor, not a path reconstructed elsewhere.
+    // The exact path/URL handed to FFmpeg by open()/openUrl(). Kept for
+    // diagnostics; artifact identity uses sourceSha256(), which hashes the
+    // descriptor FFmpeg actually opened instead of re-opening this name.
     const std::string& source() const { return source_; }
+    // SHA-256 of the bytes behind the open AVIOContext (the same descriptor
+    // FFmpeg reads), then rewinds to the pre-hash position. Empty when the
+    // demuxer is closed, the context is not seekable, or the read/restore
+    // failed.
+    std::string sourceSha256();
 
     const std::vector<StreamInfo>& streams() const { return streams_; }
     const std::vector<Chapter>& chapters() const { return chapters_; }

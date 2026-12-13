@@ -16,6 +16,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
 #include <mutex>
 
 #include <dlfcn.h>
@@ -80,6 +82,7 @@ public:
     }
 
     bool load(const LoadSpec& spec, std::string& error) override {
+        uint64_t loadContext = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             pendingHdr_.clear();
@@ -98,11 +101,13 @@ public:
             stats_.startupFailed = false;
             stats_.playAccepted = false;
             stats_.generation++;
+            loadContext = stats_.generation;
             // New load generation: no pending or settled EOS may survive.
             // reset() keeps cumulative evidence and fences a callback still in
             // flight from the prior generation. (Unload, unlike load, keeps
             // the settled evidence.)
             eos_.reset(stats_.generation);
+            eos_.setCallbackContext(loadContext);
             syncEosStats();
         }
         api_ = std::make_unique<StarfishMediaAPIs>();
@@ -129,11 +134,17 @@ public:
             }
         }
         const std::string payload = buildLoadPayload(spec2);
+        // One callback registration per Load, kept alive for the pipeline's
+        // lifetime: a callback from an older Load may still arrive and must be
+        // identifiable as stale instead of settling the current request.
+        callbackContexts_.push_back(std::make_unique<CallbackContext>(CallbackContext{this, loadContext}));
+        CallbackContext* context = callbackContexts_.back().get();
         auto trampoline = [](int type, int64_t numValue, const char* strValue, void* data) {
-            static_cast<StarfishPipeline*>(data)->onEvent(type, numValue, strValue);
+            auto* ctx = static_cast<CallbackContext*>(data);
+            ctx->pipeline->onEvent(type, numValue, strValue, ctx->generation);
         };
         bool loadOk = false;
-        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, this); return loadOk; }, "Load");
+        guarded([&] { loadOk = api->Load(payload.c_str(), trampoline, context); return loadOk; }, "Load");
         if (!loadOk) {
             error = "Starfish Load failed (payload follows in log)";
             recordError(error);
@@ -596,7 +607,7 @@ private:
         }
     }
 
-    void onEvent(int type, int64_t numValue, const char* strValue) {
+    void onEvent(int type, int64_t numValue, const char* strValue, uint64_t callbackContext) {
         // Firmware text is untrusted and may be truncated mid-sequence: it
         // must never reach the JSON serializer as invalid UTF-8.
         const std::string str = sanitizeUtf8(strValue ? strValue : "", 160);
@@ -697,11 +708,12 @@ private:
                     stats_.endOfStream++;
                     // The firmware event carries no request id: EosTracker
                     // settles only the request reserved before the ABI call,
-                    // exactly once. A callback after flush/load has no
-                    // pending request and is rejected. (A callback racing
-                    // between reservation and ABI return cannot be told
-                    // apart without an id.)
-                    eos_.onCallback();
+                    // exactly once. The per-Load context rejects a callback
+                    // from an older Load by identity; a callback after
+                    // flush/load with no pending request is rejected too. (A
+                    // callback racing between reservation and ABI return
+                    // cannot be told apart without an id.)
+                    eos_.onCallbackFrom(callbackContext);
                     syncEosStats();
                     stats_.lastEvent = "endOfStream";
                     notify = true;
@@ -778,6 +790,13 @@ private:
     int64_t pendingSegPts_ = 0;
     std::string pendingHdr_; // guarded by mutex_
     EosTracker eos_;        // guarded by mutex_
+    // Per-Load callback registration contexts, never freed while old
+    // callbacks may arrive (main thread appends; callbacks read their own).
+    struct CallbackContext {
+        StarfishPipeline* pipeline;
+        uint64_t generation;
+    };
+    std::deque<std::unique_ptr<CallbackContext>> callbackContexts_;
     CallbackGap frameGap_;  // guarded by mutex_
     uint64_t eventSeq_ = 0;  // guarded by mutex_
 };

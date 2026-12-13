@@ -274,6 +274,10 @@ int main() {
         std::atomic<bool> seek2Done{false};
         std::atomic<bool> seekDone{false};
         std::atomic<bool> seekOk{false};
+        // Seek-1 and seek-2 landings are observed in different segments and
+        // latched when proven: recomputing seek 1 from the seek-2 PTS blocked
+        // a valid 333 ms second landing until 1 s (and could time out).
+        player::SeekLanding seekLanding;
         uint64_t framesAtSeek = 0;
         std::atomic<bool> switchOk{false};
         std::atomic<bool> lateAudioOk{false};
@@ -356,7 +360,7 @@ int main() {
                 // here and stay null.
                 spike.observedBinarySha256 = hashRunningExecutable();
                 if (spike.mode != "range")
-                    spike.observedFixtureSha256 = hashFile(spike.demux.source());
+                    spike.observedFixtureSha256 = spike.demux.sourceSha256();
                 // One initial audio track: filter every other audio stream
                 // at the demuxer so a mixed-track file cannot contaminate
                 // the single audio queue (an explicit switch flips it).
@@ -1326,12 +1330,15 @@ int main() {
                 if (spike.mode == "seek" && !spike.seekDone.load() && st.frameReady >= 3) {
                     spike.seekDone.store(true);
                     spike.framesAtSeek = st.frameReady;
+                    // A new seek sequence: samples from before it prove nothing.
+                    spike.seekLanding.reset();
                     if (!doSeek(1200000000LL) && spike.stage == 1) fail("seek failed");
                 } else if (spike.mode == "seek" && spike.seekDone.load() && !spike.seek2Done.load() &&
                            freshPresentation && st.frameReady >= spike.framesAtSeek + 3) {
                     // Seek two only after the pipeline delivered frames from
                     // the seek-one segment (a stale pre-seek callback cannot
-                    // trigger it).
+                    // trigger it). Those frames are seek 1's landing proof.
+                    spike.seekLanding.markSeek1();
                     spike.seek2Done.store(true);
                     if (!doSeek(300000000LL) && spike.stage == 1) fail("seek2 failed");
                 }
@@ -1618,10 +1625,15 @@ int main() {
                 // also present a fresh frame (bounded by the timeout below).
                 const bool freshPresentation =
                     st.frameReady > spike.seekFrameBase && st.hasPresentationPts;
+                // Latch each landing in its own segment. A seek-2 sample (e.g.
+                // 333 ms) can never un-prove seek 1, and seek 2 is only
+                // observed once it was dispatched (its baseline moved).
+                spike.seekLanding.observeSeek1(freshPresentation, st.presentationPtsNs,
+                                               1000000000LL);
+                if (spike.seek2Done.load()) spike.seekLanding.observeSeek2(freshPresentation);
                 const player::SeekDrainAction seekAction = player::seekDrainAction(
                     spike.mode == "seek", spike.seekDone.load(), spike.seek2Done.load(),
-                    freshPresentation && st.presentationPtsNs >= 1000000000LL,
-                    freshPresentation);
+                    spike.seekLanding.seek1Landed(), spike.seekLanding.seek2Landed());
                 if (seekAction == player::SeekDrainAction::FireSeek2) {
                     // Fresh presentation only: the pipeline keeps the pre-seek
                     // PTS until the next FRAMEREADY, and that stale sample is

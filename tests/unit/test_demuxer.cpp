@@ -4,11 +4,14 @@
 
 #include <cstring>
 #include <filesystem>
+#include <array>
+#include <fstream>
 
 #include <libavutil/dovi_meta.h>
 #include <string>
 #include <vector>
 
+#include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/load_payload.hpp"
@@ -388,6 +391,21 @@ TEST_CASE("demuxer: video dedupe compares exact decode order, never reordered pt
     CHECK(player::compareDecodeOrder(-1, false, 0, 100, true, 200) == DecodeOrder::Unknown);
 }
 
+TEST_CASE("demuxer: arming dedupe rejects a cursor with no exact key") {
+    // Nothing was returned on this track: nothing to deduplicate.
+    CHECK_FALSE(player::dedupeArmDecision(false, -1, false).active);
+    CHECK_FALSE(player::dedupeArmDecision(false, -1, false).ambiguous);
+    // Position or dts is enough to order re-read packets.
+    CHECK(player::dedupeArmDecision(true, 100, false).active);
+    CHECK_FALSE(player::dedupeArmDecision(true, 100, false).ambiguous);
+    CHECK(player::dedupeArmDecision(true, -1, true).active);
+    // Neither key: arming would silently return duplicates, so it is
+    // rejected as ambiguous when arming.
+    const player::DedupeArm ambiguous = player::dedupeArmDecision(true, -1, false);
+    CHECK_FALSE(ambiguous.active);
+    CHECK(ambiguous.ambiguous);
+}
+
 #ifdef SILO_HAVE_FFMPEG
 TEST_CASE("demuxer: video dedupe after a backward seek drops already-returned packets") {
     std::string fixturePath;
@@ -458,5 +476,35 @@ TEST_CASE("demuxer: video dedupe after a backward seek drops already-returned pa
         REQUIRE(firstVideoAfterSeek(d, p));
         CHECK(isSeen(p));
     }
+}
+
+TEST_CASE("demuxer: source hash reads the opened descriptor and rewinds") {
+    std::string fixturePath;
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/spike-clear.mkv";
+        if (std::filesystem::exists(cand)) { fixturePath = cand; break; }
+    }
+    REQUIRE_FALSE(fixturePath.empty());
+    player::Demuxer d;
+    std::string err;
+    REQUIRE(d.open(fixturePath, err));
+    player::Sha256 expected;
+    {
+        std::ifstream in(fixturePath, std::ios::binary);
+        REQUIRE(in);
+        std::array<char, 4096> buf{};
+        while (in) {
+            in.read(buf.data(), buf.size());
+            expected.update(buf.data(), static_cast<size_t>(in.gcount()));
+        }
+    }
+    CHECK(d.sourceSha256() == player::Sha256::hex(expected.finish()));
+    // The hash read rewound to the pre-hash position: packets still read.
+    player::Packet p;
+    REQUIRE(d.readNext(p));
+    REQUIRE(d.readNext(p));
+    // Closed demuxer: no descriptor to hash.
+    d.close();
+    CHECK(d.sourceSha256().empty());
 }
 #endif

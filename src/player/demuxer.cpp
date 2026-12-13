@@ -1,4 +1,5 @@
 #include "player/demuxer.hpp"
+#include "player/artifact_hash.hpp"
 #include "player/range_avio.hpp"
 
 #ifdef SILO_HAVE_FFMPEG
@@ -17,6 +18,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <utility>
 
@@ -454,13 +456,48 @@ bool Demuxer::readNext(Packet& out) {
 
 void Demuxer::armVideoDedupe(int videoStreamIndex) {
     dedupeStream_ = videoStreamIndex;
-    dedupeAmbiguous_ = false;
     const auto it = videoCursors_.find(videoStreamIndex);
-    dedupePos_ = it != videoCursors_.end() ? it->second.pos : -1;
-    dedupeDtsNs_ = it != videoCursors_.end() ? it->second.dtsNs : 0;
-    dedupeHasDts_ = it != videoCursors_.end() && it->second.hasDts;
-    // Nothing was returned on this track yet: there is nothing to deduplicate.
-    dedupeVideo_ = dedupePos_ >= 0 || dedupeHasDts_;
+    const bool haveCursor = it != videoCursors_.end();
+    dedupePos_ = haveCursor ? it->second.pos : -1;
+    dedupeDtsNs_ = haveCursor ? it->second.dtsNs : 0;
+    dedupeHasDts_ = haveCursor && it->second.hasDts;
+    const DedupeArm arm = dedupeArmDecision(haveCursor, dedupePos_, dedupeHasDts_);
+    dedupeVideo_ = arm.active;
+    // No cursor: nothing was returned on this track, nothing to deduplicate.
+    // A cursor with neither position nor dts cannot order a re-read packet:
+    // reject the reprime now instead of silently returning duplicates.
+    dedupeAmbiguous_ = arm.ambiguous;
+}
+
+std::string Demuxer::sourceSha256() {
+    if (!isOpen() || !impl_->fmt->pb) return {};
+    AVIOContext* pb = impl_->fmt->pb;
+    const int64_t restore = avio_tell(pb);
+    if (restore < 0 || avio_seek(pb, 0, SEEK_SET) < 0) return {};
+    Sha256 hash;
+    std::array<uint8_t, 64 * 1024> block;
+    bool ok = true;
+    while (true) {
+        const int n = avio_read(pb, block.data(), block.size());
+        if (n == AVERROR_EOF) break;
+        if (n < 0) {
+            ok = false;
+            break;
+        }
+        if (n == 0) break;
+        hash.update(block.data(), static_cast<size_t>(n));
+    }
+    // The hash read consumed the descriptor: put the demuxer back exactly
+    // where it was, or the following packet reads would skip the prefix.
+    if (avio_seek(pb, restore, SEEK_SET) < 0) {
+        error_ = "source hash: could not restore demux position";
+        return {};
+    }
+    if (!ok) {
+        error_ = "source hash: read failed";
+        return {};
+    }
+    return Sha256::hex(hash.finish());
 }
 
 bool Demuxer::seekToNs(int64_t targetNs) {
