@@ -37,10 +37,11 @@ struct StoreWrite {
 };
 
 // Replaces `path` atomically: the document is serialized and re-validated in
-// memory, then written to a unique temp file in the same directory
-// (O_CREAT|O_EXCL|O_NOFOLLOW, 0600), fsynced, renamed over the destination and
-// the directory fsynced. Ok only if every step succeeded; a failed write
-// leaves the previous file untouched.
+// memory, refused if the serialized form exceeds the read limit, then written
+// to a unique temp file in the same directory (O_CREAT|O_EXCL|O_NOFOLLOW,
+// 0600), fsynced, renamed over the destination and the directory fsynced. Ok
+// only if every step succeeded; a failed write leaves the previous file
+// untouched.
 StoreWrite writeJsonStoreAtomic(const std::string& path, const nlohmann::json& document);
 
 } // namespace media

@@ -23,10 +23,7 @@ using StateRequestId = uint64_t;
 
 // One observed playback checkpoint. `id` is a stable media identity (see
 // mediaIdentity() or a catalogue id), never a URL. `positionNs` is an observed
-// presentation time (< 0 means "not observed" and is rejected). `revision`
-// orders updates of the same id within this process: an update whose revision
-// is not newer than the last applied one is ignored, so a delayed checkpoint
-// can never undo a completion.
+// presentation time (< 0 means "not observed" and is rejected).
 struct ProgressUpdate {
     std::string id;
     std::string title;
@@ -34,11 +31,12 @@ struct ProgressUpdate {
     int64_t positionNs = -1;
     int64_t durationNs = 0;
     uint64_t revision = 0;
-    int64_t observedAtMs = 0; // when the position was observed; 0 = now
+    int64_t observedAtMs = 0; // recorded; never used to reject a newer revision, 0 = now
 };
 
 // Natural end of playback. Completion is an upsert, so a first play that ends
-// before any checkpoint still records the item as watched.
+// before any checkpoint still records the item as watched, and it dominates an
+// earlier checkpoint for the same id.
 struct CompletionUpdate {
     std::string id;
     std::string title;
@@ -53,7 +51,9 @@ enum class StateOutcome {
     Ignored,   // stale ordering: the previous state was kept, nothing was written
     Rejected,  // invalid request or blocked store: nothing changed
     Failed,    // the write failed; the previous state and file were kept
-    Uncertain, // the write may or may not have landed; nothing is claimed
+    Uncertain, // the write may or may not have landed. The attempted state is the
+               // committed state, and that store stays blocked until a flush()
+               // writes it successfully or reset() discards it.
 };
 
 // Outcome of one request. `status` is the store status of the operation;
@@ -77,6 +77,9 @@ struct StateResult {
 // calling thread. One mutation is executed at a time, so two writers cannot
 // interleave, and a result is only Applied when the mutation is part of the
 // committed state (persisted when `durable`).
+// A worker loads its stores before it executes any request, so a mutation can
+// never run against empty models and overwrite an existing store; requests
+// submitted in the meantime queue behind that initialization.
 class StateWorker {
 public:
     // A bounded backlog: when full, a request is answered immediately instead
@@ -104,9 +107,13 @@ public:
     StateRequestId removeSource(std::string sourceIdOrUri);
     StateRequestId checkpoint(ProgressUpdate update);
     StateRequestId complete(CompletionUpdate update);
+    // Re-writes both stores from the committed state. This is the verification
+    // step that clears a store left uncertain by a failed save; a store that
+    // could not be loaded stays blocked until reset().
     StateRequestId flush();
-    // Discards only the stores whose load failed, so a corrupt file can be
-    // replaced by a later mutation; every other store is kept.
+    // Discards only the stores whose load failed or whose write left them
+    // uncertain, so a corrupt store can be replaced by a later mutation and an
+    // unverifiable one by an explicit decision; every other store is kept.
     StateRequestId reset();
 
     // Non-blocking. Results are expired by age and retained up to the
@@ -133,6 +140,7 @@ private:
 
     StateRequestId submit(Request request);
     void run();
+    void initialize();
     StateResult execute(const Request& request);
     void executeLoad(StateResult& out);
     void executeAddSource(const std::string& uri, StateResult& out);
@@ -145,10 +153,13 @@ private:
     void persistLibrary(std::shared_ptr<LibraryStore> candidate, StateResult& out);
     void persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out);
     void reject(StateResult& out, StoreStatus status, std::string error) const;
-    bool isStale(const std::string& id, uint64_t revision, int64_t storedUpdatedAtMs,
-                 int64_t observedAtMs, StateResult& out) const;
+    // True when the store cannot be mutated; `out` is already rejected.
+    bool libraryUnavailable(StateResult& out) const;
+    bool sourcesUnavailable(StateResult& out) const;
+    bool isStale(const std::string& id, uint64_t revision, StateResult& out) const;
     std::string validateIdentity(const std::string& id, const char* what) const;
-    std::string blockedMessage(const char* store, StoreStatus status, const std::string& why) const;
+    std::string blockedMessage(const char* store, StoreStatus status, const std::string& why,
+                               const char* recovery) const;
     std::string libraryPath() const;
     std::string sourcesPath() const;
     StateResult refusedResult(StateRequestId id, std::string error) const;
@@ -165,6 +176,10 @@ private:
     StoreStatus sourcesStatus_ = StoreStatus::Absent;
     bool libraryBlocked_ = false;
     bool sourcesBlocked_ = false;
+    // A save failed without proving whether the rename landed: the attempted
+    // state is committed and the store refuses mutations until flush().
+    bool libraryUncertain_ = false;
+    bool sourcesUncertain_ = false;
     StoreStatus libraryBlockedStatus_ = StoreStatus::Absent;
     StoreStatus sourcesBlockedStatus_ = StoreStatus::Absent;
     std::string libraryBlockedError_;

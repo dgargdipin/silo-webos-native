@@ -205,18 +205,28 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
     e->positionNs = position;
     if (durationNs > 0) e->durationNs = durationNs;
-    // Progress below the end re-opens a watched item; an explicit
-    // markWatched remains the only way to retire the resume point.
+    // Progress below the end re-opens a watched item; a completion remains the
+    // only way to retire the resume point.
     if (e->watched && e->durationNs > 0 && position < e->durationNs) e->watched = false;
     e->updatedAtMs = nowMs;
 }
 
-void LibraryStore::markWatched(const std::string& id, int64_t nowMs) {
-    if (LibraryEntry* e = findEntry(entries_, id)) {
-        e->watched = true;
-        e->positionNs = e->durationNs;
-        e->updatedAtMs = nowMs;
+void LibraryStore::recordCompletion(const std::string& id, const std::string& title,
+                                    const std::string& sourceUri, int64_t durationNs,
+                                    int64_t nowMs) {
+    LibraryEntry* e = findEntry(entries_, id);
+    const int64_t duration = durationNs > 0 ? durationNs : (e ? e->durationNs : 0);
+    if (!e) {
+        const int64_t clamped = std::max<int64_t>(0, duration);
+        entries_.push_back(LibraryEntry{id, title, sourceUri, clamped, clamped, true, nowMs});
+        return;
     }
+    e->title = title.empty() ? e->title : title;
+    e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
+    e->durationNs = duration;
+    e->watched = true;
+    e->positionNs = duration;
+    e->updatedAtMs = nowMs;
 }
 
 const LibraryEntry* LibraryStore::find(const std::string& id) const {

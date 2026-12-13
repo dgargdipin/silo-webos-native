@@ -209,7 +209,7 @@ TEST_CASE("m3 state worker reports a failed save and keeps the previous file") {
     CHECK(failed->library->find("media-1")->positionNs == 50);
 }
 
-TEST_CASE("m3 state worker reports uncertainty when a failed save's file changed") {
+TEST_CASE("m3 state worker reports uncertainty, adopts the attempted state and blocks the store") {
     if (::geteuid() == 0) {
         MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
         return;
@@ -242,7 +242,106 @@ TEST_CASE("m3 state worker reports uncertainty when a failed save's file changed
     CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
     CHECK_FALSE(uncertain->error.empty());
     CHECK(readFile(path) == foreignBytes);
+
+    // The write may have landed, so its state is the committed state: serving
+    // the old model here is what lets the next mutation overwrite a rename
+    // that already reached the disk.
+    REQUIRE(uncertain->library != nullptr);
+    REQUIRE(uncertain->library->find("media-1") != nullptr);
+    CHECK(uncertain->library->find("media-1")->positionNs == 60);
+
+    // ...and further mutations of that store are refused until it is verified.
+    worker.checkpoint(progress("media-1", 3, 70, 100, 3000));
+    const auto blocked = waitResult(worker);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->outcome == media::StateOutcome::Rejected);
+    CHECK(blocked->status == media::StoreStatus::DurabilityUncertain);
+    CHECK(blocked->error.find("durability-uncertain") != std::string::npos);
+    CHECK(blocked->error.find("flush") != std::string::npos);
+    CHECK(readFile(path) == foreignBytes);
+
     setMode(dir.path, std::filesystem::perms::owner_all);
+    worker.flush();
+    const auto flushed = waitResult(worker);
+    REQUIRE(flushed.has_value());
+    REQUIRE(flushed->outcome == media::StateOutcome::Applied);
+    CHECK(readFile(path).find("media-1") != std::string::npos); // the verified state landed
+
+    worker.checkpoint(progress("media-1", 4, 70, 100, 3000));
+    const auto recovered = waitResult(worker);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->outcome == media::StateOutcome::Applied);
+    CHECK(recovered->library->find("media-1")->positionNs == 70);
+}
+
+TEST_CASE("m3 state worker loads existing stores before running a mutation") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    {
+        media::StateWorker first(dir);
+        first.addSource("https://a.example/one");
+        const auto added = waitResult(first);
+        REQUIRE(added.has_value());
+        REQUIRE(added->outcome == media::StateOutcome::Applied);
+    }
+
+    // A second worker that never calls load() must see the store on disk.
+    media::StateWorker second(dir);
+    second.addSource("https://b.example/two");
+    const auto added = waitResult(second);
+    REQUIRE(added.has_value());
+    REQUIRE(added->outcome == media::StateOutcome::Applied);
+    REQUIRE(added->sources != nullptr);
+    REQUIRE(added->sources->sources().size() == 2);
+    CHECK(added->sources->sources()[0].uri == "https://a.example/one");
+    CHECK(added->sources->sources()[1].uri == "https://b.example/two");
+
+    media::SourcesModel reopened;
+    std::string error;
+    REQUIRE(reopened.load(dir.path + "/" + media::StateWorker::kSourcesFile, error));
+    REQUIRE(reopened.sources().size() == 2);
+    CHECK(reopened.sources()[0].uri == "https://a.example/one");
+}
+
+TEST_CASE("m3 state worker cannot replace a store it has not loaded") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string path = libraryPath(dir);
+
+    media::LibraryStore existing;
+    existing.recordCompletion("media-9", "Nine", "http://host/9.mkv", 900, 500);
+    std::string error;
+    REQUIRE(existing.save(path, error));
+
+    // A flush before any explicit load() must write what is on disk, not an
+    // empty model.
+    {
+        media::StateWorker worker(dir);
+        worker.flush();
+        const auto flushed = waitResult(worker);
+        REQUIRE(flushed.has_value());
+        REQUIRE(flushed->outcome == media::StateOutcome::Applied);
+        REQUIRE(flushed->library != nullptr);
+        CHECK(flushed->library->find("media-9") != nullptr);
+        CHECK(readFile(path).find("media-9") != std::string::npos);
+    }
+
+    // A store that could not be read is never replaced by a flush, even one
+    // issued before the caller ever asked for a load.
+    const std::string corrupt = "{ this is not json";
+    writeFile(path, corrupt);
+    {
+        media::StateWorker worker(dir);
+        worker.flush();
+        const auto flushed = waitResult(worker);
+        REQUIRE(flushed.has_value());
+        CHECK(flushed->outcome == media::StateOutcome::Rejected);
+        CHECK(flushed->status == media::StoreStatus::Corrupt);
+        CHECK(readFile(path) == corrupt);
+    }
 }
 
 TEST_CASE("m3 state worker ignores a stale checkpoint after completion") {
@@ -263,29 +362,49 @@ TEST_CASE("m3 state worker ignores a stale checkpoint after completion") {
     CHECK(complete->library->find("media-1")->watched);
     CHECK(complete->library->find("media-1")->positionNs == 100);
 
-    // Older revision than the completion: completion dominates.
+    // Not newer than the completion: the completion dominates.
     worker.checkpoint(progress("media-1", 2, 50, 100, 3000));
     const auto stale = waitResult(worker);
     REQUIRE(stale.has_value());
     CHECK(stale->outcome == media::StateOutcome::Ignored);
     CHECK(stale->error.find("stale") != std::string::npos);
     CHECK(stale->library->find("media-1")->watched);
-
-    // Newer revision but observed before the stored state: also stale.
-    worker.checkpoint(progress("media-1", 3, 50, 100, 1500));
-    const auto old = waitResult(worker);
-    REQUIRE(old.has_value());
-    CHECK(old->outcome == media::StateOutcome::Ignored);
-    CHECK(old->library->find("media-1")->watched);
-    CHECK(old->library->find("media-1")->positionNs == 100);
+    CHECK(stale->library->find("media-1")->positionNs == 100);
 
     // A genuinely newer replay can re-open the item.
-    worker.checkpoint(progress("media-1", 4, 10, 100, 3000));
+    worker.checkpoint(progress("media-1", 3, 10, 100, 3000));
     const auto replay = waitResult(worker);
     REQUIRE(replay.has_value());
     CHECK(replay->outcome == media::StateOutcome::Applied);
     CHECK_FALSE(replay->library->find("media-1")->watched);
     CHECK(replay->library->find("media-1")->positionNs == 10);
+}
+
+TEST_CASE("m3 state worker applies a newer revision after the clock jumps back") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.checkpoint(progress("media-1", 7, 30, 100, 9000));
+    const auto first = waitResult(worker);
+    REQUIRE(first.has_value());
+    REQUIRE(first->outcome == media::StateOutcome::Applied);
+
+    // The television's wall clock moved backwards: the monotonic revision still
+    // orders the update, so it applies and its timestamp is recorded as given.
+    worker.checkpoint(progress("media-1", 8, 40, 100, 1000));
+    const auto second = waitResult(worker);
+    REQUIRE(second.has_value());
+    CHECK(second->outcome == media::StateOutcome::Applied);
+    CHECK(second->library->find("media-1")->positionNs == 40);
+    CHECK(second->library->find("media-1")->updatedAtMs == 1000);
+
+    media::LibraryStore reopened;
+    std::string error;
+    REQUIRE(reopened.load(libraryPath(dir), error));
+    REQUIRE(reopened.find("media-1") != nullptr);
+    CHECK(reopened.find("media-1")->positionNs == 40);
 }
 
 TEST_CASE("m3 state worker upserts a first-play completion") {

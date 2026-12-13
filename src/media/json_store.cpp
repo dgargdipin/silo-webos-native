@@ -146,6 +146,15 @@ StoreWrite writeJsonStoreAtomic(const std::string& path, const nlohmann::json& d
         result.error = path + ": cannot serialize document: " + e.what();
         return result;
     }
+    // Symmetry with the reader: a document we would refuse to read back must
+    // never replace the destination.
+    if (bytes.size() > kMaxDocumentBytes) {
+        result.status = StoreStatus::WriteFailed;
+        result.error = path + ": refusing to write a document larger than " +
+                       std::to_string(kMaxDocumentBytes) + " bytes (" +
+                       std::to_string(bytes.size()) + ")";
+        return result;
+    }
 
     std::string dir;
     std::string base;

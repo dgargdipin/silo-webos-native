@@ -147,6 +147,10 @@ StateRequestId StateWorker::submit(Request request) {
 }
 
 void StateWorker::run() {
+    // Load before the first request runs: a mutation queued during construction
+    // must not run against empty models, which is what overwrites an existing
+    // store. Requests submitted meanwhile simply stay queued behind this.
+    initialize();
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         cv_.wait(lock, [this] { return !pending_.empty() || shuttingDown_; });
@@ -160,6 +164,13 @@ void StateWorker::run() {
         results_.push_back({std::move(result), nowMs_()});
         trimLocked();
     }
+}
+
+void StateWorker::initialize() {
+    StateResult out;
+    // Failures block the affected store and stay visible through every later
+    // result, so an initialization error is never lost; load() re-reports it.
+    executeLoad(out);
 }
 
 StateResult StateWorker::execute(const Request& request) {
@@ -204,6 +215,7 @@ void StateWorker::executeLoad(StateResult& out) {
         libraryStatus_ = StoreStatus::Absent;
         sourcesStatus_ = StoreStatus::Absent;
         libraryBlocked_ = sourcesBlocked_ = false;
+        libraryUncertain_ = sourcesUncertain_ = false;
         out.outcome = StateOutcome::Applied;
         out.status = StoreStatus::Absent;
         out.error = directory_.error.empty() ? "session-only: no verified state directory"
@@ -218,6 +230,7 @@ void StateWorker::executeLoad(StateResult& out) {
         library_ = std::move(library);
         libraryStatus_ = library_->status();
         libraryBlocked_ = false;
+        libraryUncertain_ = false;
         libraryBlockedError_.clear();
     } else {
         libraryBlocked_ = true;
@@ -232,6 +245,7 @@ void StateWorker::executeLoad(StateResult& out) {
         sources_ = std::move(sources);
         sourcesStatus_ = sources_->status();
         sourcesBlocked_ = false;
+        sourcesUncertain_ = false;
         sourcesBlockedError_.clear();
     } else {
         sourcesBlocked_ = true;
@@ -253,11 +267,7 @@ void StateWorker::executeLoad(StateResult& out) {
 }
 
 void StateWorker::executeAddSource(const std::string& uri, StateResult& out) {
-    if (sourcesBlocked_) {
-        reject(out, sourcesBlockedStatus_,
-               blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_));
-        return;
-    }
+    if (sourcesUnavailable(out)) return;
     auto candidate = std::make_shared<SourcesModel>(*sources_);
     std::string why;
     if (!candidate->add(uri, why)) {
@@ -268,11 +278,7 @@ void StateWorker::executeAddSource(const std::string& uri, StateResult& out) {
 }
 
 void StateWorker::executeRemoveSource(const std::string& key, StateResult& out) {
-    if (sourcesBlocked_) {
-        reject(out, sourcesBlockedStatus_,
-               blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_));
-        return;
-    }
+    if (sourcesUnavailable(out)) return;
     auto candidate = std::make_shared<SourcesModel>(*sources_);
     std::string matchedUri;
     for (const MediaSource& source : candidate->sources()) {
@@ -298,20 +304,16 @@ void StateWorker::executeCheckpoint(const ProgressUpdate& update, StateResult& o
         reject(out, StoreStatus::Ok, "checkpoint rejected: position was not observed");
         return;
     }
-    if (libraryBlocked_) {
-        reject(out, libraryBlockedStatus_,
-               blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_));
-        return;
-    }
+    if (libraryUnavailable(out)) return;
     const int64_t atMs = update.observedAtMs > 0 ? update.observedAtMs : nowMs_();
-    const LibraryEntry* existing = library_->find(update.id);
-    if (isStale(update.id, update.revision, existing ? existing->updatedAtMs : -1, atMs, out)) return;
+    if (isStale(update.id, update.revision, out)) return;
 
     auto candidate = std::make_shared<LibraryStore>(*library_);
     candidate->recordProgress(update.id, update.title, update.sourceUri, update.positionNs,
                               update.durationNs, atMs);
     persistLibrary(std::move(candidate), out);
-    if (out.outcome == StateOutcome::Applied) lastRevision_[update.id] = update.revision;
+    if (out.outcome == StateOutcome::Applied || out.outcome == StateOutcome::Uncertain)
+        lastRevision_[update.id] = update.revision;
 }
 
 void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult& out) {
@@ -319,31 +321,25 @@ void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult&
         reject(out, StoreStatus::Ok, invalid);
         return;
     }
-    if (libraryBlocked_) {
-        reject(out, libraryBlockedStatus_,
-               blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_));
-        return;
-    }
+    if (libraryUnavailable(out)) return;
     const int64_t atMs = update.completedAtMs > 0 ? update.completedAtMs : nowMs_();
-    const LibraryEntry* existing = library_->find(update.id);
-    if (isStale(update.id, update.revision, existing ? existing->updatedAtMs : -1, atMs, out)) return;
+    if (isStale(update.id, update.revision, out)) return;
 
-    const int64_t duration =
-        update.durationNs > 0 ? update.durationNs : (existing ? existing->durationNs : 0);
     auto candidate = std::make_shared<LibraryStore>(*library_);
-    // Upsert: a first play can finish before any checkpoint created an entry.
-    candidate->recordProgress(update.id, update.title, update.sourceUri, duration, duration, atMs);
-    candidate->markWatched(update.id, atMs);
+    candidate->recordCompletion(update.id, update.title, update.sourceUri, update.durationNs, atMs);
     persistLibrary(std::move(candidate), out);
-    if (out.outcome == StateOutcome::Applied) lastRevision_[update.id] = update.revision;
+    if (out.outcome == StateOutcome::Applied || out.outcome == StateOutcome::Uncertain)
+        lastRevision_[update.id] = update.revision;
 }
 
 void StateWorker::executeFlush(StateResult& out) {
     if (libraryBlocked_ || sourcesBlocked_) {
         const bool library = libraryBlocked_;
         reject(out, library ? libraryBlockedStatus_ : sourcesBlockedStatus_,
-               library ? blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_)
-                       : blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_));
+               library ? blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_,
+                                        "reset it")
+                       : blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_,
+                                        "reset it"));
         return;
     }
     if (!directory_.durable) {
@@ -352,41 +348,29 @@ void StateWorker::executeFlush(StateResult& out) {
         return;
     }
 
-    auto library = std::make_shared<LibraryStore>(*library_);
-    std::string error;
-    if (!library->save(libraryPath(), error)) {
-        out.status = classifyLibrarySaveFailure(libraryPath(), *library_);
-        out.outcome = outcomeForFailedWrite(out.status);
-        out.error = error;
-        return;
-    }
-    auto sources = std::make_shared<SourcesModel>(*sources_);
-    if (!sources->save(sourcesPath(), error)) {
-        out.status = classifySourcesSaveFailure(sourcesPath(), *sources_);
-        out.outcome = outcomeForFailedWrite(out.status);
-        out.error = error;
-        return;
-    }
-    libraryStatus_ = StoreStatus::Ok;
-    sourcesStatus_ = StoreStatus::Ok;
-    out.outcome = StateOutcome::Applied;
-    out.status = StoreStatus::Ok;
+    // Re-save the committed state. This is also the verification step that
+    // clears a store an earlier failed save left uncertain.
+    persistLibrary(std::make_shared<LibraryStore>(*library_), out);
+    if (out.outcome != StateOutcome::Applied) return;
+    persistSources(std::make_shared<SourcesModel>(*sources_), out);
 }
 
 void StateWorker::executeReset(StateResult& out) {
     bool cleared = false;
-    if (libraryBlocked_) {
+    if (libraryBlocked_ || libraryUncertain_) {
         library_ = std::make_shared<LibraryStore>();
         libraryStatus_ = StoreStatus::Absent;
         libraryBlocked_ = false;
+        libraryUncertain_ = false;
         libraryBlockedStatus_ = StoreStatus::Absent;
         libraryBlockedError_.clear();
         cleared = true;
     }
-    if (sourcesBlocked_) {
+    if (sourcesBlocked_ || sourcesUncertain_) {
         sources_ = std::make_shared<SourcesModel>();
         sourcesStatus_ = StoreStatus::Absent;
         sourcesBlocked_ = false;
+        sourcesUncertain_ = false;
         sourcesBlockedStatus_ = StoreStatus::Absent;
         sourcesBlockedError_.clear();
         cleared = true;
@@ -412,6 +396,7 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
     if (candidate->save(libraryPath(), error)) {
         libraryStatus_ = candidate->status();
         library_ = std::move(candidate);
+        libraryUncertain_ = false;
         out.outcome = StateOutcome::Applied;
         out.status = StoreStatus::Ok;
         return;
@@ -419,6 +404,15 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
     out.status = classifyLibrarySaveFailure(libraryPath(), *library_);
     out.outcome = outcomeForFailedWrite(out.status);
     out.error = error;
+    if (out.outcome == StateOutcome::Uncertain) {
+        // The rename may have landed. Serving the old model here would let the
+        // next mutation overwrite state that is already on disk, so the
+        // attempted state becomes the committed state and the store refuses
+        // mutations until flush() verifies it.
+        library_ = std::move(candidate);
+        libraryUncertain_ = true;
+        libraryBlockedError_ = out.error;
+    }
 }
 
 void StateWorker::persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out) {
@@ -432,6 +426,7 @@ void StateWorker::persistSources(std::shared_ptr<SourcesModel> candidate, StateR
     if (candidate->save(sourcesPath(), error)) {
         sourcesStatus_ = candidate->status();
         sources_ = std::move(candidate);
+        sourcesUncertain_ = false;
         out.outcome = StateOutcome::Applied;
         out.status = StoreStatus::Ok;
         return;
@@ -439,6 +434,11 @@ void StateWorker::persistSources(std::shared_ptr<SourcesModel> candidate, StateR
     out.status = classifySourcesSaveFailure(sourcesPath(), *sources_);
     out.outcome = outcomeForFailedWrite(out.status);
     out.error = error;
+    if (out.outcome == StateOutcome::Uncertain) {
+        sources_ = std::move(candidate);
+        sourcesUncertain_ = true;
+        sourcesBlockedError_ = out.error;
+    }
 }
 
 void StateWorker::reject(StateResult& out, StoreStatus status, std::string error) const {
@@ -447,23 +447,46 @@ void StateWorker::reject(StateResult& out, StoreStatus status, std::string error
     out.error = std::move(error);
 }
 
-bool StateWorker::isStale(const std::string& id, uint64_t revision, int64_t storedUpdatedAtMs,
-                          int64_t observedAtMs, StateResult& out) const {
-    const auto known = lastRevision_.find(id);
-    if (known != lastRevision_.end() && revision <= known->second) {
-        out.outcome = StateOutcome::Ignored;
-        out.status = StoreStatus::Ok;
-        out.error = "ignored stale update: revision " + std::to_string(revision) +
-                    " is not newer than " + std::to_string(known->second);
+bool StateWorker::libraryUnavailable(StateResult& out) const {
+    if (libraryBlocked_) {
+        reject(out, libraryBlockedStatus_,
+               blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_, "reset it"));
         return true;
     }
-    if (storedUpdatedAtMs >= 0 && observedAtMs < storedUpdatedAtMs) {
-        out.outcome = StateOutcome::Ignored;
-        out.status = StoreStatus::Ok;
-        out.error = "ignored stale update: observed before the stored state";
+    if (libraryUncertain_) {
+        reject(out, StoreStatus::DurabilityUncertain,
+               blockedMessage("library", StoreStatus::DurabilityUncertain, libraryBlockedError_,
+                              "flush or reset it"));
         return true;
     }
     return false;
+}
+
+bool StateWorker::sourcesUnavailable(StateResult& out) const {
+    if (sourcesBlocked_) {
+        reject(out, sourcesBlockedStatus_,
+               blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_, "reset it"));
+        return true;
+    }
+    if (sourcesUncertain_) {
+        reject(out, StoreStatus::DurabilityUncertain,
+               blockedMessage("sources", StoreStatus::DurabilityUncertain, sourcesBlockedError_,
+                              "flush or reset it"));
+        return true;
+    }
+    return false;
+}
+
+bool StateWorker::isStale(const std::string& id, uint64_t revision, StateResult& out) const {
+    // Revision is the only ordering authority: a wall clock that moved
+    // backwards must not discard a newer update.
+    const auto known = lastRevision_.find(id);
+    if (known == lastRevision_.end() || revision > known->second) return false;
+    out.outcome = StateOutcome::Ignored;
+    out.status = StoreStatus::Ok;
+    out.error = "ignored stale update: revision " + std::to_string(revision) +
+                " is not newer than " + std::to_string(known->second);
+    return true;
 }
 
 std::string StateWorker::validateIdentity(const std::string& id, const char* what) const {
@@ -474,9 +497,9 @@ std::string StateWorker::validateIdentity(const std::string& id, const char* wha
 }
 
 std::string StateWorker::blockedMessage(const char* store, StoreStatus status,
-                                        const std::string& why) const {
+                                        const std::string& why, const char* recovery) const {
     return std::string("refusing to mutate the ") + store + " store (" +
-           storeStatusName(status) + "): " + why + " (reset it first)";
+           storeStatusName(status) + "): " + why + " (" + recovery + " first)";
 }
 
 std::string StateWorker::libraryPath() const {

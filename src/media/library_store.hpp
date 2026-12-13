@@ -62,8 +62,11 @@ public:
     void recordProgress(const std::string& id, const std::string& title,
                         const std::string& sourceUri, int64_t positionNs,
                         int64_t durationNs, int64_t nowMs);
-    // Natural completion retires the resume point.
-    void markWatched(const std::string& id, int64_t nowMs);
+    // Natural completion. Upserts, so a first play that ends before any
+    // checkpoint still records the item, and always retires the resume point,
+    // so a completion dominates an earlier checkpoint for the same id.
+    void recordCompletion(const std::string& id, const std::string& title,
+                          const std::string& sourceUri, int64_t durationNs, int64_t nowMs);
     const LibraryEntry* find(const std::string& id) const;
     // Resume checkpoint for `id`; absent when unknown, retired or at zero.
     std::optional<Checkpoint> checkpoint(const std::string& id) const;

@@ -148,7 +148,7 @@ TEST_CASE("m3 library store clamping uses the last known duration") {
 TEST_CASE("m3 library store retires watched items on natural completion") {
     media::LibraryStore store;
     store.recordProgress("a", "A", "u1", 900, 1000, 1);
-    store.markWatched("a", 2); // natural completion
+    store.recordCompletion("a", "A", "u1", 1000, 2); // natural completion
     CHECK(store.find("a")->watched);
     CHECK(store.find("a")->positionNs == 1000);
     CHECK_FALSE(store.checkpoint("a").has_value()); // no resume point for a finished item
@@ -162,6 +162,46 @@ TEST_CASE("m3 library store retires watched items on natural completion") {
     CHECK_FALSE(store.find("a")->watched);
     CHECK(store.recent(10)[0].id == "a"); // newest first
     CHECK(store.recent(1).size() == 1);   // limit honored
+}
+
+TEST_CASE("m3 library store records a first-play completion without a checkpoint") {
+    media::LibraryStore store;
+    store.recordCompletion("a", "A", "u1", 1000, 5);
+    REQUIRE(store.find("a") != nullptr);
+    CHECK(store.find("a")->watched);
+    CHECK(store.find("a")->positionNs == 1000);
+    CHECK(store.find("a")->durationNs == 1000);
+    CHECK_FALSE(store.checkpoint("a").has_value());
+    CHECK(store.recent(10).empty());
+
+    // A completion dominates an earlier checkpoint for the same id.
+    store.recordProgress("b", "B", "u2", 250, 1000, 6);
+    store.recordCompletion("b", "B", "u2", 1000, 7);
+    CHECK(store.find("b")->watched);
+    CHECK(store.find("b")->positionNs == 1000);
+
+    // An unknown duration keeps the one already known.
+    store.recordCompletion("b", "B", "u2", 0, 8);
+    CHECK(store.find("b")->durationNs == 1000);
+    CHECK(store.find("b")->positionNs == 1000);
+}
+
+TEST_CASE("m3 library store refuses a document larger than its read limit") {
+    TempDir tmp;
+    media::LibraryStore store;
+    std::string error;
+    store.recordProgress("a", "A", "u1", 10, 100, 1);
+    REQUIRE(store.save(tmp.file(), error));
+    const std::string before = readFile(tmp.file());
+
+    // A document this large is refused on write instead of being saved and
+    // then read back as corrupt.
+    media::LibraryStore oversized;
+    oversized.recordProgress("b", std::string(4u << 20, 'x'), "u2", 10, 100, 2);
+    CHECK_FALSE(oversized.save(tmp.file(), error));
+    CHECK(error.find("larger than") != std::string::npos);
+    CHECK(readFile(tmp.file()) == before);
+    CHECK(fileCount(tmp.path) == 1);
 }
 
 TEST_CASE("m3 library store refuses a write that cannot be serialized") {
