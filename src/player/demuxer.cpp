@@ -64,6 +64,9 @@ void Demuxer::close() {
     dedupeVideo_ = false;
     dedupeStream_ = -1;
     dedupeAmbiguous_ = false;
+    // Selection is per-open state: a reused demuxer must not inherit the
+    // previous file's audio track.
+    selectedAudio_ = -1;
 }
 
 // Adapted from Kodi CDVDDemuxUtils::LoadChapters (GPL-2.0-or-later,

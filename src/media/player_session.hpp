@@ -6,7 +6,7 @@
 
 #include "media/media_source.hpp"
 #include "player/demuxer.hpp"
-#include "player/packet_queue.hpp"
+#include "player/playback_core.hpp"
 #include "player/pipeline_adapter.hpp"
 
 namespace media {
@@ -18,14 +18,20 @@ struct SessionSnapshot {
     std::string error;
     int videoStream = -1;
     int audioStream = -1;
+    // Observed presentation only: hasPosition is false until the pipeline
+    // reports one. requestedPositionNs is what the caller asked for.
+    bool hasPosition = false;
     int64_t positionNs = 0;
+    int64_t requestedPositionNs = 0;
     int64_t durationNs = 0;
+    bool firstFrameSeen = false;
+    uint64_t fedVideo = 0, fedAudio = 0, skipped = 0, refused = 0;
 };
 
-// Owns one playback attempt: resolve a source, open the demuxer, select one
-// video and one audio stream, load the pipeline, and expose transport
-// commands with an immutable snapshot. Host tests inject a fake
-// PipelineAdapter; the device injects the Starfish adapter.
+// Owns one playback attempt: source resolution, demuxer open, route plan and
+// the shared player::PlaybackCore (the same machinery the M1 harness proved
+// on device). Everything this class reports comes from observed adapter
+// evidence; refusals are errors, never successes.
 class PlayerSession {
 public:
     PlayerSession(player::Demuxer& demux, std::unique_ptr<player::PipelineAdapter> pipeline);
@@ -38,27 +44,21 @@ public:
     bool pause();
     bool seekToNs(int64_t targetNs);
     bool stop(std::string& error);
-    // Frame-loop service: read a bounded number of packets from the demuxer
-    // and feed them through the existing FeedScheduler (lead targets, decode
-    // order, per-stream BufferFull backoff). Returns true while the session
-    // still wants another call; false once playing has ended.
-    bool pump(int64_t nowNs);
-    // Presentation time of the last packet the pipeline accepted (-1 before
-    // any) - the only position this layer can observe honestly.
-    int64_t presentedNs() const;
+    // Frame-loop service (ingest + feed + lifecycle).
+    bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
+    const player::RoutePlan& route() const { return route_; }
 
 private:
     void fail(const std::string& why);
+    void publish();
+
     player::Demuxer& demux_;
     std::unique_ptr<player::PipelineAdapter> pipeline_;
+    std::unique_ptr<player::PlaybackCore> core_;
+    player::RoutePlan route_;
     SessionSnapshot snapshot_;
     bool pipelineLoaded_ = false;
-    player::FeedScheduler sched_;
-    player::PacketQueue videoQ_;
-    player::PacketQueue audioQ_;
-    bool started_ = false;
-    bool eofSeen_ = false;
 };
 
 } // namespace media

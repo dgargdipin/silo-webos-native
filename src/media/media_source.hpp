@@ -32,6 +32,8 @@ struct PlaybackRequest {
     MediaSource source;
     int64_t startPositionNs = 0; // resume point
     bool preferPassthrough = true;
+    // Exported Wayland window the pipeline renders into ("" = not ready).
+    std::string windowId;
 };
 
 // Resolve an item into an accessible playback resource. Network

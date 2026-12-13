@@ -1,7 +1,5 @@
 #include "media/player_session.hpp"
 
-#include <algorithm>
-
 #include "player/load_payload.hpp"
 
 namespace media {
@@ -14,12 +12,36 @@ PlayerSession::~PlayerSession() {
     if (pipelineLoaded_ && pipeline_) {
         std::string err;
         pipeline_->unload(500, err);
+        pipelineLoaded_ = false;
     }
 }
 
 void PlayerSession::fail(const std::string& why) {
     snapshot_.state = SessionState::Failed;
     snapshot_.error = why;
+}
+
+void PlayerSession::publish() {
+    if (!core_) return;
+    const player::CoreSnapshot& c = core_->snapshot();
+    snapshot_.hasPosition = c.hasPresentation;
+    snapshot_.positionNs = c.hasPresentation ? c.presentationNs : 0;
+    snapshot_.requestedPositionNs = c.requestedStartNs;
+    snapshot_.firstFrameSeen = c.firstFrameSeen;
+    snapshot_.fedVideo = c.fedVideo;
+    snapshot_.fedAudio = c.fedAudio;
+    snapshot_.skipped = c.skipped;
+    snapshot_.refused = c.refused;
+    snapshot_.error = c.error;
+    switch (c.state) {
+        case player::CoreState::Idle: snapshot_.state = SessionState::Idle; break;
+        case player::CoreState::Loading: snapshot_.state = SessionState::Ready; break;
+        case player::CoreState::Playing: snapshot_.state = SessionState::Playing; break;
+        case player::CoreState::Paused: snapshot_.state = SessionState::Paused; break;
+        case player::CoreState::Draining: snapshot_.state = SessionState::Playing; break;
+        case player::CoreState::Done: snapshot_.state = SessionState::Stopped; break;
+        case player::CoreState::Failed: snapshot_.state = SessionState::Failed; break;
+    }
 }
 
 bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
@@ -44,159 +66,84 @@ bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
         fail(error);
         return false;
     }
-
-    const player::StreamInfo* video = demux_.findStream(player::StreamKind::Video);
-    if (!video || player::pipelineCodecName(video->codecName).empty()) {
-        error = "no supported video stream";
+    if (!pipeline_) {
+        error = "no pipeline";
         fail(error);
         return false;
     }
-    // One audio track: the highest Kodi-priority supported codec wins.
-    const player::StreamInfo* audio = nullptr;
-    int bestPriority = -1;
-    for (const player::StreamInfo& st : demux_.streams()) {
-        if (st.kind != player::StreamKind::Audio) continue;
-        if (player::pipelineCodecName(st.codecName).empty()) continue;
-        const int priority = player::audioCodecPriority(st.codecName);
-        if (priority > bestPriority) {
-            bestPriority = priority;
-            audio = &st;
-        }
-    }
-    if (audio) demux_.selectAudioStream(audio->index);
-
-    player::LoadSpec spec;
-    spec.videoCodec = player::pipelineCodecName(video->codecName);
-    spec.width = video->width;
-    spec.height = video->height;
-    spec.fpsRate = video->fpsRate;
-    spec.fpsScale = video->fpsScale;
-    spec.audioCodec = audio ? player::pipelineCodecName(audio->codecName) : "";
-    spec.needAudio = audio != nullptr && !spec.audioCodec.empty();
-    spec.ptsToDecodeNs = request.startPositionNs;
-    std::string loadError;
-    if (!pipeline_ || !pipeline_->load(spec, loadError)) {
-        error = "pipeline load failed: " + loadError;
+    core_ = std::make_unique<player::PlaybackCore>(demux_, *pipeline_);
+    player::PlaybackCore::StartSpec spec;
+    spec.startNs = request.startPositionNs;
+    spec.windowId = request.windowId;
+    if (!core_->start(spec, error)) {
         fail(error);
+        core_.reset();
         return false;
     }
     pipelineLoaded_ = true;
-    snapshot_.state = SessionState::Ready;
-    snapshot_.videoStream = video->index;
-    snapshot_.audioStream = audio ? audio->index : -1;
-    snapshot_.positionNs = request.startPositionNs;
-    snapshot_.durationNs = video->durationNs;
+    route_ = core_->route();
+    snapshot_.videoStream = route_.videoStreamIndex;
+    snapshot_.audioStream = route_.audio.streamIndex;
+    snapshot_.durationNs = route_.durationNs;
+    snapshot_.requestedPositionNs = spec.startNs;
+    publish();
     return true;
 }
 
 bool PlayerSession::play() {
-    if (!pipelineLoaded_ || !pipeline_ || !pipeline_->play()) return false;
-    sched_.onSeek(); // first play starts a fresh feed segment
-    started_ = true;
-    snapshot_.state = SessionState::Playing;
+    if (!core_) return false;
+    std::string error;
+    if (!core_->resume(error)) {
+        // First play is owned by the pipeline's load-completed path; an
+        // explicit play is only a resume from pause.
+        if (snapshot_.state == SessionState::Paused) return false;
+    }
+    publish();
     return true;
 }
 
 bool PlayerSession::pause() {
-    if (!pipelineLoaded_ || !pipeline_ || !pipeline_->pause()) return false;
-    snapshot_.state = SessionState::Paused;
+    if (!core_) return false;
+    std::string error;
+    if (!core_->pause(error)) return false;
+    publish();
     return true;
 }
 
 bool PlayerSession::seekToNs(int64_t targetNs) {
-    if (!pipelineLoaded_ || !pipeline_) return false;
-    if (!demux_.seekToNs(targetNs)) {
-        fail("demux seek failed");
+    if (!core_) return false;
+    std::string error;
+    if (!core_->seek(targetNs, error)) {
+        fail(error);
         return false;
     }
-    if (!pipeline_->flush()) {
-        fail("pipeline flush failed");
-        return false;
-    }
-    pipeline_->armSeek();
-    sched_.onSeek();
-    videoQ_.clear();
-    audioQ_.clear();
-    started_ = true;
-    eofSeen_ = false;
-    snapshot_.positionNs = targetNs;
+    publish();
     return true;
 }
 
+bool PlayerSession::tick(int64_t nowNs) {
+    if (!core_) return false;
+    core_->tick(nowNs);
+    publish();
+    return snapshot_.state == SessionState::Playing;
+}
+
 bool PlayerSession::stop(std::string& error) {
-    if (!pipelineLoaded_ || !pipeline_) {
+    if (!core_) {
         snapshot_.state = SessionState::Stopped;
         return true;
     }
-    const bool unloaded = pipeline_->unload(1500, error);
+    core_->stop(error);
     pipelineLoaded_ = false;
-    snapshot_.state = unloaded ? SessionState::Stopped : SessionState::Failed;
-    if (!unloaded) snapshot_.error = "unload failed: " + error;
-    return unloaded;
-}
-
-namespace {
-
-// Bounded reads per pump: enough to keep both queues fed without turning a
-// frame into an unbounded demux burst.
-constexpr int kMaxReadsPerPump = 32;
-
-} // namespace
-
-bool PlayerSession::pump(int64_t nowNs) {
-    if (!pipelineLoaded_ || !pipeline_) return false;
-    const auto infos = demux_.streams();
-    (void)infos;
-    int reads = 0;
-    while (reads < kMaxReadsPerPump && !eofSeen_) {
-        // Stop reading while either queue is at its byte cap; the scheduler
-        // is the authority on how much lead to keep.
-        if (videoQ_.size() >= videoQ_.limits().maxPackets ||
-            audioQ_.size() >= audioQ_.limits().maxPackets)
-            break;
-        player::Packet pkt;
-        if (!demux_.readNext(pkt)) {
-            eofSeen_ = demux_.eof();
-            break;
-        }
-        ++reads;
-        player::PacketQueue& q = pkt.kind == player::StreamKind::Audio ? audioQ_ : videoQ_;
-        q.push(std::move(pkt)); // queue-rejected packets are re-read next call
-    }
-
-    const player::FeedPumpResult r = sched_.pump(
-        nowNs, videoQ_, audioQ_,
-        [this](player::FeedChoice, const player::Packet& p) -> player::FeedOutcome {
-            const player::FeedResult res = pipeline_->feed(p);
-            player::FeedOutcome out;
-            if (res == player::FeedResult::Ok) {
-                out.attempt = player::FeedAttempt::Accepted;
-                // Feed() returns after the packet is submitted, so the
-                // elapsed time is unknown here; the scheduler's per-wake
-                // attempt cap still bounds the work.
-            } else if (res == player::FeedResult::BufferFull) {
-                out.attempt = player::FeedAttempt::Refused;
-            } else {
-                out.attempt = player::FeedAttempt::Failed;
-            }
-            return out;
-        });
-    // Pipeline-reported presentation paces the feed horizon; without it the
-    // scheduler would stop at the lead target and starve.
-    const player::PipelineStats st = pipeline_->stats();
-    if (st.hasPresentationPts) sched_.onPresentation(st.presentationPtsNs);
-    if (r.failed) {
-        fail("pipeline rejected a packet");
+    publish();
+    core_.reset();
+    if (!error.empty()) {
+        snapshot_.state = SessionState::Failed;
+        snapshot_.error = "unload failed: " + error;
         return false;
     }
-    if (st.hasPresentationPts) snapshot_.positionNs = st.presentationPtsNs;
-    // Done when the demuxer is drained and neither queue retains work.
-    return !(eofSeen_ && videoQ_.empty() && audioQ_.empty());
-}
-
-int64_t PlayerSession::presentedNs() const {
-    if (!sched_.hasAccepted(player::StreamKind::Video)) return -1;
-    return sched_.lastAcceptedPtsNs(player::StreamKind::Video);
+    snapshot_.state = SessionState::Stopped;
+    return true;
 }
 
 } // namespace media

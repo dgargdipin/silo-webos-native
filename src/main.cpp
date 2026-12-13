@@ -996,10 +996,14 @@ int main(int argc, char** argv) {
                         sessionDemux, player::makeStarfishPipeline());
                     media::PlaybackRequest req;
                     req.source.uri = open->uri;
-                    if (const media::LibraryEntry* entry = library.find(open->uri))
-                        req.startPositionNs = entry->positionNs;
+                    // Direct play needs the exported video plane; without it
+                    // the pipeline would submit successfully with no picture.
+                    req.windowId = surface.exportedWindowId();
+                    if (const media::LibraryEntry* entry = library.find(open->uri)) {
+                        if (!entry->watched) req.startPositionNs = entry->positionNs;
+                    }
                     std::string openError;
-                    if (session->open(req, openError) && session->play()) {
+                    if (session->open(req, openError)) {
                         sessionUri = open->uri;
                         sessionPlaying = true;
                         shellRuntime->setSourceStatus("Playing " + open->uri);
@@ -1021,9 +1025,11 @@ int main(int argc, char** argv) {
                 }
                 if (stopRequested.exchange(false)) {
                     endSession("");
-                } else if (!session->pump(monoNs) &&
-                           session->snapshot().state != media::SessionState::Failed) {
-                    endSession("Finished"); // demuxer drained
+                } else {
+                    session->tick(monoNs);
+                }
+                if (session->snapshot().state == media::SessionState::Stopped) {
+                    endSession("Finished"); // settled EOS
                 } else if (session->snapshot().state == media::SessionState::Failed) {
                     endSession("Playback failed: " + session->snapshot().error);
                 }

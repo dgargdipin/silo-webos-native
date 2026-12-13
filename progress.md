@@ -691,3 +691,27 @@ vendoring manifest/README (final review)`):
   Starfish adapter, resumes from LibraryStore, pumps each frame, stops on
   Back, persists progress on stop/end, and skips shell painting while the
   pipeline owns the video plane. Host + cross builds green.
+- M3 remediation (Astra review round 1 returned DO NOT MERGE with 17
+  findings). Wave A: new shared player::PlaybackCore replaces the
+  duplicated M1-lite logic in PlayerSession.
+  * planPlaybackRoute(): pure route decision - one video track, DV
+    classified (ambiguous profiles refused, never as plain HEVC/AV1), the
+    highest-priority audio track routed or the whole file refused (no
+    silent substitution of a lower-quality track), duration from the
+    container.
+  * Packet conservation: a queue-rejected packet is retained verbatim and
+    retried before any further demux read; oversized packets fail loudly;
+    non-EOF demux errors fail; only packets from the selected video/audio
+    stream are ever submitted (subtitles/other tracks are skipped and
+    counted).
+  * Annex-B conversion is required for H.264/HEVC and its failure fails
+    the session; conversion resets on seek.
+  * Initial Play is owned by the adapter's LOADCOMPLETED path (never a
+    duplicate), feed starts only on loaded+playingObserved, and
+    completion requires a settled EOS from the current generation, not
+    merely demux EOF.
+  * Honesty: presentation is published only from pipeline callbacks;
+    requestStartNs is separate; paused sessions do not feed; resume keeps
+    scheduler pacing; load/first-frame/stall/drain timeouts fail loudly.
+  * Demuxer audio selection now resets on close (a reused demuxer no
+    longer inherits the previous file's track).
