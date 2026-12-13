@@ -1035,3 +1035,39 @@ vendoring manifest/README (final review)`):
     failed with "pipeline refused a packet" after zero accepted packets. The
     classifier now validates a complete object and its returnValue, and still
     refuses unknown values, other keys and truncated documents.
+
+## Night of 2026-12-14 (owner asleep; Astra is decision authority)
+
+Astra produced the night plan (`/tmp/astra/night-plan-out.md`, to be copied into
+docs/superpowers/audits/): six waves, three lanes, four device batches, with the
+explicit goal "a daily-driver candidate by morning".
+
+Landed so far tonight (all host-suite green, ARM cross build green, pushed):
+- `2ae85df` firmware Feed reply is JSON; device playback verified end to end.
+- `428733d`/`84d6a44` F002 resume baselines the real PLAYING callback count;
+  F010 repeat seek is a no-op; F014 a cached seek keeps its keyframe;
+  snapshot publishes resumeCallbackBase/resumePending.
+- `5533dbb` one command path for physical and debug keys, Application boundary
+  (`src/platform/application.*`), honest QA runner (exit status propagates).
+- `12171ef` F004 a late validator cannot authorize a changed redirect target.
+- `6cd3db5` F006 checked chapter rescale (av_rescale_q) and exactly one current
+  chapter.
+- `4f43cf4` glyph atlas (bounded, LRU, prewarmed), textured glyph quads in the
+  GLES path, dirty-update HUD, theme tokens (88 px safe margin).
+- `1d1747d` F013/redaction: a title with parentheses no longer splits the signed
+  query out of the URI; 131 MB fixture accidentally committed was removed from
+  history (push was blocked by GitHub's 100 MB limit) and replaced with the 6 MB
+  encode.
+- Fixtures for the device batches (`tools/make-device-fixtures.sh`):
+  chapter-fixture.mkv (chapters at 0/60/120 s), dual-audio.mkv (440/880 Hz),
+  long-mixed.mkv (two audio tracks + ASS cues + chapters), plus spike-subs.mkv.
+- `tools/device_probe.py`: runs on the owner desktop and drives whole device
+  scenarios (transport, chapters, resume, subs, perf) through ordinary remote
+  keys, printing one JSON line per observation and a verdict line.
+
+Process notes for whoever continues:
+- The judge desktop sleeps; device batches wait for it and then run
+  `tools/device-batch.sh` (install) followed by `device_probe.py <scenario>`.
+- The docker host build mounts the main tree, so lanes must run in the main
+  working tree one at a time; `third_party/ffmpeg` is gitignored and absent from
+  worktrees.
