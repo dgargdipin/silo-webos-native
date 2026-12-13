@@ -48,7 +48,18 @@ case "${BUILD_ARGS:-}" in
   *COMPILER_LAUNCHER*) LAUNCH_ARGS='' ;;
   *) LAUNCH_ARGS='-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache' ;;
 esac
+# Serialize builds across parallel agent lanes and cap the container: the
+# host has 2 cores and ~4 GiB RAM, so concurrent builds are what hang it.
+LOCK_FILE=${SILO_BUILD_LOCK:-/tmp/silo-host-build.lock}
+exec 9>"$LOCK_FILE"
+if ! flock -w 3600 9; then
+  echo "host-build: timed out waiting for $LOCK_FILE" >&2
+  exit 75
+fi
+
 exec docker run --rm ${DOCKER_ARGS:-} \
+  --cpus="${SILO_BUILD_CPUS:-2}" --memory="${SILO_BUILD_MEMORY:-2g}" \
+  --memory-swap="${SILO_BUILD_MEMORY_SWAP:-3g}" \
   -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e HOME=/tmp \
   -e BUILD_ARGS="${BUILD_ARGS:-}" -e EXTRA_PACKAGES="${EXTRA_PACKAGES:-}" \
   -e VALGRIND="${VALGRIND:-}" -e LAUNCH_ARGS="$LAUNCH_ARGS" \
@@ -67,7 +78,7 @@ exec docker run --rm ${DOCKER_ARGS:-} \
       export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=1}"
       export UBSAN_OPTIONS="${UBSAN_OPTIONS:-halt_on_error=1:print_stacktrace=1}"
       cmake -S . -B build-host $LAUNCH_ARGS $BUILD_ARGS
-      cmake --build build-host
+      cmake --build build-host --parallel "${SILO_BUILD_JOBS:-2}"
       command -v ccache >/dev/null && ccache --show-stats | grep -E "Hits:|Misses:" || true
     '\'' sh
     if [ -n "$VALGRIND" ] && ! command -v valgrind >/dev/null 2>&1; then
