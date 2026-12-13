@@ -104,6 +104,7 @@ void Demuxer::close() {
     durationNs_ = 0;
     eof_ = false;
     source_.clear();
+    resourceIdentity_.clear();
     videoCursors_.clear();
     dedupeVideo_ = false;
     dedupeStream_ = -1;
@@ -308,6 +309,7 @@ bool Demuxer::finishOpen(std::string& error) {
     durationNs_ = fmt->duration != AV_NOPTS_VALUE
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
                       : 0;
+    resourceIdentity_ = impl_->avio ? impl_->avio->resourceIdentity() : std::string();
     streams_.clear();
     {
         std::vector<RawChapter> raw;

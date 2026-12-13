@@ -5,6 +5,7 @@
 #include <string>
 
 #include "media/media_source.hpp"
+#include "player/chapter_navigation.hpp"
 #include "player/media_io.hpp"
 #include "player/playback_core.hpp"
 #include "player/pipeline_adapter.hpp"
@@ -18,6 +19,9 @@ enum class SessionPhase {
     Idle,
     Opening,
     ChoosingAudio,
+    // The probe inventory is published and nothing is playing yet: the caller
+    // decides the start position and the audio track, then continueOpen().
+    AwaitingStartDecision,
     Preparing,
     Loading,
     Starting,
@@ -54,6 +58,11 @@ struct SessionConfig {
     // worker and the evidence agree on one identity. 0: the session numbers
     // the attempt itself.
     uint64_t attemptId = 0;
+    // Opt in to the decision point between the probe and the pipeline: once the
+    // immutable inventory exists the session waits in AwaitingStartDecision for
+    // continueOpen(), which uses the same demux attempt. Off by default, so a
+    // caller that does not ask keeps automatic startup.
+    bool awaitStartDecision = false;
 };
 
 struct SessionSnapshot {
@@ -132,6 +141,17 @@ public:
     // no second media open and no silent substitution. Refused outside the
     // ChoosingAudio phase.
     bool chooseAudio(int streamIndex);
+    // Start playback on the resource the probe already opened, at `startNs`
+    // (the resume position; < 0 clamps to 0) and with an optional explicit
+    // audio stream (-1 keeps the planned one). Uses the SAME demux attempt: the
+    // prepare seeks, it never reopens. Refused outside AwaitingStartDecision,
+    // and an unplayable route keeps the session there so another choice can be
+    // made.
+    bool continueOpen(int64_t startNs, int audioIndex = -1);
+    // Jump to chapter `index` through the ordinary seek path: the requested
+    // target and the position actually observed stay separate facts. False for
+    // an unknown chapter or a phase that refuses a seek.
+    bool seekChapter(int index);
     // Admits a resume: only a Paused attempt can play.
     bool play();
     bool pause();
@@ -157,12 +177,18 @@ public:
     const SessionSnapshot& terminalSnapshot() const { return terminalSnapshot_; }
     const player::PipelineStats& terminalStats() const { return terminalStats_; }
     const player::RoutePlan& route() const { return route_; }
+    // The immutable chapter list of the open resource, built once from the probe
+    // inventory; null before the inventory exists.
+    const player::ChapterNavigation* chapters() const { return chapters_.get(); }
+    // The immutable probe inventory of the open resource; null until the
+    // producer publishes it (and after a new open starts).
+    std::shared_ptr<const player::OpenedMedia> inventory() const { return inventory_; }
 
 private:
     bool begin(const PlaybackRequest& request, int audioStreamIndex, std::string& error);
     // Consume the producer's open evidence and start once the inventory exists.
     void pumpOpen(int64_t nowNs);
-    bool startCore(int audioStreamIndex, std::string& error);
+    bool startCore(int audioStreamIndex, int64_t startNs, std::string& error);
     void terminal(const std::string& why, SessionOutcome outcome);
     void terminalFailure(const std::string& why);
     void publish();
@@ -171,6 +197,7 @@ private:
     player::MediaIo& io_;
     player::AttemptKey key_;
     std::shared_ptr<const player::OpenedMedia> inventory_;
+    std::shared_ptr<const player::ChapterNavigation> chapters_;
     std::unique_ptr<player::PipelineAdapter> pipeline_;
     std::unique_ptr<player::PlaybackCore> core_;
     player::RoutePlan route_;

@@ -37,6 +37,7 @@ const char* phaseName(media::SessionPhase phase) {
         case media::SessionPhase::Idle: return "idle";
         case media::SessionPhase::Opening: return "opening";
         case media::SessionPhase::ChoosingAudio: return "choosingAudio";
+        case media::SessionPhase::AwaitingStartDecision: return "awaitingStartDecision";
         case media::SessionPhase::Preparing: return "preparing";
         case media::SessionPhase::Loading: return "loading";
         case media::SessionPhase::Starting: return "starting";

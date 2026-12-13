@@ -131,6 +131,7 @@ void PlayerSession::publish() {
             break;
         case SessionPhase::Opening:
         case SessionPhase::ChoosingAudio:
+        case SessionPhase::AwaitingStartDecision:
         case SessionPhase::Preparing:
         case SessionPhase::Loading:
         case SessionPhase::Starting:
@@ -182,6 +183,7 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     core_.reset();
     pipelineLoaded_ = false;
     inventory_.reset();
+    chapters_.reset();
     openStartedNs_ = -1;
     terminalSnapshot_ = SessionSnapshot{};
     terminalStats_ = player::PipelineStats{};
@@ -259,10 +261,25 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
 
     // The plan is decided from the immutable inventory before any pipeline
     // call, so a disposition is reported without having started anything.
+    // The chapter list is derived from that same inventory exactly once: every
+    // later query reads this object.
+    chapters_ = std::make_shared<const player::ChapterNavigation>(inventory_->chapters,
+                                                                  inventory_->durationNs);
     route_ = player::planPlaybackRoute(inventory_->streams, inventory_->durationNs,
                                        requestedAudioStream_);
     snapshot_.dispositionKnown = true;
     publishRoute();
+    if (route_.disposition == player::RouteDisposition::Unsupported) {
+        terminalFailure(route_.error.empty() ? "route is not playable" : route_.error);
+        return;
+    }
+    if (cfg_.awaitStartDecision) {
+        // Nothing is started (and nothing is fed) until the caller decides: the
+        // route's own error is published while an audio choice is still owed.
+        snapshot_.phase = SessionPhase::AwaitingStartDecision;
+        snapshot_.error = route_.error;
+        return;
+    }
     if (route_.disposition == player::RouteDisposition::AudioChoiceRequired) {
         // The resource stays open: a choice resolves this attempt without a
         // second open and without starting the pipeline.
@@ -270,19 +287,15 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
         snapshot_.error = route_.error;
         return;
     }
-    if (!route_.playable()) {
-        terminalFailure(route_.error.empty() ? "route is not playable" : route_.error);
-        return;
-    }
     std::string error;
-    if (!startCore(requestedAudioStream_, error)) snapshot_.error = error;
+    if (!startCore(requestedAudioStream_, request_.startPositionNs, error)) snapshot_.error = error;
 }
 
-bool PlayerSession::startCore(int audioStreamIndex, std::string& error) {
+bool PlayerSession::startCore(int audioStreamIndex, int64_t startNs, std::string& error) {
     snapshot_.phase = SessionPhase::Preparing;
     core_ = std::make_unique<player::PlaybackCore>(io_, key_, inventory_, *pipeline_);
     player::PlaybackCore::StartSpec spec;
-    spec.startNs = request_.startPositionNs;
+    spec.startNs = startNs;
     spec.windowId = request_.windowId;
     spec.audioStreamIndex = audioStreamIndex;
     if (!core_->start(spec, error)) {
@@ -316,11 +329,39 @@ bool PlayerSession::chooseAudio(int streamIndex) {
     route_ = plan;
     snapshot_.error.clear();
     std::string error;
-    if (!startCore(streamIndex, error)) {
+    if (!startCore(streamIndex, request_.startPositionNs, error)) {
         snapshot_.error = error;
         return false;
     }
     return true;
+}
+
+bool PlayerSession::continueOpen(int64_t startNs, int audioIndex) {
+    if (snapshot_.phase != SessionPhase::AwaitingStartDecision || !inventory_) return false;
+    player::RoutePlan plan = route_;
+    if (audioIndex >= 0)
+        plan = player::planPlaybackRoute(inventory_->streams, inventory_->durationNs, audioIndex);
+    if (!plan.playable()) {
+        // Stay at the decision point: another audio track can still be chosen.
+        snapshot_.error = plan.error.empty() ? "chosen audio track has no route" : plan.error;
+        return false;
+    }
+    if (startNs < 0) startNs = 0;
+    route_ = plan;
+    snapshot_.error.clear();
+    std::string error;
+    if (!startCore(audioIndex, startNs, error)) {
+        snapshot_.error = error;
+        return false;
+    }
+    return true;
+}
+
+bool PlayerSession::seekChapter(int index) {
+    if (!chapters_) return false;
+    const int64_t target = chapters_->jumpTarget(index);
+    if (target < 0) return false; // not a chapter: never a seek to 0
+    return seekToNs(target);
 }
 
 bool PlayerSession::play() {

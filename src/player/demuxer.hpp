@@ -211,6 +211,10 @@ public:
     // diagnostics; artifact identity uses sourceSha256(), which hashes the
     // descriptor FFmpeg actually opened instead of re-opening this name.
     const std::string& source() const { return source_; }
+    // Stable identity of the bytes FFmpeg opened (RangeAvio::resourceIdentity).
+    // Empty when the source cannot prove one, and for a local path, which has
+    // no HTTP identity to compare.
+    const std::string& resourceIdentity() const { return resourceIdentity_; }
     // SHA-256 of the bytes behind the open AVIOContext (the same descriptor
     // FFmpeg reads), then rewinds to the pre-hash position. Empty when the
     // demuxer is closed, the context is not seekable, or the read/restore
@@ -270,6 +274,7 @@ private:
     DemuxError errorClass_ = DemuxError::None;
     CancelCheck cancel_;
     std::string source_; // exact path/URL passed to avformat_open_input
+    std::string resourceIdentity_;
     // Decode-order read cursor of the last returned packet, per video track
     // (a cursor from another track says nothing about the re-read one).
     struct VideoCursor {

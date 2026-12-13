@@ -36,6 +36,10 @@ struct AttemptKey {
 // packet is produced, so a source can offer its tracks (audio/subtitle
 // choice) without loading or preparing the playback pipeline.
 struct OpenedMedia {
+    // Stable digest of the bytes behind the resource (see
+    // RangeAvio::resourceIdentity). Empty when the source cannot prove one, so
+    // an unproven resource is never resumed against.
+    std::string resourceIdentity;
     std::vector<StreamInfo> streams;
     std::vector<Chapter> chapters;
     int64_t durationNs = 0;

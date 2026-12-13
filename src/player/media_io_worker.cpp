@@ -238,6 +238,7 @@ struct MediaIoWorker::Impl {
             return;
         }
         auto inventory = std::make_shared<OpenedMedia>();
+        inventory->resourceIdentity = demuxer.resourceIdentity();
         inventory->streams = demuxer.streams();
         inventory->chapters = demuxer.chapters();
         inventory->durationNs = demuxer.durationNs();

@@ -21,6 +21,7 @@ extern "C" {
 #include <vector>
 
 #include "media/redact.hpp"
+#include "player/artifact_hash.hpp"
 
 namespace player {
 namespace {
@@ -106,6 +107,23 @@ std::string urlPath(const std::string& url) {
     if (begin == std::string::npos) return "/";
     const auto end = url.find_first_of("?#", begin);
     return url.substr(begin, end == std::string::npos ? std::string::npos : end - begin);
+}
+
+// scheme://host:port of an absolute URL, without the userinfo in front of the
+// authority (it may carry credentials).
+std::string urlOriginWithoutUserinfo(const std::string& url) {
+    std::string origin = urlOrigin(url);
+    const auto schemeEnd = origin.find("://");
+    if (schemeEnd == std::string::npos) return origin;
+    const auto at = origin.rfind('@');
+    if (at == std::string::npos || at < schemeEnd + 3) return origin;
+    return origin.substr(0, schemeEnd + 3) + origin.substr(at + 1);
+}
+
+// A validator is strong only without the W/ weakness marker: a weak one may
+// change for identical bytes, so it cannot stand in for an unknown length.
+bool strongValidator(const std::string& etag) {
+    return !etag.empty() && etag.rfind("W/", 0) != 0;
 }
 
 size_t headerCb(char* p, size_t n, size_t m, void* u) {
@@ -209,6 +227,17 @@ struct RangeImpl {
     std::string path;
     std::string lastError;
 };
+
+// The resource's stable identity, as a digest: origin, effective path, total
+// and strong validator only. The digest (never the facts) is what a caller
+// publishes, so no header text or URL part leaves this file.
+static std::string identityOf(const RangeImpl& im) {
+    const bool strong = strongValidator(im.etag);
+    if (im.origin.empty() || (im.size < 0 && !strong)) return {};
+    const std::string facts = urlOriginWithoutUserinfo(im.origin) + "\n" + im.path + "\n" +
+                              std::to_string(im.size) + "\n" + (strong ? im.etag : std::string());
+    return sha256Hex(facts.data(), facts.size());
+}
 
 // One Range GET into `body`. Returns the classified outcome; `detail` names
 // the transport failure for a non-Ok result.
@@ -507,6 +536,9 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
 int RangeAvio::httpCode() const { return impl_ ? impl_->httpCode : 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return impl_ ? impl_->lastError : kEmpty; }
 bool RangeAvio::ranged() const { return impl_ && impl_->ranged; }
+std::string RangeAvio::resourceIdentity() const {
+    return impl_ && impl_->ranged ? identityOf(*impl_) : std::string();
+}
 bool RangeAvio::cancelled() const { return impl_ && impl_->cancelled; }
 int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
 
@@ -542,6 +574,7 @@ void RangeAvio::releaseContext() {}
 int RangeAvio::httpCode() const { return 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return kEmpty; }
 bool RangeAvio::ranged() const { return false; }
+std::string RangeAvio::resourceIdentity() const { return {}; }
 bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }
 } // namespace player

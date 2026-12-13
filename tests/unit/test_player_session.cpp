@@ -714,3 +714,156 @@ TEST_CASE("m3 session reopen_uses_fresh_worker_attempt") {
     }
     CHECK(worker.stats().packetsPushed > 0);
 }
+
+namespace {
+
+// The probe inventory with chapters 10 s apart: a chapter jump then has a
+// target that is not the position playback is already at. `durationNs` 0 is the
+// container declaring no duration at all.
+std::shared_ptr<player::OpenedMedia> chapteredInventory(int64_t durationNs = 40000000000LL) {
+    auto inventory = mediaInventory();
+    inventory->durationNs = durationNs;
+    inventory->chapters = {{0, 10000000000LL, "Intro"},
+                           {10000000000LL, 20000000000LL, "Main"},
+                           {20000000000LL, 0, "End"}};
+    return inventory;
+}
+
+media::SessionConfig startDecisionConfig() {
+    media::SessionConfig cfg;
+    cfg.awaitStartDecision = true;
+    return cfg;
+}
+
+} // namespace
+
+TEST_CASE("m3 session probe can wait for a start decision without feeding") {
+    SessionFixture f(startDecisionConfig());
+    f.io.inventory = chapteredInventory();
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Opening);
+    CHECK(f.session->inventory() == nullptr); // nothing probed yet
+
+    f.session->tick(f.nowNs);
+    f.nowNs += 1000000;
+    REQUIRE(f.session->snapshot().phase == media::SessionPhase::AwaitingStartDecision);
+    // The decision point is between the probe and the pipeline: the resource is
+    // open once, and nothing is prepared, loaded or fed before the caller says
+    // where playback starts.
+    CHECK(f.io.opens == 1);
+    CHECK(f.io.prepares == 0);
+    CHECK(f.fake->loads == 0);
+    CHECK(f.fake->feeds == 0);
+    CHECK_FALSE(f.session->snapshot().hasPosition);
+
+    // The inventory and the chapter list are published before the decision.
+    REQUIRE(f.session->inventory() != nullptr);
+    CHECK(f.session->inventory()->chapters.size() == 3);
+    const player::ChapterNavigation* chapters = f.session->chapters();
+    REQUIRE(chapters != nullptr);
+    CHECK(chapters->count() == 3);
+    CHECK(chapters->entries()[1].label == "0:00:10 - Main");
+
+    // Waiting is stable: more ticks neither start nor feed anything, and the
+    // chapter list is the one object built from the probe inventory.
+    for (int i = 0; i < 50; ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+    }
+    CHECK(f.session->snapshot().phase == media::SessionPhase::AwaitingStartDecision);
+    CHECK(f.io.prepares == 0);
+    CHECK(f.fake->feeds == 0);
+    CHECK(f.session->chapters() == chapters);
+    REQUIRE(f.session->stop(f.error));
+    CHECK(f.io.opens == 1);
+    CHECK(f.fake->loads == 0);
+}
+
+TEST_CASE("m3 session continueOpen uses the original demux attempt") {
+    SessionFixture f(startDecisionConfig());
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::AwaitingStartDecision));
+    REQUIRE(f.session->continueOpen(5000000000LL));
+
+    // One open, one prepare: the resume position rides the attempt the probe
+    // already opened instead of a second open of the same resource.
+    CHECK(f.io.opens == 1);
+    CHECK(f.io.prepares == 1);
+    REQUIRE(f.io.selection.has_value());
+    CHECK(f.io.selection->startNs == 5000000000LL);
+    CHECK(f.fake->loads == 1);
+    CHECK(f.fake->lastSpec.ptsToDecodeNs == 5000000000LL);
+    CHECK(f.session->snapshot().requestedPositionNs == 5000000000LL);
+    CHECK(f.session->inventory() != nullptr);
+
+    // The decision point is spent: a second continueOpen neither reopens nor
+    // restarts the attempt.
+    CHECK_FALSE(f.session->continueOpen(0));
+    CHECK(f.io.opens == 1);
+    CHECK(f.io.prepares == 1);
+    CHECK(f.fake->loads == 1);
+}
+
+TEST_CASE("m3 session chapter jump preserves the requested and observed positions separately") {
+    SessionFixture f(startDecisionConfig());
+    f.io.inventory = chapteredInventory();
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::AwaitingStartDecision));
+    REQUIRE(f.session->continueOpen(0));
+    f.io.pushVideo(0, 0);
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    // A second sample in the same segment is what verifies the position: a
+    // sample read while Loading is not yet a verified position.
+    f.io.pushVideo(0, 100000000LL);
+    f.session->tick(f.nowNs);
+    f.nowNs += 1000000;
+    REQUIRE(f.session->snapshot().positionVerified);
+    const int64_t observedBefore = f.session->snapshot().observedPositionNs;
+    REQUIRE(f.session->chapters() != nullptr);
+    REQUIRE(f.session->chapters()->currentIndex(observedBefore) == 0);
+
+    REQUIRE(f.session->seekChapter(1));
+    // The requested target is the chapter start; the observed sample is still
+    // the pre-seek one and is no longer checkpoint eligible.
+    CHECK(f.session->snapshot().requestedPositionNs == 10000000000LL);
+    CHECK(f.session->snapshot().observedPositionNs == observedBefore);
+    CHECK_FALSE(f.session->snapshot().hasLanding);
+    CHECK_FALSE(f.session->snapshot().positionVerified);
+
+    // The container lands on a keyframe before the chapter start: the landing
+    // is reported where it actually is, never as the requested chapter start.
+    f.io.pushVideo(0, 9000000000LL);
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    CHECK(f.session->snapshot().hasLanding);
+    CHECK(f.session->snapshot().landingTargetNs == 10000000000LL);
+    CHECK(f.session->snapshot().landingNs == 9000000000LL);
+    CHECK(f.session->snapshot().observedPositionNs == 9000000000LL);
+    CHECK(f.session->snapshot().requestedPositionNs == 10000000000LL);
+    CHECK(f.session->chapters()->currentIndex(f.session->snapshot().observedPositionNs) == 0);
+
+    // An index that is not a chapter is refused instead of seeking to 0.
+    CHECK_FALSE(f.session->seekChapter(99));
+    CHECK_FALSE(f.session->seekChapter(-1));
+}
+
+TEST_CASE("m3 session unknown duration does not invent a timeline") {
+    SessionFixture f(startDecisionConfig());
+    f.io.inventory = chapteredInventory(0); // the container declares no duration
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    f.session->tick(f.nowNs);
+    f.nowNs += 1000000;
+    REQUIRE(f.session->snapshot().phase == media::SessionPhase::AwaitingStartDecision);
+    CHECK(f.session->snapshot().durationNs == 0);
+    REQUIRE(f.session->chapters() != nullptr);
+    // Chapter starts stay as the container declared them instead of being
+    // clamped to a duration nobody observed.
+    CHECK(f.session->chapters()->count() == 3);
+    CHECK(f.session->chapters()->jumpTarget(2) == 20000000000LL);
+
+    REQUIRE(f.session->continueOpen(0));
+    f.io.pushVideo(0, 0);
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    REQUIRE(f.session->seekChapter(2));
+    CHECK(f.session->snapshot().requestedPositionNs == 20000000000LL);
+    CHECK(f.session->snapshot().durationNs == 0);
+}

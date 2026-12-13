@@ -215,6 +215,9 @@ TEST_CASE("m3 media worker open publishes the probe inventory") {
     CHECK_FALSE(worker.pollPacket(player::StreamKind::Video).has_value());
     CHECK_FALSE(worker.pollPacket(player::StreamKind::Audio).has_value());
     CHECK_FALSE(reachedKind(drained, player::IoEvent::Kind::EndOfInput));
+    // A local path proves no HTTP resource identity: the field stays empty
+    // instead of being filled with something that was never validated.
+    CHECK(media.resourceIdentity.empty());
 
     worker.close(key);
     CHECK(worker.waitClosed(key, 10000ms));

@@ -42,6 +42,13 @@ public:
     int httpCode() const;
     const std::string& lastError() const;
     bool ranged() const; // true once a validated 206 window was served
+    // Stable digest of the bytes behind the open resource: scheme+origin after
+    // redirects, effective path, total length when the server gave one and a
+    // strong validator when present. The query string, any userinfo and the
+    // header text itself never reach it, so it is safe to publish. Empty when
+    // neither a length nor a strong validator was observed: "unknown" stays
+    // unknown instead of becoming a weak identity to resume against.
+    std::string resourceIdentity() const;
     bool cancelled() const;
     int64_t size() const;
 private:

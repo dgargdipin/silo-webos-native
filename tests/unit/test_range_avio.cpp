@@ -381,6 +381,23 @@ private:
             serveWindow("", total);
             return;
         }
+        if (path.rfind("/q.mkv", 0) == 0) {
+            // Same resource, whatever per-request query (signature) was used.
+            serveWindow("", total);
+            return;
+        }
+        if (path == "/weak.mkv") {
+            // A weak validator and no total: neither fact proves the bytes.
+            if (s < 0) s = 0;
+            if (e >= total) e = total - 1;
+            const std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Length: " +
+                                  std::to_string(e - s + 1) + "\r\nContent-Range: bytes " +
+                                  std::to_string(s) + "-" + std::to_string(e) +
+                                  "/*\r\nETag: W/\"weak1\"\r\nConnection: close\r\n\r\n";
+            if (!sendAll(fd, h)) return;
+            sendAll(fd, std::string((const char*)data.data() + s, (size_t)(e - s + 1)));
+            return;
+        }
         sendAll(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     }
 
@@ -767,8 +784,57 @@ TEST_CASE("range-avio: a changed redirect path with a held validator keeps the r
     CHECK(avio.lastError().empty());
 }
 
-TEST_CASE("range-avio: server-controlled header text is sanitized in diagnostics") {
+TEST_CASE("range-avio: resource identity names the bytes, never the query") {
     Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    std::string err;
+    SUBCASE("the same resource twice") {
+        player::RangeAvio first, second;
+        REQUIRE(first.open(srv.base() + "/file.mkv", err));
+        REQUIRE(second.open(srv.base() + "/file.mkv", err));
+        const std::string identity = first.resourceIdentity();
+        CHECK_FALSE(identity.empty());
+        CHECK(second.resourceIdentity() == identity);
+    }
+    SUBCASE("a per-request query is excluded") {
+        player::RangeAvio signedA, signedB;
+        REQUIRE(signedA.open(srv.base() + "/q.mkv?token=AAA&exp=1", err));
+        REQUIRE(signedB.open(srv.base() + "/q.mkv?token=BBB&exp=2", err));
+        INFO(err);
+        CHECK_FALSE(signedA.resourceIdentity().empty());
+        CHECK(signedA.resourceIdentity() == signedB.resourceIdentity());
+        CHECK(signedA.resourceIdentity().find("AAA") == std::string::npos);
+    }
+    SUBCASE("a changed effective target") {
+        player::RangeAvio first, second;
+        REQUIRE(first.open(srv.base() + "/cdn-a.mkv", err));
+        REQUIRE(second.open(srv.base() + "/cdn-b.mkv", err));
+        CHECK_FALSE(first.resourceIdentity().empty());
+        CHECK(first.resourceIdentity() != second.resourceIdentity());
+    }
+    SUBCASE("neither a length nor a strong validator") {
+        // "unknown" stays unknown: no weak identity is invented to resume on.
+        player::RangeAvio noFacts;
+        REQUIRE(noFacts.open(srv.base() + "/nostartotal.mkv", err));
+        CHECK(noFacts.size() == -1);
+        CHECK(noFacts.resourceIdentity().empty());
+        player::RangeAvio weakValidator;
+        REQUIRE(weakValidator.open(srv.base() + "/weak.mkv", err));
+        CHECK(weakValidator.resourceIdentity().empty());
+    }
+}
+
+TEST_CASE("range-avio: the demuxer republishes the identity it opened") {
+    Server srv(fixturePayload());
+    REQUIRE(srv.start());
+    player::Demuxer d;
+    std::string err;
+    INFO(err);
+    REQUIRE(d.openUrl(srv.base() + "/file.mkv", err));
+    CHECK(d.resourceIdentity().size() == 64); // a sha256 digest, not a URL part
+}
+
+TEST_CASE("range-avio: server-controlled header text is sanitized in diagnostics") {    Server srv(syntheticPayload());
     REQUIRE(srv.start());
     player::RangeAvio avio;
     std::string err;
