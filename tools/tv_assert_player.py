@@ -308,18 +308,46 @@ def run_flow(api, uri, allow_session_only, require_freetype=False):
     final = settle_command(api, ack["id"])
     command_outcome(final, allow_session_only)
 
-    # 2. The row is visible and openable.
+    # 2. The saved link is reachable: Home lists it as a card and the list keeps
+    #    a row. Open the list from Home rather than assuming where focus is.
     st = api.state()
     ids = [e.get("id") for e in st.get("elements", [])]
-    expect("source-0" in ids, "added source row is missing", st)
+    on_home = st.get("route") == "home"
+    if on_home:
+        # Home lists the link as a Recently Added card; opening it reaches the
+        # Detail screen, where Play starts the attempt. Walk focus onto the card
+        # that names this link instead of assuming a row id exists.
+        want = [e.get("id") for e in st.get("elements", [])
+                if str(e.get("id", "")).startswith("home-ra-")
+                and uri.split("?")[0].split("/")[-1] in str(e.get("text", ""))]
+        expect(bool(want), "the added link is not on the home screen", st)
+        card = want[0]
+        for _ in range(14):
+            if api.state().get("focusedElement") == card:
+                break
+            api.key("down")
+        expect(api.state().get("focusedElement") == card,
+               "the home card for the added link cannot be focused", api.state())
+    else:
+        expect("source-0" in ids, "added source row is missing", st)
 
     # 3. Enter opens it: the typed evidence appears with a fresh attempt id.
     first_attempt = open_and_settle(api, None)
 
-    # 4. The attempt returns to the list with the source kept.
+    # 4. The attempt returns to a list that still knows the link: a Sources row,
+    #    or the Home card that names it.
     st = leave_player(api)
     ids = [e.get("id") for e in st.get("elements", [])]
-    expect("source-0" in ids, "source disappeared after playback", st)
+    if "source-0" not in ids:
+        # Back from playback lands on the screen that started it: the Detail
+        # screen for this link, or its Home card.
+        detail_title = next((str(e.get("text", "")) for e in st.get("elements", [])
+                             if e.get("id") == "detail-title"), "")
+        shown = [e.get("id") for e in st.get("elements", [])
+                 if str(e.get("id", "")).startswith("home-ra-")
+                 and uri.split("?")[0].split("/")[-1] in str(e.get("text", ""))]
+        expect(st.get("route") == "detail" and uri.split("?")[0].split("/")[-1] in detail_title
+               or bool(shown), "the link disappeared after playback", st)
     # Terminal evidence is retained: the attempt is still answerable, with its
     # cleanup resolved, after the session object is gone.
     player = player_of(st)
