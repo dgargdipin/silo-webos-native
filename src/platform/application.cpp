@@ -303,6 +303,9 @@ void Application::cancelPending(const std::string& status) {
     resumePrompt_.reset();
     chapters_.reset();
     requestedChapter_ = -1;
+    // The decision belonged to the attempt that was cancelled: no attempt, no
+    // resume fact.
+    resume_ = debugapi::ResumeState{};
     phase_ = Phase::Idle;
     shell_->setSourceStatus(status);
 }
@@ -312,6 +315,9 @@ void Application::finishAttempt() {
     resumePrompt_.reset();
     chapters_.reset();
     requestedChapter_ = -1;
+    // The attempt's resume facts describe a decision about it, never the list
+    // underneath: a finished attempt publishes none.
+    resume_ = debugapi::ResumeState{};
     phase_ = Phase::Idle;
     pendingUri_.clear();
     shell_->playerInputChanged();
