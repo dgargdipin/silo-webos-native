@@ -726,7 +726,7 @@ int main(int argc, char** argv) {
     // (locator and length only, which may offer an explicitly uncertain resume
     // and never retires one) or Unknown (nothing usable: no checkpoint at all).
     std::string attemptIdentity;
-    player::IdentityStrength attemptIdentityStrength = player::IdentityStrength::Unknown;
+    media::IdentityStrength attemptIdentityStrength = media::IdentityStrength::Unknown;
     // Drains committed state results without blocking this thread. The mirror
     // only ever moves to a state a result committed, so a checkpoint becomes
     // resumable on the frame after its write finished, and a failure is reported
@@ -754,10 +754,10 @@ int main(int argc, char** argv) {
     // the current segment; a confirmed natural end (or verified progress at 95%
     // of a KNOWN duration) retires the point through the completion update. An
     // unknown duration retires only on that confirmed end.
-    auto saveProgress = [&](const std::string& identity, player::IdentityStrength strength,
+    auto saveProgress = [&](const std::string& identity, media::IdentityStrength strength,
                             const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri) {
-        if (identity.empty() || strength == player::IdentityStrength::Unknown) return;
+        if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         const std::string& id = identity;
         const bool retire =
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
@@ -766,7 +766,7 @@ int main(int argc, char** argv) {
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
         // A weak identity may offer a resume point but never retire one: it
         // cannot prove the viewer finished this resource.
-        if (retire && strength != player::IdentityStrength::Verified) return;
+        if (retire && strength != media::IdentityStrength::Verified) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
@@ -810,7 +810,7 @@ int main(int argc, char** argv) {
         int64_t startedNs = -1;
         // What this attempt's resume identity was worth, published so a weak
         // identity is never recorded as a verified one.
-        player::IdentityStrength identityStrength = player::IdentityStrength::Unknown;
+        media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
         std::optional<uint64_t> resumeBase;
         bool resumePending = false;
         std::optional<player::AudioSelectionResult> audioSelection;
@@ -832,9 +832,9 @@ int main(int argc, char** argv) {
         evidenceDiag.resumePending =
             ctx.resumeBase ? std::optional<bool>(ctx.resumePending) : std::nullopt;
         evidenceDiag.identityStrength =
-            ctx.identityStrength == player::IdentityStrength::Unknown
+            ctx.identityStrength == media::IdentityStrength::Unknown
                 ? std::nullopt
-                : std::optional<player::IdentityStrength>(ctx.identityStrength);
+                : std::optional<media::IdentityStrength>(ctx.identityStrength);
         // The audio switch transaction as this attempt observed it; without one
         // the tracks group publishes nulls instead of an applied-looking state.
         evidenceDiag.audioSelection = ctx.audioSelection;
@@ -862,7 +862,7 @@ int main(int argc, char** argv) {
         std::uint64_t attemptId = 0;
         std::string uri;
         std::string identity;
-        player::IdentityStrength identityStrength = player::IdentityStrength::Unknown;
+        media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
         EvidenceContext evidence;
     };
     std::deque<EndingAttempt> ending;
@@ -969,7 +969,7 @@ int main(int argc, char** argv) {
                 attemptStartedNs = -1;
                 sessionUri.clear();
                 attemptIdentity.clear();
-                attemptIdentityStrength = player::IdentityStrength::Unknown;
+                attemptIdentityStrength = media::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
                 resumePending = false;
                 if (application) {
@@ -1031,7 +1031,7 @@ int main(int argc, char** argv) {
                 sessionUri = req.source.uri;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
-                attemptIdentityStrength = player::IdentityStrength::Unknown;
+                attemptIdentityStrength = media::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
                 resumePending = false;
                 // Admission is not playback: the inventory and the phase come
@@ -1076,7 +1076,7 @@ int main(int argc, char** argv) {
         playbackBinding.probe = [&]() {
             platform::ProbeFacts facts;
             if (!session) return facts;
-            player::IdentityStrength strength = player::IdentityStrength::Unknown;
+            media::IdentityStrength strength = media::IdentityStrength::Unknown;
             std::string digest;
             if (const auto inventory = session->inventory()) {
                 // The choosers' rows are the streams the probe actually read.
@@ -1084,9 +1084,9 @@ int main(int argc, char** argv) {
                 strength = inventory->identityStrength;
                 // One digest per strength, never both: a weak observation is
                 // kept apart from a verified one for its whole life.
-                digest = strength == player::IdentityStrength::Verified
+                digest = strength == media::IdentityStrength::Verified
                              ? inventory->resourceIdentity
-                         : strength == player::IdentityStrength::Uncertain
+                         : strength == media::IdentityStrength::Uncertain
                              ? inventory->uncertainIdentity
                              : std::string();
             }
@@ -1101,8 +1101,8 @@ int main(int argc, char** argv) {
             // that sends no validator, which is the case this fix is for.
             attemptIdentity = media::mediaIdentity(sessionUri, digest);
             attemptIdentityStrength =
-                attemptIdentity.empty() ? player::IdentityStrength::Unknown
-                : digest.empty()        ? player::IdentityStrength::Verified
+                attemptIdentity.empty() ? media::IdentityStrength::Unknown
+                : digest.empty()        ? media::IdentityStrength::Verified
                                         : strength;
             facts.resourceIdentity = attemptIdentity;
             facts.identityStrength = attemptIdentityStrength;
