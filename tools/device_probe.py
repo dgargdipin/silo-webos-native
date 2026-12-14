@@ -200,6 +200,13 @@ def back():
     key("back", 0.6)
 
 
+def leave_player():
+    """Leave playback, and only playback: Back on the source list navigates to
+    the shell route, which is a different place."""
+    if obs()["route"] == "player":
+        key("back", 0.8)
+
+
 def scenario_transport():
     """Batch A: startup, completion, reopen identity, seeks, Back."""
     results = []
@@ -211,7 +218,7 @@ def scenario_transport():
     results.append(("natural end is terminal", end["phase"] == "terminal"))
     results.append(("end position is not invented", end["observed"] is not None))
     attempt1 = end["attempt"]
-    back()
+    leave_player()
     time.sleep(1)
 
     o = open_uri(RANGE + "/spike-clear.mkv")
@@ -232,7 +239,7 @@ def scenario_transport():
     resume()
     repeat = wait_until(lambda o: o["phase"] in ("playing", "terminal"), 20, "repeat-seek")
     results.append(("repeat/backward seeks keep playing", repeat.get("phase") == "playing"))
-    back()
+    leave_player()
     time.sleep(1)
     results.append(("back leaves a usable sources route", obs()["route"] == "sources"))
     return results
@@ -252,7 +259,7 @@ def scenario_chapters():
             continue
         o = wait_until(lambda o: o["phase"] == "playing", 15, name)
         results.append((name + " keeps playing", o.get("phase") == "playing"))
-    back()
+    leave_player()
     return results
 
 
@@ -266,7 +273,7 @@ def scenario_resume():
     time.sleep(18)  # let a durable checkpoint commit
     before = obs()
     note(step="before-back", **before)
-    back()
+    leave_player()
     time.sleep(2)
     after = obs()
     note(step="after-back", **after)
@@ -277,7 +284,7 @@ def scenario_resume():
                    "reopen")
     results.append(("reopen offers/attempts the saved position",
                     o.get("requested") is not None and (o.get("requested") or 0) > 0))
-    back()
+    leave_player()
     return results
 
 
@@ -294,7 +301,7 @@ def scenario_subs():
     note(step="subtitle-menu", opened=opened,
          menu=(player(state()).get("hud") or {}).get("menu"))
     results.append(("the subtitle menu opens from the HUD", opened))
-    back()
+    leave_player()
     return results
 
 
@@ -311,7 +318,7 @@ def scenario_perf():
     time.sleep(60)
     _, stopped = call("/metrics/stop", "POST", {})
     note(step="metrics", window=stopped)
-    back()
+    leave_player()
     return results
 
 
