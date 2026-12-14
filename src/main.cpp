@@ -1139,6 +1139,18 @@ int main(int argc, char** argv) {
                 model.paused = snap.phase == media::SessionPhase::Paused;
                 if (snap.hasPosition) model.positionNs = snap.positionNs;
                 if (snap.durationNs > 0) model.durationNs = snap.durationNs;
+                // The chapter the viewer is actually inside, named by the
+                // container when it names it. The model falls back to the
+                // timestamp itself when the label carries no name.
+                if (const player::ChapterNavigation* nav = session->chapters();
+                    nav != nullptr && !nav->empty() && snap.hasPosition) {
+                    const int index = nav->currentIndex(snap.positionNs);
+                    if (index >= 0) {
+                        // The label already carries "timestamp - name" for a
+                        // named chapter; the HUD draws it verbatim.
+                        model.chapterName = nav->entries()[index].label;
+                    }
+                }
             }
             return model;
         };
