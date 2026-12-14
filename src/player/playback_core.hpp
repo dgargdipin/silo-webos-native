@@ -268,6 +268,8 @@ public:
     // pipeline accepted inside SwitchReprimeWindow. A switch whose evidence
     // never arrives restores the previous track, and a failed restore is a
     // playback error. True means admitted; what it became is audioSelection().
+    // route() is the route that is proven, not the one requested: it moves only
+    // when the switch (or its rollback) settles, never when it is admitted.
     bool selectAudio(int streamIndex, std::string& error);
     const AudioSelectionResult& audioSelection() const { return audioSel_; }
     // Cancel + close the media attempt (the producer owns reclamation; this
@@ -295,6 +297,10 @@ private:
         int target = -1;
         int previous = -1;
         AudioRoute previousAudio;
+        // The route media is admitted and fed against while this transaction is
+        // in flight: the target track, then the previous track while restoring.
+        // The committed route_ moves only when the transaction settles.
+        AudioRoute targetAudio;
         // The identities this transaction posted, one per step. An
         // acknowledgement for any other identity belongs to another attempt
         // (or to the revision it superseded) and completes nothing.
@@ -344,6 +350,17 @@ private:
     // `reprimeNs` and start a new pipeline generation for the re-read segment.
     bool postAudioSelection(int target, std::string& error);
     bool postAudioReprime(int64_t reprimeNs, std::string& error);
+    // The audio route this attempt admits and feeds: the committed route, or
+    // the in-flight switch's target (the target track while it is being proven,
+    // the previous track while restoring). A switch never feeds media through
+    // the route it has not proven yet.
+    const AudioRoute& feedAudioRoute() const;
+    // Drop media the attempt key superseded. Every queued and pending packet
+    // was ingested under one key; when it advances (audio switch, seek,
+    // reprime) that media belongs to a route that is no longer active, so it is
+    // dropped here and counted as stale instead of being submitted and failing
+    // the route invariant.
+    void fenceQueuedMedia();
     // Roll back to the track that was playing, re-selecting its index with a
     // new revision (the previous selection is never assumed to be live).
     void beginAudioRestore(const std::string& why);
@@ -358,11 +375,17 @@ private:
     std::shared_ptr<const OpenedMedia> inventory_;
     PipelineAdapter& pipe_;
     CoreConfig cfg_;
+    // The COMMITTED route: what the attempt started with, or what an audio
+    // switch proved. Admission and feeding use feedAudioRoute(), so an
+    // admitted-but-unproven switch never moves this.
     RoutePlan route_;
     FeedScheduler sched_;
     PacketQueue videoQ_;
     PacketQueue audioQ_;
     std::optional<Packet> pending_; // queue-rejected packet, retained verbatim
+    // The attempt key every queued and pending packet was ingested under; the
+    // key fence in fenceQueuedMedia() compares it with key_.
+    AttemptKey queuedKey_;
     CoreSnapshot snap_;
     bool eofSeen_ = false;      // EndOfInput observed from the producer
     uint64_t eofWatermark_ = 0; // last sequence the producer pushed

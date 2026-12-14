@@ -1665,3 +1665,73 @@ TEST_CASE("m3 core rolls a switch back when its evidence never arrives") {
     CHECK(core.route().audio.streamIndex == 1);
     CHECK(core.snapshot().state == player::CoreState::Playing);
 }
+
+TEST_CASE("m3 core never changes the active route for an unacknowledged switch") {
+    // The programme track is E-AC-3, the viewer picks AAC: the codec the
+    // pipeline decodes and the route the attempt is committed to are two
+    // different facts until the switch proves itself.
+    auto inventory = std::make_shared<player::OpenedMedia>();
+    inventory->streams = {videoStream(0, "h264", "avc1"), audioStream(1, "eac3"),
+                          audioStream(2, "aac")};
+    inventory->durationNs = 40000000000LL;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptPackets(io, 10); // no EOF: the attempt stays Playing
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; });
+    REQUIRE(core.route().audio.streamIndex == 1);
+
+    // 21 old-route packets are more than one scheduler wake (16 attempts), so
+    // the queue is still loaded when the switch is requested.
+    for (int i = 0; i < 21; ++i) io.pushAudio(1, 1000000000LL + i * 20000000LL);
+    clock.step();
+    core.tick(clock.nowNs);
+    REQUIRE(io.packetCount() == 0);
+    const uint64_t staleBefore = core.snapshot().stale;
+    const uint64_t fedAudioBefore = core.snapshot().fedAudio;
+    REQUIRE(fedAudioBefore > 0);
+
+    REQUIRE(core.selectAudio(2, error));
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
+    // The codec moved, the route did not: only evidence opens the switch.
+    CHECK(adapter.codecChanges.size() == 1);
+    CHECK(adapter.codecChanges.back() == "AAC");
+    CHECK(core.route().audio.streamIndex == 1);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+
+    // Nothing acknowledges the selection: the committed route stays the track
+    // that is playing, no queued old-route packet is submitted, and the
+    // superseded queue is dropped as stale by the key fence.
+    for (int i = 0; i < 3; ++i) {
+        clock.step();
+        core.tick(clock.nowNs);
+    }
+    CAPTURE(core.snapshot().error);
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().error.empty());
+    CHECK(core.route().audio.streamIndex == 1);
+    CHECK(core.snapshot().stale > staleBefore);
+    CHECK(core.snapshot().fedAudio == fedAudioBefore);
+
+    // Proven by the producer's acknowledgement plus accepted target audio near
+    // the reprime point: now the active route moves.
+    io.completeSelect();
+    clock.step();
+    core.tick(clock.nowNs);
+    REQUIRE(io.seekTargetNs.has_value());
+    io.pushAudio(2, *io.seekTargetNs + 20000000LL);
+    for (int i = 0; i < 3; ++i) {
+        clock.step();
+        core.tick(clock.nowNs);
+    }
+    CHECK(core.audioSelection().state == player::AudioSelectionState::Applied);
+    CHECK(core.audioSelection().activeIndex == 2);
+    CHECK(core.route().audio.streamIndex == 2);
+    CHECK(core.route().audio.wireCodec == "AAC");
+    CHECK(core.snapshot().state == player::CoreState::Playing);
+}

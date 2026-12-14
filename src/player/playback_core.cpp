@@ -271,7 +271,8 @@ PlaybackCore::PlaybackCore(MediaIo& io, AttemptKey key, std::shared_ptr<const Op
       cfg_(cfg),
       sched_(cfg.feed),
       videoQ_(cfg.videoLimits),
-      audioQ_(cfg.audioLimits) {
+      audioQ_(cfg.audioLimits),
+      queuedKey_(key) {
     if (!cfg_.clockNs) cfg_.clockNs = steadyNs;
 }
 
@@ -405,6 +406,19 @@ bool PlaybackCore::pushPacket(Packet&& pkt) {
     return false;
 }
 
+const AudioRoute& PlaybackCore::feedAudioRoute() const {
+    return audioSwitch_.active ? audioSwitch_.targetAudio : route_.audio;
+}
+
+void PlaybackCore::fenceQueuedMedia() {
+    if (queuedKey_ == key_) return;
+    snap_.stale += videoQ_.size() + audioQ_.size() + (pending_ ? 1u : 0u);
+    videoQ_.clear();
+    audioQ_.clear();
+    pending_.reset();
+    queuedKey_ = key_;
+}
+
 bool PlaybackCore::feedReady(const PipelineStats& st) const {
     // A9 exposes this as PipelineStats::feedReady. Until it lands, the same
     // fact is the adapter's per-segment readiness latch: accepted Play admits
@@ -421,11 +435,12 @@ bool PlaybackCore::mayPump(const PipelineStats& st) const {
 }
 
 bool PlaybackCore::drainFromIo(int64_t nowNs) {
+    const AudioRoute& audio = feedAudioRoute();
     // Every stream that has a queued head is blocked by the horizon or a
     // backoff: taking more would only grow the queues. A stream with an empty
     // queue may still have packets in the handoff, so it keeps reading.
     const bool allQueuedBlocked = videoQ_.head() != nullptr &&
-                                  (!route_.audio.attached() || audioQ_.head() != nullptr) &&
+                                  (!audio.attached() || audioQ_.head() != nullptr) &&
                                   sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_) > 0;
     if (allQueuedBlocked) return true;
 
@@ -459,8 +474,8 @@ bool PlaybackCore::drainFromIo(int64_t nowNs) {
 
         const bool wanted =
             (pkt.kind == StreamKind::Video && pkt.streamIndex == route_.videoStreamIndex) ||
-            (pkt.kind == StreamKind::Audio && route_.audio.attached() &&
-             pkt.streamIndex == route_.audio.streamIndex);
+            (pkt.kind == StreamKind::Audio && audio.attached() &&
+             pkt.streamIndex == audio.streamIndex);
         if (!wanted) {
             ++snap_.skipped; // other tracks, data: never submitted
             continue;
@@ -553,7 +568,7 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
             const int64_t beganNs = cfg_.clockNs();
             const bool belongs =
                 (p.kind == StreamKind::Video && p.streamIndex == route_.videoStreamIndex) ||
-                (p.kind == StreamKind::Audio && packetBelongsToAudioRoute(route_.audio, p));
+                (p.kind == StreamKind::Audio && packetBelongsToAudioRoute(feedAudioRoute(), p));
             if (!belongs) {
                 // Reaching the adapter outside the declared route is a bug in
                 // this layer, not a pipeline refusal.
@@ -842,6 +857,9 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
 }
 
 void PlaybackCore::pumpMedia(int64_t nowNs) {
+    // The key fence runs before anything is admitted or fed: media of a key an
+    // audio switch, seek or reprime superseded can never reach a new route.
+    fenceQueuedMedia();
     // Preroll is fed from Loading too: accepted Play admits bounded decoder
     // input, while the PLAYING callback stays an independent observation.
     const PipelineStats st = pipe_.stats();
@@ -957,9 +975,6 @@ bool PlaybackCore::postAudioReprime(int64_t reprimeNs, std::string& error) {
     sched_.setAudioTail(false);
     sched_.onSeek();
     sched_.onStreamReprime(StreamKind::Audio, reprimeNs);
-    videoQ_.clear();
-    audioQ_.clear();
-    pending_.reset();
     hasFedVideoPts_ = false;
     tailProgressed_ = false;
     eofSeen_ = false;
@@ -1025,7 +1040,11 @@ bool PlaybackCore::selectAudio(int streamIndex, std::string& error) {
         // this never becomes a transaction.
         return refuse(codecError);
     }
-    route_ = plan;
+    // The transaction boundary: the pipeline already decodes the target codec,
+    // so media is admitted and fed against the target from here on while the
+    // committed route keeps naming the track that is playing until the switch
+    // is proven.
+    audioSwitch_.targetAudio = plan.audio;
     std::string postError;
     if (!postAudioSelection(streamIndex, postError)) {
         // The codec already moved but the producer did not follow: roll the
@@ -1047,8 +1066,10 @@ void PlaybackCore::beginAudioRestore(const std::string& why) {
     audioSel_.state = AudioSelectionState::Restoring;
     audioSel_.reason = audioSwitch_.refusal;
     // The restore re-selects the ORIGINAL index with a new revision and
-    // re-primes: the previous selection is never assumed to still be live.
-    route_.audio = audioSwitch_.previousAudio;
+    // re-primes: the previous selection is never assumed to still be live. Its
+    // media is fed against the previous route again, while the committed route
+    // is unchanged by a switch that never proved itself.
+    audioSwitch_.targetAudio = audioSwitch_.previousAudio;
     std::string restoreError;
     if (!applyAudioCodec(audioSwitch_.previousAudio, restoreError) ||
         !postAudioSelection(audioSwitch_.previous, restoreError)) {
@@ -1090,6 +1111,10 @@ void PlaybackCore::serviceAudioSwitch() {
         // accepted near the reprime point. Either one alone proves nothing.
         audioSwitch_.window.settle();
         audioSwitch_.active = false;
+        // Proven by its own evidence: only now does the committed route move,
+        // to the track the pipeline is decoding (the previous one, for a
+        // rollback).
+        route_.audio = audioSwitch_.targetAudio;
         audioSel_.revision = audioSwitch_.selectKey.trackRevision;
         audioSel_.activeIndex = audioSwitch_.target;
         if (audioSwitch_.restoring) {
@@ -1201,9 +1226,6 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     // and a packet of the new segment is preserved.
     sched_.onSeek();
     sched_.setAudioTail(false);
-    videoQ_.clear();
-    audioQ_.clear();
-    pending_.reset();
     // The new segment's picture has not been fed yet: a tail cannot be proven.
     audioTail_ = false;
     hasFedVideoPts_ = false;

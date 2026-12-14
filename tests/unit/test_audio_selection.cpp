@@ -199,6 +199,16 @@ struct SwitchFixture {
 
     const media::SessionSnapshot& snap() const { return session->snapshot(); }
     const player::AudioSelectionResult& sel() const { return session->audioSelection(); }
+
+    // More old-route audio than one scheduler wake can feed (16 attempts), so
+    // part of the playing track's media is still queued when a switch is
+    // requested: the lead's reproduction, where the next tick met the route
+    // invariant.
+    void queueOldRouteAudio(int count = 21) {
+        const int64_t at = snap().positionNs;
+        for (int i = 0; i < count; ++i) io.pushAudio(1, at + (i + 1) * 20000000LL);
+        session->tick(step());
+    }
 };
 
 } // namespace
@@ -374,6 +384,109 @@ TEST_CASE("failed restore exposes a playback error") {
     f.session->tick(f.step());
     CHECK(f.snap().phase == media::SessionPhase::Terminal);
     CHECK(f.snap().outcome == media::SessionOutcome::Failed);
+}
+
+TEST_CASE("switching audio with a full old-route queue cannot fail the session") {
+    SwitchFixture f;
+    REQUIRE(f.play());
+    const int64_t at = f.snap().positionNs;
+    f.queueOldRouteAudio();
+    REQUIRE(f.io.packetCount() == 0); // every scripted packet left the handoff
+    const size_t acceptedBefore = f.pipe->acceptedAudioStreams.size();
+    REQUIRE(acceptedBefore < 21); // the rest is still queued: the reproduction
+
+    REQUIRE(f.session->selectAudio(2));
+    for (int i = 0; i < 3; ++i) f.session->tick(f.step());
+
+    // The queued media of the superseded track is dropped as stale, never
+    // submitted to the new route: the session keeps playing and no old-track
+    // packet reaches the pipeline.
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+    CAPTURE(f.snap().error);
+    CHECK(f.snap().error.empty());
+    CHECK(f.pipe->acceptedAudioStreams.size() == acceptedBefore);
+    CHECK(f.sel().state == player::AudioSelectionState::Pending);
+    CHECK(f.snap().audioStream == 1);
+
+    // The switch still proves itself from target audio at the reprime point.
+    f.io.completeSelect();
+    f.session->tick(f.step());
+    f.pushAudioForCurrentAttempt(2, at + 20000000LL);
+    for (int i = 0; i < 3; ++i) f.session->tick(f.step());
+    CHECK(f.sel().state == player::AudioSelectionState::Applied);
+    CHECK(f.sel().activeIndex == 2);
+    CHECK(f.snap().audioStream == 2);
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+}
+
+TEST_CASE("frozen admission during the switch keeps the old route playing") {
+    SwitchFixture f;
+    REQUIRE(f.play());
+    const int64_t at = f.snap().positionNs;
+    f.queueOldRouteAudio();
+    const size_t acceptedBefore = f.pipe->acceptedAudioStreams.size();
+    const uint64_t fedVideoBefore = f.snap().fedVideo;
+
+    // The producer never acknowledges the selection: the transaction stays
+    // pending while the picture keeps being fed.
+    REQUIRE(f.session->selectAudio(2));
+    for (int i = 0; i < 5; ++i) {
+        f.io.pushVideo(0, at + 400000000LL + i * 100000000LL);
+        f.io.pushAudio(1, at + 400000000LL + i * 60000000LL);
+        f.session->tick(f.step());
+    }
+
+    CAPTURE(f.snap().error);
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+    CHECK(f.snap().error.empty());
+    // The picture is untouched by an audio switch, and the old track's
+    // admission is frozen: nothing more of it is submitted while the switch
+    // is pending, and the active route is still the track that is playing.
+    CHECK(f.snap().fedVideo > fedVideoBefore);
+    CHECK(f.pipe->acceptedAudioStreams.size() == acceptedBefore);
+    CHECK(f.sel().state == player::AudioSelectionState::Pending);
+    CHECK(f.sel().activeIndex == 1);
+    CHECK(f.snap().audioStream == 1);
+}
+
+TEST_CASE("rollback with queued old-route packets preserves playback") {
+    SwitchFixture f;
+    REQUIRE(f.play());
+    const int64_t at = f.snap().positionNs;
+    f.queueOldRouteAudio();
+    REQUIRE(f.io.packetCount() == 0);
+
+    REQUIRE(f.session->selectAudio(2));
+    // No target evidence ever arrives: the active-playback budget expires and
+    // the switch rolls back to the track that was playing.
+    for (int i = 0; i < 120; ++i) f.session->tick(f.step(100000000));
+    CAPTURE(f.snap().error);
+    REQUIRE(f.sel().state == player::AudioSelectionState::Restoring);
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+    CHECK(f.snap().error.empty());
+    CHECK(f.io.selects == 2);
+    REQUIRE(f.pipe->codecChanges.size() == 2);
+    CHECK(f.pipe->codecChanges.back() == "AC3 PLUS");
+
+    // Old-route media queued while the rollback proves itself belongs to the
+    // restored route: it is admitted against that route, never the one that
+    // was given up on.
+    for (int i = 0; i < 21; ++i) f.io.pushAudio(1, at + 500000000LL + i * 20000000LL);
+    f.session->tick(f.step());
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+    CHECK(f.snap().error.empty());
+
+    f.io.completeSelect(); // the rollback's own selection is applied
+    f.session->tick(f.step());
+    f.pushAudioForCurrentAttempt(1, at + 20000000LL);
+    for (int i = 0; i < 3; ++i) f.session->tick(f.step());
+    CHECK(f.sel().state == player::AudioSelectionState::Refused);
+    CHECK(f.sel().activeIndex == 1);
+    CHECK(f.sel().reason.find("no accepted target audio") != std::string::npos);
+    CHECK(f.snap().audioStream == 1);
+    CHECK(f.snap().phase == media::SessionPhase::Playing);
+    REQUIRE_FALSE(f.pipe->acceptedAudioStreams.empty());
+    CHECK(f.pipe->acceptedAudioStreams.back() == 1);
 }
 
 TEST_CASE("initial AudioChoiceRequired resolves without reopening") {
