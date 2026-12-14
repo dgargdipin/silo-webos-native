@@ -7,21 +7,50 @@ Usage: python range_server.py [port] [file]   (default port 8765)
 Deployed to the Windows laptop; run there so the TV can reach it
 over LAN. Delete/quit with Ctrl-C.
 """
+import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-FILE = sys.argv[2] if len(sys.argv) > 2 else "spike-clear.mkv"
-DATA = open(FILE, "rb").read()
-print(f"range_server: serving {FILE} ({len(DATA)} bytes) on 0.0.0.0:{PORT}", flush=True)
+TARGET = sys.argv[2] if len(sys.argv) > 2 else "spike-clear.mkv"
+
+# Two modes, because the device batches need more than one fixture and the
+# owner's firewall rule names a single port:
+#   TARGET is a file  -> that one file (original behaviour, /redir included)
+#   TARGET is a dir   -> every regular file directly inside it, read per request
+if os.path.isdir(TARGET):
+    ROOT = os.path.abspath(TARGET)
+    FILE = None
+    DATA = b""
+    print(f"range_server: serving {ROOT} on 0.0.0.0:{PORT}", flush=True)
+else:
+    ROOT = None
+    FILE = os.path.basename(TARGET)
+    DATA = open(TARGET, "rb").read()
+    print(f"range_server: serving {FILE} ({len(DATA)} bytes) on 0.0.0.0:{PORT}", flush=True)
+
+
+def payload_for(name):
+    """The bytes this request names, or None when it names nothing we serve."""
+    if ROOT is None:
+        return DATA if name == FILE else None
+    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return None
+    path = os.path.join(ROOT, name)
+    if not os.path.isfile(path):
+        return None
+    with open(path, "rb") as fh:
+        return fh.read()
 
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
-        if self.path == "/redir":
+        name = self.path.lstrip("/").split("?", 1)[0]
+        if self.path == "/redir" and FILE is not None:
             self.send_response(307); self.send_header("Location", "/" + FILE)
             self.send_header("Content-Length", "0"); self.end_headers(); return
-        if self.path != "/" + FILE:
+        DATA = payload_for(name)
+        if DATA is None:
             self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
         rng = self.headers.get("Range", "")
         if rng.startswith("bytes=") and "-" in rng:
