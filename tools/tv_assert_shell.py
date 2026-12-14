@@ -37,7 +37,10 @@ STEPS = [
     ("left", "left", "shell-one", "Held Two"),
     ("down", "down", "shell-three", "Held Two"),
     ("up", "up", "shell-one", "Held Two"),
-    ("back", "back", "shell-one", "Back"),
+    # The shell is a destination, not a trap: Back leaves it for the source
+    # list. (The M2 milestone originally asserted that Back only updated the
+    # status line; the app's navigation contract has since changed.)
+    ("back", "back", None, None, "sources"),
 ]
 
 FOCUSED = (0x31, 0x54, 0x71, 255)
@@ -192,7 +195,10 @@ def main() -> int:
         check(probe(png, decode, 310, 136) == CLEAR, "initial non-focus probe is clear")
 
         # --- scripted remote walk ---
-        for name, key, want_focus, want_status in STEPS:
+        shell_state = None
+        for step in STEPS:
+            name, key, want_focus, want_status = step[:4]
+            want_route = step[4] if len(step) > 4 else None
             if key:
                 code, body = http(base, "/input", method="POST", body={"key": key})
                 check(code == 200, f"input {name} accepted")
@@ -202,13 +208,20 @@ def main() -> int:
                       f"input {name} response")
             def settled():
                 st = json.loads(http(base, "/state")[1])
-                # wait_for accepts a truthy value: only return once the
-                # expected focus AND status are actually observed.
+                # wait_for accepts a truthy value: only return once everything
+                # this step claims is actually observed.
+                if want_route is not None:
+                    return st if st.get("route") == want_route else None
                 return st if (st["focusedElement"] == want_focus and
                               status_text(st) == want_status) else None
-            st = wait_for(settled, what=f"{name} focus/status")
-            check(st["focusedElement"] == want_focus, f"{name} focus == {want_focus}")
-            check(status_text(st) == want_status, f"{name} status == {want_status!r}")
+            st = wait_for(settled, what=f"{name} focus/status/route")
+            if want_route is not None:
+                check(st.get("route") == want_route, f"{name} route == {want_route}")
+            else:
+                check(st["focusedElement"] == want_focus, f"{name} focus == {want_focus}")
+                check(status_text(st) == want_status, f"{name} status == {want_status!r}")
+            if st.get("route") == "shell":
+                shell_state = st
             if name == "right":
                 time.sleep(0.15)  # settle the 120ms easing before probes
                 code, png = http(base, "/screenshot")
@@ -218,13 +231,12 @@ def main() -> int:
                 check(probe(png, decode, 96, 136) == CLEAR, "right: old focus back to clear")
 
         # --- logical rects never change with focus/animation ---
-        code, body = http(base, "/state")
-        final = json.loads(body)
-        check(element(final, "shell-one")["rect"] == element(state, "shell-one")["rect"],
+        check(shell_state is not None, "the walk observed the shell route")
+        check(element(shell_state, "shell-one")["rect"] == element(state, "shell-one")["rect"],
               "rects stable across the walk")
 
         # --- reads have no input side effects ---
-        focus_before = final["focusedElement"]
+        focus_before = json.loads(http(base, "/state")[1])["focusedElement"]
         http(base, "/state")
         http(base, "/screenshot")
         code, body = http(base, "/state")

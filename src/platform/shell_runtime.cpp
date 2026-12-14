@@ -351,6 +351,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     case ui::SourcesScreen::Action::None:
                         break;
                 }
+            } else if (cmd.key == ui::RemoteKey::Back) {
+                // The shell is a destination, not a trap: Back anywhere in the
+                // app returns to the source list.
+                enterRoute("sources");
             } else {
                 shell_.handleKey(cmd.key, now);
             }

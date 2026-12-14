@@ -265,6 +265,12 @@ TEST_CASE("m3 runtime routes between shell and sources and hands off open reques
     CHECK(rt.focusedId() == "shell-one");
     CHECK(ui::findElement(rt.root(), "shell-title") != nullptr);
 
+    // The shell is a destination, not a trap: Back from it returns to the list.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    rt.step(t0);
+    CHECK(rt.route() == "sources");
+    CHECK(ui::findElement(rt.root(), "sources-title") != nullptr);
+
     // Empty sources list: honest empty state, Enter opens nothing.
     const fs::path emptyPath = fs::temp_directory_path() / "silo-route-empty.json";
     std::ofstream(emptyPath) << "{\"version\":1,\"sources\":[],\"selected\":-1}";
