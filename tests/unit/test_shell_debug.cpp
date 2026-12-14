@@ -151,6 +151,31 @@ platform::ShellRuntime::CommandResult::State removeSourceNow(
     return mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, uri, now, reason);
 }
 
+// Walks focus onto one Home rail card and opens it, then plays it: the same two
+// presses a viewer uses, so the test exercises the real routing instead of a
+// private hook.
+bool openFromHome(platform::ShellRuntime& rt, const std::string& cardId, ui::FrameTime now) {
+    if (rt.route() != "home") {
+        REQUIRE(pressNow(rt, ui::RemoteKey::Back, now));
+        REQUIRE(rt.route() == "home");
+    }
+    for (int up = 0; up < 3 && rt.focusedId() != cardId; ++up) {
+        // Out of the rails to the hero row, then down into the first rail.
+        pressNow(rt, ui::RemoteKey::Up, now);
+        if (rt.focusedId() == cardId) break;
+    }
+    for (int i = 0; i < 12 && rt.focusedId() != cardId; ++i) {
+        pressNow(rt, ui::RemoteKey::Down, now);
+        if (rt.focusedId() == cardId) break;
+        pressNow(rt, ui::RemoteKey::Right, now);
+    }
+    if (rt.focusedId() != cardId) return false;
+    if (pressNow(rt, ui::RemoteKey::Enter, now) !=
+        platform::ShellRuntime::CommandResult::State::Applied)
+        return false;
+    return rt.route() == "detail";
+}
+
 // A test that injects a store fault always clears it, even on a failed check.
 struct StoreFaultGuard {
     explicit StoreFaultGuard(media::WriteFault fault, int delayMs = 0) {
@@ -1528,4 +1553,99 @@ TEST_CASE("m3 a refused player key is not reported as applied") {
     // The refusal changed nothing: the list still holds the one source.
     CHECK(rt.snapshot(0, 0).sources.count == 1);
     CHECK(ui::findElement(rt.root(), "source-0") != nullptr);
+}
+
+// A saved position belongs to an opaque link id. Two links that render the same
+// (a signed URL redacts its query) must never be interchangeable: this is the
+// bug where Continue Watching opened a different release from the same text.
+TEST_CASE("m3 continued watching resolves the exact saved link, never a lookalike") {
+    BoundSources store("lookalike");
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, store.sourcesPath());
+    store.bind(rt);
+    const std::string first = "http://host/movie.mkv?id=111&sig=aaa";
+    const std::string second = "http://host/movie.mkv?id=222&sig=bbb";
+    REQUIRE(addSourceNow(rt, first, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(addSourceNow(rt, second, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+    // Both render identically; only their ids differ.
+    REQUIRE(media::redactUri(first) == media::redactUri(second));
+
+    auto library = std::make_shared<media::LibraryStore>();
+    const std::string id = "media-2";
+    library->recordProgress(id, "Movie", media::redactUri(second),
+                            media::IdentityStrength::Verified, 600'000'000'000LL,
+                            7200'000'000'000LL, 1000,
+                            media::sourceIdFor(second));
+    rt.setLibrary(library);
+
+    // Detail for the watched item offers exactly the link it was watched from.
+    REQUIRE(openFromHome(rt, "home-cw-0", t0));
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    const auto pending = rt.takePendingOpen();
+    REQUIRE(pending.has_value());
+    CHECK(pending->uri == second);
+    CHECK(pending->sourceId == media::sourceIdFor(second));
+
+    // The lookalike is not a version of this item.
+    REQUIRE(openFromHome(rt, "home-cw-0", t0));
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    const auto again = rt.takePendingOpen();
+    REQUIRE(again.has_value());
+    CHECK(again->uri != first);
+}
+
+TEST_CASE("m3 an ambiguous legacy record resumes nothing instead of guessing") {
+    BoundSources store("ambiguous");
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, store.sourcesPath());
+    store.bind(rt);
+    const std::string first = "http://host/movie.mkv?id=111&sig=aaa";
+    const std::string second = "http://host/movie.mkv?id=222&sig=bbb";
+    REQUIRE(addSourceNow(rt, first, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(addSourceNow(rt, second, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+
+    auto library = std::make_shared<media::LibraryStore>();
+    // Written before per-link ids existed: the record names only a redacted path
+    // that two saved links share.
+    library->recordProgress("legacy", "Movie", media::redactUri(first),
+                            media::IdentityStrength::Verified, 600'000'000'000LL,
+                            7200'000'000'000LL, 1000);
+    rt.setLibrary(library);
+    REQUIRE(openFromHome(rt, "home-cw-0", t0));
+    // No open is offered and Enter on the detail opens nothing.
+    pressNow(rt, ui::RemoteKey::Enter, t0);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    const std::string problem = [&] {
+        for (const auto& e : rt.snapshot(0, 0).elements) {
+            if (e.id == "detail-resume") return e.text;
+        }
+        return std::string();
+    }();
+    CHECK(problem.find("look identical") != std::string::npos);
+}
+
+TEST_CASE("m3 a deleted link leaves history that names the obstruction") {
+    BoundSources store("deleted");
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, store.sourcesPath());
+    store.bind(rt);
+    const std::string uri = "http://host/movie.mkv?id=333&sig=ccc";
+    REQUIRE(addSourceNow(rt, uri, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("gone", "Movie", media::redactUri(uri),
+                            media::IdentityStrength::Verified, 60'000'000'000LL,
+                            7200'000'000'000LL, 1000, media::sourceIdFor(uri));
+    rt.setLibrary(library);
+    REQUIRE(removeSourceNow(rt, uri, t0) == platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(openFromHome(rt, "home-cw-0", t0));
+    pressNow(rt, ui::RemoteKey::Enter, t0);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    bool named = false;
+    for (const auto& e : rt.snapshot(0, 0).elements)
+        if (e.id == "detail-resume" && e.text.find("no longer saved") != std::string::npos)
+            named = true;
+    CHECK(named);
 }
