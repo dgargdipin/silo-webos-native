@@ -309,6 +309,13 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"feedMs", timingJson(diagnostics.feedMs)},
     };
 
+    // subtitles: the worker's own published facts, published verbatim. A fact it
+    // did not observe stays null there, so an attempt that never selected a
+    // track answers selected/clockNs/cueStartNs/cueEndNs/rect/error as null and
+    // backend as "none" instead of a plausible-looking default.
+    pj["subtitles"] =
+        json::parse(player::subtitleStateJson(session.subtitles), nullptr, false);
+
     // Callback text and error text are untrusted: replace invalid UTF-8
     // instead of throwing on the frame thread.
     return pj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);

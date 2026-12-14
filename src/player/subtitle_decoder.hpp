@@ -51,6 +51,10 @@ public:
     SubtitleDecoder(const SubtitleDecoder&) = delete;
     SubtitleDecoder& operator=(const SubtitleDecoder&) = delete;
 
+    // Whether this build has a subtitle decoder for the stream's codec. Costs a
+    // codec lookup and allocates nothing: it is the cheap refusal a caller makes
+    // on its own thread, while the decoder context is opened by whoever owns it.
+    static bool supported(const StreamInfo& stream, std::string& detail);
     bool open(const StreamInfo& stream, std::string& error);
     void close();
     bool isOpen() const;

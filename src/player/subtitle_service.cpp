@@ -20,50 +20,58 @@
 namespace player {
 
 struct SubtitleService::Impl {
+    // Nothing is opened or read here: the worker owns the decoder, the face and
+    // the renderer, so constructing the service cannot block the frame thread on
+    // a font file or a codec.
     Impl(MediaIo& media, Config config) : io(media), cfg(std::move(config)) {
-        if (!cfg.defaultFontPath.empty()) {
-            SubtitleError error = SubtitleError::None;
-            std::string detail;
-            loadDefaultFont(error, detail);
-        }
         thread = std::jthread([this](std::stop_token stop) { run(std::move(stop)); });
-    }
-
-    // The bundled face is registered as an attachment: the renderer runs with
-    // no system font provider (the device cannot write a fontconfig cache), so
-    // this is the only face it can resolve.
-    void loadDefaultFont(SubtitleError& error, std::string& detail) {
-        std::error_code ec;
-        const auto size = std::filesystem::file_size(cfg.defaultFontPath, ec);
-        if (ec || size == 0 || size > cfg.maxFontBytes) {
-            error = ec ? SubtitleError::NoFont : SubtitleError::Oversized;
-            detail = "default subtitle font " + cfg.defaultFontPath + " is unusable";
-            publishError(error, detail);
-            return;
-        }
-        std::ifstream file(cfg.defaultFontPath, std::ios::binary);
-        if (!file) {
-            publishError(SubtitleError::NoFont, "default subtitle font cannot be opened");
-            return;
-        }
-        std::string data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
-        const std::string name = std::filesystem::path(cfg.defaultFontPath).filename().string();
-        std::lock_guard<std::mutex> lock(mutex);
-        fonts.emplace_back(name, std::move(data));
     }
 
     ~Impl() { shutdown(); }
 
-    void shutdown() {
+    // Stops admission, wakes and joins the worker. The join happens here, not in
+    // the destructor, so a caller can close the media producer afterwards
+    // knowing no subtitle thread is left. Nothing is joined while holding the
+    // lock, and the worker never joins itself.
+    bool shutdown() {
         {
             std::lock_guard<std::mutex> lock(mutex);
-            if (stopping) return;
             stopping = true;
         }
         cv.notify_all();
+        if (!thread.joinable()) return true; // already joined
         thread.request_stop();
-        // ~jthread joins: the decoder and the compositor are gone only after
-        // the worker that owns them returned.
+        cv.notify_all();
+        if (thread.get_id() == std::this_thread::get_id()) return false;
+        thread.join();
+        return true;
+    }
+
+    // The bundled face is registered as an attachment: the renderer runs with
+    // no system font provider (the device cannot write a fontconfig cache), so
+    // this is the only face it can resolve. Read once, by the worker, when the
+    // first selection is installed.
+    void ensureDefaultFont() {
+        std::call_once(fontOnce, [this] {
+            if (cfg.defaultFontPath.empty()) return;
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(cfg.defaultFontPath, ec);
+            if (ec || size == 0 || size > cfg.maxFontBytes) {
+                publishError(ec ? SubtitleError::NoFont : SubtitleError::Oversized,
+                             "default subtitle font " + cfg.defaultFontPath + " is unusable");
+                return;
+            }
+            std::ifstream file(cfg.defaultFontPath, std::ios::binary);
+            if (!file) {
+                publishError(SubtitleError::NoFont, "default subtitle font cannot be opened");
+                return;
+            }
+            std::string data((std::istreambuf_iterator<char>(file)),
+                             std::istreambuf_iterator<char>());
+            const std::string name = std::filesystem::path(cfg.defaultFontPath).filename().string();
+            std::lock_guard<std::mutex> lock(mutex);
+            fonts.emplace_back(name, std::move(data));
+        });
     }
 
     // ---- frame thread ----
@@ -80,12 +88,12 @@ struct SubtitleService::Impl {
             publishError(SubtitleError::NoStream, result.error);
             return false;
         }
-        // The decoder is created here so a track the build cannot decode is
-        // refused synchronously (an honest result), but it is owned and used
-        // only by the worker thread from here on. No media I/O happens here.
-        auto decoder = std::make_unique<SubtitleDecoder>();
+        // The decoder itself is created and opened by the worker (see
+        // syncSelection): a track this build cannot decode is still refused
+        // synchronously, but no codec context, font or renderer is touched on
+        // the caller's thread and no media I/O happens here.
         std::string detail;
-        if (!decoder->open(stream, detail)) {
+        if (!SubtitleDecoder::supported(stream, detail)) {
             result.applied = before.selected;
             result.appliedKnown = before.selected >= 0;
             result.revision = before.revision;
@@ -107,10 +115,11 @@ struct SubtitleService::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             pending.has = true;
             pending.stream = stream;
-            pending.decoder = std::move(decoder);
+            pending.decoder = std::make_unique<SubtitleDecoder>();
             pending.off = false;
             selected = stream.index;
-            backend = "ass"; // refined by the worker once the codec is known
+            backend = "none"; // nothing is open until the worker opened it
+            degradation.clear();
             // The producer advanced the identity at admission, so the revision
             // a result reports is the observed one, not one this layer guessed.
             key = ios.key;
@@ -145,7 +154,18 @@ struct SubtitleService::Impl {
             pending.off = true;
             selected = -1;
             backend = "none";
+            degradation.clear();
+            // Off is a state, not a failure: the previous track's error is not
+            // this one's.
+            error = SubtitleError::None;
+            errorDetail.clear();
             key = ios.key;
+            // "Off" is admitted here, so the picture goes away here: the clear
+            // does not wait for the worker's next wake.
+            ready = SubtitleFrame{};
+            ready.key = key;
+            ++readySerial;
+            hasReady = true;
         }
         cv.notify_all();
         result.applied = -1;
@@ -189,6 +209,14 @@ struct SubtitleService::Impl {
         if (!hasReady || readySerial == takenSerial) return false;
         out = ready;
         takenSerial = readySerial;
+        if (!(out.key == key)) {
+            // The identity moved after this picture was composed: it is handed
+            // out as the cleared overlay of the identity that is current now,
+            // never as a new cue of it.
+            ++staleRejected;
+            out = SubtitleFrame{};
+            out.key = key;
+        }
         return true;
     }
 
@@ -207,10 +235,16 @@ struct SubtitleService::Impl {
         out.clock = clock;
         out.visible = ready.visible;
         out.renderSerial = ready.renderSerial;
+        out.x = ready.x;
+        out.y = ready.y;
+        out.width = ready.width;
+        out.height = ready.height;
         out.cueStartNs = ready.visible ? ready.cueStartMs * 1000000 : 0;
         out.cueEndNs = ready.visible ? ready.cueEndMs * 1000000 : 0;
         out.staleRejected = staleRejected;
         out.cues = cueCount;
+        out.fonts = fonts.size();
+        out.degradation = degradation;
         out.error = error;
         out.errorDetail = errorDetail;
         return out;
@@ -245,10 +279,12 @@ struct SubtitleService::Impl {
     }
 
     // A command admitted by the frame thread becomes the worker's track: the
-    // compositor is configured here so no font layout or libass call happens
-    // on the frame thread.
+    // decoder is opened, the face read, the compositor configured and the track
+    // created here, so no codec, font layout or libass call happens on the frame
+    // thread.
     void syncSelection() {
         Pending taken;
+        SubtitleKey installed;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!pending.has) return;
@@ -258,6 +294,7 @@ struct SubtitleService::Impl {
             pending.has = false;
             pending.stream = StreamInfo{};
             pending.off = false;
+            installed = key;
         }
         compositor.flush();
         cueCount = 0;
@@ -269,15 +306,32 @@ struct SubtitleService::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             error = SubtitleError::None;
             errorDetail.clear();
+            backend = "none";
+            degradation.clear();
         }
         decoder = std::move(taken.decoder);
         if (taken.off) {
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                backend = "none";
-            }
             publishCleared();
             return;
+        }
+        ensureDefaultFont();
+        if (decoder) {
+            std::string detail;
+            if (!decoder->open(stream, detail)) {
+                decoder.reset();
+                publishErrorFor(installed, SubtitleError::NoDecoder,
+                                "subtitle decoder unavailable: " + detail);
+                publishCleared();
+                return;
+            }
+            const bool bitmap = decoder->isBitmapCodec();
+            // Only this selection's own facts: a disable or a newer selection
+            // admitted while the decoder was opening must not be overwritten by
+            // the install it replaced.
+            if (isCurrent(installed)) {
+                std::lock_guard<std::mutex> lock(mutex);
+                backend = bitmap ? "bitmap" : "ass";
+            }
         }
         SubtitleError error = SubtitleError::None;
         std::string detail;
@@ -287,7 +341,7 @@ struct SubtitleService::Impl {
         cc.sourceWidth = stream.width > 0 ? stream.width : cfg.canvasWidth;
         cc.sourceHeight = stream.height > 0 ? stream.height : cfg.canvasHeight;
         if (!compositor.open(cc, error, detail)) {
-            publishError(error, detail);
+            publishErrorFor(installed, error, detail);
             publishCleared();
             return;
         }
@@ -295,7 +349,6 @@ struct SubtitleService::Impl {
         {
             std::lock_guard<std::mutex> lock(mutex);
             attachments = fonts;
-            backend = decoder && decoder->isBitmapCodec() ? "bitmap" : "ass";
         }
         for (const auto& font : attachments) compositor.addFont(font.first, font.second);
         // A text cue with no face at all draws nothing; that is reported as a
@@ -312,20 +365,46 @@ struct SubtitleService::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 haveFace = haveFace || !fonts.empty();
             }
-            if (!haveFace) publishError(SubtitleError::NoFont, "no subtitle font available");
+            if (!haveFace)
+                publishErrorFor(installed, SubtitleError::NoFont, "no subtitle font available");
         }
         // Styled text comes from the stream's own header: fonts, sizes, colours,
         // outlines, positioning and karaoke timings are libass's, not ours.
+        bool styled = false;
         if (!(decoder && decoder->isBitmapCodec()) && !stream.extradata.empty()) {
             if (stream.extradata.size() > cfg.maxCodecPrivateBytes) {
-                publishError(SubtitleError::Oversized,
-                             "subtitle header is " + std::to_string(stream.extradata.size()) +
-                                 " bytes");
+                publishErrorFor(installed, SubtitleError::Oversized,
+                                "subtitle header is " + std::to_string(stream.extradata.size()) +
+                                    " bytes");
             } else if (!compositor.processCodecPrivate(stream.extradata, error, detail)) {
-                publishError(error, detail);
+                publishErrorFor(installed, error, detail);
+            } else {
+                styled = true;
             }
         }
+        // A text track that carries no script of its own (an external SRT or
+        // WebVTT) has no styling to honour: it is drawn with the built-in style,
+        // and that substitution is published instead of looking authored.
+        if (decoder && !decoder->isBitmapCodec() && !styled && isCurrent(installed)) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (degradation.empty()) degradation = "built_in_style";
+        }
         publishCleared();
+    }
+
+    // A selection the worker installed publishes its facts only while it is
+    // still the current identity: the frame thread may have admitted a newer
+    // selection or a disable while the older one was being opened.
+    bool isCurrent(const SubtitleKey& candidate) {
+        std::lock_guard<std::mutex> lock(mutex);
+        return candidate == key;
+    }
+
+    void publishErrorFor(const SubtitleKey& installed, SubtitleError kind,
+                         const std::string& detail) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!(installed == key)) return;
+        publishErrorLocked(kind, detail);
     }
 
     // A new subtitle identity (seek segment, selection revision, or the
@@ -416,15 +495,17 @@ struct SubtitleService::Impl {
     // be composed at, so a paused clock literally freezes the overlay.
     void compose() {
         SubtitleClockSample sample;
+        SubtitleKey captured;
         {
             std::lock_guard<std::mutex> lock(mutex);
             sample = clock;
+            // The identity the picture belongs to is taken BEFORE the render:
+            // a render that started before a seek can never be published under
+            // the identity that seek installed.
+            captured = key;
+            if (selected < 0 || !decoder) return;
         }
-        const bool off = [&] {
-            std::lock_guard<std::mutex> lock(mutex);
-            return selected < 0;
-        }();
-        if (off || !sample.hasPresentation) return;
+        if (!sample.hasPresentation) return;
         // Fresh cues are composed at once (a cue that just arrived is due at
         // the current time); otherwise only a clock that moved far enough is.
         const bool clockMoved = !composedClock.hasPresentation ||
@@ -436,31 +517,34 @@ struct SubtitleService::Impl {
         if (!cuesDirty && !(clockMoved && farEnough)) return;
         SubtitleFrame frame = compositor.render(sample.presentationNs);
         cuesDirty = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            composedClock = sample;
-            frame.key = key;
-            ready = frame;
-            ++readySerial;
-            hasReady = true;
+        frame.key = captured;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!(captured == key)) {
+            // The identity moved while this frame was being composed: it shows a
+            // picture that is already gone, so it is dropped rather than
+            // published (the identity change published its own cleared frame).
+            ++staleRejected;
+            return;
         }
+        composedClock = sample;
+        ready = std::move(frame);
+        ++readySerial;
+        hasReady = true;
     }
 
     // An overlay that must be cleared: published as an explicit invisible frame
     // so the frame thread can never keep showing the cue of a dead identity.
     void publishCleared() {
-        SubtitleFrame frame;
         // The next compose must not be skipped for cadence: the overlay was just
         // cleared and whatever is due at this presentation time has to be
         // re-evaluated.
         composedClock.hasPresentation = false;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            frame.key = key;
-            ready = frame;
-            ++readySerial;
-            hasReady = true;
-        }
+        std::lock_guard<std::mutex> lock(mutex);
+        SubtitleFrame frame;
+        frame.key = key;
+        ready = std::move(frame);
+        ++readySerial;
+        hasReady = true;
     }
 
     void publishErrorLocked(SubtitleError kind, const std::string& detail) {
@@ -497,6 +581,7 @@ struct SubtitleService::Impl {
     SubtitleClockSample clock;
     int selected = -1;
     std::string backend = "none";
+    std::string degradation;
     SubtitleKey key;
     SubtitleFrame ready;
     uint64_t readySerial = 0;
@@ -506,6 +591,7 @@ struct SubtitleService::Impl {
     SubtitleError error = SubtitleError::None;
     std::string errorDetail;
     std::vector<std::pair<std::string, std::string>> fonts;
+    std::once_flag fontOnce;
 
     // Declared last so it is destroyed first: the worker must be joined before
     // the state it touches is gone.
@@ -540,7 +626,7 @@ SubtitleFrame SubtitleService::frame() const { return impl_->currentFrame(); }
 
 SubtitleService::State SubtitleService::state() const { return impl_->currentState(); }
 
-void SubtitleService::stop() { impl_->shutdown(); }
+bool SubtitleService::stop() { return impl_->shutdown(); }
 
 std::string subtitleStateJson(const SubtitleService::State& state) {
     nlohmann::json out;
@@ -552,8 +638,15 @@ std::string subtitleStateJson(const SubtitleService::State& state) {
     out["cueStartNs"] = state.visible ? nlohmann::json(state.cueStartNs) : nlohmann::json(nullptr);
     out["cueEndNs"] = state.visible ? nlohmann::json(state.cueEndNs) : nlohmann::json(nullptr);
     out["visible"] = state.visible;
+    // No rect without a picture: an invisible overlay has no placement.
+    out["rect"] = state.visible
+                      ? nlohmann::json{{"x", state.x}, {"y", state.y}, {"w", state.width},
+                                       {"h", state.height}}
+                      : nlohmann::json(nullptr);
     out["renderSerial"] = state.renderSerial;
     out["staleRejected"] = state.staleRejected;
+    out["degradation"] = state.degradation.empty() ? nlohmann::json(nullptr)
+                                                   : nlohmann::json(state.degradation);
     out["error"] = state.error == SubtitleError::None ? nlohmann::json(nullptr)
                                                      : nlohmann::json(subtitleErrorName(state.error));
     return out.dump();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 
@@ -116,6 +117,9 @@ struct SessionSnapshot {
     // Packets the media producer handed off that this attempt did not use
     // (superseded attempt/segment).
     uint64_t stale = 0;
+    // The subtitle worker's published state, nulls included: /state publishes it
+    // as the `subtitles` object (see player::subtitleStateJson).
+    player::SubtitleService::State subtitles;
 };
 
 // Owns one playback attempt: source resolution, the media producer's probe
@@ -213,6 +217,11 @@ public:
     // The subtitle state `/state` publishes (see player::subtitleStateJson).
     player::SubtitleService::State subtitleState() const;
     std::string subtitleStateJson() const;
+    // Where the composed overlay goes: the frame loop that owns GL binds this to
+    // Surface::setSubtitleFrame. It is called from tick() at most once per new
+    // render serial — so one upload per composed overlay, never a stale one —
+    // and it is how a seek or "off" reaches the screen as a cleared overlay.
+    void setSubtitleOverlaySink(std::function<void(const player::SubtitleFrame&)> sink);
 
 private:
     bool begin(const PlaybackRequest& request, int audioStreamIndex, std::string& error);
@@ -226,6 +235,8 @@ private:
     // Publish the verified clock to the subtitle worker; nothing is composed on
     // the frame thread.
     void syncSubtitles();
+    // Hand the newest composed overlay to the GL owner, when the serial changed.
+    void pumpSubtitleOverlay();
 
     player::MediaIo& io_;
     player::AttemptKey key_;
@@ -247,6 +258,7 @@ private:
     // Created on the first subtitle selection, so an attempt that never uses
     // subtitles pays for nothing.
     std::unique_ptr<player::SubtitleService> subtitle_;
+    std::function<void(const player::SubtitleFrame&)> subtitleOverlaySink_;
     player::SelectionResult subtitleSelection_;
     player::AudioSelectionResult audioSelection_;
 };

@@ -35,17 +35,21 @@ struct SelectionResult {
 // Decodes and composes subtitles off the frame thread and publishes one ready
 // overlay frame keyed by the subtitle identity it belongs to.
 //
-// - The worker thread owns the FFmpeg subtitle decoder (bitmap codecs) and the
-//   libass track (styled text: fonts, sizes, colours, outlines, positioning and
-//   karaoke timing all come from the script, never from a plain-text shim),
-//   feeds cue history from the MediaIo subtitle lane and composes frames.
-// - Nothing is composed for a superseded identity: a cue from an older segment
-//   or selection revision is counted as stale and dropped, so a seek can never
-//   show the previous cue on the new picture.
+// - ONE worker thread owns the FFmpeg subtitle decoder (bitmap codecs), the
+//   face, the libass library/renderer/track (styled text: fonts, sizes,
+//   colours, outlines, positioning and karaoke timing all come from the script,
+//   never from a plain-text shim) and their destruction. It feeds cue history
+//   from the MediaIo subtitle lane and composes frames; the frame thread never
+//   opens a decoder or reads a font.
+// - Every render is bound to the identity captured BEFORE it: a cue from an
+//   older segment or selection revision can neither be composed nor published
+//   under the identity that replaced it, so a seek can never show the previous
+//   cue on the new picture.
 // - The frame thread only publishes the clock and takes the newest frame, so no
 //   decode, font layout or pixel work happens there.
 // - A plain-text fallback is never silent: without libass a text cue fails as
-//   SubtitleError::NoDecoder and the error is published in the state.
+//   SubtitleError::NoDecoder, and a text track drawn with the built-in style
+//   because it carries no script of its own says so in State::degradation.
 class SubtitleService {
 public:
     struct Config {
@@ -82,9 +86,15 @@ public:
         int64_t cueStartNs = 0;
         int64_t cueEndNs = 0;
         bool visible = false;
+        // Placement of the visible overlay inside the video frame.
+        int x = 0, y = 0, width = 0, height = 0;
         uint64_t renderSerial = 0;
         uint64_t staleRejected = 0;
-        size_t cues = 0; // cue history the compositor holds
+        size_t cues = 0;  // cue history the compositor holds
+        size_t fonts = 0; // faces registered with the renderer
+        // Empty when the picture is what the track authored. Otherwise why not:
+        // a substitution is published, never silent.
+        std::string degradation;
         SubtitleError error = SubtitleError::None;
         std::string errorDetail;
     };
@@ -96,8 +106,10 @@ public:
     SubtitleService& operator=(const SubtitleService&) = delete;
 
     // Frame-thread commands. `key` names the A/V attempt as it is: a
-    // subtitle-only selection never invalidates video/audio in flight. A
-    // selection that cannot be initialized leaves the previous one applied.
+    // subtitle-only selection never invalidates video/audio in flight. Only the
+    // codec's existence is checked here; the decoder, the face and the renderer
+    // are opened and owned by the worker. A selection that cannot be
+    // initialized leaves the previous one applied.
     bool select(AttemptKey key, const StreamInfo& stream, SelectionResult& result);
     bool disable(AttemptKey key, SelectionResult& result);
     // Container font attachment. Refused (classified) beyond the bounds.
@@ -106,13 +118,18 @@ public:
     // Frame-thread clock publication; the worker composes off this sample.
     void setClock(const SubtitleClockSample& sample);
 
-    // The newest composed frame. Bounded to one entry: an overlay is a state,
-    // not a queue, and a newer frame always supersedes a consumable one.
+    // The newest composed frame, revalidated against the identity that is
+    // current now: a frame composed for a superseded identity is handed out as
+    // an explicit cleared one, so an old render never carries a new identity.
+    // Bounded to one entry: an overlay is a state, not a queue.
     bool takeFrame(SubtitleFrame& out);
     SubtitleFrame frame() const;
     State state() const;
 
-    void stop();
+    // Stops admission, wakes and joins the worker. On return no subtitle thread
+    // is running, so the media producer it reads from may be closed; the last
+    // state stays readable. Idempotent; true means the worker is not running.
+    bool stop();
 
 private:
     struct Impl;

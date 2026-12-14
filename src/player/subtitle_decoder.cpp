@@ -93,19 +93,26 @@ void SubtitleDecoder::close() {
     packetsSkipped_ = 0;
 }
 
+bool SubtitleDecoder::supported(const StreamInfo& stream, std::string& detail) {
+    const AVCodec* dec = avcodec_find_decoder_by_name(stream.codecName.c_str());
+    if (!dec) {
+        detail = "subtitle decoder not found: " + stream.codecName;
+        return false;
+    }
+    if (dec->type != AVMEDIA_TYPE_SUBTITLE) {
+        detail = "codec is not a subtitle decoder: " + stream.codecName;
+        return false;
+    }
+    detail.clear();
+    return true;
+}
+
 bool SubtitleDecoder::open(const StreamInfo& stream, std::string& error) {
     close();
     codecName_ = stream.codecName;
     bitmapCodec_ = isBitmapCodecName(stream.codecName);
+    if (!supported(stream, error)) return false;
     const AVCodec* dec = avcodec_find_decoder_by_name(stream.codecName.c_str());
-    if (!dec) {
-        error = "subtitle decoder not found: " + stream.codecName;
-        return false;
-    }
-    if (dec->type != AVMEDIA_TYPE_SUBTITLE) {
-        error = "codec is not a subtitle decoder: " + stream.codecName;
-        return false;
-    }
     AVCodecContext* ctx = avcodec_alloc_context3(dec);
     if (!ctx) {
         error = "avcodec_alloc_context3 failed";
@@ -214,6 +221,10 @@ namespace player {
 struct SubtitleDecoder::Impl {};
 SubtitleDecoder::SubtitleDecoder() : impl_(std::make_unique<Impl>()) {}
 SubtitleDecoder::~SubtitleDecoder() = default;
+bool SubtitleDecoder::supported(const StreamInfo&, std::string& detail) {
+    detail = "SubtitleDecoder requires SILO_HAVE_FFMPEG";
+    return false;
+}
 bool SubtitleDecoder::isOpen() const { return false; }
 void SubtitleDecoder::close() {}
 bool SubtitleDecoder::open(const StreamInfo&, std::string& error) {

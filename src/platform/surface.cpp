@@ -501,6 +501,9 @@ bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint,
                  kPlaybackClearB / 255.0f, 0.0f);
     glClear(GL_COLOR_BUFFER_BIT);
     bool ok = true;
+    // Subtitles sit above the exported video plane and below the HUD: the
+    // picture is what the viewer reads first, the transport UI paints over it.
+    drawSubtitleQuad();
     if (!paint.empty()) {
         GlesShellPainter* painter = shellPainter();
         ok = painter->init();
@@ -510,7 +513,7 @@ bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint,
         }
     }
     drawGlyphs(glyphs); // real type above the panel rectangles
-    drawOverlayQuad(); // subtitle above the UI rects
+    drawOverlayQuad();
     glDisable(GL_BLEND);
     renderTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - start).count());
     return ok;
@@ -584,6 +587,70 @@ void Surface::clearOverlay() {
     std::lock_guard<std::mutex> lock(overlayMutex_);
     overlayPresent_ = false;
     overlayPixels_.clear();
+}
+
+void Surface::setSubtitleFrame(const player::SubtitleFrame& frame) {
+    std::lock_guard<std::mutex> lock(subtitleMutex_);
+    subtitleSerial_ = frame.renderSerial;
+    subtitlePresent_ = frame.visible && frame.width > 0 && frame.height > 0 &&
+                       frame.rgba.size() == (size_t)frame.width * frame.height * 4u;
+    if (!subtitlePresent_) {
+        subtitlePixels_.clear(); // seek / off: the quad is withdrawn now
+        return;
+    }
+    subtitlePixels_ = frame.rgba;
+    subtitleW_ = frame.width;
+    subtitleH_ = frame.height;
+    subtitleX_ = frame.x;
+    subtitleY_ = frame.y;
+}
+
+void Surface::drawSubtitleQuad() {
+    std::vector<uint8_t> px;
+    int ow = 0, oh = 0, ox = 0, oy = 0;
+    bool present = false;
+    bool upload = false;
+    uint64_t serial = 0;
+    {
+        std::lock_guard<std::mutex> lock(subtitleMutex_);
+        present = subtitlePresent_;
+        serial = subtitleSerial_;
+        ow = subtitleW_;
+        oh = subtitleH_;
+        ox = subtitleX_;
+        oy = subtitleY_;
+        // One composed overlay reaches the texture per frame at most, and only
+        // when its serial changed: the same texture is drawn again otherwise.
+        upload = subtitleUploadNeeded(subtitleUploadedSerial_, serial);
+        if (upload) px = subtitlePixels_;
+    }
+    if (!present || ow <= 0 || oh <= 0 || !program_) return;
+    if (!subtitleTexture_) glGenTextures(1, &subtitleTexture_);
+    if (!subtitleTexture_) return;
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, subtitleTexture_);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    const ClipRect q = clipRect(ox, oy, ow, oh, width_, height_);
+    const float verts[] = {q.x0, q.y0, q.x1, q.y0, q.x0, q.y1, q.x1, q.y1};
+    const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0};
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glUseProgram(program_);
+    glEnableVertexAttribArray(0);
+    glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
+    glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uvs);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glDisableVertexAttribArray(0);
+    glDisableVertexAttribArray(1);
+    if (upload) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        std::lock_guard<std::mutex> lock(subtitleMutex_);
+        subtitleUploadedSerial_ = serial;
+    }
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {

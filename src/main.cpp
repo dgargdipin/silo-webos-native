@@ -829,6 +829,13 @@ int main(int argc, char** argv) {
             sessionConfig.awaitStartDecision = true;
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
+            // Bound once per attempt: the session hands over each newly composed
+            // subtitle frame (one per render serial), and Surface draws it above
+            // the video plane and below the HUD. An invisible frame clears the
+            // overlay, so a seek or "off" never leaves the old cue on screen.
+            session->setSubtitleOverlaySink([&surface](const player::SubtitleFrame& frame) {
+                surface.setSubtitleFrame(frame);
+            });
             media::PlaybackRequest req;
             req.source.uri = uri;
             req.windowId = windowId;

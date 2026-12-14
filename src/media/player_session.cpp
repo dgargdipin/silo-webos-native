@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <utility>
 
 #include "player/load_payload.hpp"
 
@@ -61,6 +62,9 @@ void PlayerSession::publishRoute() {
 
 void PlayerSession::publish() {
     publishRoute();
+    // The subtitle worker's facts belong to the attempt whatever its phase: an
+    // attempt that never used subtitles publishes the honest "none"/null object.
+    snapshot_.subtitles = subtitleState();
     if (!core_) {
         // Terminal state published by teardown, an open failure or an owed
         // audio choice.
@@ -515,6 +519,22 @@ void PlayerSession::syncSubtitles() {
     observed.revision = state.revision;
     subtitleSelection_ = observed;
     subtitle_->setClock(subtitleClock());
+    snapshot_.subtitles = state;
+    pumpSubtitleOverlay();
+}
+
+void PlayerSession::setSubtitleOverlaySink(
+    std::function<void(const player::SubtitleFrame&)> sink) {
+    subtitleOverlaySink_ = std::move(sink);
+}
+
+void PlayerSession::pumpSubtitleOverlay() {
+    if (!subtitle_ || !subtitleOverlaySink_) return;
+    // takeFrame answers only for a new render serial, so one composed overlay is
+    // one submission and a frozen (paused) overlay is not re-submitted at all.
+    player::SubtitleFrame frame;
+    if (!subtitle_->takeFrame(frame)) return;
+    subtitleOverlaySink_(frame);
 }
 
 player::PipelineStats PlayerSession::pipelineStats() const {    if (core_) return core_->pipelineStats();
@@ -567,8 +587,9 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
     if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = reason;
     snapshot_.phase = SessionPhase::Unloading;
     snapshot_.cleanup = CleanupResult::Pending;
-    // The subtitle worker is joined before the media attempt it reads from is
-    // torn down; its last state stays readable for /state.
+    // LIFETIME: stop admission, wake and JOIN the subtitle worker here, before
+    // the media attempt it reads from is torn down below. stop() returns only
+    // once that thread is gone, so no subtitle work can touch a closed producer.
     if (subtitle_) subtitle_->stop();
 
     std::string unloadError;

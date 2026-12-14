@@ -10,6 +10,7 @@
 
 #include "platform/remote_input.hpp"
 #include "platform/rolling_timing.hpp"
+#include "player/subtitle_compositor.hpp" // SubtitleFrame (the composed overlay)
 #include "ui/glyph_atlas.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/paint.hpp"
@@ -68,6 +69,13 @@ inline ClipRect clipRect(int x, int y, int w, int h, int frameW, int frameH) {
             -1.0f + 2.0f * (x + w) / frameW, 1.0f - 2.0f * y / frameH};
 }
 
+// A composed subtitle overlay is uploaded once per render serial: the pixels of
+// the serial already in the texture are what the quad draws, so a paused overlay
+// (a frozen clock) costs no upload. Serial 0 means nothing was composed.
+inline bool subtitleUploadNeeded(uint64_t uploadedSerial, uint64_t renderSerial) {
+    return renderSerial != 0 && renderSerial != uploadedSerial;
+}
+
 // Wayland surface + EGL/GLES2 context (hello frame, M0 Task 5).
 // Cross-compile only (TARGET_WEBOS): host builds skip the .cpp, this
 // header stays EGL-free so host code can include it.
@@ -119,6 +127,13 @@ public:
     // exported video plane). Thread-safe setters; upload happens in render().
     void setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx);
     void clearOverlay();
+    // Playback subtitle overlay (SubtitleService's composed frame): drawn above
+    // the exported video plane and below the HUD, at most one quad per frame,
+    // and uploaded only when the render serial changes. An invisible frame
+    // withdraws the quad at once, so a seek or "off" clears immediately instead
+    // of leaving the previous cue on the new picture. Thread-safe: the frame
+    // thread calls it, render() uploads.
+    void setSubtitleFrame(const player::SubtitleFrame& frame);
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -142,6 +157,7 @@ private:
     GlesShellPainter* shellPainter(); // lazily created device painter
     void drawGlyphs(std::span<const ui::GlyphQuad> glyphs); // textured text
     void drawOverlayQuad(); // sets its own program, blend and vertex attribs
+    void drawSubtitleQuad(); // same program, its own texture, serial-gated upload
 
     int width_ = 1920;
     int height_ = 1080;
@@ -187,6 +203,15 @@ private:
     std::vector<uint8_t> overlayPixels_;
     int overlayW_ = 0, overlayH_ = 0, overlayX_ = 0, overlayY_ = 0;
     bool overlayPresent_ = false;
+    // Subtitle overlay: the newest composed frame plus the serial its texture
+    // holds. Both the frame-thread offer and the GL upload run under the mutex.
+    mutable std::mutex subtitleMutex_;
+    std::vector<uint8_t> subtitlePixels_;
+    int subtitleW_ = 0, subtitleH_ = 0, subtitleX_ = 0, subtitleY_ = 0;
+    bool subtitlePresent_ = false;
+    uint64_t subtitleSerial_ = 0;
+    uint64_t subtitleUploadedSerial_ = 0;
+    unsigned int subtitleTexture_ = 0;
     unsigned int program_ = 0;
     int textW_ = 0;
     int textH_ = 0;

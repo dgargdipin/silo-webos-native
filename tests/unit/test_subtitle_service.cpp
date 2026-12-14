@@ -9,6 +9,9 @@
 #include <thread>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
+#include "platform/playback_evidence.hpp"
 #include "player/media_io_worker.hpp"
 #include "player/subtitle_service.hpp"
 
@@ -152,6 +155,13 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     CHECK(state.renderSerial > 0);
     CHECK(state.error == player::SubtitleError::None);
     CHECK(state.clock.hasPresentation);
+    // The published rect is the placed overlay, not a guess of one.
+    CHECK(state.x == frame.x);
+    CHECK(state.y == frame.y);
+    CHECK(state.width == frame.width);
+    CHECK(state.height == frame.height);
+    // The track carries its own script, so nothing was substituted for it.
+    CHECK(state.degradation.empty());
 
     // /state export: the observed facts, and null where nothing was observed.
     const std::string json = player::subtitleStateJson(state);
@@ -162,6 +172,7 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     CHECK(json.find("\"revision\":") != std::string::npos);
     CHECK(json.find("\"renderSerial\":") != std::string::npos);
     CHECK(json.find("\"staleRejected\":") != std::string::npos);
+    CHECK(json.find("\"rect\":{") != std::string::npos);
 
     service.stop();
     harness.worker.close(harness.key);
@@ -370,6 +381,167 @@ TEST_CASE("subtitle service: teardown joins the worker with a selection live") {
     }
     harness.worker.close(harness.key);
     CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: the bundled face is loaded by the worker on selection") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 108));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    // Construction returns without touching the face: the worker owns the file,
+    // so the frame thread neither blocks on it nor reads it.
+    CHECK(service.state().fonts == 0);
+
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.pump([&] { return service.state().fonts == 1; }));
+    CHECK(service.state().error == player::SubtitleError::None);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: stop joins the worker before the producer closes") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 109));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000));
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+
+    // stop() returns only once the worker is joined: the producer it reads from
+    // is closed afterwards, so no subtitle thread can touch a torn-down lane.
+    CHECK(service.stop());
+    CHECK(service.stop()); // idempotent: nothing is joined twice
+    // The last state stays readable after the join (evidence survives teardown).
+    CHECK(service.state().selected == harness.subtitle);
+
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+
+    // A joined worker composes nothing more: the overlay stays where it was and
+    // no new frame can appear after the join.
+    player::SubtitleFrame after;
+    while (service.takeFrame(after)) {
+    }
+    const uint64_t serial = service.state().renderSerial;
+    std::this_thread::sleep_for(60ms);
+    CHECK(service.state().renderSerial == serial);
+    CHECK_FALSE(service.takeFrame(after));
+}
+
+TEST_CASE("subtitle service: a render is published only under the identity it was composed for") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 110));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000));
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    // The picture and the identity it is published under are the same one.
+    CHECK(frame.key == service.state().key);
+
+    // Seek, and put the clock at a presentation nothing is due at. A frame the
+    // worker composed before the seek can therefore only reach this thread as a
+    // cleared overlay of the new identity, never as a visible cue of it.
+    const player::AttemptKey next = makeKey(110, 2);
+    REQUIRE(harness.worker.seek(next, 3000000000));
+    service.setClock(clockAt(30000000000));
+    player::SubtitleFrame cleared;
+    REQUIRE(harness.pump([&] {
+        player::SubtitleFrame seen;
+        while (service.takeFrame(seen))
+            if (!seen.visible && seen.key.segment == next.segment) {
+                cleared = seen;
+                return true;
+            }
+        return false;
+    }));
+    CHECK(cleared.key != frame.key);
+
+    for (int i = 0; i < 40; ++i) {
+        player::SubtitleFrame seen;
+        while (service.takeFrame(seen)) {
+            CHECK(seen.key.segment == next.segment);
+            CHECK_FALSE(seen.visible);
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+
+    service.stop();
+    harness.worker.close(next);
+    CHECK(harness.worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("subtitle service: a track drawn with the built-in style says so") {
+    const std::string path = fixture("spike-webvtt.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 111));
+    REQUIRE(harness.subtitle >= 0);
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000));
+
+    // A WebVTT track carries no script of its own, so the built-in style draws
+    // it: the substitution is published, never silent.
+    REQUIRE(harness.pump([&] { return service.state().degradation == "built_in_style"; }));
+    const nlohmann::json published =
+        nlohmann::json::parse(player::subtitleStateJson(service.state()));
+    CHECK(published["degradation"] == "built_in_style");
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle evidence is published with nulls where unknown") {
+    // Nothing selected, nothing observed: every fact is null, and the backend
+    // says "none" instead of naming something nothing opened.
+    const nlohmann::json published =
+        nlohmann::json::parse(player::subtitleStateJson(player::SubtitleService::State{}));
+    CHECK(published["selected"].is_null());
+    CHECK(published["backend"] == "none");
+    CHECK(published["revision"] == 0);
+    CHECK(published["clockNs"].is_null());
+    CHECK(published["cueStartNs"].is_null());
+    CHECK(published["cueEndNs"].is_null());
+    CHECK(published["visible"] == false);
+    CHECK(published["rect"].is_null()); // no picture, no placement
+    CHECK(published["renderSerial"] == 0);
+    CHECK(published["staleRejected"] == 0);
+    CHECK(published["degradation"].is_null());
+    CHECK(published["error"].is_null());
+
+    // /state.player carries that same object for an attempt that never used
+    // subtitles, instead of a missing group or invented values.
+    const std::string playerJson = platform::playbackEvidenceJson(
+        media::SessionSnapshot{}, player::RoutePlan{}, player::PipelineStats{},
+        platform::EvidenceDiagnostics{});
+    const nlohmann::json player = nlohmann::json::parse(playerJson);
+    REQUIRE(player.contains("subtitles"));
+    CHECK(player["subtitles"] == published);
 }
 
 #endif // SILO_HAVE_FFMPEG && SILO_HAVE_LIBASS

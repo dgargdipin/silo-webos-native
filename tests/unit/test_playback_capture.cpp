@@ -152,3 +152,13 @@ TEST_CASE("no full-screen opaque clear during playback") {
     std::filesystem::remove(std::filesystem::path(list).replace_extension(".mkv"), ec);
     std::filesystem::remove(list, ec);
 }
+
+TEST_CASE("v1 subtitle overlay is uploaded only when its render serial changes") {
+    // One composed overlay is one upload: the pixels of a serial already in the
+    // texture are what the quad draws, so a frozen (paused) overlay is not
+    // re-uploaded frame after frame.
+    CHECK(platform::subtitleUploadNeeded(0, 7));
+    CHECK_FALSE(platform::subtitleUploadNeeded(7, 7));
+    // Serial 0 is "nothing composed": there is no frame to upload.
+    CHECK_FALSE(platform::subtitleUploadNeeded(0, 0));
+}
