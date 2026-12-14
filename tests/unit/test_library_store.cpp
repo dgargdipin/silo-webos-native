@@ -97,6 +97,32 @@ TEST_CASE("m3 library store reports corruption and never overwrites it") {
     CHECK(store.size() == 1);
 }
 
+TEST_CASE("m3 an impossible saved position is repaired, never fatal") {
+    TempDir tmp;
+    // An earlier build could persist a replay's position beyond the completed
+    // viewing's duration. That must not make the whole library unreadable.
+    writeFile(tmp.file(),
+              R"({"version": 1, "entries": [)"
+              R"({"id": "a", "positionNs": 61000000000, "durationNs": 60000000000},)"
+              R"({"id": "b", "positionNs": 5000000000, "durationNs": 60000000000}]})");
+    media::LibraryStore store;
+    std::string error;
+    CHECK(store.load(tmp.file(), error));
+    CHECK(store.status() == media::StoreStatus::Repaired);
+    REQUIRE(store.size() == 2);
+    CHECK(store.find("a")->positionNs == 61000000000);
+    CHECK(store.find("a")->durationNs == 0);        // stale bound dropped
+    CHECK(store.find("a")->repaired);
+    CHECK_FALSE(store.find("b")->repaired);         // the healthy entry is untouched
+    CHECK(store.find("b")->durationNs == 60000000000);
+    // Saving rewrites a valid document; loading it again needs no repair.
+    REQUIRE(store.save(tmp.file(), error));
+    media::LibraryStore again;
+    CHECK(again.load(tmp.file(), error));
+    CHECK(again.status() == media::StoreStatus::Ok);
+    CHECK(again.size() == 2);
+}
+
 TEST_CASE("m3 library store rejects schema-invalid documents") {
     TempDir tmp;
     const std::string badDocs[] = {
@@ -105,7 +131,8 @@ TEST_CASE("m3 library store rejects schema-invalid documents") {
         R"({"version": 1, "entries": {}})",                                // entries not an array
         R"({"version": 1, "entries": [{}]})",                              // entry without id
         R"({"version": 1, "entries": [{"id": "a", "positionNs": -1}]})",    // negative position
-        R"({"version": 1, "entries": [{"id": "a", "durationNs": 10, "positionNs": 11}]})", // over duration
+        // over-duration is NOT here: it is repaired (bound dropped, position
+        // kept) so one impossible record cannot erase every other title.
         R"({"version": 1, "entries": [{"id": "a"}, {"id": "a"}]})",         // duplicate id
     };
     for (const std::string& doc : badDocs) {

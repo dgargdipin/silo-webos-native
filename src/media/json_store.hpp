@@ -17,6 +17,10 @@ enum class StoreStatus {
     UnsupportedSchema,
     WriteFailed,
     DurabilityUncertain,
+    // Read succeeded and one impossible record was repaired in memory (its
+    // stale bound dropped, the position kept). Nothing is lost; the caller can
+    // report that the file was repaired.
+    Repaired,
 };
 
 const char* storeStatusName(StoreStatus status);

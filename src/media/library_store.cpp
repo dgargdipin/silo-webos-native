@@ -83,9 +83,13 @@ bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
         }
         out.watched = watched->get<bool>();
     }
+    // Tolerate one impossible entry instead of rejecting the document: an
+    // earlier build could persist position > duration, and losing every title
+    // to rescue one is the worse failure. The bound is dropped, the position
+    // kept, and the caller reports that it repaired the record.
     if (out.durationNs > 0 && out.positionNs > out.durationNs) {
-        why = "positionNs exceeds durationNs for \"" + out.id + "\"";
-        return false;
+        out.durationNs = 0;
+        out.repaired = true;
     }
     return true;
 }
@@ -162,6 +166,10 @@ bool LibraryStore::load(const std::string& path, std::string& error) {
         error = path + ": invalid library document: " + why;
         return false;
     }
+    // A repaired entry is reported, not hidden: the file on disk still holds the
+    // impossible record until the next successful save rewrites it.
+    for (const LibraryEntry& e : entries_)
+        if (e.repaired) { status_ = StoreStatus::Repaired; break; }
     return true;
 }
 
@@ -230,7 +238,16 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
     e->identityStrength = identityStrength;
     e->positionNs = position;
-    if (durationNs > 0) e->durationNs = durationNs;
+    if (durationNs > 0) {
+        e->durationNs = durationNs;
+    } else if (replayingCompleted && e->durationNs > 0 && position > e->durationNs) {
+        // A completed viewing's duration belongs to that viewing. Keeping it as
+        // the bound for a replay with no duration of its own produces a record
+        // (position > duration) that the reader refuses - which would make the
+        // whole library unreadable at the next start. Drop the stale bound; the
+        // completion stays recorded until a new one replaces it.
+        e->durationNs = 0;
+    }
     // A verified progress sample from a new attempt re-opens a watched item:
     // below the end of a known duration, or at all when this attempt has no
     // duration to compare against. A completion is still what retires it, and a

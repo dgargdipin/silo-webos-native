@@ -1260,6 +1260,11 @@ int main(int argc, char** argv) {
         };
     }
     if (shellRuntime) {
+        // The durable source store must be bound BEFORE the shell is handed to
+        // the application: unbound, every add/remove is session-only even when
+        // a verified state directory exists, and the list silently forgets on
+        // relaunch. The worker outlives the runtime (declared above).
+        shellRuntime->setSourceStore(&stateWorker);
         application = std::make_unique<platform::Application>(std::move(shellRuntime),
                                                               std::move(playbackBinding));
         application->setTextEngine(fontLoaded ? &textEngine : nullptr);

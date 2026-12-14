@@ -32,7 +32,17 @@ struct LibraryEntry {
     int64_t durationNs = 0;
     bool watched = false;
     int64_t updatedAtMs = 0;
-    bool operator==(const LibraryEntry&) const = default;
+    // Set when reading a record whose bounds were impossible (position beyond a
+    // stale duration): the bound is dropped and the position kept, so one bad
+    // entry cannot make the whole library unreadable. Never serialized.
+    bool repaired = false;
+    // `repaired` is a load-time observation, not part of the stored value.
+    bool operator==(const LibraryEntry& other) const {
+        return id == other.id && title == other.title && sourceUri == other.sourceUri &&
+               identityStrength == other.identityStrength && positionNs == other.positionNs &&
+               durationNs == other.durationNs && watched == other.watched &&
+               updatedAtMs == other.updatedAtMs;
+    }
 };
 
 // A resumable checkpoint: only reported for entries with an observed position.

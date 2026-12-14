@@ -102,6 +102,7 @@ const char* storeStatusName(StoreStatus status) {
         case StoreStatus::UnsupportedSchema: return "unsupported-schema";
         case StoreStatus::WriteFailed: return "write-failed";
         case StoreStatus::DurabilityUncertain: return "durability-uncertain";
+        case StoreStatus::Repaired: return "repaired";
     }
     return "unknown";
 }
