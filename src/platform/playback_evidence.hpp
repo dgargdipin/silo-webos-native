@@ -42,6 +42,10 @@ struct EvidenceDiagnostics {
     TimingSummary swapMs;
     TimingSummary demuxMs;
     TimingSummary feedMs;
+    // The attempt's audio switch transaction: the stream the viewer asked for,
+    // the one the pipeline is proven to decode, the revision and the refusal
+    // reason. Unset means this attempt never asked for a switch.
+    std::optional<player::AudioSelectionResult> audioSelection;
 };
 
 // The `player` object of /state, schemaVersion 1: run/session/clock/video/

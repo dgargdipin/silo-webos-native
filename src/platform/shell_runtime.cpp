@@ -3,8 +3,35 @@
 #include <nlohmann/json.hpp>
 
 #include "media/redact.hpp"
+#include "ui/element.hpp"
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
+
+namespace debugapi {
+
+// The one /state projection of a ui tree. It lives with the runtime rather than
+// with the HTTP server: every target that publishes /state links this runtime.
+void appendElementTree(const ui::Element& root, std::vector<Element>& out) {
+    ui::visitPreorder(root, [&out](const ui::Element& e, const ui::Element* parent) {
+        Element element;
+        element.type = std::string(ui::elementTypeName(e.type));
+        element.id = e.id;
+        // A pasted link is a capability, and an editor's element text carries it
+        // verbatim. The diagnostic snapshot is a boundary to the outside world,
+        // so it publishes the redacted spelling: the transport value stays in the
+        // model, the signature never leaves the app.
+        element.text = media::redactText(e.text);
+        element.x = e.rect.x;
+        element.y = e.rect.y;
+        element.w = e.rect.w;
+        element.h = e.rect.h;
+        element.visible = e.visible;
+        if (parent) element.parentId = parent->id;
+        out.push_back(std::move(element));
+    });
+}
+
+} // namespace debugapi
 
 namespace platform {
 namespace {
@@ -415,23 +442,7 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.height = 1080;
     s.frames = frames;
     s.presentErrors = presentErrors;
-    ui::visitPreorder(root(), [&](const ui::Element& e, const ui::Element* parent) {
-        debugapi::Element out;
-        out.type = std::string(ui::elementTypeName(e.type));
-        out.id = e.id;
-        // A pasted link is a capability, and the editor's element text carries
-        // it verbatim. The diagnostic snapshot is a boundary to the outside
-        // world, so it publishes the redacted spelling: the transport value
-        // stays in the model, the signature never leaves the app.
-        out.text = media::redactText(e.text);
-        out.x = e.rect.x;
-        out.y = e.rect.y;
-        out.w = e.rect.w;
-        out.h = e.rect.h;
-        out.visible = e.visible;
-        if (parent) out.parentId = parent->id;
-        s.elements.push_back(std::move(out));
-    });
+    debugapi::appendElementTree(root(), s.elements);
     s.player = playerSnapshotJson(stats_, diagnostics_);
     if (textEngine_ != nullptr && textEngine_->ready()) {
         s.font = debugapi::FontState{"freetype", std::nullopt};

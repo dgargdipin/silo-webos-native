@@ -598,3 +598,59 @@ TEST_CASE("m3 evidence exports playing callbacks and the resume baseline") {
     CHECK(resolved["session"]["resumeCallbackBase"] == 2);
     CHECK(resolved["session"]["resumePending"] == false);
 }
+
+TEST_CASE("m3 evidence publishes the track choosers' own transactions") {
+    // An attempt that never asked for a switch: the audio group is null, not an
+    // applied-looking track, and subtitles report the worker's unknowns.
+    const media::SessionSnapshot idle;
+    const json none = parseEvidence(
+        platform::playbackEvidenceJson(idle, player::RoutePlan{}, player::PipelineStats{}, {}));
+    CHECK(none.contains("tracks"));
+    CHECK(none["tracks"]["audio"]["requested"].is_null());
+    CHECK(none["tracks"]["audio"]["active"].is_null());
+    CHECK(none["tracks"]["audio"]["revision"].is_null());
+    CHECK(none["tracks"]["audio"]["state"].is_null());
+    CHECK(none["tracks"]["audio"]["reason"].is_null());
+    CHECK(none["tracks"]["subtitles"]["selected"].is_null());
+    CHECK(none["tracks"]["subtitles"]["backend"] == "none");
+    CHECK(none["tracks"]["subtitles"]["visible"] == false);
+    CHECK(none["tracks"]["subtitles"]["error"].is_null());
+
+    // A switch that could not be proven: the request and the refusal are facts,
+    // while the active index still names the track that plays.
+    player::AudioSelectionResult audio;
+    audio.requestedIndex = 2;
+    audio.activeIndex = 1;
+    audio.revision = 4;
+    audio.state = player::AudioSelectionState::Refused;
+    audio.reason = "no accepted target audio near the reprime point";
+    platform::EvidenceDiagnostics diagnostics;
+    diagnostics.audioSelection = audio;
+    media::SessionSnapshot session;
+    session.subtitles.selected = 3;
+    session.subtitles.backend = "ass";
+    session.subtitles.revision = 2;
+    session.subtitles.visible = true;
+    const json refused =
+        parseEvidence(platform::playbackEvidenceJson(session, player::RoutePlan{},
+                                                     player::PipelineStats{}, diagnostics));
+    CHECK(refused["tracks"]["audio"]["requested"] == 2);
+    CHECK(refused["tracks"]["audio"]["active"] == 1);
+    CHECK(refused["tracks"]["audio"]["revision"] == 4);
+    CHECK(refused["tracks"]["audio"]["state"] == "refused");
+    CHECK(refused["tracks"]["audio"]["reason"] ==
+          "no accepted target audio near the reprime point");
+    CHECK(refused["tracks"]["subtitles"]["selected"] == 3);
+    CHECK(refused["tracks"]["subtitles"]["backend"] == "ass");
+    CHECK(refused["tracks"]["subtitles"]["revision"] == 2);
+    CHECK(refused["tracks"]["subtitles"]["visible"] == true);
+
+    // Subtitles off is a state of its own, not an unknown one.
+    session.subtitles.selected = -1;
+    session.subtitles.backend = "none";
+    session.subtitles.visible = false;
+    const json off = parseEvidence(platform::playbackEvidenceJson(session, player::RoutePlan{},
+                                                                 player::PipelineStats{}, {}));
+    CHECK(off["tracks"]["subtitles"]["selected"].is_null());
+    CHECK(off["tracks"]["subtitles"]["backend"] == "none");
+}

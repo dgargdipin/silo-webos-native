@@ -47,6 +47,9 @@ struct ScriptedPipelineBehavior {
     // Modelling only: a pipeline that publishes a frame per accepted video
     // packet. Default off -- an accepted Feed never becomes a frame.
     bool framePerAcceptedVideo = false;
+    // An in-place audio codec change (a track switch). False models firmware
+    // that refuses the change, which refuses the switch before it moves.
+    bool audioCodecSwitchOk = true;
 };
 
 // Firmware double for player::PipelineAdapter. It owns no thread and invents
@@ -93,6 +96,7 @@ public:
     void armSeek() override;
     bool sendSegmentEvent() override;
     bool setHdrInfo(const std::string& payloadJson) override;
+    bool changeAudioCodec(const std::string& codecName, const std::string& optInfoJson) override;
     player::PipelineStats stats() const override;
 
     // ---- Evidence the stats snapshot cannot express ----
@@ -100,6 +104,8 @@ public:
     // Registration identity of the current Load (0 before the first load).
     uint64_t callbackContext() const;
     int plays() const { return plays_; }
+    // Codec the pipeline was switched to in place, in order (an audio switch).
+    const std::vector<std::string>& audioCodecChanges() const { return audioCodecChanges_; }
     // PLAYING was raised from inside play() while Play() was not yet accepted.
     bool inlinePlayingBeforeAcceptance() const { return inlinePlayingBeforeAcceptance_; }
 
@@ -139,6 +145,7 @@ private:
     int refusedVideoFeeds_ = 0;
     int plays_ = 0;
     bool inlinePlayingBeforeAcceptance_ = false;
+    std::vector<std::string> audioCodecChanges_;
 };
 
 inline player::CallbackDispatch::State ScriptedPipeline::state() {
@@ -360,6 +367,19 @@ inline bool ScriptedPipeline::unload(int timeoutMs, std::string& error) {
     }
     error = timeout;
     return false;
+}
+
+inline bool ScriptedPipeline::changeAudioCodec(const std::string& codecName,
+                                              const std::string& optInfoJson) {
+    (void)optInfoJson;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!behavior_.audioCodecSwitchOk) {
+        stats_.lastError = "scripted audio codec switch failed";
+        if (stats_.firstError.empty()) stats_.firstError = stats_.lastError;
+        return false;
+    }
+    audioCodecChanges_.push_back(codecName);
+    return true;
 }
 
 inline bool ScriptedPipeline::flush() {

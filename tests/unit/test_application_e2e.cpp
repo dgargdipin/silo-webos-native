@@ -131,6 +131,37 @@ std::shared_ptr<player::OpenedMedia> scriptedInventory() {
     return inventory;
 }
 
+// A file that carries two audio tracks and one ASS subtitle track: what a
+// chooser has to be built from.
+std::shared_ptr<player::OpenedMedia> trackedInventory() {
+    auto inventory = scriptedInventory();
+    // The programme track the route picks (AC-3 outranks AAC), then the one the
+    // viewer has to choose by hand.
+    player::StreamInfo english;
+    english.index = 1;
+    english.kind = player::StreamKind::Audio;
+    english.codecName = "ac3";
+    english.channels = 2;
+    english.sampleRate = 48000;
+    english.language = "eng";
+    english.defaultTrack = true;
+    player::StreamInfo french;
+    french.index = 2;
+    french.kind = player::StreamKind::Audio;
+    french.codecName = "aac";
+    french.channels = 6;
+    french.sampleRate = 48000;
+    french.language = "fra";
+    player::StreamInfo subtitle;
+    subtitle.index = 3;
+    subtitle.kind = player::StreamKind::Subtitle;
+    subtitle.codecName = "ass";
+    subtitle.language = "eng";
+    subtitle.forced = true;
+    inventory->streams = {inventory->streams.front(), english, french, subtitle};
+    return inventory;
+}
+
 json parseJson(const std::string& text) {
     REQUIRE_FALSE(text.empty());
     return json::parse(text);
@@ -278,6 +309,22 @@ public:
             "the requested observed position");
     }
 
+    // The transport's play button, from wherever the chrome left focus: a seek
+    // that has no verified position drops the timeline and lands on the row.
+    void focusPlay() {
+        if (focus() == "player-hud-track") {
+            key(ui::RemoteKey::Up);
+            frame();
+            key(ui::RemoteKey::Down);
+            frame();
+        }
+        for (int i = 0; i < 4 && focus() != "player-hud-play"; ++i) {
+            key(ui::RemoteKey::Left);
+            frame();
+        }
+        REQUIRE(focus() == "player-hud-play");
+    }
+
     // The HUD's transport: Enter on the focused play button.
     void togglePause() { key(ui::RemoteKey::Enter); }
 
@@ -423,8 +470,11 @@ private:
         binding.probe = [this] {
             platform::ProbeFacts facts;
             if (!session_) return facts;
-            if (const auto inventory = session_->inventory())
+            if (const auto inventory = session_->inventory()) {
                 facts.resourceIdentity = inventory->resourceIdentity;
+                // The choosers' rows are the streams this probe actually read.
+                facts.streams = inventory->streams;
+            }
             // This attempt's one identity: the digest the demuxer proved, or the
             // local file's stat identity. Empty stays unknown.
             attemptIdentity_ = media::mediaIdentity(sessionUri_, facts.resourceIdentity);
@@ -483,6 +533,44 @@ private:
                 if (snap.durationNs > 0) model.durationNs = snap.durationNs;
             }
             return model;
+        };
+        // The attempt's two choosers and the one path a chosen stream takes: the
+        // session qualifies it, keeps the track that was playing when it refuses,
+        // and its own reason travels back.
+        binding.audioSelection = [this] {
+            if (!session_) return player::AudioSelectionResult{};
+            player::AudioSelectionResult selection = session_->audioSelection();
+            // Before any switch the routed track is the one playing, so the menu
+            // marks it instead of showing nothing as active.
+            if (selection.activeIndex < 0) selection.activeIndex = session_->snapshot().audioStream;
+            return selection;
+        };
+        binding.subtitleSelection = [this] {
+            return session_ ? session_->subtitleSelection() : player::SelectionResult{};
+        };
+        binding.selectAudio = [this](int streamIndex, std::string& error) {
+            if (!session_) {
+                error = "no playback to switch audio in";
+                return false;
+            }
+            const bool admitted = session_->selectAudio(streamIndex);
+            error = session_->audioSelection().reason;
+            return admitted;
+        };
+        binding.selectSubtitle = [this](int streamIndex, std::string& error) {
+            if (!session_) {
+                error = "no media is open for a subtitle selection";
+                return false;
+            }
+            const bool selected = session_->selectSubtitle(streamIndex);
+            error = session_->subtitleSelection().error;
+            return selected;
+        };
+        binding.disableSubtitles = [this](std::string& error) {
+            if (!session_) return true; // nothing open, nothing showing
+            const bool off = session_->disableSubtitles();
+            error = session_->subtitleSelection().error;
+            return off;
         };
         binding.evidence = [this] { return sessionPlayerJson_; };
         return binding;
@@ -566,6 +654,10 @@ private:
                          const player::PipelineStats& stats) {
         evidenceDiag_.mode = "production";
         evidenceDiag_.snapshotSeq = ++evidenceSeq_;
+        // The audio switch transaction as this attempt observed it.
+        evidenceDiag_.audioSelection =
+            session_ ? std::optional<player::AudioSelectionResult>(session_->audioSelection())
+                     : std::nullopt;
         evidence_.observe(snap, route, stats);
         sessionPlayerJson_ = evidence_.json(evidenceDiag_);
     }
@@ -689,8 +781,7 @@ TEST_CASE("end to end: open play pause seek resume back reopen") {
 
     // seek -> resume: an accepted resume is readiness, playback is the observed
     // transport that follows it.
-    rehearsal.key(ui::RemoteKey::Down);
-    rehearsal.frame();
+    rehearsal.focusPlay();
     rehearsal.togglePause();
     rehearsal.runUntil([&] { return rehearsal.playing(); }, "resumed playback");
     const std::int64_t resumedNs = rehearsal.observedNs();
@@ -1045,6 +1136,116 @@ TEST_CASE("end to end: focus returns to the originating card") {
     rehearsal.runUntil([&] { return rehearsal.session() == nullptr; }, "the natural end");
     CHECK(rehearsal.route() == "sources");
     CHECK(rehearsal.focus() == "source-1");
+}
+
+TEST_CASE("end to end: the choosers reach the session and report back") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    Rehearsal rehearsal({uri});
+    // A file that carries two audio tracks and one ASS subtitle track, and a
+    // producer that acknowledges the switch it was asked for.
+    rehearsal.io().inventory = trackedInventory();
+    rehearsal.io().publishSelectCompleted = true;
+    rehearsal.openAndPlay();
+    REQUIRE(rehearsal.app().hud() != nullptr);
+    // The transport row offers both choosers because the probe read both kinds,
+    // and the state lists the HUD's own elements instead of the list underneath.
+    CHECK(rehearsal.app().hud()->focusedId() == "player-hud-play");
+    CHECK(rehearsal.app().snapshot().state.ui.hudMenu == "none");
+    bool sawAudio = false, sawSubtitles = false, sawSource = false;
+    for (const debugapi::Element& e : rehearsal.app().snapshot().state.elements) {
+        if (e.id == "player-hud-audio") sawAudio = true;
+        if (e.id == "player-hud-subtitles") sawSubtitles = true;
+        if (e.id.rfind("source-", 0) == 0) sawSource = true;
+    }
+    CHECK(sawAudio);
+    CHECK(sawSubtitles);
+    CHECK_FALSE(sawSource);
+
+    // Right onto Audio, Enter: the menu shows the streams the probe published.
+    rehearsal.key(ui::RemoteKey::Right);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-audio");
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "audio");
+    const auto rowText = [&rehearsal](const std::string& id) -> std::string {
+        for (const debugapi::Element& e : rehearsal.app().snapshot().state.elements)
+            if (e.id == id) return e.text;
+        return {};
+    };
+    CHECK(rowText("track-row-0") == "* eng - AC3 2 channels");
+    CHECK(rowText("track-row-1") == "fra - AAC 6 channels");
+
+    // Down to the second audio track and Enter: the switch reaches the session,
+    // which proves it against the producer's acknowledgement and target audio.
+    rehearsal.key(ui::RemoteKey::Down);
+    rehearsal.frame();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->audioSelection().state ==
+                       player::AudioSelectionState::Applied;
+        },
+        "the audio switch to be proven");
+    CHECK(rehearsal.session()->audioSelection().requestedIndex == 2);
+    CHECK(rehearsal.session()->audioSelection().activeIndex == 2);
+    const json switched = parseJson(rehearsal.playerJson());
+    CHECK(switched["tracks"]["audio"]["requested"] == 2);
+    CHECK(switched["tracks"]["audio"]["active"] == 2);
+    CHECK(switched["tracks"]["audio"]["state"] == "applied");
+    CHECK(switched["tracks"]["audio"]["reason"] == nullptr);
+    // The HUD was told: the second row is the one marked as playing.
+    REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-audio");
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "audio");
+    CHECK(rowText("track-row-0") == "eng - AC3 2 channels");
+    CHECK(rowText("track-row-1") == "* fra - AAC 6 channels");
+
+    // Right onto Subtitles, Enter, then down past Off to the file's own track:
+    // the session selects it on its own revision and /state publishes it.
+    rehearsal.key(ui::RemoteKey::Back);
+    rehearsal.frame();
+    rehearsal.key(ui::RemoteKey::Right);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-subtitles");
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "subtitles");
+    CHECK(rowText("track-row-0") == "* " + std::string(ui::TrackMenu::kOffLabel));
+    CHECK(rowText("track-row-1") == "eng - Forced - ass");
+    rehearsal.key(ui::RemoteKey::Down);
+    rehearsal.frame();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->subtitleSelection().applied == 3 &&
+                   parseJson(rehearsal.playerJson())["tracks"]["subtitles"]["selected"] == 3;
+        },
+        "the subtitle selection to reach the session and the state");
+    // The backend is the subtitle worker's own fact, published beside the
+    // selection rather than inferred from the stream's name here.
+    CHECK_FALSE(parseJson(rehearsal.playerJson())["tracks"]["subtitles"]["revision"] == 0);
+
+    // Turning subtitles off clears the selection: the session is told, and the
+    // state stops naming a stream instead of keeping the last one.
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "subtitles");
+    rehearsal.key(ui::RemoteKey::Up);
+    rehearsal.frame();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->subtitleSelection().requested == -1 &&
+                   parseJson(rehearsal.playerJson())["tracks"]["subtitles"]["selected"] ==
+                       nullptr;
+        },
+        "subtitles off");
+    CHECK(rehearsal.session()->subtitleSelection().applied < 0);
 }
 
 TEST_CASE("end to end: an unknown identity never resumes") {

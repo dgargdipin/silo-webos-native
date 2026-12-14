@@ -38,6 +38,10 @@
 // port). Every request needs the token
 // (Authorization: Bearer <t> or X-Debug-Token: <t>) or it gets 401.
 
+namespace ui {
+struct Element;
+}
+
 namespace debugapi {
 
 struct Config {
@@ -64,6 +68,11 @@ struct Element {
     std::optional<std::string> parentId; // nullopt for the root
 };
 
+// Appends one ui tree to a /state element list in preorder. Every route and the
+// player overlay publish through this one projection, so the schema (and the
+// redaction of pasted links in element text) has a single spelling.
+void appendElementTree(const ui::Element& root, std::vector<Element>& out);
+
 // Resume state of the current attempt. An offer is a request the viewer has
 // not answered yet, never a decision already taken: `decision` is null until
 // an offer exists, "pending" while it is on screen and the chosen answer after
@@ -87,6 +96,9 @@ struct ChapterState {
 
 struct UiState {
     bool hudVisible = false;
+    // The overlay the player has open: "none", "chapters", "audio" or
+    // "subtitles". Null-equivalent states stay "none", never guessed.
+    std::string hudMenu = "none";
     std::optional<ChapterState> chapter; // null when the attempt has no chapters
 };
 

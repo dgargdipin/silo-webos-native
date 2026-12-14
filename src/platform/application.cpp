@@ -12,6 +12,13 @@ namespace {
 
 const char* const kOpening = "Opening ";
 
+// One refusal line: what was refused plus the session's own reason, so the
+// viewer is told why the track that keeps playing is the previous one.
+std::string choiceRefused(const char* what, const std::string& reason) {
+    return reason.empty() ? std::string(what) + " refused"
+                          : std::string(what) + " refused: " + reason;
+}
+
 } // namespace
 
 bool Application::shouldOfferResume(bool identityKnown, bool watched,
@@ -199,6 +206,28 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
         case ui::PlayerHud::Result::Kind::OpenChapterMenu:
             // The HUD owns the list; overlayFrame() paints it.
             return;
+        case ui::PlayerHud::Result::Kind::OpenTrackMenu:
+            // The menu is a mode of the chrome: the HUD owns its rows, focus
+            // and dismissal, so the caller has nothing to apply here.
+            return;
+        case ui::PlayerHud::Result::Kind::AudioTrack:
+            // The session owns the switch: it qualifies the track and keeps the
+            // one that was playing when it refuses. A refusal is named, never
+            // turned into a silent substitute.
+            if (!player_.selectAudio || !player_.selectAudio(result.streamIndex, error))
+                shell_->setSourceStatus(choiceRefused("Audio", error));
+            return;
+        case ui::PlayerHud::Result::Kind::SubtitleTrack:
+            if (!player_.selectSubtitle || !player_.selectSubtitle(result.streamIndex, error))
+                shell_->setSourceStatus(choiceRefused("Subtitles", error));
+            return;
+        case ui::PlayerHud::Result::Kind::SubtitlesOff:
+            if (!player_.disableSubtitles || !player_.disableSubtitles(error))
+                shell_->setSourceStatus(choiceRefused("Subtitles", error));
+            return;
+        case ui::PlayerHud::Result::Kind::SubtitleSettings:
+            // The settings the caller may own are not part of this chrome.
+            return;
         case ui::PlayerHud::Result::Kind::Back:
             // The HUD was hidden, so Back leaves playback.
             player_.stop(error);
@@ -290,6 +319,88 @@ int Application::chapterIndexForTarget(std::int64_t targetNs) const {
     for (int i = 0; i < chapters_->count(); ++i)
         if (chapters_->jumpTarget(i) == targetNs) return i;
     return -1;
+}
+
+ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) const {
+    const bool subtitles = kind == ui::TrackMenuModel::Kind::Subtitle;
+    const player::StreamKind wanted =
+        subtitles ? player::StreamKind::Subtitle : player::StreamKind::Audio;
+    ui::TrackMenuModel model;
+    model.kind = kind;
+    for (const player::StreamInfo& stream : probe_.streams) {
+        if (stream.kind != wanted) continue;
+        ui::TrackRow row;
+        row.streamIndex = stream.index;
+        // The container's own name for the track, otherwise the language code
+        // it stored: a display name the file did not carry is never invented.
+        row.title = stream.title.empty() ? stream.language : stream.title;
+        row.forced = stream.forced;
+        row.hearingImpaired = stream.hearingImpaired;
+        row.commentary = stream.commentary || stream.role == player::StreamRole::Commentary;
+        if (stream.role == player::StreamRole::AudioDescription)
+            row.title += " (audio description)";
+        if (subtitles) {
+            // Whether this build can decode a subtitle codec is the session's
+            // verdict: it refuses with its own reason, so no row claims one.
+            row.detail = stream.codecName;
+        } else {
+            const player::AudioRouteResult route = player::buildNativeAudioRoute(stream);
+            // The probe has no layout name, only a channel count: the detail
+            // line says "6 channels" instead of claiming a layout.
+            const std::string& codec =
+                route.route.wireCodec.empty() ? stream.codecName : route.route.wireCodec;
+            row.detail = ui::audioTrackDetail(codec, {}, stream.channels);
+            row.supported = route.supported;
+            row.refusalReason = route.reason;
+        }
+        model.rows.push_back(std::move(row));
+    }
+    const auto rowOf = [&model](int streamIndex) {
+        for (int i = 0; i < static_cast<int>(model.rows.size()); ++i)
+            if (model.rows[i].streamIndex == streamIndex) return i;
+        return -1;
+    };
+    if (subtitles) {
+        const player::SelectionResult selection =
+            player_.subtitleSelection ? player_.subtitleSelection() : player::SelectionResult{};
+        if (selection.appliedKnown) model.activeIndex = rowOf(selection.applied);
+        // A selection the session admitted but has not applied yet.
+        if (selection.appliedKnown && selection.requested >= 0 &&
+            selection.requested != selection.applied)
+            model.pendingIndex = rowOf(selection.requested);
+    } else {
+        const player::AudioSelectionResult selection =
+            player_.audioSelection ? player_.audioSelection() : player::AudioSelectionResult{};
+        model.activeIndex = rowOf(selection.activeIndex);
+        if (selection.state == player::AudioSelectionState::Pending)
+            model.pendingIndex = rowOf(selection.requestedIndex);
+    }
+    return model;
+}
+
+void Application::syncTrackModels() {
+    if (!hud_) return;
+    hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
+    hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Subtitle));
+    if (!player_.audioSelection) return;
+    // The audio switch is a transaction: one refused after admission keeps the
+    // track that was playing, and the viewer hears why exactly once.
+    const player::AudioSelectionResult audio = player_.audioSelection();
+    if (audio.state != player::AudioSelectionState::Refused) {
+        audioRefusalReported_ = false;
+        return;
+    }
+    if (audioRefusalReported_) return;
+    audioRefusalReported_ = true;
+    shell_->setSourceStatus(choiceRefused("Audio", audio.reason));
+}
+
+std::string Application::hudMenuName() const {
+    if (!hud_) return "none";
+    if (const ui::TrackMenu* tracks = hud_->trackMenu())
+        return tracks->model().kind == ui::TrackMenuModel::Kind::Audio ? "audio" : "subtitles";
+    if (hud_->chapterMenu()) return "chapters";
+    return "none";
 }
 
 void Application::cancelPending(const std::string& status) {
@@ -402,6 +513,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         state.paused = model.paused;
         state.chapterName = model.chapterName;
         hud_->updatePlayback(state, now);
+        // The choosers follow the session's own selection facts every frame.
+        syncTrackModels();
     }
     refreshSnapshot();
 }
@@ -418,6 +531,7 @@ void Application::refreshSnapshot() {
     // list underneath; both are cleared when no attempt exists.
     snapshot_.state.resume = resume_;
     snapshot_.state.ui.hudVisible = hud_ && hud_->visible();
+    snapshot_.state.ui.hudMenu = hudMenuName();
     if (chapters_ && !chapters_->empty()) {
         debugapi::ChapterState chapter;
         chapter.count = chapters_->count();
@@ -428,6 +542,18 @@ void Application::refreshSnapshot() {
     snapshot_.playerOwnsSurface =
         phase_ == Phase::Probing || phase_ == Phase::Deciding || phase_ == Phase::Playing;
     if (!snapshot_.playerOwnsSurface) return;
+    // The player owns the surface, so the elements of the screen underneath are
+    // not what a device script can see or reach: publish the overlay's own tree.
+    snapshot_.state.elements.clear();
+    if (resumePrompt_) {
+        debugapi::appendElementTree(resumePrompt_->root(), snapshot_.state.elements);
+    } else if (hud_) {
+        debugapi::appendElementTree(hud_->root(), snapshot_.state.elements);
+        if (const ui::ChapterMenu* menu = hud_->chapterMenu())
+            debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
+        if (const ui::TrackMenu* menu = hud_->trackMenu())
+            debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
+    }
     snapshot_.state.route = "player";
     snapshot_.state.state = phase_ == Phase::Deciding ? "resume" : "player";
     if (resumePrompt_) {

@@ -469,7 +469,7 @@ std::string Server::stateJson() {
                   {"decision", s.resume.decision ? json(*s.resume.decision) : json(nullptr)},
                   {"watched", s.resume.watched}}},
                 {"ui",
-                 {{"chapter", std::move(chapter)}, {"hud", {{"visible", s.ui.hudVisible}}}}},
+                 {{"chapter", std::move(chapter)}, {"hud", {{"visible", s.ui.hudVisible}, {"menu", s.ui.hudMenu}}}}},
                 {"font",
                  {{"backend", s.font.backend},
                   {"fallbackReason", s.font.fallbackReason ? json(*s.font.fallbackReason)

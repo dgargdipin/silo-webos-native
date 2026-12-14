@@ -5,6 +5,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -73,6 +74,15 @@ struct StubPlayer {
     int seekChapterIndex = -1;
     // The observed position the HUD reports (chapter maths reads it).
     std::int64_t positionNs = 60'000'000'000LL;
+    // The choosers' conversation with the session: what the viewer asked for and
+    // what the session answered. `refusalReason` non-empty = the choice is
+    // refused with it and the previous track keeps playing.
+    player::AudioSelectionResult audioSelection;
+    player::SelectionResult subtitleSelection;
+    std::string refusalReason;
+    std::vector<int> audioPicks;
+    std::vector<int> subtitlePicks;
+    int subtitlesOffPicks = 0;
 
     PlayerBinding binding() {
         PlayerBinding b;
@@ -137,6 +147,44 @@ struct StubPlayer {
             return model;
         };
         b.evidence = [this] { return evidence; };
+        b.audioSelection = [this] { return audioSelection; };
+        b.subtitleSelection = [this] { return subtitleSelection; };
+        b.selectAudio = [this](int streamIndex, std::string& error) {
+            calls.push_back("selectAudio");
+            audioPicks.push_back(streamIndex);
+            audioSelection.requestedIndex = streamIndex;
+            if (!refusalReason.empty()) {
+                error = refusalReason;
+                audioSelection.state = player::AudioSelectionState::Refused;
+                audioSelection.reason = refusalReason;
+                return false;
+            }
+            audioSelection.state = player::AudioSelectionState::Applied;
+            audioSelection.activeIndex = streamIndex;
+            audioSelection.reason.clear();
+            ++audioSelection.revision;
+            return true;
+        };
+        b.selectSubtitle = [this](int streamIndex, std::string& error) {
+            calls.push_back("selectSubtitle");
+            subtitlePicks.push_back(streamIndex);
+            if (!refusalReason.empty())
+                error = refusalReason;
+            subtitleSelection.requested = streamIndex;
+            subtitleSelection.applied = streamIndex;
+            subtitleSelection.appliedKnown = true;
+            subtitleSelection.revision += 1;
+            return refusalReason.empty();
+        };
+        b.disableSubtitles = [this](std::string&) {
+            calls.push_back("subtitlesOff");
+            ++subtitlesOffPicks;
+            subtitleSelection.requested = -1;
+            subtitleSelection.applied = -1;
+            subtitleSelection.appliedKnown = true;
+            subtitleSelection.revision += 1;
+            return true;
+        };
         return b;
     }
 };
@@ -145,6 +193,27 @@ const std::string* elementText(const platform::AppSnapshot& snapshot, const std:
     for (const debugapi::Element& e : snapshot.state.elements)
         if (e.id == id) return &e.text;
     return nullptr;
+}
+
+// One stream of the probe inventory, as the demuxer published it.
+player::StreamInfo stream(int index, player::StreamKind kind, std::string codec,
+                          std::string language = {}, int channels = 0) {
+    player::StreamInfo s;
+    s.index = index;
+    s.kind = kind;
+    s.codecName = std::move(codec);
+    s.language = std::move(language);
+    s.channels = channels;
+    s.sampleRate = kind == player::StreamKind::Audio ? 48000 : 0;
+    return s;
+}
+
+// A file that carries two audio tracks (6 and 2 channels, no layout name in the
+// container) and one ASS subtitle track.
+std::vector<player::StreamInfo> trackedStreams() {
+    return {stream(1, player::StreamKind::Audio, "aac", "eng", 6),
+            stream(2, player::StreamKind::Audio, "ac3", "fra", 2),
+            stream(3, player::StreamKind::Subtitle, "ass", "eng")};
 }
 
 // The production shape of the open: the probe publishes its inventory and
@@ -536,5 +605,223 @@ TEST_CASE("a different proved identity is not the stored resource") {
     CHECK_FALSE(app.snapshot().state.resume.identityKnown);
     CHECK(player.startCalls == 1);
     CHECK(player.startPositionNs == 0);
+    removeSources(list);
+}
+
+// ---- the track choosers ----
+
+namespace {
+
+// The frame the choosers' rows are read from: the app already holds the probe.
+void openChooser(Application& app, StubPlayer& player, const char* control) {
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.hud()->focusedId() == control);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+}
+
+bool startsWith(const std::string* text, std::string_view prefix) {
+    return text != nullptr && text->rfind(prefix, 0) == 0;
+}
+
+} // namespace
+
+TEST_CASE("the choosers list the probe's streams and invent no layout") {
+    const auto list = sourcesWithOneMedia("choosers");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    // The file carries both kinds, so the transport row offers both.
+    CHECK(elementText(app.snapshot(), "player-hud-audio") != nullptr);
+    CHECK(elementText(app.snapshot(), "player-hud-subtitles") != nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+
+    openChooser(app, player, "player-hud-audio");
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    // The rows are the probed streams: the language as stored, the codec the
+    // probe read, and the channel count because the container carried no layout
+    // name. Nothing claims "5.1" the file never declared.
+    const std::string* first = elementText(app.snapshot(), "track-row-0");
+    REQUIRE(first != nullptr);
+    CHECK(*first == "eng - AAC 6 channels");
+    const std::string* second = elementText(app.snapshot(), "track-row-1");
+    REQUIRE(second != nullptr);
+    CHECK(*second == "fra - AC3 2 channels");
+    CHECK(elementText(app.snapshot(), "track-row-2") == nullptr);
+
+    // Back closes the menu without leaving the chrome or choosing anything.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    CHECK(player.audioPicks.empty());
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    CHECK(app.snapshot().state.ui.hudMenu == "subtitles");
+    // Off first (and marked active: no subtitle stream is selected), then the
+    // streams the probe published. The settings entry has no stream behind it
+    // and so is not a row of the inventory.
+    const std::string* off = elementText(app.snapshot(), "track-row-0");
+    REQUIRE(off != nullptr);
+    CHECK(*off == "* " + std::string(ui::TrackMenu::kOffLabel));
+    const std::string* ass = elementText(app.snapshot(), "track-row-1");
+    REQUIRE(ass != nullptr);
+    CHECK(*ass == "eng - ass");
+    removeSources(list);
+}
+
+TEST_CASE("choosing a track reaches the session and is reported back") {
+    const auto list = sourcesWithOneMedia("track-choice");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    // Down to the second audio stream and Enter: the session is asked for it.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    CHECK(player.audioPicks == std::vector<int>{2});
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    // The session applied it, so the HUD's marks move to the track that plays.
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(startsWith(elementText(app.snapshot(), "track-row-0"), "eng - AAC 6 channels"));
+    CHECK(startsWith(elementText(app.snapshot(), "track-row-1"), "* fra - AC3 2 channels"));
+    removeSources(list);
+}
+
+TEST_CASE("a refused choice keeps the previous track and names the reason") {
+    const auto list = sourcesWithOneMedia("track-refused");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.audioSelection.activeIndex = 1; // the track that is decoding
+    player.refusalReason = "audio track 2 is not the routed one";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    CHECK(player.audioPicks == std::vector<int>{2});
+    // The viewer is told why, and the session never replaced the working track.
+    CHECK(app.sourceStatus() == "Audio refused: audio track 2 is not the routed one");
+    CHECK(player.audioSelection.activeIndex == 1);
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(startsWith(elementText(app.snapshot(), "track-row-0"), "* eng - AAC 6 channels"));
+    CHECK_FALSE(startsWith(elementText(app.snapshot(), "track-row-1"), "* "));
+    removeSources(list);
+}
+
+TEST_CASE("a switch refused after admission is named once") {
+    const auto list = sourcesWithOneMedia("track-async-refused");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.audioSelection.activeIndex = 1;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    // Admitted: the switch is pending, not applied, so nothing is claimed yet.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    CHECK(player.audioPicks == std::vector<int>{2});
+    CHECK_FALSE(startsWith(&app.sourceStatus(), "Audio refused"));
+    // The transaction could not prove the target: the previous track plays on
+    // and the reason is the session's own.
+    player.audioSelection.state = player::AudioSelectionState::Refused;
+    player.audioSelection.reason = "no accepted target audio near the reprime point";
+    player.audioSelection.revision = 4;
+    app.step(kStart + 80ms, kReady);
+    CHECK(app.sourceStatus() ==
+          "Audio refused: no accepted target audio near the reprime point");
+    player.audioSelection.reason = "a second reason"; // the same refusal, not a new one
+    app.step(kStart + 96ms, kReady);
+    CHECK(app.sourceStatus() ==
+          "Audio refused: no accepted target audio near the reprime point");
+    removeSources(list);
+}
+
+TEST_CASE("subtitles off clears the selection") {
+    const auto list = sourcesWithOneMedia("subtitles-off");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.subtitleSelection = player::SelectionResult{3, 3, 1, true, {}};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    // Right past the audio control onto Subtitles, then Enter: the subtitle
+    // menu offers Off first and the file's own streams after it.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.hud()->focusedId() == "player-hud-subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    CHECK(startsWith(elementText(app.snapshot(), "track-row-1"), "* eng - ass"));
+    // Up to Off and Enter: the session is told to turn subtitles off, and the
+    // marks follow the cleared selection.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    CHECK(player.subtitlesOffPicks == 1);
+    CHECK(player.subtitlePicks.empty());
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    const std::string* off = elementText(app.snapshot(), "track-row-0");
+    REQUIRE(off != nullptr);
+    CHECK(*off == "* " + std::string(ui::TrackMenu::kOffLabel));
+    CHECK_FALSE(startsWith(elementText(app.snapshot(), "track-row-1"), "* "));
+    removeSources(list);
+}
+
+TEST_CASE("the state publishes the HUD's own elements during playback") {
+    const auto list = sourcesWithOneMedia("hud-elements");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    // The player owns the surface: the list underneath is neither what the
+    // viewer sees nor what a device script can address.
+    CHECK(elementText(app.snapshot(), "player-hud-play") != nullptr);
+    CHECK(elementText(app.snapshot(), "source-0") == nullptr);
+    CHECK(elementText(app.snapshot(), "sources-status") == nullptr);
+    CHECK(app.snapshot().state.ui.hudVisible);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    // Hidden chrome publishes nothing to reach; the transport is still the
+    // player's.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    CHECK_FALSE(app.snapshot().state.ui.hudVisible);
+    // Leaving playback publishes the list again, with the attempt's record.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.hud() == nullptr);
+    CHECK(elementText(app.snapshot(), "source-0") != nullptr);
+    CHECK(elementText(app.snapshot(), "player-hud-play") == nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
     removeSources(list);
 }

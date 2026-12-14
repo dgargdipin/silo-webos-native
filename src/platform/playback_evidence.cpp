@@ -98,6 +98,19 @@ json hdrTypeJson(const player::HdrMetadata& hdr) {
     return nullptr;
 }
 
+// The audio switch transaction's own vocabulary.
+const char* audioSelectionName(player::AudioSelectionState state) {
+    switch (state) {
+        case player::AudioSelectionState::Idle: return "idle";
+        case player::AudioSelectionState::Pending: return "pending";
+        case player::AudioSelectionState::Applied: return "applied";
+        case player::AudioSelectionState::Refused: return "refused";
+        case player::AudioSelectionState::Restoring: return "restoring";
+        case player::AudioSelectionState::Failed: return "failed";
+    }
+    return "idle";
+}
+
 // Whether the route's declaration reached the adapter at all. The adapter
 // establishes Pending from the Load transaction BEFORE the Load ABI call, so
 // any state but NotRequested means a declaration was submitted; NotRequested
@@ -346,6 +359,39 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     // backend as "none" instead of a plausible-looking default.
     pj["subtitles"] =
         json::parse(player::subtitleStateJson(session.subtitles), nullptr, false);
+
+    // tracks: the two choosers, each from its own transaction. audio separates
+    // what the viewer asked for from the track the pipeline is proven to decode
+    // (a request is never an applied track); subtitles repeat the worker's
+    // facts beside the A/V group so one object answers both choosers.
+    const json audio = diagnostics.audioSelection
+                           ? json{{"requested", diagnostics.audioSelection->requestedIndex >= 0
+                                                     ? json(diagnostics.audioSelection->requestedIndex)
+                                                     : json(nullptr)},
+                                  {"active", diagnostics.audioSelection->activeIndex >= 0
+                                                 ? json(diagnostics.audioSelection->activeIndex)
+                                                 : json(nullptr)},
+                                  {"revision", diagnostics.audioSelection->revision},
+                                  {"state", audioSelectionName(
+                                                diagnostics.audioSelection->state)},
+                                  {"reason", nullText(diagnostics.audioSelection->reason)}}
+                           : json{{"requested", nullptr},
+                                  {"active", nullptr},
+                                  {"revision", nullptr},
+                                  {"state", nullptr},
+                                  {"reason", nullptr}};
+    pj["tracks"] = {
+        {"audio", std::move(audio)},
+        {"subtitles",
+         {{"selected", session.subtitles.selected >= 0 ? json(session.subtitles.selected)
+                                                      : json(nullptr)},
+          {"backend", session.subtitles.backend},
+          {"revision", session.subtitles.revision},
+          {"visible", session.subtitles.visible},
+          {"error", session.subtitles.error == player::SubtitleError::None
+                        ? json(nullptr)
+                        : json(player::subtitleErrorName(session.subtitles.error))}}},
+    };
 
     // Callback text and error text are untrusted: replace invalid UTF-8
     // instead of throwing on the frame thread.

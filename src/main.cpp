@@ -769,6 +769,11 @@ int main(int argc, char** argv) {
         evidenceDiag.resumeCallbackBase = resumeCallbackBase;
         evidenceDiag.resumePending =
             resumeCallbackBase ? std::optional<bool>(resumePending) : std::nullopt;
+        // The audio switch transaction as this attempt observed it; without one
+        // the tracks group publishes nulls instead of an applied-looking state.
+        evidenceDiag.audioSelection =
+            session ? std::optional<player::AudioSelectionResult>(session->audioSelection())
+                    : std::nullopt;
         evidence.observe(snap, route, stats);
         sessionPlayerJson = evidence.json(evidenceDiag);
     };
@@ -887,8 +892,11 @@ int main(int argc, char** argv) {
         playbackBinding.probe = [&]() {
             platform::ProbeFacts facts;
             if (!session) return facts;
-            if (const auto inventory = session->inventory())
+            if (const auto inventory = session->inventory()) {
                 facts.resourceIdentity = inventory->resourceIdentity;
+                // The choosers' rows are the streams the probe actually read.
+                facts.streams = inventory->streams;
+            }
             // The identity of THIS attempt: the digest the demuxer proved for
             // the opened bytes, or the local file's stat identity. A network
             // resource that proved no digest leaves it empty, which stays
@@ -969,6 +977,45 @@ int main(int argc, char** argv) {
         // Retained by the application: the terminal record stays answerable
         // after the attempt is gone.
         playbackBinding.evidence = [&] { return sessionPlayerJson; };
+        // The attempt's two choosers: the session's own selection facts, and the
+        // one path a chosen stream takes. A refusal carries the session's reason
+        // back, and the track that was playing keeps playing.
+        playbackBinding.audioSelection = [&] {
+            if (!session) return player::AudioSelectionResult{};
+            player::AudioSelectionResult selection = session->audioSelection();
+            // Before any switch the routed track is the one playing, so the menu
+            // marks it instead of showing nothing as active.
+            if (selection.activeIndex < 0) selection.activeIndex = session->snapshot().audioStream;
+            return selection;
+        };
+        playbackBinding.subtitleSelection = [&] {
+            return session ? session->subtitleSelection() : player::SelectionResult{};
+        };
+        playbackBinding.selectAudio = [&](int streamIndex, std::string& error) {
+            if (!session) {
+                error = "no playback to switch audio in";
+                return false;
+            }
+            const bool admitted = session->selectAudio(streamIndex);
+            error = session->audioSelection().reason;
+            return admitted;
+        };
+        playbackBinding.selectSubtitle = [&](int streamIndex, std::string& error) {
+            if (!session) {
+                error = "no media is open for a subtitle selection";
+                return false;
+            }
+            const bool selected = session->selectSubtitle(streamIndex);
+            error = session->subtitleSelection().error;
+            return selected;
+        };
+        playbackBinding.disableSubtitles = [&](std::string& error) {
+            // Nothing is open, so nothing is showing: subtitles are already off.
+            if (!session) return true;
+            const bool off = session->disableSubtitles();
+            error = session->subtitleSelection().error;
+            return off;
+        };
     }
     if (shellRuntime) {
         application = std::make_unique<platform::Application>(std::move(shellRuntime),

@@ -9,6 +9,9 @@
 
 #include "platform/debug_server.hpp"
 #include "platform/shell_runtime.hpp"
+#include "player/demuxer.hpp"
+#include "player/playback_core.hpp"
+#include "player/subtitle_service.hpp"
 #include "ui/player_hud.hpp"
 #include "ui/resume_prompt.hpp"
 
@@ -58,6 +61,10 @@ struct ProbeFacts {
     std::string resourceIdentity;
     // The immutable chapter list of the probed resource, null when it has none.
     std::shared_ptr<const player::ChapterNavigation> chapters;
+    // The immutable stream inventory, in container order, exactly as the probe
+    // published it: a chooser row is one of these streams and nothing about it
+    // (no layout, no language name, no support verdict) is re-derived here.
+    std::vector<player::StreamInfo> streams;
 };
 
 // What durable storage remembers about one source, keyed by its stable
@@ -105,6 +112,17 @@ struct PlayerBinding {
     // True while the attempt exists, probing or playing.
     std::function<bool()> active;
     std::function<ui::PlayerHudModel()> hudModel;
+    // What the viewer's last audio/subtitle choice became, as the session
+    // observed it: the request, the track it proved, the revision and why a
+    // request was refused. The HUD's marks and /state's tracks group read these.
+    std::function<player::AudioSelectionResult()> audioSelection;
+    std::function<player::SelectionResult()> subtitleSelection;
+    // Route one chosen stream to the session, which qualifies it and keeps the
+    // track that was playing when it refuses. False with the session's own
+    // reason, never a silent substitute.
+    std::function<bool(int streamIndex, std::string& error)> selectAudio;
+    std::function<bool(int streamIndex, std::string& error)> selectSubtitle;
+    std::function<bool(std::string& error)> disableSubtitles;
     // The attempt's evidence, live or the retained terminal record.
     std::function<std::string()> evidence;
 };
@@ -155,8 +173,9 @@ public:
     void setTextEngine(const ui::TextEngine* engine);
     const ui::TextEngine* textEngine() const { return textEngine_; }
     // The list's status line: the player binding reports terminal outcomes
-    // through it (playback failures, stop failures, finished).
+    // through it (playback failures, stop failures, finished, a refused track).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
+    const std::string& sourceStatus() const { return shell_->sourceStatus(); }
     // Screen route paint list plus glyph quads for a textured painter.
     ShellRuntime::RouteFrame paintFrame(ui::FrameTime now, ui::Rgb clear);
     // What the player route paints over the exported video plane: nothing when
@@ -181,6 +200,14 @@ private:
     // The viewer's answer (or the absence of an offer) becomes the request.
     void beginPlayback(std::int64_t startNs, ui::FrameTime now);
     int chapterIndexForTarget(std::int64_t targetNs) const;
+    // The rows of one chooser, built from the probe inventory plus the
+    // session's own selection: empty when the file carries no such stream.
+    ui::TrackMenuModel trackMenuModel(ui::TrackMenuModel::Kind kind) const;
+    // Pushes the rows into the HUD every frame, so the active/pending marks
+    // follow the session's selection; a refusal is reported, never applied.
+    void syncTrackModels();
+    // The open overlay's name: "none", "chapters", "audio" or "subtitles".
+    std::string hudMenuName() const;
     void cancelPending(const std::string& status);
     void finishAttempt();
     void refreshSnapshot();
@@ -198,6 +225,9 @@ private:
     std::shared_ptr<const player::ChapterNavigation> chapters_;
     int requestedChapter_ = -1;
     std::optional<std::int64_t> positionNs_;
+    // One status line per refusal: the audio switch is a transaction the
+    // session can refuse after admission, so its verdict is reported once.
+    bool audioRefusalReported_ = false;
     ui::FramePainter painter_;
     AppSnapshot snapshot_;
 };

@@ -36,6 +36,10 @@ public:
     // false: the acknowledgement is the test's to deliver (completeSelect()),
     // which is how a switch is observed to be pending without evidence.
     bool publishSelectCompleted = false;
+    // Subtitle lane script: admission only (no cue is ever produced).
+    bool subtitleSelectOk = true;
+    int subtitleSelects = 0;
+    int lastSubtitleStream = -2; // -2 = never asked
 
     // ---- recorded commands ----
     std::vector<std::string> calls;
@@ -127,6 +131,19 @@ public:
         packets_.pop_front();
         return packet;
     }
+
+    // The subtitle lane: admission only. No cue is produced, so a selection's
+    // evidence is the selection itself, never a picture.
+    bool selectSubtitle(player::AttemptKey key, int streamIndex) override {
+        ++subtitleSelects;
+        calls.push_back("selectSubtitle");
+        if (!subtitleSelectOk) return false;
+        lastSubtitleStream = streamIndex;
+        subtitle_.key = player::SubtitleKey{key.session, key.segment, ++subtitleRevision_};
+        subtitle_.streamIndex = streamIndex;
+        return true;
+    }
+    player::SubtitleIoState subtitleState() const override { return subtitle_; }
 
     void cancel(player::AttemptKey key) noexcept override {
         ++cancels;
@@ -225,6 +242,8 @@ private:
     std::deque<player::IoPacket> packets_;
     std::deque<player::IoEvent> controls_;
     uint64_t sequence_ = 0;
+    player::SubtitleIoState subtitle_;
+    uint64_t subtitleRevision_ = 0;
 };
 
 } // namespace testsupport
