@@ -130,6 +130,11 @@ public:
     // no control and no menu, so a file that carries no subtitle stream never
     // offers to turn subtitles on.
     void setTrackModel(TrackMenuModel model);
+    // Opens one chooser as the chrome's active overlay, without navigating to
+    // the transport control first (the start decision asks for a track before
+    // anything plays). False, changing nothing, when the file carries no such
+    // stream: an overlay that did not open is never reported.
+    bool openTrackMenu(TrackMenuModel::Kind kind);
 
     // Appends what the chrome contributes to a frame: nothing while hidden, and
     // never a per-pixel expansion of text.
@@ -156,7 +161,6 @@ private:
     void updateChapterLabels();
     int progressWidth() const;
     void openChapterMenu();
-    void openTrackMenu(TrackMenuModel::Kind kind);
     bool hasAudioTracks() const;
     bool hasSubtitleTracks() const;
     Result activate();

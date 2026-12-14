@@ -1,5 +1,7 @@
 #include "platform/application.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <utility>
 
@@ -37,6 +39,30 @@ bool Application::shouldRetireProgress(std::int64_t positionNs, std::int64_t dur
     // 95% of a known duration. Both operands stay far below the int64 range a
     // 1080p runtime can reach (a 100-minute film is 6e12 ns).
     return positionNs * 100 >= durationNs * kResumeRetirePercent;
+}
+
+std::string Application::audioRefusalText(
+    std::string_view error, const std::vector<player::AudioCandidate>& audio) {
+    if (audio.empty()) return std::string(error);
+    for (const player::AudioCandidate& candidate : audio)
+        if (candidate.supported) return std::string(error);
+    // Every track the file carries was refused by the route: the viewer is told
+    // which audio this TV cannot decode, not merely that nothing played.
+    std::vector<std::string> names;
+    for (const player::AudioCandidate& candidate : audio) {
+        if (candidate.codec.empty()) continue;
+        std::string name = candidate.codec;
+        for (char& c : name) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        if (std::find(names.begin(), names.end(), name) != names.end()) continue;
+        names.push_back(std::move(name));
+    }
+    if (names.empty()) return std::string(error);
+    std::string codecs;
+    for (const std::string& name : names) {
+        if (!codecs.empty()) codecs += "/";
+        codecs += name;
+    }
+    return codecs + " audio is not supported by this TV and no other track exists";
 }
 
 Application::Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player)
@@ -165,28 +191,8 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
             if (back) cancelPending("Cancelled");
             else applyKeyToPlayer(key, now);
             return true;
-        case Phase::Deciding: {
-            if (!resumePrompt_) return false;
-            // Every key belongs to the offer while it is on screen: the
-            // remembered position is only ever applied by the answer below.
-            switch (resumePrompt_->handleKey(key, now)) {
-                case ui::ResumePrompt::Choice::Resume:
-                    resume_.decision = "resume";
-                    beginPlayback(resumePrompt_->positionNs(), now);
-                    return true;
-                case ui::ResumePrompt::Choice::StartOver:
-                    resume_.decision = "startOver";
-                    beginPlayback(0, now);
-                    return true;
-                case ui::ResumePrompt::Choice::Cancel:
-                    resume_.decision = "cancel";
-                    cancelPending("Cancelled");
-                    return true;
-                case ui::ResumePrompt::Choice::None:
-                    return true;
-            }
-            return true;
-        }
+        case Phase::Deciding:
+            return handleDecisionKey(key, now);
         case Phase::Playing:
             applyKeyToPlayer(key, now);
             return true;
@@ -282,6 +288,9 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     hud_.reset();
     resumePrompt_.reset();
     probe_ = ProbeFacts{};
+    decisionStartNs_.reset();
+    decisionAudioIndex_.reset();
+    resumeOfferPending_ = false;
     // A new attempt has proved nothing yet: the previous attempt's summary
     // must not describe it while the probe is still running.
     shell_->setProbeSummary(ProbeSummary{});
@@ -322,6 +331,9 @@ void Application::openDecision(ui::FrameTime now) {
     const ResumeFacts stored =
         player_.resumeFacts ? player_.resumeFacts(pendingUri_) : ResumeFacts{};
     resume_ = debugapi::ResumeState{};
+    decisionStartNs_.reset();
+    decisionAudioIndex_.reset();
+    resumeOfferPending_ = false;
     // A remembered position is only meaningful for the resource this attempt
     // observed: an empty probe identity means nothing was identified (a source
     // that proved no identity), so no stored checkpoint is read or re-keyed
@@ -336,25 +348,128 @@ void Application::openDecision(ui::FrameTime now) {
         identityKnown ? probe_.identityStrength : media::IdentityStrength::Unknown);
     resume_.identityKnown = identityKnown;
     resume_.watched = stored.watched;
-    if (!shouldOfferResume(identityKnown ? probe_.identityStrength
-                                         : media::IdentityStrength::Unknown,
-                           stored.watched, stored.positionNs)) {
-        beginPlayback(0, now);
+    phase_ = Phase::Deciding;
+    if (shouldOfferResume(identityKnown ? probe_.identityStrength
+                                        : media::IdentityStrength::Unknown,
+                          stored.watched, stored.positionNs)) {
+        resume_.offeredPositionNs = stored.positionNs;
+        resume_.decision = "pending";
+        resumeOfferPending_ = true;
+        showStartDecision(now);
         return;
     }
-    resume_.offeredPositionNs = stored.positionNs;
-    resume_.decision = "pending";
-    resumePrompt_ =
-        std::make_unique<ui::ResumePrompt>(stored.positionNs, probe_.identityStrength, now);
-    phase_ = Phase::Deciding;
+    // No offer: the start position is zero, and only an owed audio choice can
+    // still hold the decision point open.
+    showStartDecision(now);
 }
 
-void Application::beginPlayback(std::int64_t startNs, ui::FrameTime now) {
+std::string Application::audioDecisionLabel() const {
+    if (!probe_.audioChoiceRequired) return {};
+    if (decisionAudioIndex_) {
+        for (const ui::TrackRow& row : trackMenuModel(ui::TrackMenuModel::Kind::Audio).rows) {
+            if (row.streamIndex != *decisionAudioIndex_) continue;
+            if (row.title.empty()) return "Audio: " + row.detail;
+            return row.detail.empty() ? "Audio: " + row.title
+                                      : "Audio: " + row.title + " - " + row.detail;
+        }
+    }
+    return "Choose audio track...";
+}
+
+void Application::showAudioChooser(ui::FrameTime now) {
+    resumePrompt_.reset();
+    if (!hud_) {
+        hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+        hud_->setChapters(probe_.chapters);
+    }
+    hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
+    // The probe said a supported alternate exists, so the menu always opens on
+    // a choosable row.
+    hud_->openTrackMenu(ui::TrackMenuModel::Kind::Audio);
+}
+
+void Application::showStartDecision(ui::FrameTime now) {
+    if (resumeOfferPending_) {
+        hud_.reset();
+        resumePrompt_ =
+            std::make_unique<ui::ResumePrompt>(resume_.offeredPositionNs.value_or(0),
+                                               probe_.identityStrength, now,
+                                               audioDecisionLabel());
+        return;
+    }
+    if (probe_.audioChoiceRequired && !decisionAudioIndex_) {
+        showAudioChooser(now);
+        return;
+    }
+    beginPlayback(decisionStartNs_.value_or(0), decisionAudioIndex_.value_or(-1), now);
+}
+
+bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
+    if (resumePrompt_) {
+        // Every key belongs to the offer while it is on screen: the remembered
+        // position is only ever applied by the answer below.
+        switch (resumePrompt_->handleKey(key, now)) {
+            case ui::ResumePrompt::Choice::Resume:
+                resume_.decision = "resume";
+                decisionStartNs_ = resumePrompt_->positionNs();
+                resumeOfferPending_ = false;
+                showStartDecision(now);
+                return true;
+            case ui::ResumePrompt::Choice::StartOver:
+                resume_.decision = "startOver";
+                decisionStartNs_ = 0;
+                resumeOfferPending_ = false;
+                showStartDecision(now);
+                return true;
+            case ui::ResumePrompt::Choice::ChooseAudio:
+                // The audio answer is taken first; the resume answer is still
+                // owed, so the offer comes back with the chosen track named.
+                showAudioChooser(now);
+                return true;
+            case ui::ResumePrompt::Choice::Cancel:
+                resume_.decision = "cancel";
+                cancelPending("Cancelled");
+                return true;
+            case ui::ResumePrompt::Choice::None:
+                return true;
+        }
+        return true;
+    }
+    if (!hud_) return true;
+    const ui::PlayerHud::Result result = hud_->handleKey(key, now);
+    if (result.kind == ui::PlayerHud::Result::Kind::AudioTrack) {
+        decisionAudioIndex_ = result.streamIndex;
+        showStartDecision(now);
+        return true;
+    }
+    if (!hud_->trackMenu()) {
+        // The chooser closed without a choice (Back): the resume question, when
+        // it is still owed, is the screen to return to; otherwise nothing else
+        // may start, so the open is cancelled.
+        if (resumeOfferPending_)
+            showStartDecision(now);
+        else
+            cancelPending("Cancelled");
+        return true;
+    }
+    return true;
+}
+
+void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameTime now) {
     std::string error;
     resumePrompt_.reset();
-    if (player_.start && !player_.start(startNs, error)) {
+    if (player_.start && !player_.start(startNs, audioIndex, error)) {
+        // The session keeps the resource open when it refuses a chosen track:
+        // the chooser stays up with the refusal named, and no other track is
+        // started in its place.
+        if (probe_.audioChoiceRequired && player_.awaitingStart && player_.awaitingStart()) {
+            shell_->setSourceStatus(choiceRefused("Audio", error));
+            decisionAudioIndex_.reset();
+            showStartDecision(now);
+            return;
+        }
         shell_->setSourceStatus("Cannot start: " + error);
-        cancelPending("Cannot play");
+        cancelPending("Cannot play: " + error);
         return;
     }
     phase_ = Phase::Playing;
@@ -386,6 +501,10 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
         // The container's own name for the track, otherwise the language code
         // it stored: a display name the file did not carry is never invented.
         row.title = stream.title.empty() ? stream.language : stream.title;
+        // The container's default flag is a row label, not a layout claim: the
+        // viewer needs to know which track the file means by default before
+        // choosing one by hand.
+        if (stream.defaultTrack) row.title += " (default)";
         row.forced = stream.forced;
         row.hearingImpaired = stream.hearingImpaired;
         row.commentary = stream.commentary || stream.role == player::StreamRole::Commentary;
@@ -485,6 +604,9 @@ void Application::cancelPending(const std::string& status) {
     resumePrompt_.reset();
     chapters_.reset();
     requestedChapter_ = -1;
+    decisionStartNs_.reset();
+    decisionAudioIndex_.reset();
+    resumeOfferPending_ = false;
     // The decision belonged to the attempt that was cancelled: no attempt, no
     // resume fact.
     resume_ = debugapi::ResumeState{};
@@ -497,6 +619,9 @@ void Application::finishAttempt() {
     resumePrompt_.reset();
     chapters_.reset();
     requestedChapter_ = -1;
+    decisionStartNs_.reset();
+    decisionAudioIndex_.reset();
+    resumeOfferPending_ = false;
     // The attempt's resume facts describe a decision about it, never the list
     // underneath: a finished attempt publishes none.
     resume_ = debugapi::ResumeState{};
@@ -631,7 +756,11 @@ void Application::refreshSnapshot() {
             debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
     }
     snapshot_.state.route = "player";
-    snapshot_.state.state = phase_ == Phase::Deciding ? "resume" : "player";
+    // "resume" is the resume question, "audio" the start decision's chooser:
+    // both are decisions in which nothing plays yet.
+    snapshot_.state.state = phase_ != Phase::Deciding ? "player"
+                            : resumePrompt_          ? "resume"
+                                                     : "audio";
     if (resumePrompt_) {
         snapshot_.state.focusedElement = resumePrompt_->focusedId();
     } else {

@@ -370,14 +370,16 @@ void PlayerHud::setTrackModel(TrackMenuModel model) {
     animator_.reset(focus_.focusedId());
 }
 
-void PlayerHud::openTrackMenu(TrackMenuModel::Kind kind) {
+bool PlayerHud::openTrackMenu(TrackMenuModel::Kind kind) {
     const TrackMenuModel& model =
         kind == TrackMenuModel::Kind::Audio ? audioTracks_ : subtitleTracks_;
+    if (model.rows.empty()) return false;
     // Focus never moves while the menu is open, so closing it lands the viewer
     // back on the control that opened it.
     trackMenu_.update(model);
     trackMenu_.open();
     trackMenuOpen_ = true;
+    return true;
 }
 
 void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
@@ -447,9 +449,11 @@ PlayerHud::Result PlayerHud::activate() {
         return menu_ ? Result{Result::Kind::OpenChapterMenu, 0, -1} : Result{};
     }
     if (id == kAudioId || id == kSubtitlesId) {
-        openTrackMenu(id == kAudioId ? TrackMenuModel::Kind::Audio
-                                     : TrackMenuModel::Kind::Subtitle);
-        return {Result::Kind::OpenTrackMenu, 0, -1};
+        // Never report an overlay that did not open.
+        return openTrackMenu(id == kAudioId ? TrackMenuModel::Kind::Audio
+                                            : TrackMenuModel::Kind::Subtitle)
+                   ? Result{Result::Kind::OpenTrackMenu, 0, -1}
+                   : Result{};
     }
     // The timeline carries no action of its own: Enter there dismisses the
     // chrome, which is the only way Enter hides a revealed HUD.

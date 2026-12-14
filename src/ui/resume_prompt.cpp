@@ -11,6 +11,8 @@ namespace {
 
 constexpr int kPanelWidth = 720;
 constexpr int kPanelHeight = 360;
+// The audio answer is one more row: the panel grows instead of squeezing it.
+constexpr int kPanelHeightWithAudio = 432;
 constexpr int kButtonHeight = 72;
 
 Element label(std::string id, std::string text, int height) {
@@ -50,14 +52,17 @@ std::string resumeTimestampLabel(std::int64_t positionNs) {
 }
 
 ResumePrompt::ResumePrompt(std::int64_t positionNs, media::IdentityStrength identityStrength,
-                           FrameTime now)
-    : positionNs_(positionNs < 0 ? kNoPosition : positionNs), identityStrength_(identityStrength) {
+                           FrameTime now, std::string audioLabel)
+    : positionNs_(positionNs < 0 ? kNoPosition : positionNs),
+      identityStrength_(identityStrength),
+      audioLabel_(std::move(audioLabel)) {
     build();
     animator_.reset(focus_.focusedId());
     (void)now;
 }
 
 void ResumePrompt::build() {
+    const int panelHeight = audioLabel_.empty() ? kPanelHeight : kPanelHeightWithAudio;
     root_ = Element{};
     root_.id = "resume-root";
     root_.style.flow = Flow::Column;
@@ -65,15 +70,15 @@ void ResumePrompt::build() {
     // covers the plane instead of leaving the panel floating on black.
     root_.style.background = theme::kSurface;
     root_.style.padding = Insets{(theme::kCanvasWidth - kPanelWidth) / 2,
-                                 (theme::kCanvasHeight - kPanelHeight) / 2,
+                                 (theme::kCanvasHeight - panelHeight) / 2,
                                  (theme::kCanvasWidth - kPanelWidth) / 2,
-                                 (theme::kCanvasHeight - kPanelHeight) / 2};
+                                 (theme::kCanvasHeight - panelHeight) / 2};
 
     Element panel;
     panel.id = "resume-panel";
     panel.style.flow = Flow::Column;
     panel.style.width = AxisSize{kPanelWidth};
-    panel.style.height = AxisSize{kPanelHeight};
+    panel.style.height = AxisSize{panelHeight};
     panel.style.gap = theme::kSpaceSm;
     panel.style.background = theme::kSurfaceRaised;
     panel.style.padding = Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
@@ -85,16 +90,20 @@ void ResumePrompt::build() {
         resume += std::string(kUnverifiedSuffix);
     panel.children.push_back(answer(std::string(kResumeId), std::move(resume)));
     panel.children.push_back(answer(std::string(kStartOverId), "Start over"));
+    if (!audioLabel_.empty())
+        panel.children.push_back(answer(std::string(kAudioId), audioLabel_));
     panel.children.push_back(answer(std::string(kCancelId), "Cancel"));
     root_.children.push_back(std::move(panel));
 
     graph_ = FocusGraph{};
-    graph_.landingOrder = {std::string(kResumeId), std::string(kStartOverId),
-                           std::string(kCancelId)};
-    graph_.neighbors[std::string(kResumeId)].down = std::string(kStartOverId);
-    graph_.neighbors[std::string(kStartOverId)].up = std::string(kResumeId);
-    graph_.neighbors[std::string(kStartOverId)].down = std::string(kCancelId);
-    graph_.neighbors[std::string(kCancelId)].up = std::string(kStartOverId);
+    graph_.landingOrder = {std::string(kResumeId), std::string(kStartOverId)};
+    if (!audioLabel_.empty()) graph_.landingOrder.push_back(std::string(kAudioId));
+    graph_.landingOrder.push_back(std::string(kCancelId));
+    for (std::size_t i = 0; i < graph_.landingOrder.size(); ++i) {
+        if (i > 0) graph_.neighbors[graph_.landingOrder[i]].up = graph_.landingOrder[i - 1];
+        if (i + 1 < graph_.landingOrder.size())
+            graph_.neighbors[graph_.landingOrder[i]].down = graph_.landingOrder[i + 1];
+    }
     solveLayout(root_, LayoutConstraints{theme::kCanvasWidth, theme::kCanvasHeight});
     focus_.reconcile(root_, graph_);
 }
@@ -111,6 +120,7 @@ ResumePrompt::Choice ResumePrompt::handleKey(RemoteKey key, FrameTime now) {
         case RemoteKey::Enter:
             if (focus_.focusedId() == kResumeId) return Choice::Resume;
             if (focus_.focusedId() == kStartOverId) return Choice::StartOver;
+            if (focus_.focusedId() == kAudioId) return Choice::ChooseAudio;
             return Choice::Cancel;
         case RemoteKey::Back:
         case RemoteKey::LongPress:

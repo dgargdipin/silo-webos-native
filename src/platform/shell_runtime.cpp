@@ -226,7 +226,9 @@ ui::HomeModel ShellRuntime::homeModel() const {
     for (auto it = sourcesModel_.sources().rbegin(); it != sourcesModel_.sources().rend(); ++it) {
         ui::HomeCard card;
         card.id = it->uri;
-        card.title = media::redactUri(it->uri);
+        // The viewer's label, not the transport value: a signed link's name
+        // parameter (or its basename) is what the card says.
+        card.title = media::displayTitle(it->uri);
         if (!it->available) card.subtitle = "unavailable";
         model.recentlyAdded.push_back(std::move(card));
     }
@@ -247,8 +249,21 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     const media::MediaSource* saved = nullptr;
     if (entry) {
         out.model.itemId = entry->id;
-        out.model.title =
-            entry->title.empty() ? media::redactUri(entry->sourceUri) : entry->title;
+        // A stored title is the viewer's label. Without one, the saved version
+        // still carries the raw delivery URI (the stored sourceUri is already
+        // redacted), so the name parameter or basename can name the item.
+        if (!entry->title.empty()) {
+            out.model.title = entry->title;
+        } else {
+            for (const media::MediaSource& source : sourcesModel_.sources()) {
+                if (source.uri != entry->sourceUri &&
+                    media::redactUri(source.uri) != entry->sourceUri)
+                    continue;
+                out.model.title = media::displayTitle(source.uri);
+                break;
+            }
+            if (out.model.title.empty()) out.model.title = media::redactUri(entry->sourceUri);
+        }
         if (entry->positionNs > 0 && entry->durationNs > 0)
             out.model.progressFraction = static_cast<float>(entry->positionNs) /
                                          static_cast<float>(entry->durationNs);
@@ -259,7 +274,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (source.uri == itemId) saved = &source;
         if (!saved) return std::nullopt; // neither store knows this item
         out.model.itemId = saved->uri;
-        out.model.title = media::redactUri(saved->uri);
+        out.model.title = media::displayTitle(saved->uri);
         // A saved source may already have progress recorded for its bytes.
         if (library_) {
             const std::string path = media::redactUri(saved->uri);

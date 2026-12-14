@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "media/media_source.hpp" // media::IdentityStrength
@@ -74,6 +75,11 @@ struct ProbeFacts {
     // published it: a chooser row is one of these streams and nothing about it
     // (no layout, no language name, no support verdict) is re-derived here.
     std::vector<player::StreamInfo> streams;
+    // The probe's own start decision: the preferred programme track has no
+    // route and another one does, so nothing may start until the viewer picks.
+    // The rows (with their refusals) come from `streams`; this only says the
+    // decision point owes an audio answer.
+    bool audioChoiceRequired = false;
 };
 
 // What durable storage remembers about one source, keyed by its stable
@@ -108,9 +114,14 @@ struct PlayerBinding {
     // Facts of the probed resource, available once the probe reported
     // AwaitingStartDecision (and until the attempt is torn down).
     std::function<ProbeFacts()> probe;
-    // Start the probed resource at `startNs` on the same demux attempt. The
-    // value comes from the viewer's answer, never from the stored checkpoint.
-    std::function<bool(std::int64_t startNs, std::string& error)> start;
+    // Start the probed resource at `startNs` on the same demux attempt, on the
+    // audio stream the viewer chose (-1 keeps the route the probe planned). The
+    // values come from the viewer's answers, never from the stored checkpoint.
+    // False keeps the decision point open when the session refused the choice.
+    std::function<bool(std::int64_t startNs, int audioIndex, std::string& error)> start;
+    // True while the attempt still holds the start decision: a refused start
+    // kept the resource open, so another track can be chosen without reopening.
+    std::function<bool()> awaitingStart;
     std::function<bool(std::string& error)> pause;
     // Admit a paused attempt: the transport resume, not the resume offer.
     std::function<bool(std::string& error)> resume;
@@ -173,6 +184,13 @@ public:
     // cancelled open cannot retire progress.
     static bool shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
                                      bool naturalEnd);
+    // The reason line for an attempt that ended on its own. When every audio
+    // track the probe read is one this build cannot route, the line names the
+    // audio and says no alternative exists ("FLAC audio is not supported by
+    // this TV and no other track exists"); otherwise the attempt's own error is
+    // returned unchanged.
+    static std::string audioRefusalText(
+        std::string_view error, const std::vector<player::AudioCandidate>& audio);
 
     // An empty `player` binding means no playback route (headless shell).
     Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player = {});
@@ -218,12 +236,22 @@ private:
     // Offers one admitted key to the player; false = the screen below owns it.
     bool handleKey(ui::RemoteKey key, ui::FrameTime now);
     void applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now);
+    // The start decision: the resume answer and the audio choice are separate
+    // facts, so the viewer may answer them in either order and answering one
+    // never discards the other. Puts the next owed answer on screen, or starts
+    // playback once nothing is owed.
+    bool handleDecisionKey(ui::RemoteKey key, ui::FrameTime now);
+    void showStartDecision(ui::FrameTime now);
+    // The audio chooser: the HUD's audio menu, opened before anything plays.
+    void showAudioChooser(ui::FrameTime now);
+    // What the resume offer says about the audio answer, empty when none is owed.
+    std::string audioDecisionLabel() const;
     void beginAttempt(const WindowState& window, ui::FrameTime now);
     // The probe finished: validate the resource identity, then offer the
     // remembered position or start the attempt at zero.
     void openDecision(ui::FrameTime now);
     // The viewer's answer (or the absence of an offer) becomes the request.
-    void beginPlayback(std::int64_t startNs, ui::FrameTime now);
+    void beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameTime now);
     int chapterIndexForTarget(std::int64_t targetNs) const;
     // The rows of one chooser, built from the probe inventory plus the
     // session's own selection: empty when the file carries no such stream.
@@ -253,6 +281,13 @@ private:
     std::shared_ptr<const player::ChapterNavigation> chapters_;
     int requestedChapter_ = -1;
     std::optional<std::int64_t> positionNs_;
+    // The start decision the viewer is answering: the resume position and the
+    // audio stream, held apart so one answer never discards the other.
+    std::optional<std::int64_t> decisionStartNs_;
+    std::optional<int> decisionAudioIndex_;
+    // A resume answer is still owed: the offer is the screen to return to after
+    // an audio choice, and Back leaves the attempt rather than the chooser.
+    bool resumeOfferPending_ = false;
     // One status line per refusal: the audio switch is a transaction the
     // session can refuse after admission, so its verdict is reported once.
     bool audioRefusalReported_ = false;

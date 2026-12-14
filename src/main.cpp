@@ -685,6 +685,10 @@ int main(int argc, char** argv) {
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;
+    // The attempt's own refusal text, retained after the session is torn down:
+    // the application polls the outcome on a later frame, and "no probing
+    // attempt" is not why nothing played.
+    std::string probeRefusal;
     // The only media I/O owner: one thread, one demuxer, per attempt.
     player::MediaIoWorker mediaIo;
     std::string sessionUri;
@@ -774,6 +778,9 @@ int main(int argc, char** argv) {
         if (retire) {
             media::CompletionUpdate update;
             update.id = id;
+            // The viewer's label is stored with the entry; the transport value
+            // stays a redacted delivery path.
+            update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
             update.identityStrength = strength;
             update.durationNs = snap.durationNs;
@@ -783,6 +790,7 @@ int main(int argc, char** argv) {
         } else {
             media::ProgressUpdate update;
             update.id = id;
+            update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
             update.identityStrength = strength;
             update.positionNs = snap.positionNs;
@@ -1027,6 +1035,7 @@ int main(int argc, char** argv) {
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count();
             currentAttemptId = sessionConfig.attemptId;
+            probeRefusal.clear();
             if (session->open(req, error)) {
                 sessionUri = req.source.uri;
                 lastCheckpointPositionNs = 0;
@@ -1056,7 +1065,7 @@ int main(int argc, char** argv) {
         // published (awaiting the start decision), still opening, or terminal.
         playbackBinding.poll = [&](std::string& error) {
             if (!session) {
-                error = "no probing attempt";
+                error = probeRefusal.empty() ? std::string("no probing attempt") : probeRefusal;
                 return platform::PlayerBinding::OpenState::Failed;
             }
             const media::SessionSnapshot snap = session->snapshot();
@@ -1106,20 +1115,35 @@ int main(int argc, char** argv) {
                                         : strength;
             facts.resourceIdentity = attemptIdentity;
             facts.identityStrength = attemptIdentityStrength;
+            // The probe's own start decision: the route refused the preferred
+            // track but a supported alternate exists, so the viewer chooses.
+            if (session) {
+                const media::SessionSnapshot snap = session->snapshot();
+                facts.audioChoiceRequired = snap.dispositionKnown &&
+                                            snap.disposition ==
+                                                player::RouteDisposition::AudioChoiceRequired;
+            }
             if (const player::ChapterNavigation* chapters = session->chapters())
                 facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
             return facts;
         };
-        // The viewer's answer becomes the start request on the same demux
-        // attempt (continueOpen never reopens the resource).
-        playbackBinding.start = [&](std::int64_t startNs, std::string& error) {
+        // The viewer's answers become the start request on the same demux
+        // attempt: continueOpen never reopens the resource, and the chosen audio
+        // stream is the one the route resolves (-1 keeps the planned route).
+        playbackBinding.start = [&](std::int64_t startNs, int audioIndex, std::string& error) {
             if (!session) {
                 error = "no probed attempt";
                 return false;
             }
-            if (session->continueOpen(startNs)) return true;
-            error = "the session refused the start";
+            if (session->continueOpen(startNs, audioIndex)) return true;
+            // The session's own reason names the track it refused; it keeps the
+            // resource open so another choice can be made.
+            error = session->snapshot().error;
+            if (error.empty()) error = "the session refused the start";
             return false;
+        };
+        playbackBinding.awaitingStart = [&] {
+            return session && session->snapshot().phase == media::SessionPhase::AwaitingStartDecision;
         };
         playbackBinding.pause = [&](std::string&) {
             if (!session || !session->pause()) return false;
@@ -1169,9 +1193,9 @@ int main(int argc, char** argv) {
         playbackBinding.active = [&] { return session != nullptr; };
         playbackBinding.hudModel = [&]() -> ui::PlayerHudModel {
             ui::PlayerHudModel model;
-            // The locator is the only title this wave publishes; credentials
-            // are redacted like every other diagnostic text.
-            model.title = media::redactUri(sessionUri);
+            // The viewer's label, never the transport value: the signed query
+            // is a capability and stays in the redacted status/evidence text.
+            model.title = media::displayTitle(sessionUri);
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;
@@ -1649,10 +1673,18 @@ int main(int argc, char** argv) {
                         case media::SessionOutcome::UserStop:
                             beginEndSession(media::SessionOutcome::UserStop, "Stopped");
                             break;
-                        default:
+                        default: {
+                            // The attempt never showed a frame: name why, and
+                            // name the audio when every track it carries is
+                            // one this TV cannot route.
+                            probeRefusal = platform::Application::audioRefusalText(
+                                snap.error, snap.audioCandidates);
                             beginEndSession(media::SessionOutcome::Failed,
-                                            "Playback failed: " + snap.error);
+                                            (snap.firstFrameSeen ? "Playback failed: "
+                                                                 : "Cannot play: ") +
+                                                probeRefusal);
                             break;
+                        }
                     }
                 }
             }

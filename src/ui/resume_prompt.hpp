@@ -15,17 +15,20 @@ namespace ui {
 // and a negative position clamps to zero, so the offer never runs backwards.
 std::string resumeTimestampLabel(std::int64_t positionNs);
 
-// Remote-only resume offer, shown over the probed resource before playback
+// Remote-only start decision, shown over the probed resource before playback
 // starts. The remembered position is a request the viewer answers here:
 // choosing Resume is what turns it into the start position, Start over asks
-// for zero, and Cancel leaves the attempt unopened.
+// for zero, and Cancel leaves the attempt unopened. When the probe also owes an
+// audio choice, the offer carries that answer as its own row (audioLabel), so
+// the two answers are independent and can be given in either order.
 class ResumePrompt {
 public:
-    enum class Choice { None, Resume, StartOver, Cancel };
+    enum class Choice { None, Resume, StartOver, ChooseAudio, Cancel };
 
     static constexpr std::string_view kTitleId = "resume-title";
     static constexpr std::string_view kResumeId = "resume-from";
     static constexpr std::string_view kStartOverId = "resume-start-over";
+    static constexpr std::string_view kAudioId = "resume-audio";
     static constexpr std::string_view kCancelId = "resume-cancel";
     // The remembered position the offer names; never applied on its own.
     static constexpr std::int64_t kNoPosition = -1;
@@ -35,9 +38,11 @@ public:
 
     // positionNs: the stored checkpoint (kNoPosition is refused as an offer).
     // identityStrength: whatever is not Verified is worded as unverified, so the
-    // offer never implies proof it does not have.
+    // offer never implies proof it does not have. A non-empty audioLabel adds
+    // the audio answer row with that text (the chosen track, or the prompt to
+    // choose one).
     explicit ResumePrompt(std::int64_t positionNs, media::IdentityStrength identityStrength,
-                          FrameTime now);
+                          FrameTime now, std::string audioLabel = {});
 
     const Element& root() const { return root_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
@@ -53,6 +58,7 @@ private:
 
     std::int64_t positionNs_ = kNoPosition;
     media::IdentityStrength identityStrength_ = media::IdentityStrength::Unknown;
+    std::string audioLabel_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

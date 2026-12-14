@@ -163,6 +163,44 @@ std::shared_ptr<player::OpenedMedia> trackedInventory() {
     return inventory;
 }
 
+// The real remux's shape: the preferred FLAC programme track has no route and
+// a supported AAC alternate exists, so the probe owes an audio choice.
+std::shared_ptr<player::OpenedMedia> flacWithAlternateInventory() {
+    auto inventory = scriptedInventory();
+    player::StreamInfo flac;
+    flac.index = 1;
+    flac.kind = player::StreamKind::Audio;
+    flac.codecName = "flac";
+    flac.channels = 6;
+    flac.sampleRate = 48000;
+    flac.language = "eng";
+    flac.defaultTrack = true;
+    player::StreamInfo aac;
+    aac.index = 2;
+    aac.kind = player::StreamKind::Audio;
+    aac.codecName = "aac";
+    aac.channels = 2;
+    aac.sampleRate = 48000;
+    aac.language = "fra";
+    inventory->streams = {inventory->streams.front(), flac, aac};
+    return inventory;
+}
+
+// The same file with no alternate at all: nothing this TV decodes is on it.
+std::shared_ptr<player::OpenedMedia> flacOnlyInventory() {
+    auto inventory = scriptedInventory();
+    player::StreamInfo flac;
+    flac.index = 1;
+    flac.kind = player::StreamKind::Audio;
+    flac.codecName = "flac";
+    flac.channels = 6;
+    flac.sampleRate = 48000;
+    flac.language = "eng";
+    flac.defaultTrack = true;
+    inventory->streams = {inventory->streams.front(), flac};
+    return inventory;
+}
+
 json parseJson(const std::string& text) {
     REQUIRE_FALSE(text.empty());
     return json::parse(text);
@@ -216,9 +254,12 @@ public:
     int producerOpens() const { return io_.opens; }
     // Stop requests the Application itself made (the binding's stop).
     int applicationStops() const { return applicationStops_; }
-    // The start position each accepted attempt was admitted with: the viewer's
-    // answer, exactly as the binding received it.
+    // The start position and audio stream each accepted attempt was admitted
+    // with: the viewer's answers, exactly as the binding received them.
     const std::vector<std::int64_t>& startRequests() const { return startRequests_; }
+    const std::vector<int>& startAudioRequests() const { return startAudioRequests_; }
+    // The refusal text the attempt published when it ended on its own.
+    const std::string& probeRefusal() const { return probeRefusal_; }
     int attemptsOpened() const { return nextAttempt_ - 1; }
     bool stateErrorEmpty() const { return lastStateError_.empty(); }
     bool lastStateWasDurable() const { return lastStateDurable_; }
@@ -253,8 +294,7 @@ public:
                         endSession(media::SessionOutcome::UserStop, "Stopped");
                         break;
                     default:
-                        endSession(media::SessionOutcome::Failed,
-                                   "Playback failed: " + snap.error);
+                        endSession(media::SessionOutcome::Failed, failureStatus(snap));
                         break;
                 }
             }
@@ -264,6 +304,17 @@ public:
         }
         pumpState();
         app_->step(now_, kReady);
+    }
+
+    // The viewer line for an attempt that ended on its own: an attempt that
+    // never showed a frame could not start, and every audio track this TV
+    // refuses is named with the fact that no alternative exists.
+    static std::string failureStatus(const media::SessionSnapshot& snap) {
+        const std::string reason =
+            platform::Application::audioRefusalText(snap.error, snap.audioCandidates);
+        return (snap.firstFrameSeen ? std::string("Playback failed: ")
+                                    : std::string("Cannot play: ")) +
+               reason;
     }
 
     template <typename Pred>
@@ -495,6 +546,7 @@ private:
                 lastCheckpointPositionNs_ = 0;
                 attemptIdentity_.clear(); // captured from this attempt's probe
                 attemptIdentityStrength_ = media::IdentityStrength::Unknown;
+                probeRefusal_.clear();
                 servedSeeks_ = io_.seeks;
                 preparesAtOpen_ = io_.prepares;
                 serving_ = false;
@@ -506,7 +558,7 @@ private:
         };
         binding.poll = [this](std::string& error) {
             if (!session_) {
-                error = "no probing attempt";
+                error = probeRefusal_.empty() ? std::string("no probing attempt") : probeRefusal_;
                 return platform::PlayerBinding::OpenState::Failed;
             }
             const media::SessionSnapshot snap = session_->snapshot();
@@ -544,21 +596,36 @@ private:
                                          : strength;
             facts.resourceIdentity = attemptIdentity_;
             facts.identityStrength = attemptIdentityStrength_;
+            if (session_) {
+                const media::SessionSnapshot snap = session_->snapshot();
+                facts.audioChoiceRequired = snap.dispositionKnown &&
+                                            snap.disposition ==
+                                                player::RouteDisposition::AudioChoiceRequired;
+            }
             if (const player::ChapterNavigation* chapters = session_->chapters())
                 facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
             return facts;
         };
-        binding.start = [this](std::int64_t startNs, std::string& error) {
+        // The viewer's two answers become one start request on the same demux
+        // attempt; the session's own reason names a refused track and keeps the
+        // resource open for another choice.
+        binding.start = [this](std::int64_t startNs, int audioIndex, std::string& error) {
             if (!session_) {
                 error = "no probed attempt";
                 return false;
             }
-            if (!session_->continueOpen(startNs)) {
-                error = "the session refused the start";
+            if (!session_->continueOpen(startNs, audioIndex)) {
+                error = session_->snapshot().error;
+                if (error.empty()) error = "the session refused the start";
                 return false;
             }
             startRequests_.push_back(startNs);
+            startAudioRequests_.push_back(audioIndex);
             return true;
+        };
+        binding.awaitingStart = [this] {
+            return session_ && session_->snapshot().phase ==
+                                   media::SessionPhase::AwaitingStartDecision;
         };
         binding.pause = [this](std::string&) {
             if (!session_ || !session_->pause()) return false;
@@ -591,7 +658,8 @@ private:
         binding.active = [this] { return session_ != nullptr; };
         binding.hudModel = [this]() -> ui::PlayerHudModel {
             ui::PlayerHudModel model;
-            model.title = sessionUri_;
+            // The viewer's label, never the transport value (the signed query).
+            model.title = media::displayTitle(sessionUri_);
             if (session_) {
                 const media::SessionSnapshot snap = session_->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;
@@ -663,6 +731,11 @@ private:
                         (terminalStats.loaded ? "y" : "n") + ", playAccepted " +
                         (terminalStats.playAccepted ? "y" : "n") + "]";
         saveProgress(terminal, naturalEnd && stopped, uri);
+        // Retained for the application's poll on the frames after the teardown:
+        // the attempt's own reason, never "no probing attempt".
+        if (reason == media::SessionOutcome::Failed)
+            probeRefusal_ =
+                platform::Application::audioRefusalText(terminal.error, terminal.audioCandidates);
         publishEvidence(terminal, terminalRoute, terminalStats);
         session_.reset();
         sessionUri_.clear();
@@ -804,6 +877,8 @@ private:
     std::uint64_t evidenceSeq_ = 0;
     int applicationStops_ = 0;
     std::vector<std::int64_t> startRequests_;
+    std::vector<int> startAudioRequests_;
+    std::string probeRefusal_;
     // Producer script state.
     bool serving_ = false;
     bool ended_ = false;
@@ -1251,7 +1326,7 @@ TEST_CASE("end to end: the choosers reach the session and report back") {
             if (e.id == id) return e.text;
         return {};
     };
-    CHECK(rowText("track-row-0") == "* eng - AC3 2 channels");
+    CHECK(rowText("track-row-0") == "* eng (default) - AC3 2 channels");
     CHECK(rowText("track-row-1") == "fra - AAC 6 channels");
 
     // Down to the second audio track and Enter: the switch reaches the session,
@@ -1278,7 +1353,7 @@ TEST_CASE("end to end: the choosers reach the session and report back") {
     rehearsal.key(ui::RemoteKey::Enter);
     rehearsal.frame();
     REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "audio");
-    CHECK(rowText("track-row-0") == "eng - AC3 2 channels");
+    CHECK(rowText("track-row-0") == "eng (default) - AC3 2 channels");
     CHECK(rowText("track-row-1") == "* fra - AAC 6 channels");
 
     // Right onto Subtitles, Enter, then down past Off to the file's own track:
@@ -1626,6 +1701,63 @@ TEST_CASE("end to end: a late genuine PLAYING makes the near-end resume eligible
     rehearsal.settleState();
     REQUIRE(rehearsal.storedEntry(identity) != nullptr);
     CHECK(rehearsal.storedEntry(identity)->watched);
+}
+
+// The two start-decision fixes, through the same objects production runs: the
+// probe's audio choice is a decision on the open resource, and a file with no
+// routable audio names the audio instead of a bare failure.
+TEST_CASE("end to end: an audio choice is offered and starts the same open") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    Rehearsal rehearsal({uri});
+    rehearsal.io().inventory = flacWithAlternateInventory();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] { return rehearsal.app().snapshot().state.ui.hudMenu == "audio"; },
+        "the audio chooser");
+    // The attempt is still the probe's open, and nothing has started.
+    CHECK(rehearsal.sessionPhase() == media::SessionPhase::AwaitingStartDecision);
+    CHECK(rehearsal.startRequests().empty());
+    CHECK(rehearsal.producerOpens() == 1);
+    // The choosable AAC alternate is the focused row; the FLAC programme track
+    // is listed with the route's refusal.
+    const debugapi::Element* refused = nullptr;
+    const debugapi::Element* alternate = nullptr;
+    for (const debugapi::Element& e : rehearsal.app().snapshot().state.elements) {
+        if (e.id == "track-row-0") refused = &e;
+        if (e.id == "track-row-1") alternate = &e;
+    }
+    REQUIRE(refused != nullptr);
+    REQUIRE(alternate != nullptr);
+    CHECK(refused->text.find("no Starfish codec") != std::string::npos);
+    CHECK(alternate->text == "fra - AAC 2 channels");
+    // Choosing it continues the SAME demux attempt on that stream, at zero.
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] { return rehearsal.playing() && rehearsal.session()->snapshot().firstFrameSeen; },
+        "observed playback of the chosen track");
+    CHECK(rehearsal.producerOpens() == 1);
+    REQUIRE(rehearsal.startRequests().size() == 1);
+    CHECK(rehearsal.startRequests().front() == 0);
+    REQUIRE(rehearsal.startAudioRequests().size() == 1);
+    CHECK(rehearsal.startAudioRequests().front() == 2);
+    CHECK(rehearsal.session()->snapshot().audioStream == 2);
+}
+
+TEST_CASE("end to end: a file with no routable audio is a named refusal") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    Rehearsal rehearsal({uri});
+    rehearsal.io().inventory = flacOnlyInventory();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.app().sourceStatus().rfind("Cannot play", 0) == 0;
+        },
+        "the named refusal");
+    CHECK(rehearsal.app().sourceStatus() ==
+          "Cannot play: FLAC audio is not supported by this TV and no other track exists");
+    CHECK_FALSE(rehearsal.app().snapshot().playerOwnsSurface);
+    CHECK(rehearsal.startRequests().empty());
+    CHECK(rehearsal.producerOpens() == 1);
 }
 
 #endif // SILO_HAVE_FFMPEG

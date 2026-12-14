@@ -228,3 +228,33 @@ TEST_CASE("m3 unsupported schemes are rejected, not resolved") {
     CHECK(error.find("unsupported") != std::string::npos);
     CHECK(error.find("ether") != std::string::npos);
 }
+
+TEST_CASE("m3 the display title comes from the filename parameter and never the token") {
+    // The signed link a CDN serves. The viewer label is the allowlisted name,
+    // not the transport value, and the token is never read.
+    CHECK(media::displayTitle(
+              "https://cdn.example/movies/abc123?token=s3cr3t&filename=Rocky%20Balboa.mkv") ==
+          "Rocky Balboa.mkv");
+    // Every allowlisted parameter names the file; the first one present wins.
+    CHECK(media::displayTitle("https://cdn.example/x?file=First&filename=Second") == "First");
+    CHECK(media::displayTitle("https://cdn.example/x?name=By%20Name") == "By Name");
+    CHECK(media::displayTitle("https://cdn.example/x?title=By%20Title") == "By Title");
+    // A non-allowlisted parameter is never a label, whatever it carries: the
+    // path basename is what remains safe.
+    CHECK(media::displayTitle("https://cdn.example/x?token=Rocky.mkv") == "x");
+    // No safe parameter: the path basename is the label.
+    CHECK(media::displayTitle("https://cdn.example/a/b/Rocky.mkv?token=s3cr3t") == "Rocky.mkv");
+    CHECK(media::displayTitle("/media/usb/Rocky.mkv") == "Rocky.mkv");
+    // Query syntax and control characters never reach the label, and an
+    // all-mask (already redacted) value is not a label either.
+    CHECK(media::displayTitle("https://cdn.example/x?filename=a%3Fb%26c%3Dd") == "a b c d");
+    CHECK(media::displayTitle("https://cdn.example/x?filename=bad%0Aname") == "bad name");
+    CHECK(media::displayTitle("https://cdn.example/x?filename=***") == "x");
+    CHECK(media::displayTitle("https://cdn.example/x?filename=") == "x");
+    // Bounded: the label never grows to a path-length string.
+    CHECK(media::displayTitle("https://cdn.example/x?filename=" + std::string(400, 'a')).size() ==
+          120);
+    // A URL with no path has no basename: the redacted URI is the fallback.
+    CHECK(media::displayTitle("https://cdn.example?token=s3cr3t") ==
+          "https://cdn.example?token=***");
+}

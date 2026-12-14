@@ -34,6 +34,19 @@ constexpr ui::FrameTime kStart{};
 // The exported plane a device reports once Wayland exported the window.
 const WindowState kReady{true, "win-7"};
 
+// Saved links, as a device keeps them: no local file is created, so an HTTP
+// source is the case under test.
+std::filesystem::path sourcesWithUrls(const std::string& name,
+                                      const std::vector<std::string>& uris) {
+    namespace fs = std::filesystem;
+    const fs::path list = fs::temp_directory_path() / ("silo-app-" + name + ".json");
+    media::SourcesModel model;
+    std::string error;
+    for (const std::string& uri : uris) REQUIRE_MESSAGE(model.add(uri, error), error);
+    REQUIRE(model.save(list.string()).status == media::StoreStatus::Ok);
+    return list;
+}
+
 // One registered, available source: the Sources screen must be able to open it.
 std::filesystem::path sourcesWithOneMedia(const std::string& name) {
     namespace fs = std::filesystem;
@@ -78,6 +91,16 @@ struct StubPlayer {
     }
     int startCalls = 0;
     std::int64_t startPositionNs = -1;
+    // The audio stream the start request carried (-1 = the planned route).
+    int startAudioIndex = -2;
+    // A start the session refuses once, keeping the decision point open: the
+    // viewer's next choice is then admitted.
+    std::string startRefusalReason;
+    bool startRefused = false;
+    bool awaitingStart = true;
+    // Every start request as the session received it, so a test can prove no
+    // second attempt or substituted track was started.
+    std::vector<int> startedAudio;
     // The wording the teardown completion will publish, and whether the
     // teardown is still running after the stop was admitted.
     std::string stopStatus;
@@ -112,12 +135,20 @@ struct StubPlayer {
             calls.push_back("probe");
             return probeFacts;
         };
-        b.start = [this](std::int64_t startNs, std::string&) {
+        b.start = [this](std::int64_t startNs, int audioIndex, std::string& error) {
             calls.push_back("start");
             ++startCalls;
             startPositionNs = startNs;
+            startAudioIndex = audioIndex;
+            if (!startRefusalReason.empty() && !startRefused) {
+                startRefused = true;
+                error = startRefusalReason;
+                return false;
+            }
+            startedAudio.push_back(audioIndex);
             return true;
         };
+        b.awaitingStart = [this] { return awaitingStart; };
         b.seekChapter = [this](int index, std::string&) {
             calls.push_back("chapter");
             seekChapterIndex = index;
@@ -221,6 +252,14 @@ player::StreamInfo stream(int index, player::StreamKind kind, std::string codec,
     s.channels = channels;
     s.sampleRate = kind == player::StreamKind::Audio ? 48000 : 0;
     return s;
+}
+
+// The failure a real remux produced: the preferred FLAC programme track has no
+// Starfish route, and the only other track is an AAC alternate.
+std::vector<player::StreamInfo> flacPlusAlternateStreams() {
+    player::StreamInfo flac = stream(1, player::StreamKind::Audio, "flac", "eng", 6);
+    flac.defaultTrack = true;
+    return {flac, stream(2, player::StreamKind::Audio, "aac", "fra", 2)};
 }
 
 // A file that carries two audio tracks (6 and 2 channels, no layout name in the
@@ -902,6 +941,173 @@ TEST_CASE("subtitles off clears the selection") {
     removeSources(list);
 }
 
+// ---- the start decision: audio choice ----
+
+TEST_CASE("an audio choice is offered instead of a cancelled open") {
+    const auto list = sourcesWithOneMedia("audio-choice-offer");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = flacPlusAlternateStreams();
+    player.probeFacts.audioChoiceRequired = true;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    // The probe said a supported alternate exists: the chooser is the decision,
+    // not a cancelled open.
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(app.hud()->trackMenu() != nullptr);
+    CHECK(player.startCalls == 0);
+    CHECK_FALSE(startsWith(&app.sourceStatus(), "Cannot play"));
+    // Every track the file carries is listed; the one this TV cannot decode is
+    // marked refused with the route's own reason, and the container's default
+    // flag is visible.
+    const std::string* refused = elementText(app.snapshot(), "track-row-0");
+    REQUIRE(refused != nullptr);
+    CHECK(*refused ==
+          "eng (default) - flac 6 channels - no Starfish codec for audio codec: flac");
+    const std::string* alternate = elementText(app.snapshot(), "track-row-1");
+    REQUIRE(alternate != nullptr);
+    CHECK(*alternate == "fra - AAC 2 channels");
+    // The choosable alternate is focused; choosing it starts THIS open on that
+    // stream, at zero because no resume was offered.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
+    CHECK(player.startAudioIndex == 2);
+    CHECK(player.startedAudio == std::vector<int>{2});
+    CHECK(player.opens == 1); // no second probe, no reopen
+    CHECK(app.hud() != nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    removeSources(list);
+}
+
+TEST_CASE("the chosen audio continues the same open at the chosen position") {
+    constexpr std::int64_t kStoredNs = 41 * 60'000'000'000LL + 12'000'000'000LL;
+    const auto list = sourcesWithOneMedia("audio-choice-resume");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.resumeData.identity = "file:/media/film.mkv:1:2";
+    player.resumeData.positionNs = kStoredNs;
+    player.probeFacts.resourceIdentity = player.resumeData.identity;
+    player.probeFacts.streams = flacPlusAlternateStreams();
+    player.probeFacts.audioChoiceRequired = true;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    // Both answers are owed; the resume offer names the audio answer it still
+    // awaits instead of hiding it.
+    REQUIRE(app.resumePrompt() != nullptr);
+    const std::string* audioRow = elementText(app.snapshot(), "resume-audio");
+    REQUIRE(audioRow != nullptr);
+    CHECK(*audioRow == "Choose audio track...");
+    CHECK(player.startCalls == 0);
+    // Resume first: the chooser is now the only owed answer.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(player.startCalls == 0);
+    // The chosen track continues the same open at the remembered position.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kStoredNs);
+    CHECK(player.startAudioIndex == 2);
+    CHECK(player.startedAudio == std::vector<int>{2});
+    CHECK(player.opens == 1);
+    removeSources(list);
+}
+
+TEST_CASE("the audio choice can be answered before the resume offer") {
+    constexpr std::int64_t kStoredNs = 41 * 60'000'000'000LL + 12'000'000'000LL;
+    const auto list = sourcesWithOneMedia("audio-choice-first");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.resumeData.identity = "file:/media/film.mkv:1:2";
+    player.resumeData.positionNs = kStoredNs;
+    player.probeFacts.resourceIdentity = player.resumeData.identity;
+    player.probeFacts.streams = flacPlusAlternateStreams();
+    player.probeFacts.audioChoiceRequired = true;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.resumePrompt() != nullptr);
+    // Resume offer -> Start over -> Audio -> Cancel: the offer's own audio row.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.resumePrompt()->focusedId() == ui::ResumePrompt::kAudioId);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    // The audio answer is taken first; the resume answer was not lost.
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.resumePrompt() != nullptr);
+    const std::string* audioRow = elementText(app.snapshot(), "resume-audio");
+    REQUIRE(audioRow != nullptr);
+    CHECK(*audioRow == "Audio: fra - AAC 2 channels");
+    CHECK(player.startCalls == 0);
+    // The resume answer completes the decision: one start, both answers.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kStoredNs);
+    CHECK(player.startAudioIndex == 2);
+    CHECK(player.opens == 1);
+    removeSources(list);
+}
+
+TEST_CASE("a refused last track never starts playback with another") {
+    const auto list = sourcesWithOneMedia("audio-choice-refused");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = flacPlusAlternateStreams();
+    player.probeFacts.audioChoiceRequired = true;
+    player.startRefusalReason = "chosen audio track 2 has no route: no decoder resident";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    // The only supported track is chosen and the session refuses it after
+    // admission. Nothing else may start in its place.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startAudioIndex == 2);
+    CHECK(player.startedAudio.empty());
+    CHECK(app.sourceStatus() ==
+          "Audio refused: chosen audio track 2 has no route: no decoder resident");
+    CHECK(app.snapshot().state.ui.hudMenu == "audio"); // the chooser stays up
+    CHECK(app.snapshot().state.route == "player");
+    // The same track is still the only choice, and the next answer is admitted.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    CHECK(player.startCalls == 2);
+    CHECK(player.startedAudio == std::vector<int>{2});
+    CHECK(player.startAudioIndex == 2);
+    removeSources(list);
+}
+
+TEST_CASE("no supported audio track is named, not covered by a bare Cannot play") {
+    std::vector<player::AudioCandidate> flacOnly(1);
+    flacOnly[0].codec = "flac";
+    flacOnly[0].supported = false;
+    CHECK(platform::Application::audioRefusalText("unsupported audio track: flac",
+                                                  flacOnly) ==
+          "FLAC audio is not supported by this TV and no other track exists");
+    // A supported alternate means the attempt's own reason is what to say.
+    std::vector<player::AudioCandidate> withAlternate = flacOnly;
+    withAlternate.push_back(player::AudioCandidate{});
+    withAlternate.back().codec = "aac";
+    withAlternate.back().supported = true;
+    CHECK(platform::Application::audioRefusalText("playback failed", withAlternate) ==
+          "playback failed");
+    // A file with no audio at all keeps its own error.
+    CHECK(platform::Application::audioRefusalText("multiple video tracks", {}) ==
+          "multiple video tracks");
+}
+
 TEST_CASE("the state publishes the HUD's own elements during playback") {
     const auto list = sourcesWithOneMedia("hud-elements");
     StubPlayer player;
@@ -1133,6 +1339,45 @@ TEST_CASE("detail shows only probed facts") {
     CHECK(element(app.snapshot(), "detail-probe-subtitles")->text == "1 subtitle track");
     CHECK(element(app.snapshot(), "detail-probe-chapters")->text == "3 chapters");
     removeSources(list);
+}
+
+TEST_CASE("the display title comes from the filename parameter and never the token") {
+    const std::string signedUrl =
+        "https://cdn.example/movies/abc?token=s3cr3t&filename=Rocky%20Balboa.mkv";
+    const auto list = sourcesWithUrls("title-param", {signedUrl});
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    // The card is the viewer's label, not the transport value.
+    REQUIRE(element(app.snapshot(), "home-ra-0") != nullptr);
+    CHECK(element(app.snapshot(), "home-ra-0")->text == "Rocky Balboa.mkv");
+    press(app, ui::RemoteKey::Enter, 0ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(element(app.snapshot(), "detail-title")->text == "Rocky Balboa.mkv");
+    // The transport value stays separate and redacted: the version row still
+    // names the delivery path, and no viewer label carries the token.
+    const debugapi::Element* version = element(app.snapshot(), "version-row-0");
+    REQUIRE(version != nullptr);
+    CHECK(version->text.find("token=***") != std::string::npos);
+    for (const debugapi::Element& e : app.snapshot().state.elements)
+        CHECK(e.text.find("s3cr3t") == std::string::npos);
+    std::error_code ec;
+    std::filesystem::remove(list, ec);
+}
+
+TEST_CASE("a link with no safe label falls back to the redacted URI") {
+    const auto list =
+        sourcesWithUrls("title-fallback", {"https://cdn.example?token=s3cr3t"});
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    REQUIRE(element(app.snapshot(), "home-ra-0") != nullptr);
+    CHECK(element(app.snapshot(), "home-ra-0")->text == "https://cdn.example?token=***");
+    press(app, ui::RemoteKey::Enter, 0ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(element(app.snapshot(), "detail-title")->text == "https://cdn.example?token=***");
+    for (const debugapi::Element& e : app.snapshot().state.elements)
+        CHECK(e.text.find("s3cr3t") == std::string::npos);
+    std::error_code ec;
+    std::filesystem::remove(list, ec);
 }
 
 TEST_CASE("an unavailable version cannot play") {

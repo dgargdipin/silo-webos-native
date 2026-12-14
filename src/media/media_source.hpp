@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+#include "media/redact.hpp"
+
 namespace media {
 
 // How much the observed evidence proves about the bytes behind a resource. Only
@@ -25,6 +27,119 @@ const char* identityStrengthName(IdentityStrength strength);
 // The inverse, for a stored record. nullopt for a word this build does not
 // know, so an unreadable claim is refused instead of guessed.
 std::optional<IdentityStrength> parseIdentityStrength(std::string_view name);
+
+namespace displayTitleDetail {
+
+// A byte a viewer label may not carry: a control character a text engine must
+// not draw, or the query/fragment syntax that would make a label read as a URL.
+inline bool unsafe(char c) {
+    const unsigned char u = static_cast<unsigned char>(c);
+    if (u < 0x20 || u == 0x7f) return true;
+    return c == '?' || c == '#' || c == '&' || c == '=';
+}
+
+inline int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+inline std::string decode(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (std::size_t i = 0; i < raw.size(); ++i) {
+        if (raw[i] == '%' && i + 2 < raw.size()) {
+            const int hi = hexDigit(raw[i + 1]);
+            const int lo = hexDigit(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>(hi * 16 + lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(raw[i]);
+    }
+    return out;
+}
+
+// Unsafe bytes become one separating space, runs collapse and the result is
+// bounded. A cut never splits a UTF-8 sequence, so the label stays drawable.
+inline std::string clean(std::string_view raw) {
+    constexpr std::size_t kMaxBytes = 120;
+    std::string out;
+    out.reserve(raw.size());
+    bool pendingSpace = false;
+    for (char c : raw) {
+        if (unsafe(c)) {
+            pendingSpace = !out.empty();
+            continue;
+        }
+        if (pendingSpace) {
+            out.push_back(' ');
+            pendingSpace = false;
+        }
+        out.push_back(c);
+    }
+    if (out.size() > kMaxBytes) {
+        std::size_t cut = kMaxBytes;
+        while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80) --cut;
+        out.resize(cut);
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+} // namespace displayTitleDetail
+
+// The viewer's label for a resource: the first allowlisted query parameter a
+// catalogue uses to carry the file name (filename/file/name/title), otherwise
+// the path basename, sanitised. Every other query value - the token included -
+// is never read. A redacted value (all "***") is not a label: when nothing safe
+// survives, the redacted URI itself is, so the transport form still has a word.
+inline std::string displayTitle(std::string_view uri) {
+    constexpr std::string_view kAllowlisted[] = {"filename", "file", "name", "title"};
+    const auto usable = [](const std::string& text) {
+        return !text.empty() && text.find_first_not_of('*') != std::string::npos;
+    };
+    if (const auto queryAt = uri.find('?'); queryAt != std::string_view::npos) {
+        std::string_view query = uri.substr(queryAt + 1);
+        query = query.substr(0, query.find('#'));
+        std::size_t start = 0;
+        while (start <= query.size()) {
+            const auto amp = query.find('&', start);
+            const std::string_view param =
+                query.substr(start, amp == std::string_view::npos ? std::string_view::npos
+                                                                 : amp - start);
+            const auto eq = param.find('=');
+            if (eq != std::string_view::npos) {
+                const std::string_view name = param.substr(0, eq);
+                for (std::string_view allowed : kAllowlisted) {
+                    if (name != allowed) continue;
+                    std::string title = displayTitleDetail::clean(
+                        displayTitleDetail::decode(param.substr(eq + 1)));
+                    if (usable(title)) return title;
+                    break;
+                }
+            }
+            if (amp == std::string_view::npos) break;
+            start = amp + 1;
+        }
+    }
+    std::string_view path = uri;
+    const auto schemeAt = uri.find("://");
+    if (schemeAt != std::string_view::npos) path = uri.substr(schemeAt + 3);
+    path = path.substr(0, path.find_first_of("?#"));
+    const auto slash = path.find('/');
+    // A scheme with no path ("https://host") has no basename to show.
+    if (schemeAt == std::string_view::npos || slash != std::string_view::npos) {
+        const auto last = path.rfind('/');
+        const std::string title = displayTitleDetail::clean(displayTitleDetail::decode(
+            last == std::string_view::npos ? path : path.substr(last + 1)));
+        if (usable(title)) return title;
+    }
+    return redactUri(uri);
+}
 
 // Where a media resource comes from. Ether is optional: independent
 // playback must never require it. Unknown is a rejected scheme, never a
