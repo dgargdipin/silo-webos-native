@@ -234,6 +234,33 @@ private:
             serveWindow("", total);
             return;
         }
+        if (path == "/redirect-token") {
+            // The token selects the object: same path, same length, no
+            // validators, and one token is not the other's bytes.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?token=A\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?token=B\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path == "/redirect-dup") {
+            // A repeated parameter whose order changed: the server may read the
+            // two orders differently, so sorting them would equate them.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?a=1&a=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?a=2&a=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path.rfind("/stable-etag.mkv", 0) == 0) {
+            // A strong validator, so this locator proves a durable identity
+            // whatever query (token, signature) the test appends.
+            serveWindow("ETag: \"stable-1\"\r\n", total);
+            return;
+        }
+        if (path.rfind("/stable-other.mkv", 0) == 0) {
+            // A different path that carries the same ETag string and length.
+            serveWindow("ETag: \"stable-1\"\r\n", total);
+            return;
+        }
         if (path == "/redirlateswitch") {
             // Same as /redirswitch, but the new target carries a validator
             // that was never observed on the original one.
@@ -402,11 +429,6 @@ private:
             return;
         }
         if (path == "/file.mkv") {
-            serveWindow("", total);
-            return;
-        }
-        if (path.rfind("/q.mkv", 0) == 0) {
-            // Same resource, whatever per-request query (signature) was used.
             serveWindow("", total);
             return;
         }
@@ -790,44 +812,117 @@ TEST_CASE("range-avio: a late ETag on a different redirect target fails the refi
     CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
     INFO(avio.lastError());
     CHECK(avio.lastError().find("effective resource") != std::string::npos);
-    CHECK(avio.lastError().find("no validator") != std::string::npos);
+    CHECK(avio.lastError().find("content selector") != std::string::npos);
 }
 
-TEST_CASE("range-avio: a changed redirect path with a held validator keeps the refill") {
+TEST_CASE("range-avio: an identical ETag on a different path is not continuity") {
+    // A strong ETag is scoped to the resource that issued it, so a matching tag
+    // string on a second path proves nothing about the first path's bytes: the
+    // server may be serving another episode of the same length. Only the same
+    // locator continues a stream.
+    SUBCASE("the refill is refused") {
+        Server srv(syntheticPayload());
+        REQUIRE(srv.start());
+        player::RangeAvio avio;
+        std::string err;
+        INFO(err);
+        REQUIRE(avio.open(srv.base() + "/redirsameetag", err));
+        auto* pb = avio.context();
+        REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+        uint8_t buf[1024];
+        CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+        INFO(avio.lastError());
+        CHECK(avio.lastError().find("content selector") != std::string::npos);
+    }
+    SUBCASE("their durable identities differ") {
+        Server srv(syntheticPayload());
+        REQUIRE(srv.start());
+        std::string err;
+        player::RangeAvio first, second;
+        REQUIRE(first.open(srv.base() + "/stable-etag.mkv", err));
+        REQUIRE(second.open(srv.base() + "/stable-other.mkv", err));
+        CHECK(first.identityStrength() == player::IdentityStrength::Verified);
+        CHECK(second.identityStrength() == player::IdentityStrength::Verified);
+        CHECK_FALSE(first.resourceIdentity().empty());
+        CHECK(first.resourceIdentity() != second.resourceIdentity());
+    }
+}
+
+TEST_CASE("range-avio: a token that selects the bytes cannot be swapped mid-stream") {
     Server srv(syntheticPayload());
     REQUIRE(srv.start());
     player::RangeAvio avio;
     std::string err;
     INFO(err);
-    REQUIRE(avio.open(srv.base() + "/redirsameetag", err));
+    // "token" is not a credential name: it can name the object, so a second
+    // request carrying another one is another resource.
+    REQUIRE(avio.open(srv.base() + "/redirect-token", err));
     auto* pb = avio.context();
     REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
     uint8_t buf[1024];
-    CHECK(avio_read(pb, buf, sizeof(buf)) == 1024);
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
     INFO(avio.lastError());
-    CHECK(avio.lastError().empty());
+    CHECK(avio.lastError().find("content selector") != std::string::npos);
 }
 
-TEST_CASE("range-avio: resource identity names the bytes, never the query") {
+TEST_CASE("range-avio: a reordered repeated parameter is a different locator") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    // ?a=1&a=2 then ?a=2&a=1: sorting the query would call these the same
+    // request the server received, and they need not mean the same thing.
+    REQUIRE(avio.open(srv.base() + "/redirect-dup", err));
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("content selector") != std::string::npos);
+}
+
+TEST_CASE("range-avio: durable identity needs a strong validator and stays scoped to its locator") {
     Server srv(syntheticPayload());
     REQUIRE(srv.start());
     std::string err;
-    SUBCASE("the same resource twice") {
+    SUBCASE("the same locator twice") {
         player::RangeAvio first, second;
-        REQUIRE(first.open(srv.base() + "/file.mkv", err));
-        REQUIRE(second.open(srv.base() + "/file.mkv", err));
+        REQUIRE(first.open(srv.base() + "/stable-etag.mkv", err));
+        REQUIRE(second.open(srv.base() + "/stable-etag.mkv", err));
         const std::string identity = first.resourceIdentity();
         CHECK_FALSE(identity.empty());
+        CHECK(first.identityStrength() == player::IdentityStrength::Verified);
         CHECK(second.resourceIdentity() == identity);
     }
-    SUBCASE("a per-request query is excluded") {
-        player::RangeAvio signedA, signedB;
-        REQUIRE(signedA.open(srv.base() + "/q.mkv?token=AAA&exp=1", err));
-        REQUIRE(signedB.open(srv.base() + "/q.mkv?token=BBB&exp=2", err));
+    SUBCASE("a token parameter that selects content is not dropped") {
+        // "token" can name the object, so it is content, not a credential: two
+        // tokens are two resources even when the path and length match.
+        player::RangeAvio tokenA, tokenB;
+        REQUIRE(tokenA.open(srv.base() + "/stable-etag.mkv?token=AAA", err));
+        REQUIRE(tokenB.open(srv.base() + "/stable-etag.mkv?token=BBB", err));
         INFO(err);
-        CHECK_FALSE(signedA.resourceIdentity().empty());
-        CHECK(signedA.resourceIdentity() == signedB.resourceIdentity());
-        CHECK(signedA.resourceIdentity().find("AAA") == std::string::npos);
+        CHECK_FALSE(tokenA.resourceIdentity().empty());
+        CHECK(tokenA.resourceIdentity() != tokenB.resourceIdentity());
+        CHECK(tokenA.resourceIdentity().find("AAA") == std::string::npos);
+    }
+    SUBCASE("a rotating signature is not a different locator") {
+        // "sig" is on the closed credential list, so a re-signed link is the
+        // same object; dropping it must not leak the value into the digest.
+        player::RangeAvio sigOne, sigTwo;
+        REQUIRE(sigOne.open(srv.base() + "/stable-etag.mkv?sig=AAA", err));
+        REQUIRE(sigTwo.open(srv.base() + "/stable-etag.mkv?sig=BBB", err));
+        INFO(err);
+        CHECK_FALSE(sigOne.resourceIdentity().empty());
+        CHECK(sigOne.resourceIdentity() == sigTwo.resourceIdentity());
+        CHECK(sigOne.resourceIdentity().find("AAA") == std::string::npos);
+    }
+    SUBCASE("repeated query parameters keep their order and repetition") {
+        player::RangeAvio inOrder, swapped;
+        REQUIRE(inOrder.open(srv.base() + "/stable-etag.mkv?a=1&a=2", err));
+        REQUIRE(swapped.open(srv.base() + "/stable-etag.mkv?a=2&a=1", err));
+        INFO(err);
+        CHECK(inOrder.resourceIdentity() != swapped.resourceIdentity());
     }
     SUBCASE("a changed effective target") {
         player::RangeAvio first, second;
@@ -836,16 +931,44 @@ TEST_CASE("range-avio: resource identity names the bytes, never the query") {
         CHECK_FALSE(first.resourceIdentity().empty());
         CHECK(first.resourceIdentity() != second.resourceIdentity());
     }
+    SUBCASE("a length-only identity is marked unverified") {
+        // Same locator, same length, no strong validator: usable for an
+        // explicitly uncertain resume offer, never as a verified identity.
+        player::RangeAvio lengthOnly;
+        REQUIRE(lengthOnly.open(srv.base() + "/file.mkv", err));
+        CHECK(lengthOnly.identityStrength() == player::IdentityStrength::Uncertain);
+        CHECK(lengthOnly.resourceIdentity().empty());
+        CHECK(lengthOnly.uncertainIdentity().size() == 64);
+    }
     SUBCASE("neither a length nor a strong validator") {
         // "unknown" stays unknown: no weak identity is invented to resume on.
         player::RangeAvio noFacts;
         REQUIRE(noFacts.open(srv.base() + "/nostartotal.mkv", err));
         CHECK(noFacts.size() == -1);
+        CHECK(noFacts.identityStrength() == player::IdentityStrength::Unknown);
         CHECK(noFacts.resourceIdentity().empty());
+        CHECK(noFacts.uncertainIdentity().empty());
         player::RangeAvio weakValidator;
         REQUIRE(weakValidator.open(srv.base() + "/weak.mkv", err));
+        CHECK(weakValidator.identityStrength() == player::IdentityStrength::Unknown);
         CHECK(weakValidator.resourceIdentity().empty());
+        CHECK(weakValidator.uncertainIdentity().empty());
     }
+}
+
+TEST_CASE("range-avio: an https locator never follows a redirect to http") {
+    // The harness has no TLS origin, so the policy that drives
+    // CURLOPT_REDIR_PROTOCOLS and the post-transfer check is what is proven
+    // here: the locator's own scheme is the floor for every hop, and a hop may
+    // never relax it. curl refuses such a hop before issuing the request.
+    CHECK(player::RangeAvio::secureLocator("https://cdn.example/a.mkv"));
+    CHECK(player::RangeAvio::secureLocator("HTTPS://cdn.example/a.mkv")); // scheme case-insensitive
+    CHECK_FALSE(player::RangeAvio::secureLocator("http://cdn.example/a.mkv"));
+    CHECK_FALSE(player::RangeAvio::redirectHopAllowed(true, "http://cdn.example/a.mkv"));
+    CHECK_FALSE(player::RangeAvio::redirectHopAllowed(true, "HTTP://cdn.example/a.mkv"));
+    CHECK(player::RangeAvio::redirectHopAllowed(true, "https://cdn.example/a.mkv"));
+    CHECK(player::RangeAvio::redirectHopAllowed(false, "http://cdn.example/a.mkv"));
+    CHECK(player::RangeAvio::redirectHopAllowed(false, "https://cdn.example/a.mkv"));
 }
 
 TEST_CASE("range-avio: the demuxer republishes the identity it opened") {
@@ -854,7 +977,8 @@ TEST_CASE("range-avio: the demuxer republishes the identity it opened") {
     player::Demuxer d;
     std::string err;
     INFO(err);
-    REQUIRE(d.openUrl(srv.base() + "/file.mkv", err));
+    // The server sends a strong validator, so this resource proves an identity.
+    REQUIRE(d.openUrl(srv.base() + "/stable-etag.mkv", err));
     CHECK(d.resourceIdentity().size() == 64); // a sha256 digest, not a URL part
 }
 

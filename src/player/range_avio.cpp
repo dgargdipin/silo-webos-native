@@ -1,4 +1,27 @@
 #include "player/range_avio.hpp"
+#include <cctype>
+#include <string>
+
+namespace player {
+namespace {
+// Lower-cased scheme of an absolute URL, "" when it has none. Scheme names are
+// case-insensitive (RFC 3986 3.1).
+std::string urlScheme(const std::string& url) {
+    const auto end = url.find("://");
+    if (end == std::string::npos) return {};
+    std::string scheme = url.substr(0, end);
+    for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return scheme;
+}
+} // namespace
+
+bool RangeAvio::secureLocator(const std::string& url) { return urlScheme(url) == "https"; }
+
+bool RangeAvio::redirectHopAllowed(bool secureLocator, const std::string& nextUrl) {
+    return !secureLocator || RangeAvio::secureLocator(nextUrl);
+}
+} // namespace player
+
 #ifdef SILO_HAVE_LIBCURL
 #define __STDC_CONSTANT_MACROS
 extern "C" {
@@ -219,42 +242,46 @@ struct RangeImpl {
     bool ranged = false;
     bool cancelled = false;
     std::stop_token stop;
-    std::string etag;                 // resource identity from the first window
+    std::string etag;                 // strong validator, from the locator's responses
     std::string lastModified;
-    // Effective resource after redirects: origin must stay the same, and a
-    // changed path needs a matching validator to prove the same bytes.
+    // LOCATOR CONTINUITY: the effective locator of the first window. Every
+    // later window must resolve to the same one.
     std::string origin;
-    std::string path;
     std::string contentKey;
+    // Transport policy of the locator open() was given, fixed there: a later
+    // hop can never relax it.
     bool secure = false;
     std::string lastError;
 };
 
-// Query parameters that only authenticate a locator; they may rotate without
-// naming different content. Everything else in the query is treated as content
-// selecting, because a signed CDN link can select a whole different title with
-// `?id=`, `?file=`, `?v=`.
-bool isLocatorCredentialParam(std::string name) {
+// Query parameters that carry authentication material only, and so may rotate
+// between two requests for the same bytes. This is a CLOSED list of the two
+// contracts this player accepts: an opaque/HMAC signature (`sig`, `signature`)
+// and AWS Signature Version 4's own fields. A name matches exactly, never as a
+// substring, and dropping one of these cannot change which object a server
+// selects.
+// Everything else stays, including `token`, `key`, `id`, `file` and any bare
+// expiry: each of those can name the object, and the query of a signed link is
+// content-selecting until its contract proves otherwise. Over-refusing a refill
+// is safe; continuing over another resource's bytes is not.
+bool isLocatorCredentialParam(const std::string& rawName) {
+    std::string name = rawName;
     for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     static const char* const kNames[] = {
-        "sig", "signature", "token", "access_token", "auth", "apikey", "api_key",
-        "x-api-key", "policy", "key-pair-id", "expires", "expiry", "exp", "hdntl",
-        "hdnts", "password", "pass", "session",
-        // "key" is NOT in this list: it usually names the object (?key=ep1.mkv),
-        // and treating it as a credential would let one movie inherit another's
-        // resume point.
+        "sig", "signature",
+        "x-amz-algorithm", "x-amz-credential", "x-amz-date", "x-amz-expires",
+        "x-amz-security-token", "x-amz-signature", "x-amz-signedheaders",
     };
     for (const char* known : kNames)
         if (name == known) return true;
-    // Amazon S3 style signed parameters, and anything else whose name names a
-    // signature rather than content.
-    if (name.rfind("x-amz-", 0) == 0) return true;
-    return name.find("signature") != std::string::npos || name.find("token") != std::string::npos;
+    return false;
 }
 
 // The part of an effective URL that selects the bytes: origin, path and every
-// non-credential query parameter, order-insensitive. Two responses can only be
-// continuous when this key is equal.
+// non-credential query parameter, in the order and repetition the server saw.
+// Two responses can only be continuous when this key is equal, because a server
+// may well read `?a=1&a=2` differently from `?a=2&a=1` — sorting the query
+// would equate two request orders the server is free to distinguish.
 std::string urlContentKey(const std::string& url) {
     std::string origin = urlOriginWithoutUserinfo(url);
     for (char& c : origin) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -264,36 +291,43 @@ std::string urlContentKey(const std::string& url) {
     if (q != std::string::npos) {
         const auto frag = url.find('#', q);
         const std::string raw = url.substr(q + 1, frag == std::string::npos ? std::string::npos : frag - q - 1);
-        std::vector<std::string> kept;
         std::size_t at = 0;
         while (at <= raw.size()) {
             const auto amp = raw.find('&', at);
             const std::string param = raw.substr(at, amp == std::string::npos ? std::string::npos : amp - at);
             if (!param.empty()) {
                 const auto eq = param.find('=');
-                if (eq == std::string::npos || !isLocatorCredentialParam(param.substr(0, eq)))
-                    kept.push_back(param);
+                if (eq == std::string::npos || !isLocatorCredentialParam(param.substr(0, eq))) {
+                    if (!query.empty()) query.push_back('&');
+                    query.append(param);
+                }
             }
             if (amp == std::string::npos) break;
             at = amp + 1;
-        }
-        std::sort(kept.begin(), kept.end());
-        for (const std::string& k : kept) {
-            if (!query.empty()) query.push_back('&');
-            query.append(k);
         }
     }
     return origin + "\n" + path + "\n" + query;
 }
 
-// The resource's stable identity, as a digest: origin, effective path, total
-// and strong validator only. The digest (never the facts) is what a caller
-// publishes, so no header text or URL part leaves this file.
-static std::string identityOf(const RangeImpl& im) {
-    const bool strong = strongValidator(im.etag);
-    if (im.origin.empty() || (im.size < 0 && !strong)) return {};
-    const std::string facts = im.contentKey + "\n" + std::to_string(im.size) + "\n" +
-                              (strong ? im.etag : std::string());
+// What the observed facts are worth. A strong validator proves the bytes of
+// the resource that issued it; a total on its own only says how many bytes
+// arrived from one locator, which any other resource of that length matches.
+static IdentityStrength strengthOf(const RangeImpl& im) {
+    if (im.origin.empty()) return IdentityStrength::Unknown;
+    if (strongValidator(im.etag)) return IdentityStrength::Verified;
+    if (im.size >= 0) return IdentityStrength::Uncertain;
+    return IdentityStrength::Unknown;
+}
+
+// DURABLE MEDIA IDENTITY, as a digest of the facts behind an opened locator.
+// The digest (never the facts) is what a caller publishes, so no header text or
+// URL part leaves this file. The strength word is part of the input, so an
+// uncertain identity can never hash to the same value as a verified one.
+static std::string digestOf(const RangeImpl& im, IdentityStrength strength) {
+    const bool verified = strength == IdentityStrength::Verified;
+    const std::string facts = std::string(verified ? "verified" : "uncertain") + "\n" +
+                              im.contentKey + "\n" + std::to_string(im.size) + "\n" +
+                              (verified ? im.etag : std::string());
     return sha256Hex(facts.data(), facts.size());
 }
 
@@ -335,9 +369,12 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
-    // Only plain HTTP(S), including after redirects.
+    // Only plain HTTP(S), and the locator's own scheme is a floor for every hop:
+    // an https locator may not be redirected to http at any point of the chain.
+    // curl then refuses the hop before it issues the request.
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS,
+                     im->secure ? (long)CURLPROTO_HTTPS : (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     const CURLcode rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
     char* effectiveUrl = nullptr;
@@ -359,6 +396,11 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
         return FetchOutcome::Overflow;
     }
     if (rc != CURLE_OK) {
+        if (rc == CURLE_UNSUPPORTED_PROTOCOL && im->secure) {
+            // curl refused a hop rather than downgrade the locator's transport.
+            detail = "redirect refused: an https locator may not continue over http";
+            return FetchOutcome::Transport;
+        }
         const bool cut = rc == CURLE_PARTIAL_FILE || rc == CURLE_GOT_NOTHING || rc == CURLE_RECV_ERROR;
         detail = std::string(cut ? "truncated or disconnected: " : "curl: ") + media::redactText(errbuf);
         return FetchOutcome::Transport;
@@ -458,60 +500,43 @@ static int fillWindow(RangeImpl* im) {
                         " != Content-Range length " + std::to_string(rangeLen);
         return AVERROR(EIO);
     }
-    // Effective-resource continuity, checked before any validator from this
-    // response is adopted: origin must stay identical, and a changed path is
-    // only acceptable while a validator held from an earlier response proves
-    // the same bytes. A validator first seen on the new resource says nothing
-    // about the bytes already read, so it cannot authorize the change.
+    // LOCATOR CONTINUITY, checked before any validator from this response is
+    // adopted: every window must resolve to the locator the first one did.
+    // A redirect may re-resolve the transfer inside one locator (a CDN hands out
+    // edges that way), but a different origin, path or content-selecting query
+    // is a different resource: it can carry any bytes at all — another episode,
+    // of the same length, with the same ETag string — and an entity tag is
+    // scoped to the resource that issued it, so a matching tag on another path
+    // proves nothing about the bytes already read from this one.
     const std::string origin = urlOrigin(effective);
-    const std::string path = urlPath(effective);
     // Userinfo/query values may carry credentials: the diagnostic shows the
     // same redacted form used for any other URI.
     const auto show = [](const std::string& url) { return shortField(media::redactUri(url)); };
     if (!origin.empty()) {
-        if (im->secure && origin.rfind("https://", 0) != 0) {
+        // Transport policy again, after the transfer: the chain must never end
+        // on a scheme the locator did not authorize.
+        if (!RangeAvio::redirectHopAllowed(im->secure, effective)) {
             im->lastError = "effective resource downgraded from https to " + show(origin);
             return AVERROR(EIO);
         }
+        const std::string key = urlContentKey(effective);
         if (im->origin.empty()) {
             im->origin = origin;
-            im->path = path;
-            im->contentKey = urlContentKey(effective);
-            // An https resource must never fall back to plain http: the bytes
-            // would travel unprotected after a working start.
-            im->secure = origin.rfind("https://", 0) == 0;
-        } else if (origin != im->origin) {
-            im->lastError = "effective resource changed across redirects: origin " +
-                            show(im->origin) + " -> " + show(origin);
-            return AVERROR(EIO);
-        } else if (const std::string key = urlContentKey(effective);
-                   path == im->path && !im->contentKey.empty() && key != im->contentKey) {
-            // A signed locator may rotate its credentials, but on the SAME path
-            // the content it selects must not change mid-stream: an unchanged
-            // length and no validators is exactly how one movie substitutes for
-            // another (?id=A -> ?id=B). A changed path is governed by the
-            // validator rule below.
+            im->contentKey = key;
+        } else if (key != im->contentKey) {
             // The selector can contain content identifiers; publish only a
             // short digest of each side, never the query text itself.
             im->lastError = "effective resource changed across requests: content selector " +
                             shortField(sha256Hex(im->contentKey.data(), im->contentKey.size())) +
                             " -> " + shortField(sha256Hex(key.data(), key.size()));
             return AVERROR(EIO);
-        } else if (path != im->path && !strongValidator(im->etag)) {
-            // Only a strong validator proves two paths serve the same bytes. A
-            // Last-Modified date does not: files uploaded together share it, so
-            // a redirect that swaps episode A for episode B would pass.
-            im->lastError = "effective resource changed across redirects: path " +
-                            show(im->path) + " -> " + show(path) +
-                            " with no validator from the original resource";
-            return AVERROR(EIO);
         }
     }
-    // Resource identity: a changed validator means the bytes behind the same
-    // URL are different, so continuing would splice two resources. A
+    // REPRESENTATION VALIDATION: a changed validator means the bytes behind the
+    // same locator are different, so continuing would splice two resources. A
     // validator that first appears says nothing about earlier windows, but
     // once held it must stay present and equal: losing it drops the proof.
-    const auto checkIdentity = [&](const std::string& got, std::string& held, const char* name) {
+    const auto checkValidator = [&](const std::string& got, std::string& held, const char* name) {
         if (held.empty()) {
             if (!got.empty()) held = got;
             return true;
@@ -523,8 +548,8 @@ static int fillWindow(RangeImpl* im) {
                                      : " -> " + shortField(got));
         return false;
     };
-    if (!checkIdentity(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
-    if (!checkIdentity(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
+    if (!checkValidator(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
+    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
 
     im->ranged = true;
     if (info.total >= 0) im->size = info.total;
@@ -595,7 +620,10 @@ bool RangeAvio::open(const std::string& url, std::string& error) {
     impl_->lastError.clear(); impl_->httpCode = 0; impl_->size = -1; impl_->ranged = false;
     impl_->pos = 0; impl_->window.clear(); impl_->windowPos = 0;
     impl_->cancelled = false; impl_->etag.clear(); impl_->lastModified.clear();
-    impl_->origin.clear(); impl_->path.clear();
+    impl_->origin.clear(); impl_->contentKey.clear();
+    // The transport policy belongs to the locator we were asked to open, not to
+    // whatever a redirect resolves to: an https locator never downgrades.
+    impl_->secure = secureLocator(url);
     curl_global_init(CURL_GLOBAL_DEFAULT);
     impl_->avioBuf = (uint8_t*)av_malloc(64 * 1024);
     if (!impl_->avioBuf) { error = "range-avio: av_malloc failed"; return false; }
@@ -619,7 +647,17 @@ int RangeAvio::httpCode() const { return impl_ ? impl_->httpCode : 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return impl_ ? impl_->lastError : kEmpty; }
 bool RangeAvio::ranged() const { return impl_ && impl_->ranged; }
 std::string RangeAvio::resourceIdentity() const {
-    return impl_ && impl_->ranged ? identityOf(*impl_) : std::string();
+    if (!impl_ || !impl_->ranged) return {};
+    const IdentityStrength strength = strengthOf(*impl_);
+    return strength == IdentityStrength::Verified ? digestOf(*impl_, strength) : std::string();
+}
+IdentityStrength RangeAvio::identityStrength() const {
+    return impl_ && impl_->ranged ? strengthOf(*impl_) : IdentityStrength::Unknown;
+}
+std::string RangeAvio::uncertainIdentity() const {
+    if (!impl_ || !impl_->ranged) return {};
+    const IdentityStrength strength = strengthOf(*impl_);
+    return strength == IdentityStrength::Uncertain ? digestOf(*impl_, strength) : std::string();
 }
 bool RangeAvio::cancelled() const { return impl_ && impl_->cancelled; }
 int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
@@ -657,6 +695,8 @@ int RangeAvio::httpCode() const { return 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return kEmpty; }
 bool RangeAvio::ranged() const { return false; }
 std::string RangeAvio::resourceIdentity() const { return {}; }
+IdentityStrength RangeAvio::identityStrength() const { return IdentityStrength::Unknown; }
+std::string RangeAvio::uncertainIdentity() const { return {}; }
 bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }
 } // namespace player
