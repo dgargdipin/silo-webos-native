@@ -1186,3 +1186,29 @@ So Back returns to the source list in well under a millisecond and the
 attempt-owned teardown finishes asynchronously ~100 ms later; two further Back
 presses at home are no-ops that name "Already at home". That is the P0.5
 behaviour the review asked for, observed rather than assumed.
+
+## 2026-12-14 evening: the device gate now fails closed, and resume needed a validator
+
+The device gate was rebuilt to Astra's H2 standard and is proven in both
+directions:
+
+- `tools/device_probe.py --self-test` runs every scenario against a **frozen**
+  target (immutable `/state`, commands "applied") and requires them to fail:
+  4/4 scenarios failed, 0 wrongly passed.
+- Each check names its observation, reads `ui.*` (which is where chrome and
+  chapters are published), proves the running build via `/diagnostics.build`,
+  and proves it opened the *requested* file by its title.
+- Against the real TV: `chapters` 14/14 (chapter count, focus on the control,
+  landing exactly at 60 s, segment advanced, verified), `subs` 12/12 (cue
+  visible with interval + rect, backend ass, clears at the end), `resume` 13/13
+  (checkpoint 11.933 s -> Back -> offer 11.933 s pending -> accept -> landing
+  10.0 s keyframe, verified).
+- `tools/device-batch.sh` now starts from a defined screen, propagates
+  install/launch failures instead of masking them through `tail`, and requires
+  authenticated readiness.
+
+Finding from that work: resume silently did nothing for a link whose server
+sends no validator. `resourceIdentity()` is verified-only (correct), so the
+checkpoint had no key, and nothing told the viewer. The fixture server now sends
+a strong `ETag` (the proof path), and the missing product behaviour - resume on
+explicitly *uncertain* identity, labelled as such - is the next lane.
