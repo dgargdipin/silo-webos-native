@@ -40,6 +40,11 @@ namespace player {
 //   instead of parking the producer, so a subtitle backlog can never stall
 //   video/audio, and the lane's sequence is not the A/V one, so a cue can never
 //   satisfy the A/V EndOfInput watermark.
+// - A subtitle packet is retained in a bounded window as it is read, whether or
+//   not its track is extracted: the read loop runs ahead of the picture, so a
+//   track enabled mid-playback would otherwise have already lost the cue that is
+//   about to be due (F035). A selection is handed the window in read order; a
+//   seek clears it, because it describes the segment it left.
 // - EndOfInput is published only after the demuxer is drained and every read
 //   packet was pushed or counted (filtered/refused), and it carries the last
 //   pushed sequence as watermark.
@@ -59,6 +64,11 @@ public:
         // than stalling the read loop that also feeds video and audio.
         size_t subtitleCapacity = 64;
         size_t subtitleMaxBytes = 1u * 1024u * 1024u;
+        // The rolling window of cues the read loop has seen, replayed to every
+        // selection (see the class comment). Cues are tiny, so this covers the
+        // read-ahead window of a whole episode; beyond it the oldest cue is
+        // dropped, never a block.
+        size_t subtitleBacklogCapacity = 512;
         // Host fixtures are well-formed, so the conversion failure path cannot
         // be produced from them. Set only by the test that pins "a failed
         // conversion is Failed, never a pass-through".
@@ -82,6 +92,7 @@ public:
         uint64_t controlsDropped = 0;  // control evidence nobody could receive
         uint64_t subtitleDropped = 0;  // cues dropped because the subtitle lane was full
         uint64_t subtitleStaleDropped = 0; // cues from a superseded subtitle identity
+        uint64_t subtitleBacklogDropped = 0; // retained cues evicted by the window bound
     };
 
     MediaIoWorker();

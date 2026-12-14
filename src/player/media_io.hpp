@@ -81,6 +81,13 @@ struct SubtitleIoState {
     bool endOfInput = false;     // this lane's own end, not the A/V one
     uint64_t lastSequence = 0;   // last cue pushed on this lane
     uint64_t dropped = 0;        // cues dropped because the lane was full
+    // Diagnostics of the chain a viewer's report is about: how many subtitle
+    // packets the demuxer produced, and how many were dropped because their
+    // identity was already superseded. An attempt whose read is ahead of the
+    // selection shows produced > lastSequence at the instant it was enabled, so
+    // a track that never shows a cue is explainable instead of silent.
+    uint64_t produced = 0;
+    uint64_t stale = 0;
 };
 
 // One elementary packet together with the attempt that produced it.
@@ -146,7 +153,9 @@ public:
     // rendered, never as handoff packets. `key` names the A/V attempt as it is
     // (a subtitle-only change must not flush healthy video/audio) and
     // streamIndex -1 turns extraction off. The new subtitle identity is
-    // published through subtitleState().
+    // published through subtitleState(). A track selected after the read loop
+    // already passed its cues is handed the cues the producer retained for it,
+    // so a selection is never empty because of read-ahead.
     virtual bool selectSubtitle(AttemptKey key, int streamIndex) {
         (void)key;
         (void)streamIndex;

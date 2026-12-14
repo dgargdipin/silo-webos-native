@@ -299,6 +299,17 @@ struct SubtitleService::Impl {
         out.degradation = degradation;
         out.error = error;
         out.errorDetail = errorDetail;
+        out.diagnostics.packetsRead = ioState.produced;
+        out.diagnostics.packetsPushed = ioState.lastSequence;
+        out.diagnostics.packetsDroppedStale = packetsStaleDropped + ioState.stale;
+        out.diagnostics.packetsDecoded = packetsDecoded;
+        out.diagnostics.cuesActive = cuesActive;
+        out.diagnostics.composeAttempts = composeAttempts;
+        out.diagnostics.composeEmpty = composeEmpty;
+        out.diagnostics.fontLoaded = !fonts.empty();
+        out.diagnostics.hasCueSpan = hasCueSpan;
+        out.diagnostics.lastCueStartNs = lastCueStartNs;
+        out.diagnostics.lastCueEndNs = lastCueEndNs;
         return out;
     }
 
@@ -324,6 +335,13 @@ struct SubtitleService::Impl {
     }
 
     void pump() {
+        // One snapshot of the producer's lane per wake: its counters are the first
+        // half of the published chain (packets read, packets pushed).
+        {
+            const SubtitleIoState sampled = io.subtitleState();
+            std::lock_guard<std::mutex> lock(mutex);
+            ioState = sampled;
+        }
         syncSelection();
         syncIdentity();
         drainCues();
@@ -360,6 +378,7 @@ struct SubtitleService::Impl {
             error = SubtitleError::None;
             errorDetail.clear();
             backend = "none";
+            cuesActive = 0;
             degradation.clear();
         }
         decoder = std::move(taken.decoder);
@@ -472,6 +491,7 @@ struct SubtitleService::Impl {
         if (!changed) return;
         compositor.flush();
         cueCount = 0;
+        cuesActive = 0;
         if (decoder) decoder->close();
         if (decoder && hasStream) {
             std::string detail;
@@ -494,6 +514,7 @@ struct SubtitleService::Impl {
                 // Belongs to the identity the worker already left.
                 std::lock_guard<std::mutex> lock(mutex);
                 ++staleRejected;
+                ++packetsStaleDropped;
                 continue;
             }
             if (!decoder) continue;
@@ -503,6 +524,10 @@ struct SubtitleService::Impl {
                              "subtitle decoder refused a packet of stream " +
                                  std::to_string(packet->packet.streamIndex));
                 continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ++packetsDecoded;
             }
             for (const SubtitleTextChunk& chunk : decoded.text) {
                 if (chunk.ass.size() > cfg.maxChunkBytes) {
@@ -565,6 +590,9 @@ struct SubtitleService::Impl {
                                    cfg.recomposeIntervalNs;
         if (!cuesDirty && !(clockMoved && farEnough)) return;
         SubtitleFrame frame = compositor.render(sample.presentationNs);
+        // Cues in progress at the same presentation: a render that produced no
+        // pixels while a cue was due is the difference this counter names.
+        const size_t active = compositor.activeCues(sample.presentationNs);
         cuesDirty = false;
         frame.key = captured;
         // libass says it has no face through its logger, not a return code: a cue
@@ -576,6 +604,15 @@ struct SubtitleService::Impl {
                          "no face was resolved for a cue of the selected track");
         }
         std::lock_guard<std::mutex> lock(mutex);
+        ++composeAttempts;
+        cuesActive = active;
+        if (frame.visible) {
+            hasCueSpan = true;
+            lastCueStartNs = frame.cueStartMs * 1000000;
+            lastCueEndNs = frame.cueEndMs * 1000000;
+        } else {
+            ++composeEmpty;
+        }
         if (!(captured == key)) {
             // The identity moved while this frame was being composed: it shows a
             // picture that is already gone, so it is dropped rather than
@@ -669,6 +706,16 @@ struct SubtitleService::Impl {
     // Composed pictures only: the plain /state serial, monotonic across clears.
     uint64_t renderSerial = 0;
     uint64_t staleRejected = 0;
+    // The chain counters published under /state (see State::Diagnostics).
+    SubtitleIoState ioState;
+    uint64_t packetsDecoded = 0;
+    uint64_t packetsStaleDropped = 0;
+    uint64_t composeAttempts = 0;
+    uint64_t composeEmpty = 0;
+    size_t cuesActive = 0;
+    bool hasCueSpan = false;
+    int64_t lastCueStartNs = 0;
+    int64_t lastCueEndNs = 0;
     SubtitleError error = SubtitleError::None;
     std::string errorDetail;
     std::vector<std::pair<std::string, std::string>> fonts;
@@ -726,6 +773,22 @@ std::string subtitleStateJson(const SubtitleService::State& state) {
                       : nlohmann::json(nullptr);
     out["renderSerial"] = state.renderSerial;
     out["staleRejected"] = state.staleRejected;
+    // The chain, counted separately: a zero here is a fact (nothing was read,
+    // decoded or composed), never a missing field.
+    const SubtitleService::State::Diagnostics& d = state.diagnostics;
+    out["diagnostics"] = {
+        {"packetsRead", d.packetsRead},
+        {"packetsPushed", d.packetsPushed},
+        {"packetsDroppedStale", d.packetsDroppedStale},
+        {"packetsDecoded", d.packetsDecoded},
+        {"cuesActive", d.cuesActive},
+        {"composeAttempts", d.composeAttempts},
+        {"composeEmpty", d.composeEmpty},
+        {"fontLoaded", d.fontLoaded},
+        {"lastCueStartNs", d.hasCueSpan ? nlohmann::json(d.lastCueStartNs)
+                                        : nlohmann::json(nullptr)},
+        {"lastCueEndNs", d.hasCueSpan ? nlohmann::json(d.lastCueEndNs) : nlohmann::json(nullptr)},
+    };
     out["degradation"] = state.degradation.empty() ? nlohmann::json(nullptr)
                                                    : nlohmann::json(state.degradation);
     out["error"] = state.error == SubtitleError::None ? nlohmann::json(nullptr)

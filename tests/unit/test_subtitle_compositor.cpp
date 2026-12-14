@@ -323,6 +323,13 @@ TEST_CASE("subtitle compositor: the render serial advances only for an active cu
     const player::SubtitleFrame again = fixture.compositor.render(1500000000);
     REQUIRE(again.visible);
     CHECK(again.renderSerial > composed);
+
+    // Which cue the compositor considers in progress is its own fact, so a
+    // render that draws nothing beside a due cue is distinguishable from a
+    // presentation no cue covers.
+    CHECK(fixture.compositor.activeCues(1000000000) == 1);
+    CHECK(fixture.compositor.activeCues(2500000000) == 0);
+    CHECK(fixture.compositor.activeCues(2000000000) == 0); // end is exclusive
 }
 
 #endif // SILO_HAVE_LIBASS

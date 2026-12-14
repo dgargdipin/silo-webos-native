@@ -114,6 +114,16 @@ bool SubtitleCompositor::fontFailed() const {
 #endif
 }
 
+size_t SubtitleCompositor::activeCues(int64_t presentationNs) const {
+    const int64_t nowMs = presentationNs / 1000000;
+    size_t active = 0;
+    for (const auto& span : textSpans_)
+        if (nowMs >= span.first && nowMs < span.second) ++active;
+    for (const SubtitleBitmapRect& cue : bitmapCues_)
+        if (nowMs >= cue.startMs && nowMs < cue.startMs + cue.durationMs) ++active;
+    return active;
+}
+
 bool SubtitleCompositor::open(const Config& cfg, SubtitleError& error, std::string& detail) {
     close();
     cfg_ = cfg;

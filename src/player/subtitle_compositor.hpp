@@ -101,6 +101,11 @@ public:
     // overlay that silently never appears. Sticky for the open() lifetime.
     bool fontFailed() const;
 
+    // Cues whose span contains `presentationNs`. A cue can be in progress and
+    // still compose no pixels (no face, empty text), so this is the count the
+    // caller publishes beside a render that produced none.
+    size_t activeCues(int64_t presentationNs) const;
+
     size_t textCues() const { return textSpans_.size(); }
     size_t bitmapCues() const { return bitmapCues_.size(); }
     uint64_t renders() const { return renderSerial_; }

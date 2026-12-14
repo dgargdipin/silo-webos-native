@@ -106,6 +106,24 @@ public:
         std::string degradation;
         SubtitleError error = SubtitleError::None;
         std::string errorDetail;
+        // The chain between "the demuxer read a subtitle packet" and "a cue is
+        // on screen", counted separately so a link that produces nothing is
+        // visible instead of looking like a cue still to come. Zeros are honest:
+        // an attempt that never read a cue published none.
+        struct Diagnostics {
+            uint64_t packetsRead = 0;         // subtitle packets the demuxer produced
+            uint64_t packetsPushed = 0;       // handed to the service mailbox
+            uint64_t packetsDroppedStale = 0; // key mismatch: not this identity's
+            uint64_t packetsDecoded = 0;      // accepted by the decoder
+            size_t cuesActive = 0;            // cues in progress at the composed clock
+            uint64_t composeAttempts = 0;     // renders asked of the compositor
+            uint64_t composeEmpty = 0;        // renders that produced no pixels
+            bool fontLoaded = false;          // a face is registered with libass
+            // Span of the last picture that was actually composed.
+            bool hasCueSpan = false;
+            int64_t lastCueStartNs = 0;
+            int64_t lastCueEndNs = 0;
+        } diagnostics;
     };
 
     explicit SubtitleService(MediaIo& io);

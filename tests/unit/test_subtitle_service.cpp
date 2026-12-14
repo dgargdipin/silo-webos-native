@@ -3,8 +3,10 @@
 #if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_LIBASS)
 
 #include <chrono>
+#include <deque>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -116,6 +118,46 @@ player::SubtitleClockSample clockAt(int64_t ns, bool playing = true) {
     return sample;
 }
 
+bool waitUntil(const std::function<bool()>& done, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (done()) return true;
+        std::this_thread::sleep_for(1ms);
+    }
+    return done();
+}
+
+// A producer whose subtitle lane the test scripts: it decides which identity a
+// cue carries, so a packet of a superseded identity can be handed to the
+// service (the real worker clears its lane at the same instant).
+struct ScriptedSubtitleIo final : public player::MediaIo {
+    player::SubtitleIoState state;
+    std::deque<player::IoSubtitlePacket> lane;
+
+    bool open(player::AttemptKey, std::string) override { return true; }
+    bool prepare(player::AttemptKey, player::IoSelection) override { return true; }
+    bool seek(player::AttemptKey, int64_t) override { return true; }
+    bool select(player::AttemptKey, player::IoSelection) override { return true; }
+    std::optional<player::IoEvent> pollControl() override { return std::nullopt; }
+    std::optional<player::IoPacket> pollPacket(player::StreamKind) override {
+        return std::nullopt;
+    }
+    bool selectSubtitle(player::AttemptKey key, int streamIndex) override {
+        state.key = player::SubtitleKey{key.session, key.segment, state.key.revision + 1};
+        state.streamIndex = streamIndex;
+        return true;
+    }
+    std::optional<player::IoSubtitlePacket> pollSubtitlePacket() override {
+        if (lane.empty()) return std::nullopt;
+        player::IoSubtitlePacket out = std::move(lane.front());
+        lane.pop_front();
+        return out;
+    }
+    player::SubtitleIoState subtitleState() const override { return state; }
+    void cancel(player::AttemptKey) noexcept override {}
+    void close(player::AttemptKey) noexcept override {}
+};
+
 } // namespace
 
 TEST_CASE("subtitle service composes the selected track and reports its state") {
@@ -177,6 +219,157 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     service.stop();
     harness.worker.close(harness.key);
     CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("a subtitle selected mid-playback still receives the next cue") {
+    // subs-dense.mkv: 60 s, SubRip stream 2, a 4.5 s cue every 6 s from 0.5 s.
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 121));
+    REQUIRE(harness.subtitle >= 0);
+    const player::StreamInfo* track = streamOf(*harness.media, player::StreamKind::Subtitle);
+    REQUIRE(track != nullptr);
+
+    // Playback starts with the track off while the consumer takes the media, so
+    // the read loop is ahead of the picture when the viewer selects.
+    REQUIRE(harness.prepare());
+    player::SubtitleService service(harness.worker, serviceConfig());
+    service.setClock(clockAt(3000000000));
+    REQUIRE(harness.pump([&] { return harness.worker.subtitleState().endOfInput; }));
+    REQUIRE(harness.worker.subtitleState().streamIndex == -1);
+
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *track, result));
+    CHECK(result.applied == harness.subtitle);
+    CHECK(result.error.empty());
+
+    // The next cue due after the selection begins at 6.5 s. It is already behind
+    // the read position, which must not matter: the selection is served the cues
+    // the producer retained instead of being silent until the next read.
+    service.setClock(clockAt(7000000000));
+    player::SubtitleFrame frame;
+    const bool composed =
+        harness.pump([&] { return service.takeFrame(frame) && frame.visible; }, 5000ms);
+    REQUIRE_MESSAGE(composed, "no cue was composed after a mid-playback selection");
+    CHECK(frame.cueStartMs == 6500);
+    CHECK(frame.cueEndMs == 11000);
+    CHECK(frame.width > 0);
+    CHECK(frame.height > 0);
+    CHECK_FALSE(frame.rgba.empty());
+    // Pixels, not just a rectangle: the cue was drawn with the packaged face.
+    bool drawn = false;
+    for (size_t i = 3; i < frame.rgba.size(); i += 4)
+        if (frame.rgba[i] != 0) drawn = true;
+    CHECK(drawn);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("the diagnostics count packets, decodes and compositions separately") {
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 122));
+    REQUIRE(harness.subtitle >= 0);
+    const player::StreamInfo* track = streamOf(*harness.media, player::StreamKind::Subtitle);
+    REQUIRE(track != nullptr);
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    REQUIRE(harness.prepare());
+
+    const player::SubtitleService::State idle = service.state();
+    CHECK(idle.diagnostics.packetsRead == 0);
+    CHECK(idle.diagnostics.packetsPushed == 0);
+    CHECK(idle.diagnostics.packetsDecoded == 0);
+    CHECK(idle.diagnostics.composeAttempts == 0);
+    CHECK_FALSE(idle.diagnostics.fontLoaded);
+
+    // Read ahead, then select: the three links of the chain are counted by their
+    // own author (producer, decoder, compositor), never by one shared counter.
+    service.setClock(clockAt(3000000000));
+    REQUIRE(harness.pump([&] { return harness.worker.subtitleState().endOfInput; }));
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *track, result));
+    service.setClock(clockAt(7000000000));
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }, 5000ms));
+
+    const player::SubtitleService::State::Diagnostics d = service.state().diagnostics;
+    // The demuxer read every cue of the file; the selection handed a window of
+    // them to the mailbox; the decoder accepted what it was given.
+    CHECK(d.packetsRead >= 10);
+    CHECK(d.packetsPushed >= 1);
+    CHECK(d.packetsPushed <= d.packetsRead);
+    CHECK(d.packetsDecoded >= 1);
+    CHECK(d.packetsDecoded <= d.packetsPushed);
+    CHECK(d.composeAttempts >= 1);
+    CHECK(d.cuesActive == 1);
+    CHECK(d.fontLoaded);
+    CHECK(d.hasCueSpan);
+    CHECK(d.lastCueStartNs == 6500000000);
+    CHECK(d.lastCueEndNs == 11000000000);
+    CHECK(d.packetsDroppedStale == 0);
+
+    // /state carries them as integers (and null spans until one is composed).
+    const nlohmann::json published =
+        nlohmann::json::parse(player::subtitleStateJson(service.state()));
+    REQUIRE(published.contains("diagnostics"));
+    CHECK(published["diagnostics"]["packetsRead"] == d.packetsRead);
+    CHECK(published["diagnostics"]["packetsPushed"] == d.packetsPushed);
+    CHECK(published["diagnostics"]["packetsDecoded"] == d.packetsDecoded);
+    CHECK(published["diagnostics"]["composeAttempts"] == d.composeAttempts);
+    CHECK(published["diagnostics"]["cuesActive"] == 1);
+    CHECK(published["diagnostics"]["fontLoaded"] == true);
+    CHECK(published["diagnostics"]["lastCueStartNs"] == 6500000000LL);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("a stale-key subtitle packet is dropped and counted") {
+    ScriptedSubtitleIo io;
+    player::SubtitleService service(io, serviceConfig());
+    player::StreamInfo track;
+    track.kind = player::StreamKind::Subtitle;
+    track.index = 2;
+    track.codecName = "subrip";
+    player::SelectionResult result;
+    REQUIRE(service.select(player::AttemptKey{7, 1, 0}, track, result));
+
+    // The identity the packet was produced for is superseded before the service
+    // reads it (a seek's new segment, on the real producer).
+    const player::SubtitleKey stale = io.state.key;
+    io.state.key.revision += 1;
+    REQUIRE(waitUntil(
+        [&] { return service.state().revision == io.state.key.revision; }, 5000ms));
+    player::IoSubtitlePacket packet;
+    packet.key = stale;
+    packet.packet.kind = player::StreamKind::Subtitle;
+    packet.packet.streamIndex = 2;
+    packet.packet.hasPts = true;
+    packet.packet.ptsNs = 1000000000;
+    packet.packet.durationNs = 2000000000;
+    packet.packet.data =
+        std::make_shared<const std::string>("1\n00:00:01,000 --> 00:00:03,000\nSTALE\n");
+    io.state.produced = 1;
+    io.state.lastSequence = 1;
+    io.lane.push_back(std::move(packet));
+
+    REQUIRE(waitUntil([&] { return service.state().diagnostics.packetsDroppedStale > 0; }, 5000ms));
+    const player::SubtitleService::State state = service.state();
+    CHECK(state.diagnostics.packetsDroppedStale == 1);
+    CHECK(state.diagnostics.packetsRead == 1);
+    CHECK(state.diagnostics.packetsPushed == 1);
+    // The packet never reached the decoder, so no cue of it can exist.
+    CHECK(state.diagnostics.packetsDecoded == 0);
+    CHECK(state.cues == 0);
+    CHECK_FALSE(state.visible);
+
+    service.stop();
 }
 
 TEST_CASE("subtitle service: a paused clock freezes the overlay") {
@@ -587,6 +780,8 @@ TEST_CASE("subtitle service: an inactive cue publishes null cue fields without a
     REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
     const uint64_t composed = service.state().renderSerial;
     REQUIRE(composed > 0);
+    const player::SubtitleService::State::Diagnostics shown = service.state().diagnostics;
+    CHECK(shown.cuesActive == 1);
 
     // A presentation no cue covers (the fixture's cues end at 5.5 s): the overlay
     // is withdrawn with null cue fields, and no render is claimed for it.
@@ -602,6 +797,11 @@ TEST_CASE("subtitle service: an inactive cue publishes null cue fields without a
     const player::SubtitleService::State state = service.state();
     CHECK_FALSE(state.visible);
     CHECK(state.renderSerial == composed);
+    // The composition produced no pixels and no cue was in progress: both are
+    // counted, and the serial did not move for either.
+    CHECK(state.diagnostics.composeEmpty > shown.composeEmpty);
+    CHECK(state.diagnostics.composeAttempts > shown.composeAttempts);
+    CHECK(state.diagnostics.cuesActive == 0);
     const nlohmann::json published = nlohmann::json::parse(player::subtitleStateJson(state));
     CHECK(published["visible"] == false);
     CHECK(published["cueStartNs"].is_null());
@@ -657,6 +857,17 @@ TEST_CASE("subtitle evidence is published with nulls where unknown") {
     CHECK(published["staleRejected"] == 0);
     CHECK(published["degradation"].is_null());
     CHECK(published["error"].is_null());
+    // The chain counters are published as zeros, not as a missing object: an
+    // attempt that read, decoded and composed nothing says so.
+    REQUIRE(published.contains("diagnostics"));
+    const nlohmann::json& diagnostics = published["diagnostics"];
+    for (const char* counter : {"packetsRead", "packetsPushed", "packetsDroppedStale",
+                                "packetsDecoded", "cuesActive", "composeAttempts",
+                                "composeEmpty"})
+        CHECK(diagnostics[counter] == 0);
+    CHECK(diagnostics["fontLoaded"] == false);
+    CHECK(diagnostics["lastCueStartNs"].is_null());
+    CHECK(diagnostics["lastCueEndNs"].is_null());
 
     // /state.player carries that same object for an attempt that never used
     // subtitles, instead of a missing group or invented values.

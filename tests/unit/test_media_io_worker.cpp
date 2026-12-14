@@ -1204,6 +1204,117 @@ TEST_CASE("m4 media worker subtitle cues cannot satisfy the A/V eof watermark") 
     CHECK(worker.waitClosed(key, 10000ms));
 }
 
+TEST_CASE("m4 media worker replays the cues it read before a subtitle was selected") {
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(44, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    // Playback starts with subtitles off, and the consumer takes the media: the
+    // read loop is ahead of the picture, which is exactly the state the viewer's
+    // track menu is opened in.
+    REQUIRE(worker.prepare(key, selection));
+    std::vector<uint64_t> avSequences;
+    REQUIRE(drainAvUntil(worker, [&] { return worker.subtitleState().endOfInput; }, avSequences));
+    const player::SubtitleIoState before = worker.subtitleState();
+    CHECK(before.streamIndex == -1);
+    CHECK(before.produced > 0);      // the demuxer produced the cues anyway
+    CHECK(before.lastSequence == 0); // none was handed to a lane
+
+    // Selecting now must not lose the cues the read loop already passed: the
+    // next one due is the 6.5 s cue (the fixture's first is 0.5 s for 4.5 s).
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    SubtitleRun run;
+    REQUIRE(collectSubtitles(worker, run, [&] { return worker.subtitleState().endOfInput; }));
+    REQUIRE(run.cues.size() >= 5);
+    CHECK(run.cues.front().packet.hasPts);
+    CHECK(run.cues.front().packet.ptsNs == 500000000);
+    for (const player::IoSubtitlePacket& cue : run.cues) {
+        CHECK(cue.key == worker.subtitleState().key);
+        CHECK(cue.packet.streamIndex == opened->subtitle);
+    }
+    // Read order is kept: the replay is the window as it was read, not a set.
+    for (size_t i = 1; i < run.cues.size(); ++i)
+        CHECK(run.cues[i].packet.ptsNs > run.cues[i - 1].packet.ptsNs);
+    // A replayed cue is not a second read: the produced count says what the
+    // demuxer read, the lane count says what reached the consumer.
+    CHECK(worker.subtitleState().produced == before.produced);
+    CHECK(worker.subtitleState().lastSequence == run.cues.size());
+    CHECK(accountingBalances(worker.stats()));
+
+    // Re-selecting the same track rebuilds the same history from the window, so
+    // the cue that is on screen is not lost between two selections.
+    const uint64_t pushedOnce = worker.subtitleState().lastSequence;
+    REQUIRE(worker.selectSubtitle(key, opened->subtitle));
+    SubtitleRun again;
+    REQUIRE(collectSubtitles(worker, again,
+                             [&] {
+                                 return worker.subtitleState().lastSequence > pushedOnce &&
+                                        worker.subtitleState().endOfInput;
+                             }));
+    REQUIRE(again.cues.size() >= 5);
+    CHECK(again.cues.front().packet.ptsNs == 500000000);
+    CHECK(again.cues.front().key == worker.subtitleState().key);
+
+    worker.close(key);
+    CHECK(worker.waitClosed(key, 10000ms));
+}
+
+TEST_CASE("m4 media worker a seek drops the cues retained for the segment it left") {
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker worker;
+    const player::AttemptKey key = makeKey(45, 1);
+    Drained drained;
+    const auto opened = openFixture(worker, key, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    player::IoSelection selection;
+    selection.video = opened->video;
+    selection.audio = opened->audio;
+    REQUIRE(worker.prepare(key, selection));
+    std::vector<uint64_t> avSequences;
+    REQUIRE(drainAvUntil(worker, [&] { return worker.subtitleState().endOfInput; }, avSequences));
+    const player::SubtitleIoState before = worker.subtitleState();
+    CHECK(before.produced > 0);
+
+    const player::AttemptKey next = makeKey(45, 2);
+    REQUIRE(worker.seek(next, 30000000000));
+    REQUIRE(waitFor([&] {
+        while (auto event = worker.pollControl()) {
+            if (event->kind == player::IoEvent::Kind::SeekCompleted && event->key == next) return true;
+            if (event->kind == player::IoEvent::Kind::Failed) return true;
+        }
+        return false;
+    }));
+    // The retained window described the segment the seek left: every cue of it
+    // is dropped as stale, so a selection can only offer what the new segment
+    // reads.
+    CHECK(worker.subtitleState().stale >= before.produced);
+    REQUIRE(worker.selectSubtitle(next, opened->subtitle));
+    SubtitleRun run;
+    REQUIRE(collectSubtitles(worker, run,
+                             [&] {
+                                 return worker.subtitleState().lastSequence > 0 &&
+                                        worker.subtitleState().endOfInput;
+                             }));
+    REQUIRE_FALSE(run.cues.empty());
+    for (const player::IoSubtitlePacket& cue : run.cues) {
+        CHECK(cue.key == worker.subtitleState().key);
+        // Nothing from before the seek is delivered as the new segment's cue.
+        CHECK(cue.packet.ptsNs >= 29000000000);
+    }
+
+    worker.close(next);
+    CHECK(worker.waitClosed(next, 10000ms));
+}
+
 TEST_CASE("m3 media worker re-primes a switched audio track near the requested point") {
     const std::string path = fixture("dual-audio.mkv");
     REQUIRE_FALSE(path.empty());
