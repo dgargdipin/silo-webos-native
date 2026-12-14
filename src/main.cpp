@@ -751,10 +751,10 @@ int main(int argc, char** argv) {
     // the current segment; a confirmed natural end (or verified progress at 95%
     // of a KNOWN duration) retires the point through the completion update. An
     // unknown duration retires only on that confirmed end.
-    auto saveProgress = [&](const media::SessionSnapshot& snap, bool naturalEnd,
-                            const std::string& uri) {
-        if (attemptIdentity.empty()) return;
-        const std::string& id = attemptIdentity;
+    auto saveProgress = [&](const std::string& identity, const media::SessionSnapshot& snap,
+                            bool naturalEnd, const std::string& uri) {
+        if (identity.empty()) return;
+        const std::string& id = identity;
         const bool retire =
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
                                                         naturalEnd) &&
@@ -791,7 +791,17 @@ int main(int argc, char** argv) {
         if (!snap.hasPosition || !snap.positionVerified) return;
         if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
         lastCheckpointPositionNs = snap.positionNs;
-        saveProgress(snap, false, sessionUri);
+        saveProgress(attemptIdentity, snap, false, sessionUri);
+    };
+
+    // The per-attempt facts the evidence record is built from. Captured when the
+    // attempt begins (and when its teardown starts), so a teardown that finishes
+    // after another attempt began still publishes its own attempt's numbers.
+    struct EvidenceContext {
+        int64_t startedNs = -1;
+        std::optional<uint64_t> resumeBase;
+        bool resumePending = false;
+        std::optional<player::AudioSelectionResult> audioSelection;
     };
 
     // Publishes this attempt's evidence in the typed v1 schema with the run's
@@ -799,110 +809,155 @@ int main(int argc, char** argv) {
     // path and the single terminal publication.
     auto publishEvidence = [&](const media::SessionSnapshot& snap,
                                const player::RoutePlan& route,
-                               const player::PipelineStats& stats, int64_t nowNs) {
+                               const player::PipelineStats& stats, int64_t nowNs,
+                               const EvidenceContext& ctx) {
         evidenceDiag.mode = "production";
         evidenceDiag.exportedReady = surface.exportedReady();
-        evidenceDiag.elapsedMs = attemptStartedNs < 0 ? -1 : (nowNs - attemptStartedNs) / 1000000;
+        evidenceDiag.elapsedMs = ctx.startedNs < 0 ? -1 : (nowNs - ctx.startedNs) / 1000000;
         evidenceDiag.snapshotSeq = ++evidenceSeq;
         // Resume evidence is only ever what this attempt baselined and observed.
-        evidenceDiag.resumeCallbackBase = resumeCallbackBase;
+        evidenceDiag.resumeCallbackBase = ctx.resumeBase;
         evidenceDiag.resumePending =
-            resumeCallbackBase ? std::optional<bool>(resumePending) : std::nullopt;
+            ctx.resumeBase ? std::optional<bool>(ctx.resumePending) : std::nullopt;
         // The audio switch transaction as this attempt observed it; without one
         // the tracks group publishes nulls instead of an applied-looking state.
-        evidenceDiag.audioSelection =
-            session ? std::optional<player::AudioSelectionResult>(session->audioSelection())
-                    : std::nullopt;
+        evidenceDiag.audioSelection = ctx.audioSelection;
         evidence.observe(snap, route, stats);
         sessionPlayerJson = evidence.json(evidenceDiag);
     };
+    auto liveEvidenceContext = [&]() {
+        EvidenceContext ctx;
+        ctx.startedNs = attemptStartedNs;
+        ctx.resumeBase = resumeCallbackBase;
+        ctx.resumePending = resumePending;
+        if (session) ctx.audioSelection = session->audioSelection();
+        return ctx;
+    };
 
-    // The ONLY session teardown path: resolves cleanup, publishes the FINAL
-    // snapshot and the FINAL adapter sample, then destroys the attempt.
-    // Callers must not touch `session` after this.
-    auto endSession = [&](media::SessionOutcome reason, const std::string& status) {
+    // One attempt whose teardown is running on its own thread. The frame loop
+    // owns this record, never the blocking work: the attempt is finalised on the
+    // frame that observes its teardown complete, and the session is destroyed
+    // then. Several may be outstanding at once (stop, then open another source).
+    struct EndingAttempt {
+        std::unique_ptr<media::PlayerSession> session;
+        media::SessionOutcome reason = media::SessionOutcome::UserStop;
+        std::string status;
+        std::uint64_t attemptId = 0;
+        std::string uri;
+        std::string identity;
+        EvidenceContext evidence;
+    };
+    std::deque<EndingAttempt> ending;
+
+    // The ONLY session teardown path, in two halves. This half starts it and
+    // returns: nothing on the frame thread waits for the subtitle worker join,
+    // the bounded media close or the pipeline unload, so Back stays responsive
+    // while the link is stalled. The attempt's own thread owns all of that work.
+    auto beginEndSession = [&](media::SessionOutcome reason, const std::string& status) {
         if (!session) return;
-        const bool naturalEnd = reason == media::SessionOutcome::NaturalEnd;
-        const std::string uri = sessionUri;
-        std::string stopError;
-        // The span goes in BEFORE the call: this is the path that can block for
-        // seconds (subtitle stop, media close, pipeline unload), and a record of
-        // where we entered is what a "it froze" report is answered from.
-        const std::int64_t stopStartNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                             std::chrono::steady_clock::now().time_since_epoch())
-                                             .count();
+        EndingAttempt entry;
+        entry.reason = reason;
+        entry.status = status;
+        entry.attemptId = currentAttemptId;
+        entry.uri = sessionUri;
+        entry.identity = attemptIdentity;
+        entry.evidence.startedNs = attemptStartedNs;
+        entry.evidence.resumeBase = resumeCallbackBase;
+        entry.evidence.resumePending = resumePending;
+        entry.evidence.audioSelection = session->audioSelection();
         SILO_EVENT(platform::EventCode::SessionStopStarted,
-                   {.attempt = currentAttemptId, .a = static_cast<std::int64_t>(reason)});
-        const bool stopped = session->stop(stopError, reason);
-        const std::int64_t stopUs =
-            (std::chrono::duration_cast<std::chrono::nanoseconds>(
-                 std::chrono::steady_clock::now().time_since_epoch())
-                 .count() -
-             stopStartNs) /
-            1000;
-        // Read the terminal facts from the still-owned attempt: stop() resolved
-        // the cleanup, and the adapter it owns keeps its final counters
-        // (including UNLOADCOMPLETED) after the core is gone.
-        const media::SessionSnapshot terminal = session->snapshot();
-        const player::RoutePlan terminalRoute = session->route();
-        const player::PipelineStats terminalStats = session->pipelineStats();
-        // A teardown that did not happen must not retire the resume point.
-        saveProgress(terminal, naturalEnd && stopped, uri);
-        if (stopped) {
-            SILO_EVENT(platform::EventCode::SessionStopCompleted,
-                       {.attempt = currentAttemptId,
-                        .a = stopUs,
-                        .b = stopError.empty() ? 1 : 0});
-        } else {
-            SILO_EVENT(platform::EventCode::SessionStopFailed,
-                       {.level = platform::Level::Warn,
-                        .attempt = currentAttemptId,
-                        .a = stopUs});
+                   {.attempt = entry.attemptId, .a = static_cast<std::int64_t>(reason)});
+        entry.session = std::move(session);
+        entry.session->beginStop(reason);
+        // The frame loop no longer ticks this attempt, so its transition into the
+        // teardown is published here, where it happened.
+        if (!lastSessionPhase || *lastSessionPhase != media::SessionPhase::Unloading) {
+            SILO_EVENT(platform::EventCode::SessionPhaseChanged,
+                       {.attempt = entry.attemptId,
+                        .a = lastSessionPhase ? static_cast<std::int64_t>(*lastSessionPhase) : -1,
+                        .b = static_cast<std::int64_t>(media::SessionPhase::Unloading)});
+            lastSessionPhase = media::SessionPhase::Unloading;
         }
-        // The terminal outcome with the attempt it belongs to: the fact a "why
-        // did it stop" report is answered from. Outcome and cleanup are separate
-        // numbers, never merged into one verdict.
-        platform::SessionOutcomeId outcome = platform::SessionOutcomeId::Failed;
-        platform::Level level = platform::Level::Warn;
-        switch (reason) {
-            case media::SessionOutcome::NaturalEnd:
-                outcome = platform::SessionOutcomeId::NaturalEnd;
-                level = platform::Level::Info;
-                break;
-            case media::SessionOutcome::Cancelled:
-                outcome = platform::SessionOutcomeId::Cancelled;
-                level = platform::Level::Info;
-                break;
-            case media::SessionOutcome::UserStop:
-                outcome = platform::SessionOutcomeId::UserStop;
-                level = platform::Level::Info;
-                break;
-            default: break;
-        }
-        SILO_EVENT(platform::EventCode::SessionTerminal,
-                   {.level = level,
-                    .attempt = currentAttemptId,
-                    .a = static_cast<std::int64_t>(outcome),
-                    .b = stopped ? 1 : 0});
-        const int64_t stoppedAtNs =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        // The attempt's record is frozen with its outcome, cleanup and EOS
-        // identity; /state keeps answering after the session object is gone.
-        publishEvidence(terminal, terminalRoute, terminalStats, stoppedAtNs);
-        session.reset();
-        lastSessionPhase.reset();
-        attemptStartedNs = -1;
-        sessionUri.clear();
-        attemptIdentity.clear();
-        if (application) {
-            if (!stopped)
-                application->setSourceStatus("Stop failed: " + stopError);
-            else if (!status.empty())
-                application->setSourceStatus(status);
-            else
-                application->setSourceStatus("");
+        ending.push_back(std::move(entry));
+    };
+
+    // The second half: adopt every attempt whose teardown completed. The span
+    // reported is the one the teardown itself measured, across the frames it
+    // ran on, and cleanup stays a separate fact from the playback outcome.
+    auto pollEndSession = [&](int64_t nowNs) {
+        for (auto it = ending.begin(); it != ending.end();) {
+            if (!it->session->teardown().completed.load()) {
+                ++it;
+                continue;
+            }
+            std::string stopError;
+            const bool stopped = it->session->finishStop(stopError);
+            const std::int64_t stopUs = it->session->teardown().durationUs;
+            // Read the terminal facts from the still-owned attempt: finishStop()
+            // resolved the cleanup, and the adapter it owns keeps its final
+            // counters (including UNLOADCOMPLETED) after the core is gone.
+            const media::SessionSnapshot terminal = it->session->snapshot();
+            const player::RoutePlan terminalRoute = it->session->route();
+            const player::PipelineStats terminalStats = it->session->pipelineStats();
+            const bool naturalEnd = it->reason == media::SessionOutcome::NaturalEnd;
+            // A teardown that did not happen must not retire the resume point.
+            saveProgress(it->identity, terminal, naturalEnd && stopped, it->uri);
+            if (stopped) {
+                SILO_EVENT(platform::EventCode::SessionStopCompleted,
+                           {.attempt = it->attemptId,
+                            .a = stopUs,
+                            .b = stopError.empty() ? 1 : 0});
+            } else {
+                SILO_EVENT(platform::EventCode::SessionStopFailed,
+                           {.level = platform::Level::Warn,
+                            .attempt = it->attemptId,
+                            .a = stopUs});
+            }
+            // The terminal outcome with the attempt it belongs to: the fact a
+            // "why did it stop" report is answered from. Outcome and cleanup are
+            // separate numbers, never merged into one verdict.
+            platform::SessionOutcomeId outcome = platform::SessionOutcomeId::Failed;
+            platform::Level level = platform::Level::Warn;
+            switch (it->reason) {
+                case media::SessionOutcome::NaturalEnd:
+                    outcome = platform::SessionOutcomeId::NaturalEnd;
+                    level = platform::Level::Info;
+                    break;
+                case media::SessionOutcome::Cancelled:
+                    outcome = platform::SessionOutcomeId::Cancelled;
+                    level = platform::Level::Info;
+                    break;
+                case media::SessionOutcome::UserStop:
+                    outcome = platform::SessionOutcomeId::UserStop;
+                    level = platform::Level::Info;
+                    break;
+                default: break;
+            }
+            SILO_EVENT(platform::EventCode::SessionTerminal,
+                       {.level = level,
+                        .attempt = it->attemptId,
+                        .a = static_cast<std::int64_t>(outcome),
+                        .b = stopped ? 1 : 0});
+            // The record belongs to this attempt: while a newer attempt owns the
+            // player it publishes its own evidence, and this one only its events.
+            if (it->attemptId == currentAttemptId) {
+                // The attempt's record is frozen with its outcome, cleanup and
+                // EOS identity; /state keeps answering after the session is gone.
+                publishEvidence(terminal, terminalRoute, terminalStats, nowNs, it->evidence);
+                lastSessionPhase.reset();
+                attemptStartedNs = -1;
+                sessionUri.clear();
+                attemptIdentity.clear();
+                resumeCallbackBase.reset();
+                resumePending = false;
+                if (application) {
+                    if (!stopped)
+                        application->setSourceStatus("Stop failed: " + stopError);
+                    else
+                        application->setSourceStatus(it->status);
+                }
+            }
+            it = ending.erase(it);
         }
     };
 
@@ -971,7 +1026,7 @@ int main(int argc, char** argv) {
                        {.level = platform::Level::Warn,
                         .attempt = currentAttemptId,
                         .a = static_cast<std::int64_t>(sourceCategoryOf(req.source.type))});
-            endSession(media::SessionOutcome::Failed, "Cannot play: " + error);
+            beginEndSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
         };
         // The probe reports only what the session observed: the inventory is
@@ -1044,9 +1099,16 @@ int main(int argc, char** argv) {
             resumePending = true;
             return true;
         };
-        playbackBinding.stop = [&](std::string&) {
-            endSession(media::SessionOutcome::UserStop, "Stopped");
+        // Back / an explicit stop: admitted, never awaited. The attempt's own
+        // thread tears it down while the frame loop keeps rendering.
+        playbackBinding.stop = [&](const std::string& status, std::string&) {
+            beginEndSession(media::SessionOutcome::UserStop, status);
             return true;
+        };
+        playbackBinding.stopping = [&] {
+            for (const EndingAttempt& entry : ending)
+                if (!entry.session->teardown().completed.load()) return true;
+            return false;
         };
         playbackBinding.seekTo = [&](std::int64_t targetNs, std::string&) {
             return session && session->seekToNs(targetNs);
@@ -1503,6 +1565,9 @@ int main(int argc, char** argv) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
             const int64_t monoNs =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+            // Adopt every attempt whose teardown completed on its own thread:
+            // this frame never waited for it, it only observed that it finished.
+            pollEndSession(monoNs);
             // The live attempt advances first: its observed facts are this
             // frame's evidence, and a terminal outcome retires the attempt.
             if (session) {
@@ -1526,17 +1591,17 @@ int main(int argc, char** argv) {
                 if (snap.phase == media::SessionPhase::Terminal) {
                     switch (snap.outcome) {
                         case media::SessionOutcome::NaturalEnd:
-                            endSession(media::SessionOutcome::NaturalEnd, "Finished");
+                            beginEndSession(media::SessionOutcome::NaturalEnd, "Finished");
                             break;
                         case media::SessionOutcome::Cancelled:
-                            endSession(media::SessionOutcome::Cancelled, "Cancelled");
+                            beginEndSession(media::SessionOutcome::Cancelled, "Cancelled");
                             break;
                         case media::SessionOutcome::UserStop:
-                            endSession(media::SessionOutcome::UserStop, "Stopped");
+                            beginEndSession(media::SessionOutcome::UserStop, "Stopped");
                             break;
                         default:
-                            endSession(media::SessionOutcome::Failed,
-                                       "Playback failed: " + snap.error);
+                            beginEndSession(media::SessionOutcome::Failed,
+                                            "Playback failed: " + snap.error);
                             break;
                     }
                 }
@@ -1551,7 +1616,7 @@ int main(int argc, char** argv) {
                 if (resumeCallbackBase && resumePending &&
                     stats.playingCallbacks != *resumeCallbackBase)
                     resumePending = false;
-                publishEvidence(snap, session->route(), stats, monoNs);
+                publishEvidence(snap, session->route(), stats, monoNs, liveEvidenceContext());
             }
             // Durable state first: a checkpoint is only resumable once its
             // result committed, so this frame's open decision reads the mirror

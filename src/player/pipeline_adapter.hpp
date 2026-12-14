@@ -221,7 +221,11 @@ struct PipelineStats {
     // terminal for the attempt, no packet is fed afterwards.
     bool setupFailed = false;
     bool unloading = false; // teardown started: no feed is admitted
+    // First-feed setup barrier of the CURRENT generation. `videoSetupGeneration`
+    // is the generation the decision was made for: a decision inherited from the
+    // segment a flush left admits nothing (see audioFeedAdmission).
     VideoSetupGate videoSetup = VideoSetupGate::NotRequired;
+    uint64_t videoSetupGeneration = 0;
     // A Play is reserved for this Load and not dispatched yet. An HDR-deferred
     // resolution keeps it, so a later callback dispatches that Play instead of
     // the attempt silently losing its only one.
@@ -1066,6 +1070,34 @@ inline FeedResult audioFeedAdmission(VideoSetupGate gate) {
         case VideoSetupGate::Failed: return FeedResult::Error;
     }
     return FeedResult::BufferFull;
+}
+
+// Record a setup decision as made for the generation it was made in. Every
+// caller (load, start sequence, seek sequence, deferred retry) goes through
+// here, so a decision can never be read as belonging to another segment.
+inline void setVideoSetupGate(PipelineStats& stats, VideoSetupGate gate) {
+    stats.videoSetup = gate;
+    stats.videoSetupGeneration = stats.generation;
+}
+
+// A flush starts a new segment generation of the same Load. The barrier is
+// re-armed for it: the previous segment's Applied decision must not let audio
+// into a segment whose decode-time and segment setup have not been applied yet.
+// A Load that declared no video has nothing to wait for in any generation.
+inline void rearmVideoSetupGate(PipelineStats& stats) {
+    stats.videoSetup = stats.videoSetup == VideoSetupGate::NotRequired
+                           ? VideoSetupGate::NotRequired
+                           : VideoSetupGate::Pending;
+    stats.videoSetupGeneration = stats.generation;
+}
+
+// The same admission, from the pipeline's own state: a gate decided in a
+// previous generation is not this segment's decision, so dependent audio waits
+// until the generation it belongs to records one.
+inline FeedResult audioFeedAdmission(const PipelineStats& stats) {
+    if (stats.videoSetup == VideoSetupGate::NotRequired) return FeedResult::Ok;
+    if (stats.videoSetupGeneration != stats.generation) return FeedResult::BufferFull;
+    return audioFeedAdmission(stats.videoSetup);
 }
 
 // Feed admission for a setup outcome: only an applied sequence lets the packet

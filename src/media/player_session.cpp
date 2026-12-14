@@ -27,6 +27,11 @@ PlayerSession::PlayerSession(player::MediaIo& io,
     : io_(io), pipeline_(std::move(pipeline)), cfg_(cfg) {}
 
 PlayerSession::~PlayerSession() {
+    // A teardown already running on the attempt's own thread is joined here: the
+    // frame loop it freed never waits for it, and the worker must not outlive the
+    // object it reads.
+    if (teardownThread_.joinable()) teardownThread_.join();
+    if (teardown_.started) return; // the attempt's resources were already reclaimed
     if (subtitle_) subtitle_->stop();
     if (pipelineLoaded_ && pipeline_) {
         std::string err;
@@ -580,6 +585,9 @@ player::PipelineStats PlayerSession::pipelineStats() const {    if (core_) retur
 }
 
 bool PlayerSession::tick(int64_t nowNs) {
+    // Nothing advances an attempt whose teardown is running on its own thread:
+    // this thread must not read state that the teardown owns now.
+    if (teardown_.started) return false;
     if (snapshot_.phase == SessionPhase::Opening) {
         pumpOpen(nowNs);
         publish();
@@ -598,35 +606,46 @@ bool PlayerSession::tick(int64_t nowNs) {
     return snapshot_.phase == SessionPhase::Playing;
 }
 
-bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
+bool PlayerSession::beginStop(SessionOutcome reason) {
     if (snapshot_.phase == SessionPhase::Idle) {
         snapshot_.phase = SessionPhase::Terminal;
         snapshot_.outcome = reason;
         snapshot_.state = reason == SessionOutcome::Failed ? SessionState::Failed
                                                            : SessionState::Stopped;
         snapshot_.cleanup = CleanupResult::NotRequired;
+        teardown_.reset();
+        teardown_.started = true;
+        teardown_.succeeded = true;
+        teardown_.completed = true;
         return true;
     }
-    if (snapshot_.phase == SessionPhase::Terminal &&
-        snapshot_.cleanup == CleanupResult::Failed) {
-        // A failed teardown stays failed: the Unload already reached the ABI
-        // once and its completion never arrived (a second call is forbidden),
-        // so a repeat can neither observe new evidence nor claim success.
-        cleanupError = snapshot_.cleanupError;
-        return false;
-    }
+    // The teardown of this attempt has already been started or resolved: a
+    // repeat reports it, it never runs a second Unload (the adapter forbids a
+    // second Unload and a failed one stays failed).
+    if (teardown_.started) return false;
     // The playback outcome is what was observed; `reason` only names a
     // teardown that started before any completion, failure or cancellation
     // was seen.
     if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = reason;
     snapshot_.phase = SessionPhase::Unloading;
     snapshot_.cleanup = CleanupResult::Pending;
-    // LIFETIME: stop admission, wake and JOIN the subtitle worker here, before
-    // the media attempt it reads from is torn down below. stop() returns only
-    // once that thread is gone, so no subtitle work can touch a closed producer.
-    // The pixels go first: the display must not keep a cue of a session that is
-    // ending.
+    // The pixels go first, on the frame thread that owns the display: the
+    // display must not keep a cue of a session that is ending.
     withdrawSubtitleOverlay();
+    teardown_.reset();
+    teardown_.started = true;
+    // The attempt's own thread owns the blocking part (subtitle worker join,
+    // bounded media close, pipeline unload), so this returns immediately even
+    // when the source never answers.
+    teardownThread_ = std::thread([this] { runTeardown(); });
+    return true;
+}
+
+void PlayerSession::runTeardown() {
+    const auto began = std::chrono::steady_clock::now();
+    // LIFETIME: stop admission, wake and JOIN the subtitle worker here, before
+    // the media attempt it reads from is torn down below. Nothing else may be
+    // running when the producer is closed, so the join happens first.
     if (subtitle_) subtitle_->stop();
 
     std::string unloadError;
@@ -635,14 +654,11 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
     if (core_) {
         // The core owns the started attempt's media teardown.
         unloaded = core_->stop(unloadError);
-        core_.reset();
-        ioOpen_ = false;
     } else {
         if (ioOpen_) {
             io_.cancel(key_);
             io_.close(key_);
             mediaClosed = player::waitMediaClosed(io_, key_, std::chrono::milliseconds(1500));
-            ioOpen_ = false;
         }
         if (pipelineLoaded_ && pipeline_)
             unloaded = pipeline_->unload(kTeardownTimeoutMs, unloadError);
@@ -654,22 +670,52 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
         terminalStats_ = pipeline_->stats();
         hasTerminalSample_ = true;
     }
-    pipelineLoaded_ = false;
-
-    snapshot_.phase = SessionPhase::Terminal;
     const bool cleaned = mediaClosed && unloaded;
     // A close that was never acknowledged is a teardown failure of its own and
     // needs its own reason; the unload error may be empty in that case.
     if (!cleaned && unloadError.empty()) unloadError = "media close was not acknowledged";
-    snapshot_.cleanup = cleaned ? CleanupResult::Succeeded : CleanupResult::Failed;
-    snapshot_.cleanupError = cleaned ? std::string() : unloadError;
-    cleanupError = cleaned ? std::string() : unloadError;
+    teardown_.succeeded = cleaned;
+    teardown_.error = cleaned ? std::string() : unloadError;
+    teardown_.durationUs =
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                             began)
+            .count();
+    // Published last: whoever sees the completion sees the measured result.
+    teardown_.completed = true;
+}
+
+bool PlayerSession::finishStop(std::string& cleanupError) {
+    if (!teardown_.started || !teardown_.completed.load()) return false;
+    if (teardownThread_.joinable()) teardownThread_.join();
+    // The attempt is gone: its core and the producer attempt it owned are
+    // released here, on the frame thread, after the teardown proved them.
+    core_.reset();
+    ioOpen_ = false;
+    pipelineLoaded_ = false;
+    const bool cleaned = teardown_.succeeded;
+    // An attempt that never owned a resource (a stop before anything opened)
+    // owes no cleanup and keeps saying so.
+    const bool owed = snapshot_.cleanup != CleanupResult::NotRequired;
+    snapshot_.phase = SessionPhase::Terminal;
+    snapshot_.cleanup = !cleaned ? CleanupResult::Failed
+                        : owed  ? CleanupResult::Succeeded
+                                : CleanupResult::NotRequired;
+    snapshot_.cleanupError = cleaned ? std::string() : teardown_.error;
+    cleanupError = snapshot_.cleanupError;
     snapshot_.state = snapshot_.outcome == SessionOutcome::Failed ? SessionState::Failed
                                                                  : SessionState::Stopped;
     // The published terminal snapshot survives the destroyed core: the playback
     // outcome and the cleanup result stay independent fields.
     terminalSnapshot_ = snapshot_;
     return cleaned;
+}
+
+bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
+    // A teardown that is already running is awaited here, not restarted, and a
+    // failed one stays failed (its Unload already reached the ABI once).
+    if (!teardown_.started) beginStop(reason);
+    if (teardownThread_.joinable()) teardownThread_.join();
+    return finishStop(cleanupError);
 }
 
 } // namespace media

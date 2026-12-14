@@ -406,6 +406,42 @@ TEST_CASE("adapter contract: deferred_video_setup_blocks_audio") {
     CHECK(player::audioFeedAdmission(stats.videoSetup) == FeedResult::Ok);
 }
 
+TEST_CASE("adapter contract: setup decisions are generation-specific") {
+    using player::VideoSetupGate;
+    player::PipelineStats stats;
+    stats.generation = 7;
+    player::setVideoSetupGate(stats, VideoSetupGate::Applied);
+    CHECK(player::audioFeedAdmission(stats) == FeedResult::Ok);
+
+    // A flush starts generation 8: the Applied decision made for generation 7
+    // must not admit dependent audio into a segment whose decode-time and
+    // segment setup have not been applied yet.
+    stats.generation = 8;
+    CHECK(player::audioFeedAdmission(stats) == FeedResult::BufferFull);
+    // The flush itself re-arms the barrier for the new generation instead of
+    // leaving the previous value available.
+    player::rearmVideoSetupGate(stats);
+    CHECK(stats.videoSetup == VideoSetupGate::Pending);
+    CHECK(stats.videoSetupGeneration == 8);
+    CHECK(player::audioFeedAdmission(stats) == FeedResult::BufferFull);
+
+    // The new segment's own applied setup admits audio again, and a refused one
+    // refuses it in this generation only.
+    player::setVideoSetupGate(stats, VideoSetupGate::Applied);
+    CHECK(player::audioFeedAdmission(stats) == FeedResult::Ok);
+    stats.generation = 9;
+    player::rearmVideoSetupGate(stats);
+    player::setVideoSetupGate(stats, VideoSetupGate::Failed);
+    CHECK(player::audioFeedAdmission(stats) == FeedResult::Error);
+
+    // A Load that declared no video has nothing to wait for in any generation.
+    player::PipelineStats noVideo;
+    noVideo.generation = 3;
+    player::setVideoSetupGate(noVideo, VideoSetupGate::NotRequired);
+    noVideo.generation = 4;
+    CHECK(player::audioFeedAdmission(noVideo) == FeedResult::Ok);
+}
+
 TEST_CASE("adapter contract: feedReady follows accepted Play, not observation") {
     DispatchFixture f;
     f.registerLoad(1);

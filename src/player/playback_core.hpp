@@ -341,9 +341,10 @@ private:
     // segment, acknowledged producer setup, accepted transport and no blocking
     // or refused HDR declaration.
     bool mayPump(const PipelineStats& st) const;
-    // Pop handed-off packets into the queues, bounded per tick and paced by
-    // the scheduler; nothing is converted or decoded here.
-    bool drainFromIo(int64_t nowNs);
+    // Pop handed-off packets into the queues, bounded per tick; nothing is
+    // converted or decoded here. Each lane is drained against its own room, so
+    // a full lane never withholds the other one's evidence.
+    bool drainFromIo();
     void feedQueues(int64_t nowNs);
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
@@ -410,9 +411,11 @@ private:
     AttemptKey queuedKey_;
     CoreSnapshot snap_;
     bool eofSeen_ = false;      // EndOfInput observed from the producer
-    uint64_t eofWatermark_ = 0; // last sequence the producer pushed
-    // The final video packet was accepted and presented, and no more video can
-    // arrive: what follows is a legitimate audio tail, not a stalled picture.
+    uint64_t eofWatermark_ = 0; // last sequence the producer pushed: the fence
+                                // natural EOS is proven against
+    // Nothing is left to submit for the picture and everything fed was
+    // presented: what follows is a legitimate audio tail, not a stalled
+    // picture. EndOfInput is not required (see pumpMedia).
     bool audioTail_ = false;
     AudioSwitch audioSwitch_;
     AudioSelectionResult audioSel_;

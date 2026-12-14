@@ -173,11 +173,12 @@ public:
             stats_.playDuplicates = 0;
             stats_.playCalls = 0;
             stats_.initialPlayPending = false;
-            // Audio may not be fed before this load's video setup applies.
-            stats_.videoSetup = spec.videoCodec.empty() ? VideoSetupGate::NotRequired
-                                                        : VideoSetupGate::Pending;
             stats_.startup.clear();
             stats_.generation++;
+            // Audio may not be fed before this load's video setup applies, and
+            // the barrier belongs to the generation this Load creates.
+            setVideoSetupGate(stats_, spec.videoCodec.empty() ? VideoSetupGate::NotRequired
+                                                              : VideoSetupGate::Pending);
             // The required HDR declaration is established BEFORE the Load ABI:
             // an inline LOADCOMPLETED can arrive from inside Load() and must
             // not admit Play before the adapter knows signalling is required.
@@ -360,7 +361,7 @@ public:
             FeedResult admission = FeedResult::Ok;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                admission = audioFeedAdmission(stats_.videoSetup);
+                admission = audioFeedAdmission(stats_);
                 if (admission != FeedResult::Ok) {
                     // Retained, not refused: the head is the same packet on the
                     // next attempt.
@@ -516,6 +517,9 @@ public:
             // A flush starts a new segment generation: fence every older
             // EOS callback so it cannot settle a request made after this.
             stats_.generation++;
+            // The new segment owes its own video setup: the decision the segment
+            // it left made can no longer admit dependent audio.
+            rearmVideoSetupGate(stats_);
             // The published presentation belongs to the old segment: the
             // pipeline keeps it until the next FRAMEREADY, so a late sample
             // would otherwise look fresh after the seek.
@@ -733,7 +737,12 @@ private:
         const SegResult r = trySendSegmentEvent(api);
         const SetupOutcome outcome =
             classifySetup(pendingSegTtdOk_, r == SegResult::Ok, r == SegResult::NullPipeline);
-        if (outcome == SetupOutcome::Deferred) return outcome; // retry next video feed
+        if (outcome == SetupOutcome::Deferred) {
+            // Still owed for this generation: dependent audio keeps waiting.
+            std::lock_guard<std::mutex> lock(mutex_);
+            setVideoSetupGate(stats_, VideoSetupGate::Pending);
+            return outcome;
+        }
         pendingSeg_ = false;
         if (!pendingSegIsStart_)
             seek_.onRetryResult(pendingSegTtdOk_, r == SegResult::Ok);
@@ -741,7 +750,7 @@ private:
         if (outcome == SetupOutcome::Applied) {
             // The decoder setup applied (startup or seek): dependent audio may
             // follow it.
-            stats_.videoSetup = VideoSetupGate::Applied;
+            setVideoSetupGate(stats_, VideoSetupGate::Applied);
             publishFeedReadiness(stats_);
             // A deferred STARTUP segment is not a seek: keep the counters
             // honest about which sequence actually completed.
@@ -764,7 +773,7 @@ private:
             // Startup and seek share this deferred retry.
             if (pendingSegIsStart_) {
                 stats_.setupFailed = true;
-                stats_.videoSetup = VideoSetupGate::Failed;
+                setVideoSetupGate(stats_, VideoSetupGate::Failed);
                 publishFeedReadiness(stats_);
                 stats_.startup.record(monotonicNowMs(), stats_.generation, "startSequenceRetry",
                                      "failed");
@@ -856,7 +865,7 @@ private:
         if (outcome == SetupOutcome::Applied) {
             stats_.startSegmentAccepted++;
             // The video segment setup applied: dependent audio may follow.
-            stats_.videoSetup = VideoSetupGate::Applied;
+            setVideoSetupGate(stats_, VideoSetupGate::Applied);
             publishFeedReadiness(stats_);
             stats_.lastEvent = "start-applied";
         } else if (outcome == SetupOutcome::Deferred) {
@@ -864,10 +873,11 @@ private:
             pendingSegTtdOk_ = ttd;
             pendingSegPts_ = ptsNs;
             pendingSegIsStart_ = true;
+            setVideoSetupGate(stats_, VideoSetupGate::Pending);
             stats_.lastEvent = "start-deferred";
         } else {
             stats_.setupFailed = true;
-            stats_.videoSetup = VideoSetupGate::Failed;
+            setVideoSetupGate(stats_, VideoSetupGate::Failed);
             publishFeedReadiness(stats_);
             stats_.lastError = ttd ? "sendSegmentEvent failed during startup"
                                    : "setTimeToDecode failed during startup";
@@ -891,11 +901,14 @@ private:
         std::lock_guard<std::mutex> lock(mutex_);
         stats_.seeksApplied++;
         // A seek applies the same decoder setup the first feed needs, so the
-        // audio barrier follows its outcome too.
+        // audio barrier follows its outcome too: applied admits dependent
+        // audio, pending keeps it waiting, failed refuses it.
         if (outcome == SetupOutcome::Applied) {
-            stats_.videoSetup = VideoSetupGate::Applied;
-        } else if (outcome == SetupOutcome::Failed) {
-            stats_.videoSetup = VideoSetupGate::Failed;
+            setVideoSetupGate(stats_, VideoSetupGate::Applied);
+        } else if (outcome == SetupOutcome::Deferred) {
+            setVideoSetupGate(stats_, VideoSetupGate::Pending);
+        } else {
+            setVideoSetupGate(stats_, VideoSetupGate::Failed);
         }
         publishFeedReadiness(stats_);
         if (seg == SegResult::Ok) {

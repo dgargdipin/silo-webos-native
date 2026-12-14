@@ -1593,6 +1593,105 @@ TEST_CASE("QA a two second music tail drains after the last video frame") {
     CHECK(ticks < 2000);
 }
 
+TEST_CASE("a long audio tail drains to a natural end") {
+    // The music outlives the picture by a minute: far longer than the feed-ahead
+    // horizon, and longer than the application audio queue can hold. The tail is
+    // paced on its own accepted media, so every packet still reaches the decoder
+    // and the attempt finishes through the producer's own EndOfInput.
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    for (int t = 0; t < 60000; t += 20) {
+        if (t < 3000 && t % 40 == 0) io.pushVideo(0, t * 1000000LL);
+        if (t % 60 == 0) io.pushAudio(1, t * 1000000LL);
+    }
+    int audioPackets = 0;
+    for (int t = 0; t < 60000; t += 60) ++audioPackets;
+
+    bool eof = false;
+    const int ticks = runUntil(core, clock, [&] {
+        if (!eof && io.packetCount() == 0) {
+            io.publishEndOfInput(io.lastSequence());
+            eof = true;
+        }
+        return core.snapshot().state == player::CoreState::Done ||
+               core.snapshot().state == player::CoreState::Failed;
+    }, 5000);
+
+    const player::CoreSnapshot& snap = core.snapshot();
+    REQUIRE(eof);
+    CAPTURE(snap.error);
+    CAPTURE(snap.fedAudio);
+    CAPTURE(snap.fedVideo);
+    CHECK(snap.state == player::CoreState::Done);
+    CHECK(snap.error.empty());
+    CHECK(snap.fedVideo == 75);
+    CHECK(snap.fedAudio == static_cast<uint64_t>(audioPackets)); // the whole tail
+    CHECK(adapter.eosCalls == 1); // a settled EOS, never a watchdog
+    CHECK(ticks < 5000);
+}
+
+TEST_CASE("a full lane cannot stall the other lane") {
+    ScriptedMediaIo io;
+    io.perKindLanes = true; // the producer hands off video and audio on their own lanes
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.refuseAudio = true; // the pipeline refuses audio: its queue fills
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.audioLimits.maxPackets = 2; // the audio lane fills at once
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    // The audio lane is already full when the video arrives behind it.
+    for (int i = 0; i < 20; ++i) io.pushAudio(1, i * 100000000LL);
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; });
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+    for (int i = 0; i < 20; ++i) io.pushVideo(0, i * 100000000LL);
+
+    const int ticks = runUntil(core, clock,
+                               [&] { return core.snapshot().fedVideo >= 20; }, 2000);
+    CAPTURE(core.snapshot().fedVideo);
+    CAPTURE(core.snapshot().refused);
+    CAPTURE(core.snapshot().error);
+    CHECK(core.snapshot().fedVideo == 20); // every video packet was read and fed
+    CHECK(core.snapshot().state != player::CoreState::Failed);
+    CHECK(ticks < 2000);
+}
+
+TEST_CASE("a genuine stall still fails bounded with a distinct reason") {
+    // No EndOfInput ever becomes visible (the source stalled) and no audio is
+    // accepted: the picture runs dry and nothing follows. That is a stall, and it
+    // is named as one instead of looking like a finished audio tail.
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.refuseAudio = true;
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.stallTimeoutNs = 50000000; // 50 ms
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    REQUIRE(core.start({}, error));
+    scriptMusicTail(io);
+
+    const int ticks = runUntil(core, clock, [&] {
+        return core.snapshot().state == player::CoreState::Failed;
+    }, 2000);
+
+    const player::CoreSnapshot& snap = core.snapshot();
+    REQUIRE(snap.state == player::CoreState::Failed);
+    CAPTURE(snap.error);
+    CHECK(ticks < 2000);
+    CHECK(snap.error.find("picture exhausted") != std::string::npos);
+    CHECK(snap.error.find("audio tail") == std::string::npos);
+    CHECK(adapter.eosCalls == 0);
+}
+
 TEST_CASE("m3 core fails an audio tail that stops arriving after the last video frame") {
     ScriptedMediaIo io;
     io.inventory = mediaInventory();

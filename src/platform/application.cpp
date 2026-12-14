@@ -229,10 +229,13 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             // The settings the caller may own are not part of this chrome.
             return;
         case ui::PlayerHud::Result::Kind::Back:
-            // The HUD was hidden, so Back leaves playback.
-            player_.stop(error);
+            // The HUD was hidden, so Back leaves playback. The attempt's teardown
+            // runs on its own thread: Back returns now and the frame loop keeps
+            // rendering while the media close and the unload finish.
+            player_.stop("Stopped", error);
             finishAttempt();
-            shell_->setSourceStatus("Stopped");
+            shell_->setSourceStatus(player_.stopping && player_.stopping() ? kStoppingStatus
+                                                                          : "Stopped");
             return;
         case ui::PlayerHud::Result::Kind::None:
             return;
@@ -420,9 +423,13 @@ std::string Application::hudMenuName() const {
 }
 
 void Application::cancelPending(const std::string& status) {
+    bool stopping = false;
     if (phase_ == Phase::Probing || phase_ == Phase::Playing || phase_ == Phase::Deciding) {
         std::string error;
-        player_.stop(error); // a late probing result must not keep the plane
+        // A late probing result must not keep the plane. The teardown runs on
+        // the attempt's own thread, so this returns without waiting for it.
+        player_.stop(status, error);
+        stopping = player_.stopping && player_.stopping();
         shell_->playerInputChanged();
     }
     pendingUri_.clear();
@@ -434,7 +441,7 @@ void Application::cancelPending(const std::string& status) {
     // resume fact.
     resume_ = debugapi::ResumeState{};
     phase_ = Phase::Idle;
-    shell_->setSourceStatus(status);
+    shell_->setSourceStatus(stopping ? kStoppingStatus : status);
 }
 
 void Application::finishAttempt() {

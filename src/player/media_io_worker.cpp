@@ -52,6 +52,10 @@ struct MediaIoWorker::Impl {
         // attempt that owns the resources, not for whatever key is current now.
         AttemptKey closeKey;
         std::stop_source stop;
+        // A seek interrupts the read in flight instead of waiting for its next
+        // packet boundary: the interrupt reaches the transfer through the same
+        // predicate cancel() uses, and is spent by the command it woke.
+        std::atomic<bool> interruptRead{false};
         std::atomic<bool> cancelled{false};
         std::atomic<bool> closing{false};
         std::atomic<bool> failed{false};
@@ -149,6 +153,10 @@ struct MediaIoWorker::Impl {
                     : key.segment == attempt.key.segment && key.trackRevision > attempt.key.trackRevision;
             if (!forward || !handoff.advanceAttempt(key)) return false;
             attempt.key = key;
+            // A replacement seek must not wait for a stalled read: the read loop
+            // is woken through the interrupt it observes, which the command it
+            // woke spends before it runs.
+            if (kind == Command::Kind::Seek) attempt.interruptRead = true;
         } else if (key != attempt.key) {
             // Preparation works with the attempt's current identity.
             return false;
@@ -230,6 +238,9 @@ struct MediaIoWorker::Impl {
                 if (live && command.attempt == live) {
                     const bool advancesIdentity = command.kind == Command::Kind::Seek ||
                                                   command.kind == Command::Kind::Select;
+                    // The read this command interrupted is over: the interrupt is
+                    // spent here so the command (and the read after it) runs.
+                    if (advancesIdentity) command.attempt->interruptRead = false;
                     if (!advancesIdentity || command.key == key) execute(command, key, stop);
                 }
             }
@@ -273,7 +284,7 @@ struct MediaIoWorker::Impl {
         // Both cancellation paths observe the same attempt: the predicate for
         // FFmpeg's interrupt callback, the stop_source for curl's transfers.
         const CancelCheck cancelled = [live = attempt] {
-            return live->cancelled.load() || live->closing.load();
+            return live->cancelled.load() || live->closing.load() || live->interruptRead.load();
         };
         std::string error;
         const bool opened = isHttpResource(resource)
@@ -548,6 +559,9 @@ struct MediaIoWorker::Impl {
     }
 
     void readLoop(AttemptKey key, Attempt& attempt, std::stop_token stop) {
+        // Every read loop starts un-interrupted: the seek that interrupted the
+        // previous one already spent its request.
+        attempt.interruptRead = false;
         for (;;) {
             if (stop.stop_requested() || attempt.cancelled || attempt.closing || attempt.failed) return;
             // A queued seek/select/close is applied at this packet boundary
@@ -719,20 +733,28 @@ struct MediaIoWorker::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             key = attempt.closeKey;
         }
-        reading = false;
+        // Only the attempt that owns the demuxer may stop the read loop and
+        // release the producer: reclaiming a superseded attempt must leave the
+        // attempt that is reading now untouched.
         if (owner && owner.get() == &attempt) {
+            reading = false;
             demuxer.close();
             converter.reset();
             owner.reset();
         }
         {
+            // The retained cues belong to the attempt the subtitle lane was
+            // opened for: a superseded attempt's reclamation discards nothing
+            // of the current one's delivery.
             std::lock_guard<std::mutex> lock(subtitleMutex);
-            subtitleEndOfInput = true;
-            subtitleStaleDropped += subtitleLane.size() + subtitleBacklog.size();
-            subtitleLane.clear();
-            subtitleBytes = 0;
-            subtitleBacklog.clear();
-            subtitleBacklogBytes = 0;
+            if (subtitleKey.session == key.session) {
+                subtitleEndOfInput = true;
+                subtitleStaleDropped += subtitleLane.size() + subtitleBacklog.size();
+                subtitleLane.clear();
+                subtitleBytes = 0;
+                subtitleBacklog.clear();
+                subtitleBacklogBytes = 0;
+            }
         }
         IoEvent event;
         event.kind = IoEvent::Kind::Closed;
@@ -920,13 +942,17 @@ void MediaIoWorker::cancel(AttemptKey key) noexcept {
         }
     }
     {
-        // A cancelled attempt's cues belong to a delivery that ended.
+        // The cues belong to the attempt that owns the subtitle lane: cancelling
+        // an obsolete key must leave the current attempt's delivery intact.
         std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
-        impl_->subtitleStaleDropped += impl_->subtitleLane.size() + impl_->subtitleBacklog.size();
-        impl_->subtitleLane.clear();
-        impl_->subtitleBytes = 0;
-        impl_->subtitleBacklog.clear();
-        impl_->subtitleBacklogBytes = 0;
+        if (impl_->subtitleKey.session == key.session) {
+            impl_->subtitleStaleDropped +=
+                impl_->subtitleLane.size() + impl_->subtitleBacklog.size();
+            impl_->subtitleLane.clear();
+            impl_->subtitleBytes = 0;
+            impl_->subtitleBacklog.clear();
+            impl_->subtitleBacklogBytes = 0;
+        }
     }
     impl_->handoff.cancel(key);
     impl_->commandCv.notify_all();

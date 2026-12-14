@@ -504,7 +504,7 @@ private:
             return true;
         };
         binding.resume = [this](std::string&) { return session_ && session_->play(); };
-        binding.stop = [this](std::string&) {
+        binding.stop = [this](const std::string&, std::string&) {
             endSession(media::SessionOutcome::UserStop, "Stopped");
             ++applicationStops_;
             return true;

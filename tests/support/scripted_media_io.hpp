@@ -19,7 +19,10 @@ namespace testsupport {
 // one observed event and a controller cannot pass by inventing a fact of its
 // own. Commands are recorded in arrival order, which is how a test proves the
 // controller posted a command instead of touching media itself.
-class ScriptedMediaIo final : public player::MediaIo {
+// Not `final`: a test that needs one producer behaviour parked (the media close
+// that keeps a teardown outstanding, say) extends it instead of re-implementing
+// the whole script.
+class ScriptedMediaIo : public player::MediaIo {
 public:
     // ---- script ----
     // Published by open() as the immutable probe inventory.
@@ -36,6 +39,10 @@ public:
     // false: the acknowledgement is the test's to deliver (completeSelect()),
     // which is how a switch is observed to be pending without evidence.
     bool publishSelectCompleted = false;
+    // The real handoff has one lane per stream kind, so a consumer may take the
+    // video head while the audio lane is full. Off by default: the scripted
+    // order is one interleaved queue, which is stricter than the producer.
+    bool perKindLanes = false;
     // Subtitle lane script: admission only (no cue is ever produced).
     bool subtitleSelectOk = true;
     int subtitleSelects = 0;
@@ -125,6 +132,17 @@ public:
     }
 
     std::optional<player::IoPacket> pollPacket(player::StreamKind kind) override {
+        if (perKindLanes) {
+            // One lane per kind, as the real handoff has: the head of another
+            // lane does not withhold this one.
+            for (auto it = packets_.begin(); it != packets_.end(); ++it) {
+                if (it->packet.kind != kind) continue;
+                player::IoPacket packet = std::move(*it);
+                packets_.erase(it);
+                return packet;
+            }
+            return std::nullopt;
+        }
         // Head of line: the producer hands off media in one interleaved order.
         if (packets_.empty() || packets_.front().packet.kind != kind) return std::nullopt;
         player::IoPacket packet = std::move(packets_.front());

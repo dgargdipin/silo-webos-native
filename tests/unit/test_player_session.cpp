@@ -1,7 +1,9 @@
 #include <doctest.h>
 
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -958,4 +960,112 @@ TEST_CASE("a seek and an off withdraw the subtitle overlay on the same call") {
     CHECK(f.session->subtitleState().selected == -1);
 
     REQUIRE(f.session->stop(f.error));
+}
+
+namespace {
+
+// A producer that parks in close() until the test releases it: the attempt's
+// teardown is genuinely outstanding (the media close cannot be proven) while the
+// frame loop must keep running.
+struct ParkedCloseIo : ScriptedMediaIo {
+    std::mutex mutex;
+    std::condition_variable cv;
+    bool released = false;
+
+    void close(player::AttemptKey key) noexcept override {
+        {
+            std::unique_lock<std::mutex> lock(mutex);
+            cv.wait(lock, [&] { return released; });
+        }
+        ++closes;
+        calls.push_back("close");
+        if (publishClosed && key == lastKey) publish(player::IoEvent::Kind::Closed, key);
+    }
+    void releaseClose() {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            released = true;
+        }
+        cv.notify_all();
+    }
+};
+
+bool waitTeardown(const media::PlayerSession& session,
+                  std::chrono::milliseconds timeout = 10000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!session.teardown().completed.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+} // namespace
+
+TEST_CASE("back returns control before teardown completes") {
+    ParkedCloseIo io;
+    io.inventory = mediaInventory();
+    auto adapter = std::make_unique<FakeAdapter>();
+    FakeAdapter* fake = adapter.get();
+    media::PlayerSession session(io, std::move(adapter));
+    std::string error;
+    REQUIRE(session.open(SessionFixture::request(), error));
+    int64_t nowNs = steadyNs();
+    REQUIRE(session.tick(nowNs));
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Playing);
+
+    // Back: the teardown is started on the attempt's own thread and this call
+    // returns long before the media close is proven (the producer is parked).
+    const auto began = std::chrono::steady_clock::now();
+    REQUIRE(session.beginStop(media::SessionOutcome::UserStop));
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+    CHECK(elapsed < 500ms);
+    CHECK(session.stopping());
+    CHECK_FALSE(session.teardown().completed.load());
+    CHECK(session.snapshot().phase == media::SessionPhase::Unloading);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Pending);
+    // A second Back is reported, never restarted: one attempt, one teardown.
+    CHECK_FALSE(session.beginStop(media::SessionOutcome::UserStop));
+
+    // The frame loop keeps servicing this attempt without waiting for it.
+    CHECK_FALSE(session.tick(nowNs + 1000000));
+
+    io.releaseClose();
+    REQUIRE(waitTeardown(session));
+    std::string cleanupError;
+    CHECK(session.finishStop(cleanupError));
+    CHECK(cleanupError.empty());
+    CHECK(session.teardown().durationUs >= 0);
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(session.snapshot().cleanup == media::CleanupResult::Succeeded);
+    CHECK(fake->unloads == 1); // the unload ran, once, on the attempt's thread
+    CHECK(session.hasTerminalSample());
+}
+
+TEST_CASE("a stalled link cannot block the frame loop") {
+    // The same parked close, timed the way the frame loop experiences it: every
+    // frame's work returns while the producer owes its acknowledgement.
+    ParkedCloseIo io;
+    io.inventory = mediaInventory();
+    auto adapter = std::make_unique<FakeAdapter>();
+    media::PlayerSession session(io, std::move(adapter));
+    std::string error;
+    REQUIRE(session.open(SessionFixture::request(), error));
+    int64_t nowNs = steadyNs();
+    REQUIRE(session.tick(nowNs));
+    REQUIRE(session.snapshot().phase == media::SessionPhase::Playing);
+
+    REQUIRE(session.beginStop(media::SessionOutcome::UserStop));
+    // Ten frames pass while the link never answers. Each one costs its own work
+    // and nothing more: no frame waits for the media close.
+    const auto began = std::chrono::steady_clock::now();
+    for (int frame = 0; frame < 10; ++frame) session.tick(nowNs + (frame + 1) * 1000000LL);
+    const auto elapsed = std::chrono::steady_clock::now() - began;
+    CHECK(elapsed < 500ms);
+    CHECK_FALSE(session.teardown().completed.load()); // still stalled, still running
+
+    io.releaseClose();
+    REQUIRE(waitTeardown(session));
+    std::string cleanupError;
+    CHECK(session.finishStop(cleanupError));
 }

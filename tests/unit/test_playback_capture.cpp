@@ -104,7 +104,7 @@ platform::PlayerBinding playbackBinding() {
     b.poll = [](std::string&) { return platform::PlayerBinding::OpenState::Opened; };
     b.pause = [](std::string&) { return true; };
     b.resume = [](std::string&) { return true; };
-    b.stop = [](std::string&) { return true; };
+    b.stop = [](const std::string&, std::string&) { return true; };
     b.seekTo = [](std::int64_t, std::string&) { return true; };
     b.active = [] { return true; };
     b.hudModel = [] {

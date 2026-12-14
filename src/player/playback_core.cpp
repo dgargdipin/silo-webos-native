@@ -22,6 +22,13 @@ bool freshTransportObserved(uint64_t baseline, const PipelineStats& now) {
 
 int64_t distanceTo(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
 
+// Whether a lane can take another packet at all. Each lane is drained against
+// its own room, so neither a full audio horizon nor a full video queue can stop
+// the other lane from being read (and from reaching the producer's EOF).
+bool laneHasRoom(const PacketQueue& q) {
+    return q.size() < q.limits().maxPackets && q.bytes() < q.limits().maxBytes;
+}
+
 int64_t steadyNs() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -427,35 +434,26 @@ bool PlaybackCore::mayPump(const PipelineStats& st) const {
            !hdrSignallingBlocks(st.hdrState) && !hdrSignallingFailed(st.hdrState);
 }
 
-bool PlaybackCore::drainFromIo(int64_t nowNs) {
+bool PlaybackCore::drainFromIo() {
     const AudioRoute& audio = feedAudioRoute();
-    // Every stream that has a queued head is blocked by the horizon or a
-    // backoff: taking more would only grow the queues. A stream with an empty
-    // queue may still have packets in the handoff, so it keeps reading.
-    const bool allQueuedBlocked = videoQ_.head() != nullptr &&
-                                  (!audio.attached() || audioQ_.head() != nullptr) &&
-                                  sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_) > 0;
-    if (allQueuedBlocked) return true;
-
     // EndOfInput may arrive while its packets are still in the handoff, so
     // the loop is bounded by work, not by the event (the watermark below
-    // decides when the segment is really drained).
+    // decides when the segment is really drained). The queues are the bound:
+    // reading ahead into them is what lets the producer reach its own end.
     for (int i = 0; i < cfg_.maxReadsPerTick; ++i) {
-        // A retained packet must be placed before taking anything new, or the
-        // producer advances past it and the packet is lost.
+        // A retained packet must be placed before its lane takes anything new,
+        // or the producer advances past it and the packet is lost.
         if (pending_) {
             Packet retry = *pending_;
-            if (!pushPacket(std::move(retry))) break;
-            pending_.reset();
+            if (pushPacket(std::move(retry))) pending_.reset();
         }
-        if (videoQ_.size() >= videoQ_.limits().maxPackets ||
-            audioQ_.size() >= audioQ_.limits().maxPackets)
-            break;
-
-        // Video first, then audio: both lanes are bounded, so a missing kind
-        // never hides the other one.
-        std::optional<IoPacket> next = io_.pollPacket(StreamKind::Video);
-        if (!next) next = io_.pollPacket(StreamKind::Audio);
+        // Video first, then audio, each only while its own lane has room: a
+        // full or compressed lane stops itself, never the other one.
+        std::optional<IoPacket> next;
+        if ((!pending_ || pending_->kind != StreamKind::Video) && laneHasRoom(videoQ_))
+            next = io_.pollPacket(StreamKind::Video);
+        if (!next && (!pending_ || pending_->kind != StreamKind::Audio) && laneHasRoom(audioQ_))
+            next = io_.pollPacket(StreamKind::Audio);
         if (!next) break;
         if (next->key != key_) {
             // Evidence from an attempt this core does not own is not media.
@@ -806,9 +804,12 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             if (audioTail_) {
                 // The picture is final and the music is still arriving: only
                 // the tail can progress, and a tail that stops arriving is
-                // still a stall.
+                // still a stall. A picture that ran dry before the producer
+                // reached its end is named as that, never as a finished tail.
                 if (nowNs - lastProgressNs_ > cfg_.stallTimeoutNs)
-                    fail("audio tail stalled after the last video frame");
+                    fail(eofSeen_ ? "audio tail stalled after the last video frame"
+                                  : "picture exhausted and no further media arrived before "
+                                    "the producer reached its end");
                 return;
             }
             // Legitimate stops are phase changes (pause, drain, seek); here
@@ -865,14 +866,19 @@ void PlaybackCore::pumpMedia(int64_t nowNs) {
     const PipelineStats st = pipe_.stats();
     if (!mayPump(st)) return;
 
-    if (!drainFromIo(nowNs)) return;
-    // The last picture is not always the end of the media: once EndOfInput is
-    // observed, no video is left to submit and the picture presented everything
-    // it was given, the video stream cannot produce again. Gated on those three
-    // facts, so a mid-film freeze is still a stall.
-    audioTail_ = eofSeen_ && videoQ_.empty() &&
-                 (!pending_ || pending_->kind == StreamKind::Audio) &&
-                 (!hasFedVideoPts_ || (havePresentation_ && lastPresentationNs_ >= lastFedVideoPtsNs_));
+    if (!drainFromIo()) return;
+    // The last picture is not always the end of the media. Once no video packet
+    // is left to submit (queued or retained) and the picture presented
+    // everything it was given, this attempt holds no further picture: the video
+    // stream cannot produce again. EndOfInput is deliberately not required here,
+    // because the producer only publishes it after reading the whole source, and
+    // a long audio tail cannot be read while the picture clock that paced the
+    // feed has stopped. A mid-film freeze is still caught: while more video is
+    // queued or has not been presented yet, this is false and the stall
+    // watchdog names the picture instead.
+    audioTail_ = videoQ_.empty() && (!pending_ || pending_->kind == StreamKind::Audio) &&
+                 havePresentation_ &&
+                 (!hasFedVideoPts_ || lastPresentationNs_ >= lastFedVideoPtsNs_);
     sched_.setAudioTail(audioTail_);
     feedQueues(nowNs);
     if (tailProgressed_) {

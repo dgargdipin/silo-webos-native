@@ -71,6 +71,10 @@ struct StubPlayer {
     platform::ResumeFacts resumeData;
     int startCalls = 0;
     std::int64_t startPositionNs = -1;
+    // The wording the teardown completion will publish, and whether the
+    // teardown is still running after the stop was admitted.
+    std::string stopStatus;
+    bool teardownRunning = false;
     int seekChapterIndex = -1;
     // The observed position the HUD reports (chapter maths reads it).
     std::int64_t positionNs = 60'000'000'000LL;
@@ -126,12 +130,16 @@ struct StubPlayer {
             paused = false;
             return true;
         };
-        b.stop = [this](std::string&) {
+        b.stop = [this](const std::string& status, std::string&) {
             calls.push_back("stop");
             ++stopCalls;
             active = false;
+            stopStatus = status;
             return true;
         };
+        // The attempt's teardown is still running on its own thread: the
+        // controller shows it and never waits for it.
+        b.stopping = [this] { return teardownRunning; };
         b.seekTo = [this](std::int64_t targetNs, std::string&) {
             calls.push_back("seek");
             seekTarget = targetNs;
@@ -823,5 +831,30 @@ TEST_CASE("the state publishes the HUD's own elements during playback") {
     CHECK(elementText(app.snapshot(), "source-0") != nullptr);
     CHECK(elementText(app.snapshot(), "player-hud-play") == nullptr);
     CHECK(app.snapshot().state.ui.hudMenu == "none");
+    removeSources(list);
+}
+
+TEST_CASE("back leaves playback while the teardown is still running") {
+    const auto list = sourcesWithOneMedia("stopping");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    // The attempt's teardown is outstanding: Back must return the viewer to the
+    // list and say so, not hold the frame loop until the media close finishes.
+    player.teardownRunning = true;
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart, kReady); // hides the chrome
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    CHECK(player.stopCalls == 1);
+    CHECK(player.stopStatus == "Stopped"); // the wording the completion publishes
+    CHECK(app.hud() == nullptr);
+    CHECK_FALSE(app.snapshot().playerOwnsSurface);
+    CHECK(app.snapshot().state.route == "sources");
+    // The state a device script reads says the attempt is still being released.
+    CHECK(app.sourceStatus() == Application::kStoppingStatus);
+    const std::string* status = elementText(app.snapshot(), "sources-status");
+    REQUIRE(status != nullptr);
+    CHECK(*status == Application::kStoppingStatus);
     removeSources(list);
 }

@@ -1,9 +1,11 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "media/media_source.hpp"
 #include "player/chapter_navigation.hpp"
@@ -44,6 +46,29 @@ enum class SessionOutcome { None, NaturalEnd, UserStop, Cancelled, Failed };
 // from the playback outcome: a teardown failure never rewrites a natural end
 // or a playback failure.
 enum class CleanupResult { NotRequired, Pending, Succeeded, Failed };
+
+// How far this attempt's teardown got. The work runs on the attempt's own
+// thread (see PlayerSession::beginStop), so `started` and `completed` are the
+// frame loop's only view of it: it never waits for the media close or the
+// pipeline unload.
+struct TeardownProgress {
+    bool started = false;
+    // Set by the teardown thread last, after everything below is written: a
+    // reader that sees the completion sees the measured result with it.
+    std::atomic<bool> completed{false};
+    bool succeeded = false;
+    int64_t durationUs = 0;
+    std::string error;
+
+    // Cleared by the frame thread before it starts the teardown thread.
+    void reset() {
+        started = false;
+        completed = false;
+        succeeded = false;
+        durationUs = 0;
+        error.clear();
+    }
+};
 
 // Legacy single-value projection of phase/outcome for the current production
 // caller (src/main.cpp). The authoritative state is `phase` + `outcome`.
@@ -179,6 +204,18 @@ public:
     // (natural end and cancellation are never rewritten).
     bool stop(std::string& cleanupError,
               SessionOutcome reason = SessionOutcome::UserStop);
+    // The same teardown without the wait: the subtitle worker join, the bounded
+    // media close and the pipeline unload run on the attempt's own thread, so
+    // Back (and a failed attempt) never freeze the frame loop under a stalled
+    // link. True = admitted; a second call while it is running is refused
+    // instead of restarted. Observe teardown()/stopping(), then finishStop().
+    bool beginStop(SessionOutcome reason = SessionOutcome::UserStop);
+    const TeardownProgress& teardown() const { return teardown_; }
+    bool stopping() const { return teardown_.started && !teardown_.completed; }
+    // Adopt a completed teardown into the terminal snapshot (cleanup result,
+    // terminal adapter sample, destroyed attempt). False while it is still
+    // running or when it already resolved.
+    bool finishStop(std::string& cleanupError);
     // Frame-loop service (open evidence + ingest + feed + lifecycle).
     bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
@@ -250,6 +287,10 @@ private:
     // Take the displayed cue away on this call (seek, off, teardown): the GL
     // owner is handed an explicit cleared frame here, never on a later tick.
     void withdrawSubtitleOverlay();
+    // The teardown body that runs on the attempt's own thread: it touches this
+    // attempt's producer, retained cues and callback registration, and nothing
+    // that belongs to a newer attempt.
+    void runTeardown();
 
     player::MediaIo& io_;
     player::AttemptKey key_;
@@ -263,6 +304,12 @@ private:
     PlaybackRequest request_;
     bool ioOpen_ = false; // the producer still owns an attempt for key_
     bool pipelineLoaded_ = false;
+    // The attempt's teardown, observed by the frame loop and run by this
+    // attempt's own thread (see beginStop). The payload is written by that
+    // thread before it publishes `completed`, so a reader that saw the
+    // completion also sees what it measured.
+    TeardownProgress teardown_;
+    std::thread teardownThread_;
     int requestedAudioStream_ = -1;
     int64_t openStartedNs_ = -1;
     SessionSnapshot terminalSnapshot_;

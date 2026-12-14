@@ -1416,3 +1416,118 @@ TEST_CASE("m3 media worker re-primes a switched audio track near the requested p
     worker.close(reprimeKey);
     CHECK(worker.waitClosed(reprimeKey, 10000ms));
 }
+
+namespace {
+
+// Two attempts on one worker, the second one reading after it replaced the
+// first. The first attempt is still reachable for its own close/cancel, which is
+// exactly the ownership boundary: reclaiming or cancelling it must not touch the
+// attempt that owns the source now.
+struct Handover {
+    player::AttemptKey first = makeKey(90, 1);
+    player::AttemptKey second = makeKey(91, 1);
+    Opened media;
+    player::IoSelection selection;
+    player::SubtitleKey subtitleKey;
+    uint64_t cues = 0;
+    uint64_t stale = 0;
+    bool endOfInput = false;
+};
+
+void beginHandover(player::MediaIoWorker& worker, Handover& out, const std::string& path) {
+    Drained drained;
+    const auto opened = openFixture(worker, out.first, path, drained);
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->subtitle >= 0);
+    out.media = *opened;
+    out.selection.video = opened->video;
+    out.selection.audio = opened->audio;
+    // The first attempt extracts the subtitle track, then the second takes over.
+    REQUIRE(worker.selectSubtitle(out.first, opened->subtitle));
+    REQUIRE(worker.prepare(out.first, out.selection));
+
+    Drained next;
+    REQUIRE(worker.open(out.second, path));
+    REQUIRE(waitEvent(worker, player::IoEvent::Kind::Opened, next).has_value());
+    REQUIRE(worker.selectSubtitle(out.second, opened->subtitle));
+    REQUIRE(worker.prepare(out.second, out.selection));
+
+    // The current attempt produced cues of its own before the first is touched.
+    SubtitleRun run;
+    REQUIRE(collectSubtitles(worker, run, [&] {
+        return worker.subtitleState().lastSequence >= 1;
+    }));
+    REQUIRE_FALSE(run.cues.empty());
+    const player::SubtitleIoState state = worker.subtitleState();
+    out.subtitleKey = state.key;
+    out.cues = state.lastSequence;
+    out.stale = state.stale;
+    out.endOfInput = state.endOfInput;
+}
+
+// The evidence a stale close/cancel must not rewrite.
+void checkCurrentAttemptIntact(player::MediaIoWorker& worker, const Handover& h) {
+    const player::SubtitleIoState state = worker.subtitleState();
+    CAPTURE(state.key.session);
+    CAPTURE(h.subtitleKey.session);
+    CHECK(state.key == h.subtitleKey);   // the lane still belongs to it
+    CHECK(state.stale == h.stale);       // none of its cues were discarded
+    CHECK(state.lastSequence >= h.cues); // and it kept producing
+}
+
+} // namespace
+
+TEST_CASE("only the owning attempt mutates the producer") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 8;
+    player::MediaIoWorker worker(config);
+    Handover h;
+    beginHandover(worker, h, path);
+
+    // Reclaiming the superseded attempt answers for that attempt only. The
+    // worker reclaims between reads, so the successor's media keeps moving (and
+    // is consumed here) while its close is awaited.
+    worker.close(h.first);
+    SubtitleRun after;
+    const bool reclaimed = collectSubtitles(
+        worker, after, [&] { return worker.closed(h.first) && !after.cues.empty(); });
+    REQUIRE_MESSAGE(reclaimed, "the superseded attempt's close was never acknowledged");
+    checkCurrentAttemptIntact(worker, h);
+    // The current attempt still delivers, and every cue still carries its own
+    // subtitle identity.
+    REQUIRE_FALSE(after.cues.empty());
+    CHECK(after.cues.front().key.session == h.second.session);
+    for (const player::IoSubtitlePacket& cue : after.cues)
+        CHECK(cue.key == worker.subtitleState().key);
+    // And it still accepts its own work after that reclamation.
+    CHECK(worker.selectSubtitle(h.second, h.media.subtitle));
+
+    worker.close(h.second);
+    CHECK(worker.waitClosed(h.second, 10000ms));
+}
+
+TEST_CASE("a superseded attempt's cancellation leaves the current one intact") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    player::MediaIoWorker::Config config;
+    config.limits.maxPackets = 8;
+    player::MediaIoWorker worker(config);
+    Handover h;
+    beginHandover(worker, h, path);
+
+    // The obsolete key is cancelled; the attempt that reads now is not.
+    worker.cancel(h.first);
+    checkCurrentAttemptIntact(worker, h);
+    // No Cancelled evidence for the current attempt, and it still reads.
+    Drained drained;
+    SubtitleRun after;
+    CHECK(collectSubtitles(worker, after, [&] { return !after.cues.empty(); }, 5000ms));
+    REQUIRE_FALSE(after.cues.empty());
+    CHECK(after.cues.front().key.session == h.second.session);
+    CHECK_FALSE(reachedKind(drained, player::IoEvent::Kind::Cancelled));
+
+    worker.close(h.second);
+    CHECK(worker.waitClosed(h.second, 10000ms));
+}

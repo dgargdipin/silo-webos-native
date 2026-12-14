@@ -102,8 +102,13 @@ struct PlayerBinding {
     std::function<bool(std::string& error)> pause;
     // Admit a paused attempt: the transport resume, not the resume offer.
     std::function<bool(std::string& error)> resume;
-    // Cancel a probing attempt or stop a playing one.
-    std::function<bool(std::string& error)> stop;
+    // Cancel a probing attempt or stop a playing one. `status` is the wording
+    // the attempt's teardown completion publishes when it lands (the controller
+    // showed that same wording or a stopping state in between).
+    std::function<bool(const std::string& status, std::string& error)> stop;
+    // True while an attempt's teardown is still running on its own thread. The
+    // controller shows that state; it never waits for it.
+    std::function<bool()> stopping;
     std::function<bool(std::int64_t targetNs, std::string& error)> seekTo;
     // Jump to chapter `index` through the ordinary seek path.
     std::function<bool(int index, std::string& error)> seekChapter;
@@ -141,6 +146,9 @@ struct AppSnapshot {
 class Application {
 public:
     static constexpr int kWindowReadyTimeoutMs = 5000;
+    // What the viewer sees while an attempt's teardown runs on its own thread:
+    // Back returned, playback is over, the resources are still being released.
+    static constexpr const char* kStoppingStatus = "Stopping…";
     // Resume policy: an offer from 10 s onward, retirement on a confirmed
     // natural end or verified progress reaching 95% of a KNOWN duration. An
     // unknown duration retires only on a confirmed natural end.
