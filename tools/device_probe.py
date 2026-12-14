@@ -163,13 +163,17 @@ def add_source(uri, gate, base=None):
                 break
             time.sleep(0.2)
     gate.note(step="add", status=status, ack=ack, settled=settled)
-    state = (settled or {}).get("state")
-    # A link that is already saved is a precondition, not a failure: re-runs on
-    # the same installation must still be able to qualify playback.
+    outcome = (settled or {}).get("state")
+    # Registered means the app can play it: a durable apply, an explicitly
+    # session-only apply (the TV has no durable dir, and the wire says so with
+    # durable=false), or a link that was already saved by an earlier run.
     already = "already added" in str((settled or {}).get("error", ""))
-    gate.check("the source is registered for this run",
-               state == "applied" or already, settled)
-    return state == "applied" or already
+    registered = outcome in ("applied", "session-only") or already
+    gate.check("the source is registered for this run", registered, settled)
+    if outcome == "session-only":
+        gate.check("a session-only save is labelled non-durable",
+                   (settled or {}).get("durable") is False, settled)
+    return registered
 
 
 def _card_for(name, base=None):
