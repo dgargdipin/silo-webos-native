@@ -99,3 +99,28 @@ cancelled, F036 Next offers a chapter beyond a trimmed movie's end.
    sufficient, and what negative control is still missing?
 6. Priorities for the remaining milestones (E2 search, F performance, G honesty,
    H qualification) given the measurements above.
+
+## 9. Transport after the handle-reuse + read-ahead lane (device measurement, 2026-12-14)
+
+Same Rocky remux link, same TV, `windowBytes 2097152`:
+
+| Measurement | Before | After |
+|---|---|---|
+| media advance vs wall clock | 0.069 | **0.98-1.00** |
+| video frames delivered | 1.6/s | **21-24/s** (film is 23.976) |
+| transport | 6.8 Mbit/s | **84 Mbit/s sustained** (rolling 52-155) |
+| windows that were already prefetched | n/a | **every window** (prefetchedWindows tracks windows) |
+| pipeline errors / buffer-full | 0 / 0 | 0 / 0 |
+
+The film needs 90.9 Mbit/s average (81.6 GB / 7181.95 s). A linear chapter
+seek still stutters: the read-ahead has to be rebuilt at the new position
+while the sustained single-connection rate (84) sits *below* the film's
+average (90.9), so it never catches up. Owner also observed on device: the
+2160p remux's default FLAC 2.0 is refused with its reason and the audio
+chooser offers the DTS tracks, which played.
+
+Conclusion: the remaining stutter is a throughput ceiling, not a decode fault.
+Two candidate fixes, in Astra's order: (a) one *continuous* range response with
+a bounded consumer instead of a request per 2 MiB window, so the connection is
+never idle between windows; (b) only if that still measures under the film's
+rate, a second validated connection on the same representation.
