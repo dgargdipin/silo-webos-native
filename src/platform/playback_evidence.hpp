@@ -31,9 +31,6 @@ struct EvidenceDiagnostics {
     std::string mode;
     int64_t elapsedMs = -1;
     uint64_t snapshotSeq = 0;
-    // Panel/receiver mode: never inferred, only reported by something that
-    // observed it. Unset stays null in the snapshot.
-    std::optional<bool> outputModeConfirmed;
     std::optional<bool> exportedReady;
     // Transport-resume evidence: the genuine PLAYING callback count baselined
     // before the resume's Play, and whether that resumed transport is still
@@ -53,6 +50,9 @@ struct EvidenceDiagnostics {
 // unconfirmed output mode is not false). Adapter counters are gated on the
 // adapter having observed this attempt at all (stats.loads > 0): with no
 // sample the whole group is null, never a measured-looking zero.
+// The video.hdr group publishes six independent observations - sourceMetadata,
+// encodedMetadataRetained, declarationSubmitted, declarationAccepted,
+// decodingObserved, outputModeConfirmed - each from its own evidence.
 std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                  const player::RoutePlan& route,
                                  const player::PipelineStats& stats,

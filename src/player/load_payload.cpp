@@ -361,14 +361,26 @@ std::string buildHdrInfoPayload(const HdrMetadata& hdr) {
     if (sei.empty() && hdrType == "none") return {};
     json out;
     out["hdrType"] = hdrType;
-    if (!sei.empty()) {
-        out["sei"] = sei;
-        out["vui"] = {{"transferCharacteristics", hdr.colorTransfer},
-                      {"colorPrimaries", hdr.colorPrimaries},
-                      {"matrixCoeffs", hdr.colorSpace},
-                      {"videoFullRangeFlag", hdr.colorRange == 2}};
-    }
+    // The VUI fields ride along whether or not static mastering SEI exists:
+    // they are separate observations of the same stream, and dropping them
+    // left an HLG declaration with no primaries, matrix or range at all. A
+    // field the demuxer did not report stays out instead of asserting a
+    // default: FFmpeg's AVCOL_PRI/TRC/SPC_UNSPECIFIED is 2 and
+    // AVCOL_RANGE_UNSPECIFIED is 0 (a full range is AVCOL_RANGE_JPEG = 2).
+    json vui;
+    if (hdr.colorTransfer != 2) vui["transferCharacteristics"] = hdr.colorTransfer;
+    if (hdr.colorPrimaries != 2) vui["colorPrimaries"] = hdr.colorPrimaries;
+    if (hdr.colorSpace != 2) vui["matrixCoeffs"] = hdr.colorSpace;
+    if (hdr.colorRange != 0) vui["videoFullRangeFlag"] = hdr.colorRange == 2;
+    if (!sei.empty()) out["sei"] = sei;
+    if (!vui.empty()) out["vui"] = vui;
     return out.dump();
+}
+
+bool hdrMetadataObserved(const HdrMetadata& hdr) {
+    return hdr.colorTransfer != 2 || hdr.colorPrimaries != 2 || hdr.colorSpace != 2 ||
+           hdr.colorRange != 0 || hdr.hasMasteringPrimaries || hdr.hasMasteringLuminance ||
+           hdr.hasContentLight || hdr.dvCompatibilityId >= 0;
 }
 
 } // namespace player

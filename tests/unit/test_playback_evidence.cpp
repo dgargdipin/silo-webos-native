@@ -149,8 +149,11 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
     CHECK(j["video"]["sourceCodec"].is_null());
     CHECK(j["video"]["width"].is_null());
     CHECK(j["video"]["hdrType"].is_null());
-    CHECK_FALSE(j["video"]["hdr"]["signallingAccepted"].get<bool>());
-    CHECK(j["video"]["hdr"]["outputModeConfirmed"].is_null());
+    // No route, no adapter sample: every HDR observation is unavailable.
+    for (const char* observation : {"sourceMetadata", "encodedMetadataRetained",
+                                    "declarationSubmitted", "declarationAccepted",
+                                    "decodingObserved", "outputModeConfirmed"})
+        CHECK(j["video"]["hdr"][observation].is_null());
     CHECK(j["video"]["exportedReady"].is_null());
     CHECK(j["video"]["fedPackets"].is_null());
     CHECK(j["video"]["feedFullCount"].is_null());
@@ -197,9 +200,6 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     session.hasObservedPosition = true;
     session.observedPositionNs = 9000000000LL;
     session.firstFrameSeen = true;
-    session.hdr.metadataPreserved = true;
-    session.hdr.signallingAccepted = true;
-    session.hdr.decodingObserved = true;
 
     player::RoutePlan route;
     route.videoStreamIndex = 0;
@@ -208,6 +208,7 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     route.videoProfile = 2;
     route.width = 3840;
     route.height = 2160;
+    route.hdr.colorTransfer = 16; // the source declared HDR10
     route.audio.streamIndex = 1;
     route.audio.sourceCodec = "eac3";
     route.audio.wireCodec = "AC3 PLUS";
@@ -216,6 +217,7 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     stats.loads = 1;
     stats.generation = 7;
     stats.frameReady = 12;
+    stats.hdrState = player::HdrSignalling::Accepted;
     stats.hasPresentationPts = true;
     stats.presentationPtsNs = 9000000000LL;
     stats.errors = 1;
@@ -271,9 +273,14 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     CHECK(j["video"]["sourceCodec"] == "hevc");
     CHECK(j["video"]["width"] == 3840);
     CHECK(j["video"]["profile"] == 2);
-    CHECK(j["video"]["hdr"]["metadataPreserved"]);
-    CHECK(j["video"]["hdr"]["signallingAccepted"]);
+    // Six independent HDR observations survive the teardown too: what the
+    // source declared, what was submitted and accepted, and that frames were
+    // decoded. The encoded stream and the panel mode were never observed.
+    CHECK(j["video"]["hdr"]["sourceMetadata"]);
+    CHECK(j["video"]["hdr"]["declarationSubmitted"]);
+    CHECK(j["video"]["hdr"]["declarationAccepted"]);
     CHECK(j["video"]["hdr"]["decodingObserved"]);
+    CHECK(j["video"]["hdr"]["encodedMetadataRetained"].is_null());
     CHECK(j["video"]["hdr"]["outputModeConfirmed"].is_null()); // never inferred
     CHECK(j["audio"]["sourceCodec"] == "eac3");
     CHECK(j["audio"]["wireCodec"] == "AC3 PLUS");
@@ -291,6 +298,68 @@ TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     CHECK(replaced["session"]["attempt"] == 4);
     CHECK(replaced["session"]["phase"] == "playing");
     CHECK(replaced["session"]["outcome"].is_null());
+}
+
+TEST_CASE("m3 the six HDR observations are independent and unknowns stay null") {
+    player::RoutePlan route;
+    route.videoStreamIndex = 0;
+    route.hdr.colorTransfer = 18; // HLG: the source declared it
+    route.hdr.colorPrimaries = 9;
+    player::PipelineStats stats;
+    stats.loads = 1;
+    stats.hdrState = player::HdrSignalling::Pending; // stored, no verdict yet
+    platform::EvidenceDiagnostics diagnostics;
+    const auto hdr = [&](const media::SessionSnapshot& session, const player::RoutePlan& r,
+                         const player::PipelineStats& s) {
+        const json j = parseEvidence(playbackEvidenceJson(session, r, s, diagnostics));
+        return j["video"]["hdr"];
+    };
+    const media::SessionSnapshot session;
+
+    // Declared and submitted, not yet answered, nothing decoded yet.
+    json h = hdr(session, route, stats);
+    CHECK(h["sourceMetadata"] == true);
+    CHECK(h["declarationSubmitted"] == true);
+    CHECK(h["declarationAccepted"].is_null()); // pending is not a refusal
+    CHECK(h["decodingObserved"] == false);
+    CHECK(h["encodedMetadataRetained"].is_null());
+    CHECK(h["outputModeConfirmed"].is_null());
+
+    // The firmware's verdict is its own observation: frames arriving decode
+    // nothing about the declaration, and a stale snapshot flag is not evidence.
+    media::SessionSnapshot stale;
+    stale.hdr.signallingAccepted = true;
+    stale.hdr.metadataPreserved = true;
+    h = hdr(stale, route, stats);
+    CHECK(h["declarationAccepted"].is_null());
+    stats.frameReady = 5;
+    h = hdr(stale, route, stats);
+    CHECK(h["decodingObserved"] == true);
+    CHECK(h["declarationAccepted"].is_null());
+
+    stats.hdrState = player::HdrSignalling::Failed;
+    h = hdr(stale, route, stats);
+    CHECK(h["declarationAccepted"] == false);
+    CHECK(h["declarationSubmitted"] == true);
+    stats.hdrState = player::HdrSignalling::Accepted;
+    CHECK(hdr(stale, route, stats)["declarationAccepted"] == true);
+
+    // A route that declared nothing in the source: no metadata, nothing
+    // submitted, nothing to accept. Frames still prove decoding.
+    player::RoutePlan plain;
+    plain.videoStreamIndex = 0;
+    stats.hdrState = player::HdrSignalling::NotRequested;
+    h = hdr(stale, plain, stats);
+    CHECK(h["sourceMetadata"] == false);
+    CHECK(h["declarationSubmitted"] == false);
+    CHECK(h["declarationAccepted"].is_null());
+    CHECK(h["decodingObserved"] == true);
+
+    // The one observation the player cannot make itself: the panel/receiver
+    // mode is reported only by something that saw it.
+    media::SessionSnapshot observedMode;
+    observedMode.hdr.outputModeConfirmed = true;
+    CHECK(hdr(observedMode, plain, stats)["outputModeConfirmed"] == true);
 }
 
 TEST_CASE("m3 evidence tracks a pending cleanup until it resolves") {

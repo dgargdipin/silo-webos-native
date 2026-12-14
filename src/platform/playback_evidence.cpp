@@ -98,6 +98,27 @@ json hdrTypeJson(const player::HdrMetadata& hdr) {
     return nullptr;
 }
 
+// Whether the route's declaration reached the adapter at all. The adapter
+// establishes Pending from the Load transaction BEFORE the Load ABI call, so
+// any state but NotRequested means a declaration was submitted; NotRequested
+// is the route declaring nothing, not an unavailable answer.
+json declarationSubmittedJson(const player::PipelineStats& stats) {
+    return stats.hdrState == player::HdrSignalling::NotRequested ? json(false) : json(true);
+}
+
+// Only Accepted/Failed answer the firmware's verdict. A payload that is still
+// only stored has no answer yet, and a route with no declaration has none to
+// ask for: both stay null instead of reading as a refusal.
+json declarationAcceptedJson(const player::PipelineStats& stats) {
+    switch (stats.hdrState) {
+        case player::HdrSignalling::Accepted: return true;
+        case player::HdrSignalling::Failed: return false;
+        case player::HdrSignalling::Pending:
+        case player::HdrSignalling::NotRequested: return nullptr;
+    }
+    return nullptr;
+}
+
 } // namespace
 
 std::string playbackEvidenceJson(const media::SessionSnapshot& session,
@@ -198,12 +219,12 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"droppedFrames", measured(stats.droppedFrames)},
     };
 
-    // video: route facts plus the four independent HDR/DV evidence levels.
+    // video: route facts plus the six independent HDR/DV observations.
     const player::AudioCandidate* audioCandidate = nullptr;
     for (const player::AudioCandidate& candidate : route.audioCandidates)
         if (candidate.streamIndex == route.audio.streamIndex) audioCandidate = &candidate;
-    // A constructed HDR payload neither proves DV configuration nor metadata
-    // preservation: EL/RPU are unknown unless the route carried a DV config.
+    // A route fact is not a DV configuration claim: EL/RPU are unknown unless
+    // the route carried a DV config.
     const bool dvConfigured = route.dolbyProfile > 0 || route.hdr.dvCompatibilityId >= 0;
     pj["video"] = {
         {"streamIndex", route.videoStreamIndex >= 0 ? json(route.videoStreamIndex)
@@ -223,11 +244,21 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"elPresent", dvConfigured ? json(route.hdr.dvElPresent) : json(nullptr)},
         {"rpuPresent", dvConfigured ? json(route.hdr.dvRpuPresent) : json(nullptr)},
         {"hdr",
-         {{"metadataPreserved", session.hdr.metadataPreserved},
-          {"signallingAccepted", session.hdr.signallingAccepted},
-          {"decodingObserved", session.hdr.decodingObserved},
-          {"outputModeConfirmed", diagnostics.outputModeConfirmed.has_value()
-                                      ? json(*diagnostics.outputModeConfirmed)
+         // Six independent observations, each from its own signal: what the
+         // source declared, whether the encoded stream still carried it,
+         // whether a declaration was submitted and what the firmware answered,
+         // frames observed on this route, and the panel/receiver mode. None is
+         // derived from another; an observation nobody made stays null.
+         {{"sourceMetadata", route.videoStreamIndex >= 0
+                                  ? json(player::hdrMetadataObserved(route.hdr))
+                                  : json(nullptr)},
+          // Nothing inspects the fed elementary stream after Annex-B conversion.
+          {"encodedMetadataRetained", nullptr},
+          {"declarationSubmitted", adapter ? declarationSubmittedJson(stats) : json(nullptr)},
+          {"declarationAccepted", adapter ? declarationAcceptedJson(stats) : json(nullptr)},
+          {"decodingObserved", adapter ? json(stats.frameReady > 0) : json(nullptr)},
+          {"outputModeConfirmed", session.hdr.outputModeConfirmed
+                                      ? json(*session.hdr.outputModeConfirmed)
                                       : json(nullptr)}}},
         {"fedPackets", measured(stats.fedVideoPackets)},
         {"fedBytes", measured(stats.fedVideoBytes)},

@@ -72,10 +72,17 @@ struct HdrMetadata {
 };
 
 // Kodi setHdrInfo payload (MediaPipelineWebOS.cpp @ eb23114): the declared
-// hdrType plus the SEI/VUI fields the stream actually carries. Empty when the
-// stream declares neither an HDR transfer nor mastering metadata: there is
-// then nothing to tell the pipeline.
+// hdrType plus every SEI/VUI field the stream actually carries. Each field is
+// independent: an HLG stream with no static mastering SEI still declares its
+// primaries, matrix and range. A field the demuxer did not report is omitted
+// (unknown, never a guess). Empty when the stream declares neither an HDR
+// transfer nor mastering metadata: there is then nothing to tell the pipeline.
 std::string buildHdrInfoPayload(const HdrMetadata& hdr);
+// Did the source report any colour/HDR fact at all? The defaults mean
+// "unobserved", so this is the one answer to "does the route carry source
+// metadata": it is not the same observation as a declaration being built,
+// submitted or accepted.
+bool hdrMetadataObserved(const HdrMetadata& hdr);
 // Kodi SetupAudio codec-specific options for the EFFECTIVE wire codec (not
 // the source): a software AC3 output must not retain AAC/DTS source options,
 // and DTS profile variants (DTSX/DTSE) keep dtsInfo. Empty when the wire

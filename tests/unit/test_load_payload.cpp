@@ -631,3 +631,58 @@ TEST_CASE("feed scheduler: stream reset reprimes a switched audio track") {
     sched.onStreamReset(player::StreamKind::Audio); // switch: reprime the new track
     CHECK(sched.choose(2 * second, videoQ, audioQ) == player::FeedChoice::Audio);
 }
+
+TEST_CASE("load payload: HLG declares its colour without static mastering SEI") {
+    // The known VUI fields are separate observations of the same stream, so an
+    // absence of mastering-display/content-light SEI must not drop them: an
+    // HLG declaration used to carry only hdrType.
+    player::HdrMetadata hlg;
+    hlg.colorTransfer = 18; // HLG
+    hlg.colorPrimaries = 9; // BT.2020
+    hlg.colorSpace = 9;     // BT.2020 non-constant luminance
+    hlg.colorRange = 2;     // full
+    const auto j = nlohmann::json::parse(player::buildHdrInfoPayload(hlg));
+    CHECK(j["hdrType"] == "HLG");
+    CHECK_FALSE(j.contains("sei"));
+    REQUIRE(j.contains("vui"));
+    CHECK(j["vui"]["transferCharacteristics"] == 18);
+    CHECK(j["vui"]["colorPrimaries"] == 9);
+    CHECK(j["vui"]["matrixCoeffs"] == 9);
+    CHECK(j["vui"]["videoFullRangeFlag"] == true);
+}
+
+TEST_CASE("load payload: an unobserved VUI field is never asserted") {
+    // FFmpeg's unspecified defaults (2 for primaries/transfer/matrix, 0 for
+    // range) are "not reported", not a limited-range BT.709 declaration.
+    player::HdrMetadata pq;
+    pq.colorTransfer = 16; // PQ with static content light, no VUI
+    pq.hasContentLight = true;
+    pq.maxCLL = 1000;
+    pq.maxFALL = 400;
+    const auto j = nlohmann::json::parse(player::buildHdrInfoPayload(pq));
+    CHECK(j["hdrType"] == "HDR10");
+    CHECK(j["sei"]["maxContentLightLevel"] == 1000);
+    CHECK(j["vui"]["transferCharacteristics"] == 16);
+    CHECK_FALSE(j["vui"].contains("colorPrimaries"));
+    CHECK_FALSE(j["vui"].contains("matrixCoeffs"));
+    CHECK_FALSE(j["vui"].contains("videoFullRangeFlag"));
+    // Nothing declared: no declaration to send, and an SDR stream is not one.
+    CHECK(player::buildHdrInfoPayload(player::HdrMetadata{}).empty());
+    player::HdrMetadata sdr;
+    sdr.colorRange = 1; // limited: observed, still no HDR transfer
+    CHECK(player::buildHdrInfoPayload(sdr).empty());
+}
+
+TEST_CASE("load payload: source metadata is not a declaration") {
+    player::HdrMetadata hlg;
+    hlg.colorTransfer = 18;
+    CHECK(player::hdrMetadataObserved(hlg));
+    player::HdrMetadata sdrWideGamut;
+    sdrWideGamut.colorPrimaries = 9; // BT.2020 SDR: observed, not declared
+    CHECK(player::hdrMetadataObserved(sdrWideGamut));
+    CHECK(player::buildHdrInfoPayload(sdrWideGamut).empty());
+    player::HdrMetadata dv;
+    dv.dvCompatibilityId = 6;
+    CHECK(player::hdrMetadataObserved(dv));
+    CHECK_FALSE(player::hdrMetadataObserved(player::HdrMetadata{}));
+}

@@ -104,8 +104,10 @@ TEST_CASE("QA Play can resume a seek made while paused") {
 }
 
 namespace {
-// Starfish queues setHdrInfo before LOADCOMPLETED. Use the actual callback
-// dispatcher to record the later ABI refusal and decide whether Play can run.
+// Starfish establishes the route's declaration from the Load transaction before
+// the Load ABI call, and the firmware answers in the LOADCOMPLETED callback.
+// Use the actual callback dispatcher to record the later ABI refusal and decide
+// whether Play can run.
 struct DeferredHdr : player::PipelineAdapter {
     player::PipelineStats evidence;
     player::EosTracker eos;
@@ -117,10 +119,11 @@ struct DeferredHdr : player::PipelineAdapter {
     std::string pending;
     int feeds = 0;
 
-    bool load(const player::LoadSpec&, std::string&) override {
+    bool load(const player::LoadSpec& spec, std::string&) override {
         evidence.generation = 1;
         eos.reset(1);
         eos.setCallbackContext(1);
+        player::declareHdrBeforeLoad(evidence, pending, spec.hdrInfoJson);
         return true;
     }
     bool setHdrInfo(const std::string& payload) override {
