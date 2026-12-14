@@ -49,6 +49,16 @@ def player(st):
     return p
 
 
+def resume_block(st):
+    r = st.get("resume") or {}
+    if isinstance(r, str):
+        try:
+            r = json.loads(r)
+        except json.JSONDecodeError:
+            r = {}
+    return r
+
+
 def obs(st=None):
     st = st or state()
     p = player(st)
@@ -74,6 +84,9 @@ def obs(st=None):
         "outcome": s.get("outcome"),
         "firstFrame": s.get("firstFrameSeen"),
         "error": s.get("error"),
+        "offered": resume_block(st).get("offeredPositionNs"),
+        "decision": resume_block(st).get("decision"),
+        "identityKnown": resume_block(st).get("identityKnown"),
     }
 
 
@@ -282,8 +295,18 @@ def scenario_resume():
     key("enter", 0.8)
     o = wait_until(lambda o: o["route"] == "player" and o.get("phase") not in (None, "terminal"), 20,
                    "reopen")
-    results.append(("reopen offers/attempts the saved position",
-                    o.get("requested") is not None and (o.get("requested") or 0) > 0))
+    # The offer is the app's, and it must name a position this viewer actually
+    # reached (the probe stopped at ~21 s).
+    offered = o.get("offered")
+    results.append(("reopen offers the saved position",
+                    offered is not None and offered > 10_000_000_000))
+    if offered:
+        note(step="resume-offer", offered=offered, phase=o.get("phase"), focus=o.get("focus"))
+        # Accept it with the ordinary remote: the offer's first control is Resume.
+        key("enter", 1.0)
+        o2 = wait_until(lambda o: o.get("phase") == "playing", 25, "resume-accepted")
+        results.append(("accepting the offer resumes near it",
+                        o2.get("phase") == "playing" and (o2.get("requested") or 0) > 10_000_000_000))
     leave_player()
     return results
 
