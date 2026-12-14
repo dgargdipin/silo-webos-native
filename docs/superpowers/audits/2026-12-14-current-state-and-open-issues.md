@@ -1,0 +1,101 @@
+# Current state and open issues - for Astra's review
+
+Written 2026-12-14 evening. This is the handover document for an independent
+review: what is proven, what is measured, what is broken, and what I would not
+trust. Everything below was checked against this tree, not against memory.
+
+- Branch: `feat/native-m1-player-core`, HEAD `7c3189f` plus the lane running now.
+- Host gate: `tools/host-build.sh` - 3/3 ctest targets green (unit, M2 shell QA,
+  M2 goldens); ARM cross build green.
+- Device: LG OLED48C46LA, webOS 10.3.1, firmware 33.31.68; debug API on :9999
+  over the owner's desktop; every device claim below came from that API or a
+  screenshot captured from it.
+
+## 1. Proven on the device (not host-only)
+
+| Area | Evidence |
+|---|---|
+| Playback through the production path | attempt plays, first frame, advancing verified position, natural end, retained terminal record, cleanup `succeeded` |
+| Chapters | `chapter-fixture.mkv`: HUD shows `0:01:00 - Second chapter` and `Next: 0:02:00 - Credits (0:00:59 left)`; "Next ch" gives `requested 60.000 s`, `landing 60.000 s` (== target), segment advanced, verified |
+| Resume (verified identity) | checkpoint 11.933 s -> Back (`userStop`) -> reopen -> offer 11.933 s `pending` -> Enter -> landed 10.0 s keyframe, observed 10.333 s |
+| Resume (no validator) | identical flow with a validator-less link: `identityStrength: "uncertain"`, prompt reads "Resume from 1:02 - this link could not be verified" |
+| Subtitles | SRT + ASS: cue visible with interval and `rect`, `backend: "ass"`, correct bottom-centre placement, `\an8` top cue in the authored yellow, cue clears between cues |
+| Typography | `font.backend: "freetype"` on device; packaged DejaVu face; subtitles use the same face via `SessionConfig::subtitleFontPath` |
+| Audio switching | choosing the second AAC track: `requested 2, active 2, state "applied"`, playback continues (pipeline reload, per Astra's ruling) |
+| Audio chooser at open | a 2160p remux with a FLAC default now lists all five tracks, marks FLAC refused with its reason, and the DTS 5.1 choice starts playback |
+| Display title | allowlisted `filename=` shown ("Rocky.1976...CiNEPHiLES.mkv"); the token stays hidden |
+| Back / teardown | recorder: `command.completed routeAfter=sources` < 1 ms, `session.stop.completed` 99 ms later |
+| Observability | `GET /events` returns typed records (no strings at all), `GET /diagnostics?seconds=180` returns events + 1 Hz samples with honest coverage; recorder `capacity 4096`, `producerDrops 0` |
+| Device gate fails closed | `tools/device_probe.py --self-test` runs all scenarios against a frozen target: 4/4 fail, 0 wrongly pass. Against the TV: transport 11/11, chapters 14/14, subtitles 12/12, resume 13/13 |
+
+## 2. Measurements (the ones that matter)
+
+**A 2160p remux stuttered.** Rocky (1976), 81.6 GB, 7181.95 s (90.9 Mbit/s
+average), DV/HDR HEVC with 5 audio tracks:
+
+| Measurement | Value |
+|---|---|
+| media advanced | 1.71 s in 24.6 s -> **speed ratio 0.069** |
+| frames | 1.6/s (expected 23.976) |
+| throughput | **6.8 Mbit/s** |
+| max callback gap | 2003 ms |
+| pipeline errors / buffer-full | 0 / 0 |
+| desktop, one connection, 100 MB | **68.9 Mbit/s** |
+| desktop, eight connections | **~256 Mbit/s** |
+
+Diagnosis: decoder starved, not overloaded. `RangeAvio` builds and destroys a
+curl easy handle per 256 KiB window, so every window pays a new TCP+TLS
+handshake; at 6.8 Mbit/s that is ~3.2 windows/s, which is handshake-limited.
+Even fixed, this release needs more than one connection (90.9 vs 68.9 Mbit/s).
+A lane is in flight on handle reuse, 2 MiB windows, read-ahead and published
+throughput evidence.
+
+## 3. Open defects (ordered by damage)
+
+| # | Issue | Where | Status |
+|---|---|---|---|
+| 1 | Transport loses ~10x to per-window connection churn | `src/player/range_avio.cpp` | lane in flight |
+| 2 | This class of release needs >1 connection | design | not started; needs a decision (parallel range streams with per-stream continuity) |
+| 3 | Search (on-screen + platform keyboard) missing | `src/ui/search_screen.*` (does not exist) | milestone E2, not started |
+| 4 | Performance budget unmeasured; per-frame JSON and snapshot copies still on the frame thread | `src/main.cpp`, `src/platform/application.cpp`, `src/platform/rolling_timing.hpp` | milestone F, not started |
+| 5 | Ether catalog/transport not in production; exact-release binding still quarantined | `src/ether/*` | deliberately unavailable until the server proves exact releases |
+| 6 | Bitmap subtitles (PGS/VobSub) untested on device | `src/player/subtitle_compositor.cpp` | host tests only |
+| 7 | `qa_tests` target does not link (missing project objects) | `CMakeLists.txt:210-244` | not started (Astra M7) |
+| 8 | Source durability results need the same treatment on the progress path (sources are done) | `src/media/state_worker.cpp` | partially done |
+| 9 | Checkpoint scheduling after a backward seek can starve periodic saves (M1); near-repeat seek can time out (M11); delayed PAUSED after resume (M15); double pending open (M16); rapid-seek semantics (M14) | see the reconciliation doc | not started |
+| 10 | Audibility, A/V sync, panel DV/HDR mode, receiver passthrough | owner-only observation | never claimed |
+
+Adversarial ledger: `tests/qa/FINDINGS.md` holds 37 findings; at the last full
+run 20 of 37 cases passed. The most consequential still-failing ones:
+F026 switching languages with queued audio fails playback, F027 Back hides a
+failed unload, F029 title-only commentary displaces the default soundtrack,
+F030 Play closes a TrueHD remux before the viewer can choose audio, F031 a
+refused switch back to English appears applied, F034 Back can start the movie it
+cancelled, F036 Next offers a chapter beyond a trimmed movie's end.
+
+## 4. What I would not trust without checking
+
+- Any claim of "plays everything": one device, one firmware, one TV.
+- Any performance claim: there is no frame-budget measurement yet.
+- Anything about DV P7 FEL, DV mode on the panel, or DTS:X passthrough.
+- `codex`/Astra cost accounting: 29 Astra calls over 35 h cost ~119 M input
+  tokens (96% cache reads); timed 4-hourly reviews were the waste and are off.
+- The old `tools/device_probe.py` verdicts (before today): it passed a frozen
+  player.
+
+## 5. What to review, specifically
+
+1. The transport redesign now in flight (`range_avio`): is one reused handle
+   with 2 MiB windows and read-ahead the right call, and what is the correct
+   invariant for >1-connection streaming without weakening continuity?
+2. The audio-chooser-at-open flow (`fc507c9`): is "refuse only when no supported
+   track exists" implemented honestly, including the resume-offer interaction?
+3. The uncertain-identity resume (`8a66461`): is `identityStrength` published and
+   used consistently, and can an uncertain record ever be mistaken for verified?
+4. The identity/timeline work (`b9da04a`): one elapsed timeline for position,
+   chapters, resume and cues - is the normalisation complete, especially for
+   negative origins and discontinuities?
+5. The device gate (`tools/device_probe.py`): is the fail-closed design
+   sufficient, and what negative control is still missing?
+6. Priorities for the remaining milestones (E2 search, F performance, G honesty,
+   H qualification) given the measurements above.
