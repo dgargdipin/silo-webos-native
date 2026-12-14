@@ -1,6 +1,7 @@
 #include "player/subtitle_compositor.hpp"
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -38,6 +39,21 @@ struct Layer {
     const uint8_t* rgba = nullptr; // w*h*4, straight alpha
 };
 
+#ifdef SILO_HAVE_LIBASS
+// libass says a family could not be resolved through its logger, not through a
+// return code: that message is the only place the reason exists, so it is kept.
+struct FontFailures {
+    bool missing = false;
+};
+void onAssMessage(int, const char* fmt, va_list args, void* data) {
+    auto* failures = static_cast<FontFailures*>(data);
+    if (!fmt || failures->missing) return;
+    char text[192];
+    if (std::vsnprintf(text, sizeof text, fmt, args) <= 0) return;
+    if (std::strncmp(text, "fontselect: failed", 18) == 0) failures->missing = true;
+}
+#endif
+
 } // namespace
 
 const char* subtitleErrorName(SubtitleError error) {
@@ -59,6 +75,7 @@ struct SubtitleCompositor::Impl {
     ASS_Library* library = nullptr;
     ASS_Renderer* renderer = nullptr;
     ASS_Track* track = nullptr;
+    FontFailures fontFailures;
     bool fontsConfigured = false;
     bool headerSeen = false;
 #endif
@@ -78,6 +95,7 @@ void SubtitleCompositor::close() {
     impl_->library = nullptr;
     impl_->fontsConfigured = false;
     impl_->headerSeen = false;
+    impl_->fontFailures.missing = false;
 #endif
     bitmapCues_.clear();
     textSpans_.clear();
@@ -87,6 +105,14 @@ void SubtitleCompositor::close() {
 }
 
 bool SubtitleCompositor::isOpen() const { return open_; }
+
+bool SubtitleCompositor::fontFailed() const {
+#ifdef SILO_HAVE_LIBASS
+    return impl_->fontFailures.missing;
+#else
+    return false;
+#endif
+}
 
 bool SubtitleCompositor::open(const Config& cfg, SubtitleError& error, std::string& detail) {
     close();
@@ -105,6 +131,7 @@ bool SubtitleCompositor::open(const Config& cfg, SubtitleError& error, std::stri
     }
     // Fonts embedded in the script itself are part of its styling.
     ass_set_extract_fonts(impl_->library, 1);
+    ass_set_message_cb(impl_->library, onAssMessage, &impl_->fontFailures);
     impl_->renderer = ass_renderer_init(impl_->library);
     if (!impl_->renderer) {
         error = SubtitleError::NoDecoder;
@@ -281,7 +308,8 @@ void SubtitleCompositor::flush() {
 
 SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     SubtitleFrame frame;
-    ++renderSerial_;
+    // Only a picture composed for a cue in progress is a render: the serial is
+    // evidence of glyphs on screen, so asking between cues must not move it.
     frame.renderSerial = renderSerial_;
     owned_.clear();
     if (!open_) return frame;
@@ -375,6 +403,7 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     frame.y = y0;
     frame.width = x1 - x0;
     frame.height = y1 - y0;
+    frame.renderSerial = ++renderSerial_;
     frame.rgba.assign((size_t)frame.width * frame.height * 4u, 0);
     for (const Layer& layer : layers) {
         for (int y = 0; y < layer.h; ++y) {

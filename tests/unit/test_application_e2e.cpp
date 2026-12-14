@@ -430,6 +430,9 @@ private:
                               std::string& error) -> platform::PlayerBinding::OpenState {
             media::SessionConfig config;
             config.attemptId = nextAttempt_++;
+            // The face the subtitle worker registers: the built-in default is the
+            // path the IPK installs, which is not where the test fixtures live.
+            config.subtitleFontPath = fixture("DejaVuSans.ttf");
             // The probe publishes its inventory and waits: the start position is
             // the viewer's answer, never an assumption.
             config.awaitStartDecision = true;

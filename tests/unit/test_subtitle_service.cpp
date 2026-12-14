@@ -362,6 +362,85 @@ TEST_CASE("subtitle service: an oversized font attachment is a classified error"
     CHECK(harness.worker.waitClosed(harness.key, 10000ms));
 }
 
+TEST_CASE("subtitle service: the packaged face is the default the app can pass") {
+    // The service is usable with no font configuration at all: the IPK's face is
+    // the default, and the application can pass the very face its UI loads.
+    const std::string packaged = player::defaultSubtitleFontPath();
+    CHECK(packaged.find("DejaVuSans.ttf") != std::string::npos);
+    CHECK(player::SubtitleService::Config{}.defaultFontPath == packaged);
+}
+
+TEST_CASE("subtitle service: a missing face refuses the selection with a reason") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 112));
+    REQUIRE(harness.subtitle >= 0);
+
+    player::SubtitleService::Config config = serviceConfig();
+    config.defaultFontPath = "/nonexistent/SiloMissingFace.ttf";
+    player::SubtitleService service(harness.worker, config);
+
+    player::SelectionResult result;
+    CHECK_FALSE(service.select(harness.key,
+                               *streamOf(*harness.media, player::StreamKind::Subtitle), result));
+    // The reason names the face, and nothing became selected: an overlay that
+    // could never draw a glyph is refused instead of rendering nothing.
+    CHECK(result.error.find("SiloMissingFace.ttf") != std::string::npos);
+    CHECK(result.applied == -1);
+    CHECK_FALSE(result.appliedKnown);
+    const player::SubtitleService::State state = service.state();
+    CHECK(state.selected == -1);
+    CHECK(state.backend == "none");
+    CHECK(state.error == player::SubtitleError::NoFont);
+    CHECK(state.errorDetail.find("SiloMissingFace.ttf") != std::string::npos);
+    CHECK_FALSE(state.visible);
+    CHECK(state.renderSerial == 0);
+    // The producer was never asked for a track nothing could draw.
+    CHECK(harness.worker.subtitleState().streamIndex == -1);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: a font failure is visible, never silent") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 113));
+
+    // A face that exists but is not a face: the admission check cannot tell, and
+    // libass then resolves no family from it. The overlay must not look like a
+    // cue that is still to come: the reason is published while the plain state
+    // stays honest.
+    player::SubtitleService::Config config = serviceConfig();
+    config.defaultFontPath = fixture("spike3.ass");
+    REQUIRE_FALSE(config.defaultFontPath.empty());
+    player::SubtitleService service(harness.worker, config);
+
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key,
+                           *streamOf(*harness.media, player::StreamKind::Subtitle), result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000)); // inside the fixture's first cue
+
+    REQUIRE(harness.pump([&] { return service.state().error == player::SubtitleError::NoFont; },
+                         15000ms));
+    const player::SubtitleService::State state = service.state();
+    CHECK_FALSE(state.errorDetail.empty());
+    CHECK_FALSE(state.visible);
+    CHECK(state.renderSerial == 0);
+    // The track is still the one selected and its backend still names what runs
+    // it; what failed is named in the error, not hidden in an empty overlay.
+    CHECK(state.selected == harness.subtitle);
+    CHECK(state.backend == "ass");
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
 TEST_CASE("subtitle service: teardown joins the worker with a selection live") {
     const std::string path = fixture("spike-subs.mkv");
     REQUIRE_FALSE(path.empty());
@@ -488,6 +567,51 @@ TEST_CASE("subtitle service: a render is published only under the identity it wa
     service.stop();
     harness.worker.close(next);
     CHECK(harness.worker.waitClosed(next, 10000ms));
+}
+
+TEST_CASE("subtitle service: an inactive cue publishes null cue fields without advancing the serial") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 114));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    REQUIRE(harness.pump([&] { return harness.worker.subtitleState().endOfInput; }));
+
+    service.setClock(clockAt(1000000000)); // inside the fixture's first cue
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    const uint64_t composed = service.state().renderSerial;
+    REQUIRE(composed > 0);
+
+    // A presentation no cue covers (the fixture's cues end at 5.5 s): the overlay
+    // is withdrawn with null cue fields, and no render is claimed for it.
+    service.setClock(clockAt(12000000000));
+    player::SubtitleFrame cleared;
+    REQUIRE(harness.pump(
+        [&] {
+            return service.takeFrame(cleared) && !cleared.visible &&
+                   cleared.renderSerial == composed;
+        },
+        5000ms));
+
+    const player::SubtitleService::State state = service.state();
+    CHECK_FALSE(state.visible);
+    CHECK(state.renderSerial == composed);
+    const nlohmann::json published = nlohmann::json::parse(player::subtitleStateJson(state));
+    CHECK(published["visible"] == false);
+    CHECK(published["cueStartNs"].is_null());
+    CHECK(published["cueEndNs"].is_null());
+    CHECK(published["rect"].is_null());
+    CHECK(published["renderSerial"] == composed);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
 }
 
 TEST_CASE("subtitle service: a track drawn with the built-in style says so") {

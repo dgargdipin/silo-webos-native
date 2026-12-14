@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <mutex>
 #include <optional>
 #include <stop_token>
@@ -19,11 +20,35 @@
 
 namespace player {
 
+std::string defaultSubtitleFontPath() {
+    const char* dirEnv = std::getenv("SILO_DEBUG_DIR");
+    const std::string dir =
+        (dirEnv && *dirEnv)
+            ? dirEnv
+            : "/media/developer/apps/usr/palm/applications/dev.ether.silowebos.native";
+    return dir + "/DejaVuSans.ttf";
+}
+
+namespace {
+
+// The container's own faces: a script carrying a [Fonts] section needs no face
+// from the bundle.
+bool hasEmbeddedFonts(const std::vector<uint8_t>& extradata, size_t maxBytes) {
+    if (extradata.empty() || extradata.size() >= maxBytes) return false;
+    return std::string(reinterpret_cast<const char*>(extradata.data()), extradata.size())
+               .find("[Fonts]") != std::string::npos;
+}
+
+} // namespace
+
 struct SubtitleService::Impl {
     // Nothing is opened or read here: the worker owns the decoder, the face and
     // the renderer, so constructing the service cannot block the frame thread on
     // a font file or a codec.
-    Impl(MediaIo& media, Config config) : io(media), cfg(std::move(config)) {
+    Impl(MediaIo& media, Config config)
+        : io(media), cfg(std::move(config)),
+          facePath(cfg.defaultFontPath.empty() ? defaultSubtitleFontPath()
+                                               : cfg.defaultFontPath) {
         thread = std::jthread([this](std::stop_token stop) { run(std::move(stop)); });
     }
 
@@ -50,25 +75,24 @@ struct SubtitleService::Impl {
     // The bundled face is registered as an attachment: the renderer runs with
     // no system font provider (the device cannot write a fontconfig cache), so
     // this is the only face it can resolve. Read once, by the worker, when the
-    // first selection is installed.
+    // first selection is installed; a face that cannot be read is a published
+    // reason, never an overlay that draws nothing.
     void ensureDefaultFont() {
         std::call_once(fontOnce, [this] {
-            if (cfg.defaultFontPath.empty()) return;
             std::error_code ec;
-            const auto size = std::filesystem::file_size(cfg.defaultFontPath, ec);
+            const auto size = std::filesystem::file_size(facePath, ec);
             if (ec || size == 0 || size > cfg.maxFontBytes) {
-                publishError(ec ? SubtitleError::NoFont : SubtitleError::Oversized,
-                             "default subtitle font " + cfg.defaultFontPath + " is unusable");
+                fontFailure = "default subtitle font " + facePath + " is unusable";
                 return;
             }
-            std::ifstream file(cfg.defaultFontPath, std::ios::binary);
+            std::ifstream file(facePath, std::ios::binary);
             if (!file) {
-                publishError(SubtitleError::NoFont, "default subtitle font cannot be opened");
+                fontFailure = "default subtitle font " + facePath + " cannot be opened";
                 return;
             }
             std::string data((std::istreambuf_iterator<char>(file)),
                              std::istreambuf_iterator<char>());
-            const std::string name = std::filesystem::path(cfg.defaultFontPath).filename().string();
+            const std::string name = std::filesystem::path(facePath).filename().string();
             std::lock_guard<std::mutex> lock(mutex);
             fonts.emplace_back(name, std::move(data));
         });
@@ -100,6 +124,18 @@ struct SubtitleService::Impl {
             result.error = "subtitle decoder unavailable: " + detail;
             // The previous selection stays applied: nothing was committed.
             publishError(SubtitleError::NoDecoder, result.error);
+            return false;
+        }
+        // A text track is only worth admitting with a face to draw it: libass
+        // with no resolvable font composites nothing at all, so an admitted
+        // selection would look like a cue that never came. The stat is the only
+        // I/O the frame thread does here; the bytes are still read by the worker.
+        if (!hasFaceFor(stream)) {
+            result.applied = before.selected;
+            result.appliedKnown = before.selected >= 0;
+            result.revision = before.revision;
+            result.error = "no subtitle font: " + facePath + " is not a readable face";
+            publishError(SubtitleError::NoFont, result.error);
             return false;
         }
         if (!io.selectSubtitle(attemptKey, stream.index)) {
@@ -164,6 +200,7 @@ struct SubtitleService::Impl {
             // does not wait for the worker's next wake.
             ready = SubtitleFrame{};
             ready.key = key;
+            ready.renderSerial = renderSerial;
             ++readySerial;
             hasReady = true;
         }
@@ -172,6 +209,20 @@ struct SubtitleService::Impl {
         result.appliedKnown = false;
         result.revision = currentState().revision;
         return true;
+    }
+
+    // Whether the track can be drawn at all: a bitmap codec carries its own
+    // pixels, a text codec needs a face from the container or from the bundle.
+    bool hasFaceFor(const StreamInfo& stream) {
+        if (SubtitleDecoder::isBitmapCodecName(stream.codecName)) return true;
+        if (hasEmbeddedFonts(stream.extradata, cfg.maxCodecPrivateBytes)) return true;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!fonts.empty()) return true;
+        }
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(facePath, ec);
+        return !ec && size > 0 && size <= cfg.maxFontBytes;
     }
 
     bool admitFont(const std::string& name, const std::string& data, SubtitleError& error) {
@@ -216,6 +267,7 @@ struct SubtitleService::Impl {
             ++staleRejected;
             out = SubtitleFrame{};
             out.key = key;
+            out.renderSerial = renderSerial;
         }
         return true;
     }
@@ -298,6 +350,7 @@ struct SubtitleService::Impl {
         }
         compositor.flush();
         cueCount = 0;
+        fontFailureReported = false;
         hasStream = !taken.off;
         stream = taken.stream;
         {
@@ -354,19 +407,15 @@ struct SubtitleService::Impl {
         // A text cue with no face at all draws nothing; that is reported as a
         // visible error instead of an overlay that silently never appears.
         if (!(decoder && decoder->isBitmapCodec())) {
-            bool embeddedFonts = false;
-            if (stream.extradata.size() < cfg.maxCodecPrivateBytes) {
-                const std::string header(reinterpret_cast<const char*>(stream.extradata.data()),
-                                         stream.extradata.size());
-                embeddedFonts = header.find("[Fonts]") != std::string::npos;
-            }
-            bool haveFace = embeddedFonts;
+            bool haveFace = hasEmbeddedFonts(stream.extradata, cfg.maxCodecPrivateBytes);
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 haveFace = haveFace || !fonts.empty();
             }
             if (!haveFace)
-                publishErrorFor(installed, SubtitleError::NoFont, "no subtitle font available");
+                publishErrorFor(installed, SubtitleError::NoFont,
+                                fontFailure.empty() ? std::string("no subtitle font available")
+                                                    : fontFailure);
         }
         // Styled text comes from the stream's own header: fonts, sizes, colours,
         // outlines, positioning and karaoke timings are libass's, not ours.
@@ -518,6 +567,14 @@ struct SubtitleService::Impl {
         SubtitleFrame frame = compositor.render(sample.presentationNs);
         cuesDirty = false;
         frame.key = captured;
+        // libass says it has no face through its logger, not a return code: a cue
+        // that produced no glyphs is published as the reason, never as an empty
+        // overlay that looks like a cue still to come.
+        if (!fontFailureReported && compositor.fontFailed()) {
+            fontFailureReported = true;
+            publishError(SubtitleError::NoFont,
+                         "no face was resolved for a cue of the selected track");
+        }
         std::lock_guard<std::mutex> lock(mutex);
         if (!(captured == key)) {
             // The identity moved while this frame was being composed: it shows a
@@ -527,9 +584,23 @@ struct SubtitleService::Impl {
             return;
         }
         composedClock = sample;
-        ready = std::move(frame);
-        ++readySerial;
-        hasReady = true;
+        if (frame.visible) {
+            // Only a picture composed for a cue in progress is a render: the
+            // serial is the evidence that something was drawn, so it does not
+            // move between cues.
+            frame.renderSerial = ++renderSerial;
+            ready = std::move(frame);
+            ++readySerial;
+            hasReady = true;
+        } else if (ready.visible) {
+            // The cue that was on screen is over: withdrawn under the identity
+            // that is current now, claiming no render for the clear.
+            ready = SubtitleFrame{};
+            ready.key = key;
+            ready.renderSerial = renderSerial;
+            ++readySerial;
+            hasReady = true;
+        }
     }
 
     // An overlay that must be cleared: published as an explicit invisible frame
@@ -542,6 +613,9 @@ struct SubtitleService::Impl {
         std::lock_guard<std::mutex> lock(mutex);
         SubtitleFrame frame;
         frame.key = key;
+        // A clear is not a render: the serial stays where the last picture left
+        // it, monotonic across clears.
+        frame.renderSerial = renderSerial;
         ready = std::move(frame);
         ++readySerial;
         hasReady = true;
@@ -561,6 +635,9 @@ struct SubtitleService::Impl {
 
     MediaIo& io;
     const Config cfg;
+    // The face registered with libass when the container provides none: the
+    // packaged one unless the application passed the face its UI loads.
+    const std::string facePath;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
@@ -574,6 +651,8 @@ struct SubtitleService::Impl {
     bool hasStream = false;
     uint64_t cueCount = 0;
     bool cuesDirty = false;
+    bool fontFailureReported = false;
+    std::string fontFailure; // why the packaged face is unusable, if it is
     SubtitleClockSample composedClock;
 
     // Published state (guarded by mutex).
@@ -587,6 +666,8 @@ struct SubtitleService::Impl {
     uint64_t readySerial = 0;
     uint64_t takenSerial = 0;
     bool hasReady = false;
+    // Composed pictures only: the plain /state serial, monotonic across clears.
+    uint64_t renderSerial = 0;
     uint64_t staleRejected = 0;
     SubtitleError error = SubtitleError::None;
     std::string errorDetail;

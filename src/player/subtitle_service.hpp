@@ -11,6 +11,11 @@ namespace player {
 
 struct StreamInfo;
 
+// The face the IPK ships next to the binary, resolved with the same app-dir rule
+// main.cpp loads the UI's own text engine with. The device has no fontconfig, so
+// this file is the only face libass can be given.
+std::string defaultSubtitleFontPath();
+
 // What the frame thread publishes to the subtitle worker: the verified player
 // clock and whether it is advancing. A paused sample freezes the overlay where
 // it is (karaoke included), because the worker only recomposes when
@@ -63,10 +68,14 @@ public:
         size_t maxCues = 4096;
         size_t maxFonts = 16;
         size_t maxFontBytes = 4u * 1024u * 1024u;
-        // Face used when the container carries no font attachment (the app
-        // ships one). Empty: no face is registered, and a text cue then reports
-        // SubtitleError::NoFont instead of drawing nothing.
-        std::string defaultFontPath;
+        // Face used when the container carries no font attachment: the packaged
+        // face is registered with libass explicitly, because the device resolves
+        // no family for it. The application passes the same face its UI loads;
+        // empty means `defaultSubtitleFontPath()`, so a caller with nothing to
+        // say about fonts still gets one. A path that is not a readable face
+        // refuses a text selection with SubtitleError::NoFont instead of leaving
+        // an overlay that draws nothing.
+        std::string defaultFontPath = defaultSubtitleFontPath();
         // Recompose cadence while the clock advances. Karaoke needs finer than
         // the frame thread's own sampling, and 40 ms is bounded work per second
         // on the two cores this device has.

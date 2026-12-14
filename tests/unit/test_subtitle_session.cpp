@@ -82,6 +82,10 @@ TEST_CASE("m4 session selects subtitles without touching the A/V attempt") {
     player::MediaIoWorker worker;
     media::SessionConfig config;
     config.awaitStartDecision = true;
+    // The face the subtitle renderer registers: the built-in default is the
+    // path the IPK installs, which is not where the test fixtures live.
+    config.subtitleFontPath = fixture("DejaVuSans.ttf");
+    REQUIRE_FALSE(config.subtitleFontPath.empty());
     media::PlayerSession session(worker, std::make_unique<IdleAdapter>(), config);
 
     std::string error;

@@ -267,4 +267,62 @@ TEST_CASE("subtitle compositor: oversized or malformed input is a classified err
     CHECK(error == player::SubtitleError::Oversized);
 }
 
+TEST_CASE("subtitle compositor: the bundled face is registered with libass") {
+    // The device has no fontconfig, so the renderer is configured with no system
+    // provider: only a face handed to the library can draw a glyph. The same
+    // script with and without that face is what proves the registration is what
+    // draws the cue, and that its absence is reported instead of silent.
+    const std::string header = assHeader("DejaVu Sans");
+    std::vector<uint8_t> script(header.begin(), header.end());
+    const player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,FACECUE", 0, 2000};
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+
+    player::SubtitleCompositor withoutFace;
+    REQUIRE(withoutFace.open(Fixture::openConfig(), error, detail));
+    REQUIRE(withoutFace.processCodecPrivate(script, error, detail));
+    REQUIRE(withoutFace.addTextChunk(cue, error, detail));
+    const player::SubtitleFrame drawn = withoutFace.render(1000000000);
+    CHECK_FALSE(drawn.visible);
+    CHECK(drawn.renderSerial == 0);
+    CHECK(withoutFace.fontFailed());
+
+    player::SubtitleCompositor withFace;
+    REQUIRE(withFace.open(Fixture::openConfig(), error, detail));
+    withFace.addFont("DejaVuSans.ttf", readFixture("DejaVuSans.ttf"));
+    REQUIRE(withFace.processCodecPrivate(script, error, detail));
+    REQUIRE(withFace.addTextChunk(cue, error, detail));
+    const player::SubtitleFrame composed = withFace.render(1000000000);
+    REQUIRE(composed.visible);
+    CHECK(opaquePixels(composed) > 0);
+    CHECK_FALSE(withFace.fontFailed());
+}
+
+TEST_CASE("subtitle compositor: the render serial advances only for an active cue") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,ONECUE", 0, 2000};
+    REQUIRE(fixture.compositor.addTextChunk(cue, fixture.error, fixture.detail));
+
+    const player::SubtitleFrame active = fixture.compositor.render(1000000000);
+    REQUIRE(active.visible);
+    REQUIRE(active.renderSerial > 0);
+    const uint64_t composed = active.renderSerial;
+
+    // Between cues nothing is drawn, and asking again is not evidence that it
+    // was: the serial stays where the last composed picture left it.
+    for (const int64_t ns : {2500000000LL, 3000000000LL, 5000000000LL}) {
+        const player::SubtitleFrame idle = fixture.compositor.render(ns);
+        CHECK_FALSE(idle.visible);
+        CHECK(idle.rgba.empty());
+        CHECK(idle.cueStartMs == 0);
+        CHECK(idle.cueEndMs == 0);
+        CHECK(idle.renderSerial == composed);
+    }
+
+    // A picture composed for the cue does move it.
+    const player::SubtitleFrame again = fixture.compositor.render(1500000000);
+    REQUIRE(again.visible);
+    CHECK(again.renderSerial > composed);
+}
+
 #endif // SILO_HAVE_LIBASS

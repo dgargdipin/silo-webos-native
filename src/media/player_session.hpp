@@ -65,8 +65,9 @@ struct SessionConfig {
     // continueOpen(), which uses the same demux attempt. Off by default, so a
     // caller that does not ask keeps automatic startup.
     bool awaitStartDecision = false;
-    // Face the subtitle renderer falls back to when the container carries no
-    // font attachment (the app ships one). Empty: a text cue then reports
+    // Face the subtitle renderer registers before it resolves a family: the app
+    // ships one. Empty: the packaged face (player::defaultSubtitleFontPath()); a
+    // path that is not a readable face refuses a text selection with
     // SubtitleError::NoFont instead of drawing nothing.
     std::string subtitleFontPath;
 };

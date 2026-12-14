@@ -30,7 +30,7 @@ const char* subtitleErrorName(SubtitleError error);
 // the video frame, so the overlay submission is one quad per frame.
 struct SubtitleFrame {
     SubtitleKey key;             // subtitle identity the frame was composed for
-    uint64_t renderSerial = 0;   // advances once per composed frame
+    uint64_t renderSerial = 0;   // advances once per composed picture, never for a clear
     bool visible = false;        // false = clear the overlay
     int x = 0, y = 0;            // canvas placement inside the video frame
     int width = 0, height = 0;
@@ -94,6 +94,12 @@ public:
     // is published as an empty (invisible) frame and the error is kept for the
     // next frame, so the overlay is cleared instead of showing a stale cue.
     SubtitleFrame render(int64_t presentationNs);
+
+    // True once libass reported that it could not resolve a face for a cue. It
+    // reports that through its logger, not through a return code, and a cue with
+    // no face draws nothing: the caller publishes it instead of leaving an
+    // overlay that silently never appears. Sticky for the open() lifetime.
+    bool fontFailed() const;
 
     size_t textCues() const { return textSpans_.size(); }
     size_t bitmapCues() const { return bitmapCues_.size(); }

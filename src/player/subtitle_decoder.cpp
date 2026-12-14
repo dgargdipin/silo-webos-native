@@ -1,6 +1,16 @@
 #include "player/subtitle_decoder.hpp"
 #include "player/demuxer.hpp"
 
+namespace player {
+
+bool SubtitleDecoder::isBitmapCodecName(const std::string& name) {
+    return name == "pgssub" || name == "dvdsub" || name == "xsub" ||
+           name == "dvbsub" || name == "dvd_subtitle" || name == "hdmv_pgs_subtitle" ||
+           name == "vobsub";
+}
+
+} // namespace player
+
 #ifdef SILO_HAVE_FFMPEG
 
 #define __STDC_CONSTANT_MACROS
@@ -37,12 +47,6 @@ std::string toAssChunk(const std::string& ass, int readOrder, bool& converted) {
     converted = true;
     const std::string layer = body.substr(0, body.find(','));
     return std::to_string(readOrder) + "," + layer + "," + body.substr(pos);
-}
-
-bool isBitmapCodecName(const std::string& name) {
-    return name == "pgssub" || name == "dvdsub" || name == "xsub" ||
-           name == "dvbsub" || name == "dvd_subtitle" || name == "hdmv_pgs_subtitle" ||
-           name == "vobsub";
 }
 
 // FFmpeg bitmap rects are paletted: data[0] = indices, data[1] = RGBA palette
@@ -110,7 +114,7 @@ bool SubtitleDecoder::supported(const StreamInfo& stream, std::string& detail) {
 bool SubtitleDecoder::open(const StreamInfo& stream, std::string& error) {
     close();
     codecName_ = stream.codecName;
-    bitmapCodec_ = isBitmapCodecName(stream.codecName);
+    bitmapCodec_ = SubtitleDecoder::isBitmapCodecName(stream.codecName);
     if (!supported(stream, error)) return false;
     const AVCodec* dec = avcodec_find_decoder_by_name(stream.codecName.c_str());
     AVCodecContext* ctx = avcodec_alloc_context3(dec);

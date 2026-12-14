@@ -55,6 +55,10 @@ public:
     // codec lookup and allocates nothing: it is the cheap refusal a caller makes
     // on its own thread, while the decoder context is opened by whoever owns it.
     static bool supported(const StreamInfo& stream, std::string& detail);
+    // True for the codecs that decode to bitmap rects; false for the text codecs
+    // a renderer has to draw with a face. Cheap enough for the frame thread,
+    // which decides with it whether a selection has anything to draw with.
+    static bool isBitmapCodecName(const std::string& codecName);
     bool open(const StreamInfo& stream, std::string& error);
     void close();
     bool isOpen() const;
