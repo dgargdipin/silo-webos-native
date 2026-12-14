@@ -1338,3 +1338,8 @@ Landed in this stretch, all green on host + ARM:
 - the fixture server serves ranges from a file handle, hashes each file once and
   counts requests/bytes/connections (`/stats`); `slow-<name>` serves a capped
   rate so a device batch can prove a visible hold instead of silent drops.
+
+Device work is paused while the owner is watching TV: from here the tree is
+developed and verified on the host suite and the ARM cross build only, and
+`tools/device-batch.sh` is not run. Anything claimed for the TV stays as of the
+last batch (`3bf50af` installed and its QA passed before the pause).
