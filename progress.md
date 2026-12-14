@@ -1096,3 +1096,44 @@ Process notes for whoever continues:
   (the review measured 29 inconsistent samples in one run); and "audio selection
   is a proven transaction" was not true under a full old-route queue - that is
   being fixed as P0.4.
+
+## Device-run reconciliation, 2026-12-14 morning (owner present)
+
+Proven on the TV (LG OLED48C46LA, webOS 10.3.1) with the IPK built from
+`b0534ac`+`6528fee`+`d3ac35f`:
+
+- playback to natural end, reopen on a fresh attempt, verified positions.
+- chapters: chapter next landed exactly at 60.000 s
+  (`landingNs == landingTargetNs == 60000000000`), verified, playback continued.
+- resume: checkpoint 21.533 s -> Back (userStop) -> reopen -> the app offered
+  21.533 s with `decision: pending` and focus on "Resume from" -> Enter ->
+  `decision: resume`, landed 20.0 s (keyframe), observed 20.3 s, verified.
+- the track choosers appear in the transport row and their menus open
+  (`[prev, play, next, chapters, audio, subtitles]`).
+- subtitle selection engages libass: `selected: 3`, `backend: "ass"`.
+
+Defects found by that run and fixed since:
+- Back on Sources left the viewer in the M2 shell screen with no way out
+  (`d3ac35f`); a source just added did not take focus (`6528fee`); the range
+  server served only one file, so most fixtures 404'd (`tools/range_server.py`).
+
+Defects found on the device and still open at the time of writing:
+- selecting a second audio track killed the session with
+  `pipeline error: STR_ERROR` (in-place switch refused by this firmware).
+  Astra ruled the production path must RELOAD the pipeline for audio changes
+  (`docs/superpowers/audits/2026-12-14-astra-device-ruling-audio-subtitles.md`).
+- subtitles composed with `error: "no_font"` because libass had no fontconfig
+  face on the device; the bundled DejaVuSans.ttf must be registered with libass
+  and `SessionConfig::subtitleFontPath` must be set in the production binding.
+
+Commit-addressable list since `34697cb` (the periodic review asked for this):
+`67ff9ca` inventory/AwaitingStartDecision, `5c5c810` F009 audio tail,
+`b2b1ce4` standalone loop + FreeType in production, `adcd308` subtitles off the
+frame thread, `1b8a213` resume persistence in the binding, `19b95df` choosers,
+`3dda8ce` audio transaction, `c60a540` packet ledger, `57d6154` Feed parsing,
+`cb91be0` locator substitution, `918a381`/`68b8619`/`16b6791` HDR ordering and
+the audio fence, `d3ac35f` shell Back, `6528fee` add-source focus, `13bef43`
+scheme case, `d27d5fc` snapshot redaction, `ded70ee` date/object-key identity,
+`8122bc0` normalised-source dedupe + replay reopens Continue Watching + decoded
+Feed keys, `cd32507` locator/identity separation, `bfda3f6` track choosers
+wired to the session, HUD and /state.
