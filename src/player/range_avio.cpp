@@ -238,8 +238,11 @@ bool isLocatorCredentialParam(std::string name) {
     for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     static const char* const kNames[] = {
         "sig", "signature", "token", "access_token", "auth", "apikey", "api_key",
-        "policy", "key-pair-id", "key", "expires", "expiry", "exp", "hdntl",
+        "x-api-key", "policy", "key-pair-id", "expires", "expiry", "exp", "hdntl",
         "hdnts", "password", "pass", "session",
+        // "key" is NOT in this list: it usually names the object (?key=ep1.mkv),
+        // and treating it as a credential would let one movie inherit another's
+        // resume point.
     };
     for (const char* known : kNames)
         if (name == known) return true;
@@ -494,7 +497,10 @@ static int fillWindow(RangeImpl* im) {
                             shortField(sha256Hex(im->contentKey.data(), im->contentKey.size())) +
                             " -> " + shortField(sha256Hex(key.data(), key.size()));
             return AVERROR(EIO);
-        } else if (path != im->path && im->etag.empty() && im->lastModified.empty()) {
+        } else if (path != im->path && !strongValidator(im->etag)) {
+            // Only a strong validator proves two paths serve the same bytes. A
+            // Last-Modified date does not: files uploaded together share it, so
+            // a redirect that swaps episode A for episode B would pass.
             im->lastError = "effective resource changed across redirects: path " +
                             show(im->path) + " -> " + show(path) +
                             " with no validator from the original resource";
