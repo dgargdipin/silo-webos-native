@@ -1,97 +1,171 @@
 #!/usr/bin/env python3
-"""Tiny range-capable HTTP server for the on-TV range spike (M1 task 12).
+"""Range-capable HTTP server for device fixtures and throughput benchmarks.
 
-Serves one file (default spike-clear.mkv in this dir) with 206 +
-Content-Range on Range requests, plus 307 /redir -> /<file>.
-Usage: python range_server.py [port] [file]   (default port 8765)
-Deployed to the Windows laptop; run there so the TV can reach it
-over LAN. Delete/quit with Ctrl-C.
+Usage: python range_server.py [port] [path]      (default port 8765)
+
+`path` is a file or a directory. A directory serves every regular file directly
+inside it, read on demand. A name starting with `noetag-` is served without a
+validator on purpose: real links exist whose origin sends neither ETag nor
+Last-Modified, and the app must still offer resume, explicitly marked unverified.
+
+Two things this deliberately does NOT do, because they make the server, not the
+TV, the bottleneck (measured: 24 Mbit/s of a 300+ Mbit/s LAN):
+  * it does not read a whole file to answer one range request,
+  * it does not re-hash a file per request.
+The body of a range is streamed from a file handle in bounded chunks, and each
+file is hashed once, on first use, then cached. Keep-alive is on (HTTP/1.1 with
+explicit Content-Length) and requests are served on threads, so the client's
+connection reuse is exercised the way a CDN would exercise it.
+
+`GET /stats` returns request/byte/connection counters as JSON: the fixture says
+what it actually served instead of letting a benchmark infer it.
 """
 import hashlib
+import json
 import os
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
 TARGET = sys.argv[2] if len(sys.argv) > 2 else "spike-clear.mkv"
+CHUNK = 64 * 1024
 
-# Two modes, because the device batches need more than one fixture and the
-# owner's firewall rule names a single port:
-#   TARGET is a file  -> that one file (original behaviour, /redir included)
-#   TARGET is a dir   -> every regular file directly inside it, read per request
 if os.path.isdir(TARGET):
     ROOT = os.path.abspath(TARGET)
     FILE = None
-    DATA = b""
     print(f"range_server: serving {ROOT} on 0.0.0.0:{PORT}", flush=True)
 else:
     ROOT = None
     FILE = os.path.basename(TARGET)
-    DATA = open(TARGET, "rb").read()
-    print(f"range_server: serving {FILE} ({len(DATA)} bytes) on 0.0.0.0:{PORT}", flush=True)
+    print(f"range_server: serving {FILE} ({os.path.getsize(TARGET)} bytes) "
+          f"on 0.0.0.0:{PORT}", flush=True)
+
+_lock = threading.Lock()
+_cache = {}   # path -> (size, etag)
+_stats = {"requests": 0, "rangeRequests": 0, "nonRangeRequests": 0,
+          "bytesSent": 0, "connections": 0, "refused": 0}
 
 
 def omit_validator(name):
-    """Test hook: a name starting with `noetag-` is served without a validator.
-
-    Real links exist whose server sends neither ETag nor Last-Modified; the app
-    must still offer resume, explicitly marked as unverified. This lets a device
-    batch exercise that path without a second server or firewall rule.
-    """
     return os.path.basename(name).startswith("noetag-")
 
 
-def etag_for(data):
-    """A strong validator for the bytes we are about to serve.
+def file_info(path):
+    """Size and a strong validator, computed once per file."""
+    size = os.path.getsize(path)
+    with _lock:
+        hit = _cache.get(path)
+        if hit and hit[0] == size:
+            return hit
+    digest = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(block)
+    info = (size, '"' + digest.hexdigest()[:32] + '"')
+    with _lock:
+        _cache[path] = info
+    return info
 
-    Real CDNs send one; the fixtures must too, otherwise the client cannot prove
-    representation continuity and (correctly) refuses to treat the link as a
-    durable identity - which silently disables resume.
-    """
-    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
 
-
-def payload_for(name):
-    """The bytes this request names, or None when it names nothing we serve."""
+def resolve(name):
+    """The file this request names, or None when it names nothing we serve."""
     if ROOT is None:
-        return DATA if name == FILE else None
+        return TARGET if name == FILE else None
     if not name or "/" in name or "\\" in name or name in (".", ".."):
         return None
     path = os.path.join(ROOT, name)
-    if not os.path.isfile(path):
-        return None
-    with open(path, "rb") as fh:
-        return fh.read()
+    return path if os.path.isfile(path) else None
+
 
 class H(BaseHTTPRequestHandler):
-    def log_message(self, *a): pass
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def setup(self):
+        super().setup()
+        with _lock:
+            _stats["connections"] += 1
+
+    def _count(self, key, n=1):
+        with _lock:
+            _stats[key] += n
+
     def do_GET(self):
         name = self.path.lstrip("/").split("?", 1)[0]
+        if name == "stats":
+            with _lock:
+                body = json.dumps(_stats).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == "/redir" and FILE is not None:
-            self.send_response(307); self.send_header("Location", "/" + FILE)
-            self.send_header("Content-Length", "0"); self.end_headers(); return
-        DATA = payload_for(name)
-        if DATA is None:
-            self.send_response(404); self.send_header("Content-Length", "0"); self.end_headers(); return
+            self.send_response(307)
+            self.send_header("Location", "/" + FILE)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        path = resolve(name)
+        if path is None:
+            self._count("refused")
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        size, etag = file_info(path)
+        self._count("requests")
         rng = self.headers.get("Range", "")
         if rng.startswith("bytes=") and "-" in rng:
             s, _, e = rng[6:].partition("-")
             start = int(s) if s else 0
-            end = int(e) if e else len(DATA) - 1
-            end = min(end, len(DATA) - 1)
-            body = DATA[start:end + 1]
+            end = int(e) if e else size - 1
+            end = min(end, size - 1)
+            if start > end or start >= size:
+                self._count("refused")
+                self.send_response(416)
+                self.send_header("Content-Range", f"bytes */{size}")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            length = end - start + 1
+            self._count("rangeRequests")
             self.send_response(206)
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
+            self.send_header("Content-Length", str(length))
+            self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
             self.send_header("Accept-Ranges", "bytes")
             if not omit_validator(name):
-                self.send_header("ETag", etag_for(DATA))
-            self.end_headers(); self.wfile.write(body); return
+                self.send_header("ETag", etag)
+            self.end_headers()
+            sent = 0
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                while sent < length:
+                    block = fh.read(min(CHUNK, length - sent))
+                    if not block:
+                        break
+                    self.wfile.write(block)
+                    sent += len(block)
+            self._count("bytesSent", sent)
+            return
+        self._count("nonRangeRequests")
         self.send_response(200)
-        self.send_header("Content-Length", str(len(DATA)))
+        self.send_header("Content-Length", str(size))
         self.send_header("Accept-Ranges", "bytes")
         if not omit_validator(name):
-            self.send_header("ETag", etag_for(DATA))
-        self.end_headers(); self.wfile.write(DATA)
+            self.send_header("ETag", etag)
+        self.end_headers()
+        sent = 0
+        with open(path, "rb") as fh:
+            for block in iter(lambda: fh.read(CHUNK), b""):
+                self.wfile.write(block)
+                sent += len(block)
+        self._count("bytesSent", sent)
 
-HTTPServer(("0.0.0.0", PORT), H).serve_forever()
+
+ThreadingHTTPServer.daemon_threads = True
+ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()

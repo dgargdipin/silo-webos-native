@@ -180,8 +180,39 @@ So the earlier "it is DV profile 7" reading was not isolated: the control had no
 comparable bitrate. DV P7 may still be a problem, but nothing measured so far
 proves it, and the owner's objection was correct.
 
-Open decision (needs Astra/owner ruling because it is a quality choice, and the
-no-silent-demotion rule forbids doing it quietly):
+**Third measurement, and the decisive one (local origin, no CDN).** The old
+fixture server re-read and re-hashed the whole file per range request, so it
+itself capped delivery at 24 Mbit/s. `tools/range_server.py` now streams the
+requested interval from a file handle, hashes each file once, keeps the
+connection alive and serves on threads; `/stats` counts requests, bytes and
+connections. Local check: 20 x 2 MiB windows in 0.28 s = **1182 Mbit/s**.
+
+Re-ran the 4K HDR10 control with the fixed server, and a new 16 s
+3840x2160 10-bit HDR10 clip encoded at ~95 Mbit/s
+(`tests/fixtures/u4k95m.mkv`, generated the same way as the 12 Mbit/s one):
+
+| Measurement | Value |
+|---|---|
+| fixture served | 99 range requests, 204 MB, **2 connections** (handle reuse works) |
+| transport | 127 Mbit/s sustained |
+| video fed | 26.4 packets/s (film is 24 fps) |
+| dropped frames | **0** |
+| feed lead | up to 1.58 s |
+| playback | ran to the end of the clip, no stutter |
+
+So this TV decodes, feeds and presents 4K 10-bit HDR10 at remux-class bitrate
+with zero drops **when delivery exceeds the stream's rate**. The stutter is a
+delivery-vs-demand problem with no cushion, which is exactly why it looks smooth
+while delivery is ahead and permanently rough once it is behind.
+
+Still open: DV Profile 7 at remux bitrate is *not* isolated by these runs (the
+HDR10 control now matches bitrate, but not the DV payload), and the owner's CDN
+single-connection rate (50-90 Mbit/s) is below this release's 90.9 Mbit/s
+average, so a second validated connection is the next thing to measure.
+
+Open decision for DV P7 (Astra ruled (c): refuse with a named reason by default,
+convert only on explicit opt-in, never silently), pending the isolation
+experiment:
 (a) convert P7 -> 8.1 on the fed stream (EL dropped, RPU rewritten), with a
     visible notice and diagnostics evidence; or
 (b) refuse the P7 release with a named reason and offer another version.
