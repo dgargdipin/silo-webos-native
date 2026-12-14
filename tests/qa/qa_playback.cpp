@@ -171,13 +171,15 @@ TEST_CASE("QA deferred HDR refusal stops playback before Feed") {
     REQUIRE_MESSAGE(core.start({}, error), error);
     io.pushVideo(core.route().videoStreamIndex, 0);
     adapter.completeLoad();
+    // The declaration travelled with the Load (never a post-Load call), and the
+    // firmware answered it in the LOADCOMPLETED path.
     REQUIRE(adapter.evidence.hdrInfoSent == 1);
     REQUIRE(adapter.evidence.hdrInfoOk == 0);
     core.tick(clock.advance(16'000'000));
     CAPTURE(adapter.evidence.lastError);
     CAPTURE(core.snapshot().state == player::CoreState::Playing);
     CHECK_FALSE(adapter.playOk);
-    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    CHECK_FALSE(core.snapshot().hdr.declarationAccepted.value_or(false));
     CHECK(adapter.feeds == 0);
     CHECK(core.snapshot().state == player::CoreState::Failed);
 }
