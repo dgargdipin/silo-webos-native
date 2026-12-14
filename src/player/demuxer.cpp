@@ -229,10 +229,26 @@ bool hasDolbyVisionTag(const std::string& codecTag) {
     return codecTag == "dvhe" || codecTag == "dvh1";
 }
 
+namespace {
+// FFmpeg's protocol lookup is case-sensitive even though URI schemes are not
+// (RFC 3986 3.1): a pasted "HTTP://host/x" opened as "Protocol not found" while
+// the identical lower-case link played. The scheme is normalised here, at the
+// last boundary before a URI reaches the transport, so every caller benefits.
+std::string normalizeScheme(const std::string& uri) {
+    const auto end = uri.find("://");
+    if (end == std::string::npos) return uri;
+    std::string out = uri.substr(0, end);
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    out.append(uri.substr(end));
+    return out;
+}
+} // namespace
+
 bool Demuxer::open(const std::string& path, std::string& error, CancelCheck cancel,
                    std::stop_source stop) {
+    const std::string normalized = normalizeScheme(path);
     beginOpen(std::move(cancel), std::move(stop));
-    source_ = path;
+    source_ = normalized;
     // The context is allocated here so the attempt is interruptible before the
     // first read: avformat_open_input only honours a callback set on the
     // context it is handed.
@@ -240,7 +256,7 @@ bool Demuxer::open(const std::string& path, std::string& error, CancelCheck canc
     if (!fmt) return failOpen(DemuxError::Open, "avformat_alloc_context failed", error);
     fmt->interrupt_callback.callback = cancelInterrupt;
     fmt->interrupt_callback.opaque = &impl_->probe;
-    int rc = avformat_open_input(&fmt, path.c_str(), nullptr, nullptr);
+    int rc = avformat_open_input(&fmt, normalized.c_str(), nullptr, nullptr);
     if (rc < 0 || !fmt) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));
@@ -253,13 +269,14 @@ bool Demuxer::open(const std::string& path, std::string& error, CancelCheck canc
 
 bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel,
                       std::stop_source stop) {
+    const std::string normalized = normalizeScheme(url);
     beginOpen(std::move(cancel), std::move(stop));
-    source_ = url;
+    source_ = normalized;
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
     impl_->avio->setStopToken(impl_->stop.get_token());
     std::string aerr;
-    if (!impl_->avio->open(url, aerr)) {
+    if (!impl_->avio->open(normalized, aerr)) {
         const bool wasCancelled = impl_->avio->cancelled();
         impl_->avio.reset();
         return failOpen(wasCancelled ? DemuxError::Cancelled : DemuxError::Open,
@@ -273,7 +290,7 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
     fmt->pb = impl_->avio->context();
     fmt->interrupt_callback.callback = cancelInterrupt;
     fmt->interrupt_callback.opaque = &impl_->probe;
-    int rc = avformat_open_input(&fmt, url.c_str(), nullptr, nullptr);
+    int rc = avformat_open_input(&fmt, normalized.c_str(), nullptr, nullptr);
     if (rc < 0 || !fmt) {
         char buf[256];
         av_strerror(rc, buf, sizeof(buf));

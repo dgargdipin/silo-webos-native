@@ -63,6 +63,11 @@ struct PlaybackRequest {
 // synchronous probe here; local files are checked on the filesystem.
 class SourceResolver {
 public:
+    // A URI whose scheme is lower case. Schemes are case-insensitive
+    // (RFC 3986 3.1), so "HTTP://host/x" and "http://host/x" name the same
+    // resource; transports are not all this tolerant, so the spelling is
+    // normalised once, at the boundary where a link enters the app.
+    static std::string normalizeScheme(std::string_view uri);
     static SourceType classify(std::string_view uri);
     static bool supported(SourceType type);
     static const char* typeName(SourceType type);

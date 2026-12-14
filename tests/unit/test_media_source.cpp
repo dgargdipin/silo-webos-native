@@ -71,13 +71,14 @@ TEST_CASE("m3 local probe checks existence and readability") {
     const auto missing = SourceResolver::probe((tmp.path.parent_path() / "nope-does-not-exist.mkv").string());
     CHECK_FALSE(missing.available);
     CHECK(missing.resourceIdentity.empty());
-    // A case-insensitive file:// spelling probes the same file and keeps the
-    // URI exactly as declared (no rewriting, no dereferencing).
+    // A case-insensitive file:// spelling probes the same file. The scheme is
+    // normalised to lower case (RFC 3986 3.1) because some transports reject
+    // the upper-case spelling; the rest of the URI is untouched.
     const std::string fileUri = "FILE://" + tmp.path.string();
     const auto viaUri = SourceResolver::probe(fileUri);
     CHECK(viaUri.type == media::SourceType::LocalFile);
     CHECK(viaUri.available);
-    CHECK(viaUri.uri == fileUri);
+    CHECK(viaUri.uri == "file://" + tmp.path.string());
     CHECK(viaUri.resourceIdentity == ok.resourceIdentity);
     // HTTP is attempted (availability is not a network claim and its identity
     // is unknown until an open observes it).

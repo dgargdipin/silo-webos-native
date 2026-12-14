@@ -23,8 +23,16 @@ bool needsAnnexB(const std::string& ffmpegCodec) {
     return ffmpegCodec == "h264" || ffmpegCodec == "hevc";
 }
 
+// URI schemes are case-insensitive (RFC 3986 3.1). A pasted "HTTP://host/x" was
+// classified as a local path here, handed to FFmpeg as one, and failed with
+// "Protocol not found" while the identical lower-case link played.
 bool isHttpResource(const std::string& resource) {
-    return resource.rfind("http://", 0) == 0 || resource.rfind("https://", 0) == 0;
+    if (resource.size() < 7) return false;
+    std::string scheme = resource.substr(0, resource.find("://") == std::string::npos
+                                               ? resource.size()
+                                               : resource.find("://"));
+    for (char& c : scheme) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return scheme == "http" || scheme == "https";
 }
 
 // Attempts stay reachable while their close acknowledgement can still be

@@ -48,6 +48,15 @@ int64_t systemNowNs() {
 
 } // namespace
 
+std::string SourceResolver::normalizeScheme(std::string_view uri) {
+    const auto schemeEnd = uri.find("://");
+    if (schemeEnd == std::string_view::npos) return std::string(uri);
+    std::string out(uri.substr(0, schemeEnd));
+    for (char& c : out) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    out.append(uri.substr(schemeEnd));
+    return out;
+}
+
 SourceType SourceResolver::classify(std::string_view uri) {
     const auto schemeEnd = uri.find("://");
     if (schemeEnd == std::string_view::npos) return SourceType::LocalFile; // bare path
@@ -79,7 +88,7 @@ const char* SourceResolver::typeName(SourceType type) {
 
 MediaSource SourceResolver::probe(const std::string& uri) {
     MediaSource src;
-    src.uri = uri;
+    src.uri = normalizeScheme(uri);
     src.type = classify(uri);
     if (src.type == SourceType::LocalFile) {
         const std::string path = filePath(uri);

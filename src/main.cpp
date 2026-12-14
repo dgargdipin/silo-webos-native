@@ -837,13 +837,16 @@ int main(int argc, char** argv) {
                 surface.setSubtitleFrame(frame);
             });
             media::PlaybackRequest req;
-            req.source.uri = uri;
+            // A pasted link may spell its scheme in any case; the transport is
+            // not obliged to accept that spelling, so it is normalised here,
+            // once, before the attempt and its stored identity are created.
+            req.source.uri = media::SourceResolver::normalizeScheme(uri);
             req.windowId = windowId;
             attemptStartedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count();
             if (session->open(req, error)) {
-                sessionUri = uri;
+                sessionUri = req.source.uri;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
                 resumeCallbackBase.reset();
