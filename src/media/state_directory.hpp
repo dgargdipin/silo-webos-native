@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 
 namespace media {
 
@@ -19,6 +20,19 @@ struct StateDirectory {
 // $HOME/.local/state/silo. An explicit $SILO_STATE_DIR is authoritative: if it
 // does not verify, the result is session-only rather than a quiet relocation.
 StateDirectory resolveStateDirectory();
+
+// One candidate, as probed: the label names the location without a full path,
+// so a device can report which of them it has permission to use.
+struct StateDirectoryAttempt {
+    std::string id;      // e.g. "app-data", "var-palm", "cryptofs"
+    bool durable = false;
+    std::string reason;  // empty when durable
+};
+
+// Probes every candidate the resolver would try and reports each outcome. The
+// resolver itself stops at the first verified candidate; this reports all of
+// them so a device that persists nothing can name why - no rebuild, no path.
+std::vector<StateDirectoryAttempt> probeStateDirectoryCandidates();
 
 // Test-only: probes `root` exactly like $SILO_STATE_DIR, no other candidates.
 StateDirectory resolveStateDirectoryUnderRoot(const std::string& root);

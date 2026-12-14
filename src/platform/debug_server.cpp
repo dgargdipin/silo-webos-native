@@ -813,7 +813,8 @@ std::string Server::stateJson() {
                 // Where durable state lives, and why not when it does not.
                 {"stateStore",
                  {{"durable", s.stateStore.durable},
-                  {"reason", media::redactText(s.stateStore.reason)}}},
+                  {"reason", media::redactText(s.stateStore.reason)},
+                  {"candidates", s.stateStore.candidates}}},
                 // Backward-compatible Task 5 fields.
                 {"state", s.state},
                 {"width", s.width},

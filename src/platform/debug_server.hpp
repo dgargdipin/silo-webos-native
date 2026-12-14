@@ -166,6 +166,9 @@ struct State {
         bool durable = false;
         // Bounded, path-collapsed reason (never a full account path).
         std::string reason = "unknown";
+        // Every location the resolver probes, with its own outcome: a device
+        // that persists nothing names which ones it may not use.
+        std::vector<std::string> candidates;
     } stateStore;
 };
 

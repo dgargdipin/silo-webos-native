@@ -14,6 +14,7 @@ namespace media {
 namespace {
 
 struct Candidate {
+    std::string id;     // stable label, safe to publish
     std::string path;
     std::string origin; // how the candidate was chosen, for honest errors
 };
@@ -80,7 +81,7 @@ bool probeDirectory(const std::string& path, std::string& error) {
 StateDirectory tryCandidate(const Candidate& candidate) {
     StateDirectory result;
     if (!probeDirectory(candidate.path, result.error)) {
-        result.error = candidate.origin + ": " + result.error;
+        result.error = candidate.id + " (" + candidate.origin + "): " + result.error;
         return result;
     }
     result.path = candidate.path;
@@ -91,25 +92,37 @@ StateDirectory tryCandidate(const Candidate& candidate) {
 } // namespace
 
 StateDirectory resolveStateDirectoryUnderRoot(const std::string& root) {
-    return tryCandidate({root, "root override"});
+    return tryCandidate({"override", root, "root override"});
+}
+
+std::vector<Candidate> candidateList() {
+    std::vector<Candidate> candidates;
+    // An explicit $SILO_STATE_DIR is authoritative: it is the only candidate
+    // then, so a misconfigured device fails loudly instead of relocating.
+    if (const std::string override = envOr("SILO_STATE_DIR"); !override.empty())
+        return {{"override", override, "$SILO_STATE_DIR"}};
+    if (const std::string appData = envOr("SILO_APP_DATA_DIR"); !appData.empty())
+        candidates.push_back({"app-data", appData, "$SILO_APP_DATA_DIR"});
+    // webOS private data locations, most conventional first. Each is probed
+    // (create, own, 0700, write, close) rather than assumed.
+    candidates.push_back({"var-palm", "/var/palm/data/dev.ether.silowebos.native", "/var/palm/data"});
+    candidates.push_back({"cryptofs",
+                          "/media/cryptofs/apps/usr/palm/applications/dev.ether.silowebos.native",
+                          "/media/cryptofs"});
+    candidates.push_back({"media-developer", "/media/developer/.dev.ether.silowebos.native",
+                          "/media/developer"});
+    candidates.push_back({"media-internal", "/media/internal/.dev.ether.silowebos.native",
+                          "/media/internal"});
+    if (const std::string xdg = envOr("XDG_STATE_HOME"); !xdg.empty())
+        candidates.push_back({"xdg", xdg + "/silo", "$XDG_STATE_HOME"});
+    else if (const std::string home = envOr("HOME"); !home.empty())
+        candidates.push_back({"home", home + "/.local/state/silo", "$HOME"});
+    return candidates;
 }
 
 StateDirectory resolveStateDirectory() {
-    if (const std::string override = envOr("SILO_STATE_DIR"); !override.empty())
-        return tryCandidate({override, "$SILO_STATE_DIR"});
-
-    std::vector<Candidate> candidates;
-    if (const std::string appData = envOr("SILO_APP_DATA_DIR"); !appData.empty())
-        candidates.push_back({appData, "$SILO_APP_DATA_DIR"});
-    candidates.push_back({"/media/developer/.dev.ether.silowebos.native", "/media/developer"});
-    candidates.push_back({"/media/internal/.dev.ether.silowebos.native", "/media/internal"});
-    if (const std::string xdg = envOr("XDG_STATE_HOME"); !xdg.empty())
-        candidates.push_back({xdg + "/silo", "$XDG_STATE_HOME"});
-    else if (const std::string home = envOr("HOME"); !home.empty())
-        candidates.push_back({home + "/.local/state/silo", "$HOME"});
-
     std::vector<std::string> failures;
-    for (const Candidate& candidate : candidates) {
+    for (const Candidate& candidate : candidateList()) {
         StateDirectory result = tryCandidate(candidate);
         if (result.durable) return result;
         failures.push_back(result.error);
@@ -119,6 +132,15 @@ StateDirectory resolveStateDirectory() {
     none.error = "no verified private state directory (session-only):";
     for (const std::string& failure : failures) none.error += " " + failure + ";";
     return none;
+}
+
+std::vector<StateDirectoryAttempt> probeStateDirectoryCandidates() {
+    std::vector<StateDirectoryAttempt> out;
+    for (const Candidate& candidate : candidateList()) {
+        const StateDirectory result = tryCandidate(candidate);
+        out.push_back({candidate.id, result.durable, result.error});
+    }
+    return out;
 }
 
 } // namespace media

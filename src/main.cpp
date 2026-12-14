@@ -669,14 +669,13 @@ int main(int argc, char** argv) {
                {.a = stateDir.durable ? 1 : 0, .b = stateDir.error.empty() ? 1 : 0});
     // Collapse the resolution reason to origin labels + the last phrase, so a
     // device can answer "why session-only?" without exposing an account path.
-    const auto storeReason = [](const media::StateDirectory& dir) {
-        if (dir.durable) return std::string("durable");
+    const auto collapseReason = [](const std::string& raw, std::size_t budget) {
         std::string out;
         std::size_t at = 0;
-        while (at < dir.error.size() && out.size() < 180) {
-            const std::size_t next = dir.error.find(';', at);
-            std::string part = dir.error.substr(at, next == std::string::npos
-                                                       ? std::string::npos : next - at);
+        while (at < raw.size() && out.size() < budget) {
+            const std::size_t next = raw.find(';', at);
+            std::string part = raw.substr(at, next == std::string::npos
+                                                 ? std::string::npos : next - at);
             const std::size_t colon = part.find(": ");
             if (colon != std::string::npos) {
                 const std::string head = part.substr(0, colon);
@@ -693,6 +692,9 @@ int main(int argc, char** argv) {
             at = next + 1;
         }
         return out.empty() ? std::string("unknown") : out;
+    };
+    const auto storeReason = [&collapseReason](const media::StateDirectory& dir) {
+        return dir.durable ? std::string("durable") : collapseReason(dir.error, 180);
     };
     media::StateWorker stateWorker(stateDir);
     const std::string sourcesPath =
@@ -1313,6 +1315,10 @@ int main(int argc, char** argv) {
                 st.presentErrors = surface.presentErrors();
                 st.stateStore.durable = stateDir.durable;
                 st.stateStore.reason = storeReason(stateDir);
+                for (const media::StateDirectoryAttempt& a :
+                     media::probeStateDirectoryCandidates())
+                    st.stateStore.candidates.push_back(
+                        a.id + (a.durable ? ": ok" : ": " + collapseReason(a.reason, 80)));
                 if (application->snapshot().playerOwnsSurface) return st;
                 try {
                     auto pj = nlohmann::json::parse(st.player);
