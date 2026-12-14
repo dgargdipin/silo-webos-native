@@ -25,6 +25,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
@@ -51,6 +52,19 @@ def omit_validator(name):
     return os.path.basename(name).startswith("noetag-")
 
 
+def throttle_bytes_per_second(name):
+    """Test hook: `slow-<name>` is served at a capped rate.
+
+    A source that cannot keep up is the case the player must survive honestly:
+    a cushion that empties is a visible hold, never silent frame drops. The cap
+    is a name prefix so a device batch needs no second server or configuration.
+    """
+    base = os.path.basename(name)
+    if not base.startswith("slow-"):
+        return 0
+    return 4 * 1024 * 1024  # 4 MiB/s = 32 Mbit/s, below a 4K remux's rate
+
+
 def file_info(path):
     """Size and a strong validator, computed once per file."""
     size = os.path.getsize(path)
@@ -70,11 +84,12 @@ def file_info(path):
 
 def resolve(name):
     """The file this request names, or None when it names nothing we serve."""
+    stripped = name[len("slow-"):] if name.startswith("slow-") else name
     if ROOT is None:
-        return TARGET if name == FILE else None
-    if not name or "/" in name or "\\" in name or name in (".", ".."):
+        return TARGET if stripped == FILE else None
+    if not stripped or "/" in stripped or "\\" in stripped or stripped in (".", ".."):
         return None
-    path = os.path.join(ROOT, name)
+    path = os.path.join(ROOT, stripped)
     return path if os.path.isfile(path) else None
 
 
@@ -118,6 +133,7 @@ class H(BaseHTTPRequestHandler):
             self.end_headers()
             return
         size, etag = file_info(path)
+        cap = throttle_bytes_per_second(name)
         self._count("requests")
         rng = self.headers.get("Range", "")
         if rng.startswith("bytes=") and "-" in rng:
@@ -142,6 +158,7 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("ETag", etag)
             self.end_headers()
             sent = 0
+            began = time.monotonic()
             with open(path, "rb") as fh:
                 fh.seek(start)
                 while sent < length:
@@ -150,6 +167,12 @@ class H(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(block)
                     sent += len(block)
+                    if cap:
+                        # Pace the body to the cap: a throttled origin, not a
+                        # burst followed by silence.
+                        ahead = sent / cap - (time.monotonic() - began)
+                        if ahead > 0:
+                            time.sleep(min(ahead, 0.5))
             self._count("bytesSent", sent)
             return
         self._count("nonRangeRequests")
