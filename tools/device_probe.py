@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Device batch runner. Runs ON the owner desktop (only host with LAN access to
-the TV) and drives the debug API through ordinary remote-key commands, so a
-pass proves the real workflow rather than a test hook.
+"""Device batch runner. Runs ON a host with LAN access to the TV.
 
-    py -3 device_probe.py transport  [--base http://192.168.1.13:9999]
-    py -3 device_probe.py chapters|resume|subs|perf
-    py -3 device_probe.py fixtures   # copy the fixture files if missing
+    py -3 device_probe.py transport|chapters|resume|subs|perf|home
+    py -3 device_probe.py --self-test          # proves the gate FAILS when nothing happens
+    py -3 device_probe.py --base http://192.168.1.13:9999 ...
 
-Every observation is printed as one JSON line; the last line is the verdict.
-Nothing is reported as true unless this run observed it: unknown stays null.
+Astra's H2 stands behind every rule here: this is a qualification gate, so it
+fails closed. It reads `ui.*` (which is where the app publishes chrome and
+chapter state), proves the build identity before measuring anything, and every
+check names the observation that would make it pass. A step that observes
+nothing is a failure, not a pass - "the state did not change" is never success.
 """
 import json
 import sys
@@ -21,10 +22,31 @@ TOKEN = "t6token"
 RANGE = "http://192.168.1.16:8768"
 
 
-def call(path, method="GET", body=None, timeout=8):
+class Gate:
+    """Checks that must be *observed*; a check with no observation fails."""
+
+    def __init__(self):
+        self.passed = []
+        self.failed = []
+        self.notes = []
+
+    def check(self, name, ok, detail=None):
+        (self.passed if ok else self.failed).append(name)
+        print(json.dumps({"check": name, "ok": bool(ok), "detail": detail}, sort_keys=True),
+              flush=True)
+
+    def note(self, **kw):
+        print(json.dumps(kw, sort_keys=True), flush=True)
+
+    def verdict(self):
+        self.note(step="verdict", passed=len(self.passed), failed=self.failed)
+        return 0 if self.passed and not self.failed else 1
+
+
+def call(path, method="GET", body=None, timeout=10, base=None, token=TOKEN):
     data = None if body is None else json.dumps(body).encode()
-    req = urllib.request.Request(BASE + path, data=data, method=method)
-    req.add_header("Authorization", "Bearer " + TOKEN)
+    req = urllib.request.Request((base or BASE) + path, data=data, method=method)
+    req.add_header("Authorization", "Bearer " + token)
     if data:
         req.add_header("Content-Type", "application/json")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -32,9 +54,9 @@ def call(path, method="GET", body=None, timeout=8):
         return resp.status, json.loads(raw)
 
 
-def state():
+def state(base=None):
     try:
-        return call("/state")[1]
+        return call("/state", base=base)[1]
     except Exception as exc:  # noqa: BLE001
         return {"error": str(exc)}
 
@@ -49,6 +71,16 @@ def player(st):
     return p
 
 
+def ui(st):
+    u = st.get("ui") or {}
+    if isinstance(u, str):
+        try:
+            u = json.loads(u)
+        except json.JSONDecodeError:
+            u = {}
+    return u
+
+
 def resume_block(st):
     r = st.get("resume") or {}
     if isinstance(r, str):
@@ -59,307 +91,251 @@ def resume_block(st):
     return r
 
 
-def obs(st=None):
-    st = st or state()
+def obs(st=None, base=None):
+    st = st if st is not None else state(base)
     p = player(st)
-    s = p.get("session", {})
-    pipe = p.get("pipeline", {}) or {}
+    s = p.get("session") or {}
+    u = ui(st)
+    hud = u.get("hud") or {}
     return {
         "route": st.get("route"),
         "focus": st.get("focusedElement"),
+        "hudVisible": hud.get("visible"),
+        "hudMenu": hud.get("menu"),
+        "chapter": u.get("chapter"),
         "attempt": s.get("attempt"),
         "segment": s.get("segment"),
         "phase": s.get("phase"),
-        "playAccepted": s.get("playAccepted"),
-        "playingObserved": s.get("playingObserved"),
-        "playingCallbacks": pipe.get("playingCallbacks"),
-        "resumeCallbackBase": s.get("resumeCallbackBase"),
-        "resumePending": s.get("resumePending"),
         "requested": s.get("requestedPositionNs"),
         "observed": s.get("observedPositionNs"),
-        "verified": s.get("positionVerified"),
-        "landingTarget": s.get("landingTargetNs"),
         "landing": s.get("landingNs"),
-        "cleanup": s.get("cleanup"),
-        "outcome": s.get("outcome"),
+        "landingTarget": s.get("landingTargetNs"),
+        "verified": s.get("positionVerified"),
         "firstFrame": s.get("firstFrameSeen"),
+        "playingObserved": s.get("playingObserved"),
+        "playingCallbacks": (p.get("pipeline") or {}).get("playingCallbacks"),
+        "outcome": s.get("outcome"),
+        "cleanup": s.get("cleanup"),
         "error": s.get("error"),
         "offered": resume_block(st).get("offeredPositionNs"),
         "decision": resume_block(st).get("decision"),
-        "identityKnown": resume_block(st).get("identityKnown"),
+        "audio": (p.get("tracks") or {}).get("audio"),
+        "subs": p.get("subtitles"),
+        "frames": st.get("frames"),
     }
 
 
-def note(**kw):
-    print(json.dumps(kw, sort_keys=True), flush=True)
+def wait_for(pred, seconds, gate, what, base=None):
+    """Poll until `pred` is true. Returns the last observation; `None` after
+    the deadline, which the caller turns into a failed check - silence is not
+    evidence."""
+    end = time.time() + seconds
+    last = None
+    while time.time() < end:
+        last = obs(base=base)
+        if pred(last):
+            gate.note(step=what, **{k: v for k, v in last.items() if k not in ("subs", "audio")})
+            return last
+        time.sleep(0.5)
+    gate.note(step=what, timed_out=True, **{k: v for k, v in (last or {}).items()
+                                            if k not in ("subs", "audio")})
+    return None
 
 
-# The firmware/debug API accepts exactly seven ordinary keys (see
-# src/platform/remote_input.cpp): up, down, left, right, enter, back, longpress.
-# Everything else in a scenario is expressed as HUD focus movement, so a pass
-# proves the real remote workflow instead of a test hook.
-def key(name, wait=0.0):
-    call("/input", "POST", {"key": name})
+def key(name, wait=0.0, base=None):
+    call("/input", "POST", {"key": name}, base=base)
     if wait:
         time.sleep(wait)
 
 
-def hud():
-    h = (player(state()).get("hud") or {})
-    return h
-
-
-def hud_open():
-    """Reveal the transport chrome and wait until it reports visible."""
-    for _ in range(6):
-        if hud().get("visible"):
-            return True
-        key("up", 0.4)
-    return bool(hud().get("visible"))
-
-
-def hud_controls():
-    """Order of focusable transport controls as the HUD builds them."""
-    h = player(state()).get("tracks") or {}
-    found = h.get("chapterCount")
-    regions = ["chapters"] if (found is None or found > 0) else []
-    order = []
-    if regions:
-        order.append("prev")
-    order.append("play")
-    if regions:
-        order += ["next", "chapters"]
-    audio = h.get("audioCount")
-    subs = h.get("subtitleCount")
-    if audio is None or audio > 1:
-        order.append("audio")
-    if subs is None or subs > 0:
-        order.append("subtitles")
-    return order
-
-
-def activate(control):
-    """Move HUD focus to a named control and press Enter."""
-    order = hud_controls()
-    if control not in order:
-        return False
-    hud_open()
-    for _ in range(order.index(control)):
-        key("right", 0.25)
-    key("enter", 0.5)
-    return True
-
-
-def pause():
-    return activate("play")
-
-
-def resume():
-    return activate("play")
-
-
-def chapter_next():
-    return activate("next")
-
-
-def chapter_prev():
-    return activate("prev")
-
-
-def add_source(uri):
+def add_source(uri, gate, base=None):
     try:
-        _, ack = call("/sources", "POST", {"url": uri})
+        status, ack = call("/sources", "POST", {"url": uri}, base=base)
     except urllib.error.HTTPError as exc:
-        return {"status": exc.code, "body": exc.read().decode()}
+        gate.check("source add accepted", False, {"status": exc.code})
+        return False
     cid = ack.get("id")
     settled = None
     if cid:
         for _ in range(50):
-            settled = call("/commands/%d" % cid)[1]
+            settled = call("/commands/%d" % cid, base=base)[1]
             if settled.get("state") not in (None, "pending"):
                 break
             time.sleep(0.2)
-    note(step="add", ack=ack, settled=settled)
-    return settled or ack
+    gate.note(step="add", status=status, ack=ack, settled=settled)
+    applied = bool(settled) and settled.get("state") == "applied"
+    gate.check("the source command settled as applied", applied, settled)
+    return applied
 
 
-def wait_until(pred, seconds, label):
-    end = time.time() + seconds
-    last = None
-    while time.time() < end:
-        o = obs()
-        if o != last:
-            note(step=label, **o)
-            last = o
-        if pred(o):
-            return o
-        time.sleep(0.5)
-    return last
-
-
-def open_uri(uri):
-    """Focus a source row and play it.
-
-    The list always ends with the "+ Add source" row, so a blind Down can land
-    on the editor instead of the movie. Read the focus and move deliberately.
-    """
+def open_focused(gate, base=None):
+    """Enter on a real source row (never the add row) and observe the player."""
     for _ in range(4):
-        focus = obs().get("focus") or ""
+        focus = obs(base=base)["focus"] or ""
         if focus.startswith("source-") and focus != "source-add":
             break
-        key("up" if focus == "source-add" else "down", 0.3)
-    key("enter", 0.5)
-    return wait_until(lambda o: o["route"] == "player" and o["phase"] not in (None, "terminal"),
-                      20, "open")
+        key("up" if focus == "source-add" else "down", 0.3, base=base)
+    key("enter", 0.5, base=base)
+    return wait_for(lambda o: o["route"] == "player" and o["attempt"] is not None, 25, gate,
+                    "open", base)
 
 
-def play_and_settle(seconds=25):
-    return wait_until(lambda o: o["phase"] in ("playing", "terminal"), seconds, "play")
-
-
-def back():
-    key("back", 0.6)
-
-
-def leave_player():
-    """Leave playback, and only playback: Back on the source list navigates to
-    the shell route, which is a different place."""
-    if obs()["route"] == "player":
-        key("back", 0.8)
-
-
-def scenario_transport():
-    """Batch A: startup, completion, reopen identity, seeks, Back."""
-    results = []
-    add_source(RANGE + "/spike-clear.mkv")
-    o = open_uri(RANGE + "/spike-clear.mkv")
-    first = play_and_settle(30)
-    results.append(("first attempt plays", first["phase"] == "playing" and first["firstFrame"] is True))
-    end = wait_until(lambda o: o["phase"] == "terminal" or o["route"] == "sources", 30, "eos")
-    results.append(("natural end is terminal", end["phase"] == "terminal"))
-    results.append(("end position is not invented", end["observed"] is not None))
-    attempt1 = end["attempt"]
-    leave_player()
-    time.sleep(1)
-
-    o = open_uri(RANGE + "/spike-clear.mkv")
-    o2 = play_and_settle(30)
-    results.append(("reopen uses a fresh attempt", o2["attempt"] is not None and o2["attempt"] != attempt1))
-    pause()
-    paused = obs()
-    note(step="paused", **paused)
-    # A paused seek: the HUD seek control is the play/pause button's neighbour.
-    activate("chapters")
-    key("enter", 0.8)
-    resume()
-    resumed = wait_until(lambda o: o["playingObserved"] is True and o["phase"] == "playing", 20, "resume")
-    note(step="resume-evidence", **resumed)
-    results.append(("resumed playback keeps a verified position",
-                    resumed.get("verified") is True and resumed.get("phase") == "playing"))
-    pause()
-    resume()
-    repeat = wait_until(lambda o: o["phase"] in ("playing", "terminal"), 20, "repeat-seek")
-    results.append(("repeat/backward seeks keep playing", repeat.get("phase") == "playing"))
-    leave_player()
-    time.sleep(1)
-    results.append(("back leaves a usable sources route", obs()["route"] == "sources"))
-    return results
-
-
-def scenario_chapters():
-    results = []
-    add_source(RANGE + "/chapter-fixture.mkv")
-    open_uri(RANGE + "/chapter-fixture.mkv")
-    o = play_and_settle(40)
-    results.append(("chapter fixture plays", o["phase"] == "playing"))
-    note(step="transport-controls", controls=hud_controls())
-    for name, action in (("chapter next", chapter_next), ("chapter prev", chapter_prev)):
-        ok = action()
-        results.append((name + " is reachable from the HUD", ok))
-        if not ok:
-            continue
-        o = wait_until(lambda o: o["phase"] == "playing", 15, name)
-        results.append((name + " keeps playing", o.get("phase") == "playing"))
-    leave_player()
-    return results
-
-
-def scenario_resume():
-    results = []
-    add_source(RANGE + "/chapter-fixture.mkv")
-    open_uri(RANGE + "/chapter-fixture.mkv")
-    play_and_settle(40)
-    for _ in range(6):
-        key("right", 0.6)
-    time.sleep(18)  # let a durable checkpoint commit
-    before = obs()
-    note(step="before-back", **before)
-    leave_player()
-    time.sleep(2)
-    after = obs()
-    note(step="after-back", **after)
-    results.append(("progress survives Back", after.get("route") == "sources"))
-    key("down", 0.3)
-    key("enter", 0.8)
-    o = wait_until(lambda o: o["route"] == "player" and o.get("phase") not in (None, "terminal"), 20,
-                   "reopen")
-    # The offer is the app's, and it must name a position this viewer actually
-    # reached (the probe stopped at ~21 s).
-    offered = o.get("offered")
-    results.append(("reopen offers the saved position",
-                    offered is not None and offered > 10_000_000_000))
-    if offered:
-        note(step="resume-offer", offered=offered, phase=o.get("phase"), focus=o.get("focus"))
-        # Accept it with the ordinary remote: the offer's first control is Resume.
-        key("enter", 1.0)
-        o2 = wait_until(lambda o: o.get("phase") == "playing", 25, "resume-accepted")
-        results.append(("accepting the offer resumes near it",
-                        o2.get("phase") == "playing" and (o2.get("requested") or 0) > 10_000_000_000))
-    leave_player()
-    return results
-
-
-def scenario_subs():
-    results = []
-    add_source(RANGE + "/spike-subs.mkv")
-    o = open_uri(RANGE + "/spike-subs.mkv")
-    o = play_and_settle(40)
-    results.append(("subtitle fixture plays", o.get("phase") == "playing"))
-    subs = (player(state()).get("subtitles") or {})
-    note(step="subtitles", **subs)
-    results.append(("subtitle state is exported", bool(subs)))
-    opened = activate("subtitles")
-    note(step="subtitle-menu", opened=opened, focus=obs().get("focus"))
-    results.append(("the subtitle menu opens from the HUD", opened))
-    if opened:
-        # Off is the first row, so the first track is one Down away; choosing it
-        # must produce a rendered ASS frame, not a silent nothing.
-        key("down", 0.4)
-        key("enter", 1.5)
-        subs = (player(state()).get("subtitles") or {})
-        note(step="subtitle-selected", **subs)
-        results.append(("selecting the ASS track renders through libass",
-                        subs.get("backend") == "ass" and subs.get("selected") is not None))
-        results.append(("the cue becomes visible", subs.get("visible") is True))
-    leave_player()
-    return results
-
-
-def scenario_perf():
-    results = []
+def require_build(gate, base=None, expect_commit=None):
+    """A gate that cannot name the build it tested is not a gate."""
     try:
-        _, ack = call("/metrics/start", "POST", {})
+        status, diag = call("/diagnostics?seconds=1", base=base)
     except urllib.error.HTTPError as exc:
-        note(step="metrics", status=exc.code, reason="not implemented yet")
-        return [("metrics window exists", False)]
-    add_source(RANGE + "/long-mixed.mkv")
-    open_uri(RANGE + "/long-mixed.mkv")
-    play_and_settle(40)
-    time.sleep(60)
-    _, stopped = call("/metrics/stop", "POST", {})
-    note(step="metrics", window=stopped)
-    leave_player()
-    return results
+        gate.check("diagnostics endpoint reachable", False, {"status": exc.code})
+        return None
+    build = diag.get("build") or {}
+    gate.note(step="build", build=build, recorder=diag.get("recorder", {}).get("capacity"))
+    gate.check("diagnostics names the running build", bool(build.get("commit")), build)
+    if expect_commit:
+        gate.check("the running build is the expected commit", build.get("commit") == expect_commit,
+                   {"running": build.get("commit"), "expected": expect_commit})
+    return build
+
+
+def scenario_transport(gate, uri):
+    add_source(uri, gate) or None
+    o = open_focused(gate)
+    gate.check("playback starts an attempt", bool(o and o["attempt"] is not None), o)
+    playing = wait_for(lambda x: x["phase"] == "playing" and x["firstFrame"] is True, 30, gate,
+                       "playing-with-frame")
+    gate.check("a frame is presented while playing", bool(playing), playing)
+    end = wait_for(lambda x: x["phase"] == "terminal" or x["route"] == "sources", 40, gate, "eos")
+    gate.check("the attempt reaches a terminal record", bool(end), end)
+    if end:
+        gate.check("the terminal outcome is a natural end", end["outcome"] == "naturalEnd", end)
+        gate.check("the cleanup result is reported", end["cleanup"] == "succeeded", end)
+        gate.check("a verified position was observed", end["verified"] is True and
+                   (end["observed"] or -1) > 0, end)
+    return gate
+
+
+def scenario_chapters(gate, uri):
+    add_source(uri, gate) or None
+    opened = open_focused(gate)
+    gate.check("the chapter fixture opens", bool(opened and opened["attempt"] is not None), opened)
+    wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
+    key("up", 0.5)  # chrome starts revealed; Up focuses the timeline
+    entry = obs()
+    gate.check("the chrome is visible before driving it", entry["hudVisible"] is True, entry)
+    gate.check("the attempt knows its chapters",
+               bool(entry["chapter"]) and (entry["chapter"] or {}).get("count", 0) > 0, entry["chapter"])
+
+    before = obs()
+    focus_next = None
+    for _ in range(6):
+        cur = obs()
+        if cur["focus"] == "player-hud-chapter-next":
+            focus_next = cur
+            break
+        key("right", 0.3)
+    gate.check("the next-chapter control can take focus", focus_next is not None,
+               {"focus": obs()["focus"]})
+    if focus_next is None:
+        return gate
+    key("enter", 0.5)
+    landed = wait_for(lambda x: x["phase"] == "playing" and (x["landing"] or 0) > 0, 25, gate,
+                      "chapter-landing")
+    gate.check("the chapter request lands", bool(landed), landed)
+    if landed:
+        gate.check("the landing is the requested chapter start",
+                   landed["landing"] == landed["landingTarget"] and
+                   landed["requested"] == landed["landingTarget"], landed)
+        gate.check("the position advanced past the pre-seek value",
+                   (landed["observed"] or 0) != (before["observed"] or 0), landed)
+        gate.check("the segment advanced for the seek",
+                   (landed["segment"] or 0) > (before["segment"] or 0), landed)
+        gate.check("the landing is verified", landed["verified"] is True, landed)
+    return gate
+
+
+def scenario_resume(gate, uri):
+    add_source(uri, gate) or None
+    open_focused(gate)
+    playing = wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
+    gate.check("playback runs before the stop", bool(playing), playing)
+    time.sleep(12)  # a periodic checkpoint interval, so progress is durable
+    before = obs()
+    gate.check("verified progress was reached before stopping", (before["observed"] or 0) > 0, before)
+    key("back", 1.0)
+    back = wait_for(lambda x: x["route"] == "sources", 10, gate, "back")
+    gate.check("back leaves playback without waiting for teardown", bool(back), back)
+    if back:
+        gate.check("the stopped attempt keeps its terminal record",
+                   back["outcome"] in ("userStop", "naturalEnd"), back)
+    open_focused(gate)
+    offer = wait_for(lambda x: x["offered"] is not None, 20, gate, "resume-offer")
+    gate.check("reopening offers the committed position", bool(offer), offer)
+    if offer:
+        gate.check("the offer names a real position",
+                   (offer["offered"] or 0) >= (before["observed"] or 0) - 2_000_000_000, offer)
+        gate.check("the decision is pending until the viewer answers",
+                   offer["decision"] == "pending", offer)
+        key("enter", 1.0)
+        accepted = wait_for(lambda x: x["decision"] == "resume" and (x["requested"] or 0) > 0, 25,
+                            gate, "resume-accepted")
+        gate.check("accepting the offer resumes at it", bool(accepted), accepted)
+    return gate
+
+
+def scenario_subs(gate, uri):
+    add_source(uri, gate) or None
+    open_focused(gate)
+    wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
+    key("up", 0.5)
+    reached = False
+    for _ in range(8):
+        if obs()["focus"] == "player-hud-subtitles":
+            reached = True
+            break
+        key("right", 0.3)
+    gate.check("the subtitle control can take focus", reached, {"focus": obs()["focus"]})
+    if not reached:
+        return gate
+    key("enter", 0.8)
+    key("down", 0.4)
+    key("enter", 1.0)
+    visible = wait_for(lambda x: (x["subs"] or {}).get("visible") is True, 30, gate, "cue-visible")
+    gate.check("a cue becomes visible", bool(visible), visible)
+    if visible:
+        subs = visible["subs"]
+        gate.check("the cue names its interval", subs.get("cueStartNs") is not None and
+                   subs.get("cueEndNs") is not None, subs)
+        gate.check("the cue has a rectangle on screen", bool(subs.get("rect")), subs)
+        gate.check("the selected backend is libass", subs.get("backend") == "ass", subs)
+        gate.check("no degradation is reported", subs.get("error") is None and
+                   subs.get("degradation") is None, subs)
+        cleared = wait_for(lambda x: (x["subs"] or {}).get("visible") is False, 30, gate,
+                           "cue-cleared")
+        gate.check("the cue clears when its interval ends", bool(cleared), cleared)
+    return gate
+
+
+def scenario_home(gate):
+    st = state()
+    gate.note(step="home", route=st.get("route"), focus=st.get("focusedElement"))
+    gate.check("the app lands on the home route", st.get("route") in ("home", "sources"), st.get("route"))
+    keys = {e.get("id") for e in st.get("elements") or []}
+    gate.check("the home surface publishes the rails it shows",
+               any(k and k.startswith("home-") for k in keys), sorted(k for k in keys if k)[:12])
+    key("back", 0.6)
+    after = state()
+    gate.check("back at home keeps a defined destination",
+               after.get("route") in ("home", "sources"), after.get("route"))
+    return gate
+
+
+def scenario_perf(gate):
+    try:
+        status, ack = call("/metrics/start", "POST", {})
+    except urllib.error.HTTPError as exc:
+        gate.check("a measurement window can be started", False, {"status": exc.code})
+        return gate
+    gate.check("a measurement window can be started", status == 202 and bool(ack.get("id")), ack)
+    return gate
 
 
 SCENARIOS = {
@@ -367,25 +343,113 @@ SCENARIOS = {
     "chapters": scenario_chapters,
     "resume": scenario_resume,
     "subs": scenario_subs,
+    "home": scenario_home,
     "perf": scenario_perf,
 }
 
 
+def frozen_self_test():
+    """Prove the gate fails when nothing happens.
+
+    Astra reproduced the old probe returning exit 0 against a frozen player. This
+    serves one immutable, mid-playback /state and asserts that every scenario
+    that needs an effect FAILS.
+    """
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    frozen = {
+        "route": "player",
+        "focusedElement": "player-hud-play",
+        "frames": 100,
+        "elements": [{"id": "player-hud-play", "type": "button", "text": "Pause",
+                      "rect": {"x": 0, "y": 0, "w": 10, "h": 10}, "visible": True}],
+        "ui": {"hud": {"visible": True, "menu": "none"},
+               "chapter": {"count": 3, "currentIndex": 0, "requestedIndex": None}},
+        "resume": {"identityKnown": True, "offeredPositionNs": 21_000_000_000,
+                   "decision": None, "watched": False},
+        "player": json.dumps({
+            "session": {"attempt": 1, "segment": 1, "phase": "playing",
+                        "requestedPositionNs": 0, "observedPositionNs": 21_000_000_000,
+                        "landingNs": None, "landingTargetNs": None, "positionVerified": True,
+                        "firstFrameSeen": True, "playingObserved": True, "outcome": None,
+                        "cleanup": "notRequired", "error": None},
+            "pipeline": {"playingCallbacks": 1},
+            "tracks": {"audio": {"requested": None, "active": 1, "state": "idle"}},
+            "subtitles": {"selected": None, "backend": "none", "visible": False,
+                          "rect": None, "cueStartNs": None, "error": None},
+        }),
+    }
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path.startswith("/state"):
+                return self._send(frozen)
+            if self.path.startswith("/diagnostics"):
+                return self._send({"build": {"commit": "frozen"}, "recorder": {"capacity": 1},
+                                   "events": [], "samples": []})
+            if self.path.startswith("/commands/"):
+                # The command was applied; the state still never moves.
+                return self._send({"id": 1, "state": "applied"})
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self):
+            # Every command is admitted and applied and none of them changes
+            # anything: exactly the situation the old gate called success.
+            return self._send({"queued": True, "id": 1})
+
+    server = HTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = "http://127.0.0.1:%d" % server.server_port
+    failures = 0
+    for name in ("transport", "chapters", "resume", "subs"):
+        gate = Gate()
+        globals()["BASE"] = base
+        try:
+            SCENARIOS[name](gate, RANGE + "/spike-clear.mkv")
+        except Exception as exc:  # noqa: BLE001 - a crash is a failure, not a pass
+            gate.check("the scenario survived a frozen target", False, str(exc))
+        code = gate.verdict()
+        print(json.dumps({"self_test": name, "exit": code}), flush=True)
+        failures += (code == 0)
+    server.shutdown()
+    globals()["BASE"] = "http://192.168.1.13:9999"
+    print(json.dumps({"self_test": "summary", "scenarios_that_wrongly_passed": failures}), flush=True)
+    return 1 if failures else 0
+
+
 def main():
     global BASE
-    args = [a for a in sys.argv[1:] if not a.startswith("--base")]
-    for a in sys.argv[1:]:
+    args = [a for a in sys.argv[1:]]
+    for a in list(args):
         if a.startswith("--base="):
             BASE = a.split("=", 1)[1]
+            args.remove(a)
+    if "--self-test" in args:
+        return frozen_self_test()
     name = args[0] if args else "transport"
     if name not in SCENARIOS:
-        print("usage: device_probe.py [%s]" % "|".join(SCENARIOS))
+        print("usage: device_probe.py [%s] [--self-test] [--base=URL]" % "|".join(SCENARIOS))
         return 2
-    note(step="batch", scenario=name, base=BASE, cold=obs())
-    results = SCENARIOS[name]()
-    failed = [n for n, ok in results if not ok]
-    note(step="verdict", passed=len(results) - len(failed), failed=failed)
-    return 0 if not failed else 1
+    gate = Gate()
+    require_build(gate)
+    if name == "home":
+        SCENARIOS[name](gate)
+    else:
+        SCENARIOS[name](gate, RANGE + "/" + args[1] if len(args) > 1 else RANGE + "/spike-clear.mkv")
+    return gate.verdict()
 
 
 if __name__ == "__main__":
