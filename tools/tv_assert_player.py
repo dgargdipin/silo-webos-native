@@ -214,8 +214,16 @@ def open_and_settle(api, previous_attempt, timeout_s=40):
     """
     api.key("enter")
     answered = [False]
+    entered_detail = [False]
 
     def player_ready():
+        # Home lands on rails since the browsing work: a card opens Detail, and
+        # Play there starts the attempt. Drive that path rather than assuming a
+        # source list row starts playback directly.
+        state_now = api.state()
+        if str(state_now.get("route", "")) == "detail" and not entered_detail[0]:
+            entered_detail[0] = True
+            api.key("enter")
         state = api.state()
         if not str(state.get("route", "")).startswith("player"):
             return None
