@@ -225,8 +225,63 @@ struct RangeImpl {
     // changed path needs a matching validator to prove the same bytes.
     std::string origin;
     std::string path;
+    std::string contentKey;
+    bool secure = false;
     std::string lastError;
 };
+
+// Query parameters that only authenticate a locator; they may rotate without
+// naming different content. Everything else in the query is treated as content
+// selecting, because a signed CDN link can select a whole different title with
+// `?id=`, `?file=`, `?v=`.
+bool isLocatorCredentialParam(std::string name) {
+    for (char& c : name) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    static const char* const kNames[] = {
+        "sig", "signature", "token", "access_token", "auth", "apikey", "api_key",
+        "policy", "key-pair-id", "key", "expires", "expiry", "exp", "hdntl",
+        "hdnts", "password", "pass", "session",
+    };
+    for (const char* known : kNames)
+        if (name == known) return true;
+    // Amazon S3 style signed parameters, and anything else whose name names a
+    // signature rather than content.
+    if (name.rfind("x-amz-", 0) == 0) return true;
+    return name.find("signature") != std::string::npos || name.find("token") != std::string::npos;
+}
+
+// The part of an effective URL that selects the bytes: origin, path and every
+// non-credential query parameter, order-insensitive. Two responses can only be
+// continuous when this key is equal.
+std::string urlContentKey(const std::string& url) {
+    std::string origin = urlOriginWithoutUserinfo(url);
+    for (char& c : origin) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const std::string path = urlPath(url);
+    std::string query;
+    const auto q = url.find('?');
+    if (q != std::string::npos) {
+        const auto frag = url.find('#', q);
+        const std::string raw = url.substr(q + 1, frag == std::string::npos ? std::string::npos : frag - q - 1);
+        std::vector<std::string> kept;
+        std::size_t at = 0;
+        while (at <= raw.size()) {
+            const auto amp = raw.find('&', at);
+            const std::string param = raw.substr(at, amp == std::string::npos ? std::string::npos : amp - at);
+            if (!param.empty()) {
+                const auto eq = param.find('=');
+                if (eq == std::string::npos || !isLocatorCredentialParam(param.substr(0, eq)))
+                    kept.push_back(param);
+            }
+            if (amp == std::string::npos) break;
+            at = amp + 1;
+        }
+        std::sort(kept.begin(), kept.end());
+        for (const std::string& k : kept) {
+            if (!query.empty()) query.push_back('&');
+            query.append(k);
+        }
+    }
+    return origin + "\n" + path + "\n" + query;
+}
 
 // The resource's stable identity, as a digest: origin, effective path, total
 // and strong validator only. The digest (never the facts) is what a caller
@@ -234,8 +289,8 @@ struct RangeImpl {
 static std::string identityOf(const RangeImpl& im) {
     const bool strong = strongValidator(im.etag);
     if (im.origin.empty() || (im.size < 0 && !strong)) return {};
-    const std::string facts = urlOriginWithoutUserinfo(im.origin) + "\n" + im.path + "\n" +
-                              std::to_string(im.size) + "\n" + (strong ? im.etag : std::string());
+    const std::string facts = im.contentKey + "\n" + std::to_string(im.size) + "\n" +
+                              (strong ? im.etag : std::string());
     return sha256Hex(facts.data(), facts.size());
 }
 
@@ -411,12 +466,33 @@ static int fillWindow(RangeImpl* im) {
     // same redacted form used for any other URI.
     const auto show = [](const std::string& url) { return shortField(media::redactUri(url)); };
     if (!origin.empty()) {
+        if (im->secure && origin.rfind("https://", 0) != 0) {
+            im->lastError = "effective resource downgraded from https to " + show(origin);
+            return AVERROR(EIO);
+        }
         if (im->origin.empty()) {
             im->origin = origin;
             im->path = path;
+            im->contentKey = urlContentKey(effective);
+            // An https resource must never fall back to plain http: the bytes
+            // would travel unprotected after a working start.
+            im->secure = origin.rfind("https://", 0) == 0;
         } else if (origin != im->origin) {
             im->lastError = "effective resource changed across redirects: origin " +
                             show(im->origin) + " -> " + show(origin);
+            return AVERROR(EIO);
+        } else if (const std::string key = urlContentKey(effective);
+                   path == im->path && !im->contentKey.empty() && key != im->contentKey) {
+            // A signed locator may rotate its credentials, but on the SAME path
+            // the content it selects must not change mid-stream: an unchanged
+            // length and no validators is exactly how one movie substitutes for
+            // another (?id=A -> ?id=B). A changed path is governed by the
+            // validator rule below.
+            // The selector can contain content identifiers; publish only a
+            // short digest of each side, never the query text itself.
+            im->lastError = "effective resource changed across requests: content selector " +
+                            shortField(sha256Hex(im->contentKey.data(), im->contentKey.size())) +
+                            " -> " + shortField(sha256Hex(key.data(), key.size()));
             return AVERROR(EIO);
         } else if (path != im->path && im->etag.empty() && im->lastModified.empty()) {
             im->lastError = "effective resource changed across redirects: path " +

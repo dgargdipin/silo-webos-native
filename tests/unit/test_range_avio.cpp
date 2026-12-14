@@ -210,6 +210,30 @@ private:
             serveWindow("", total);
             return;
         }
+        if (path == "/redirect-id") {
+            // The signed locator keeps the path and the length, and selects a
+            // different title on the second request: the substitution the
+            // review reproduced.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?id=A\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?id=B\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path == "/redirect-sig") {
+            // Same content selector, only the signature rotates.
+            sendAll(fd, reqNo == 1
+                            ? "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?id=A&sig=one\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            : "HTTP/1.1 307 Temporary Redirect\r\nLocation: /movie?id=A&sig=two\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        if (path.rfind("/movie?", 0) == 0 || path == "/movie") {
+            // Same path and length, no validators, different content selector:
+            // this is the substitution the review reproduced (id=A then id=B).
+            // A signed locator that only rotates its credentials must keep
+            // working, so /keyed?file=A&sig=... changes only the signature.
+            serveWindow("", total);
+            return;
+        }
         if (path == "/redirlateswitch") {
             // Same as /redirswitch, but the new target carries a validator
             // that was never observed on the original one.
@@ -896,3 +920,37 @@ TEST_CASE("range-avio: demuxer separates cancellation and transfer failure from 
 }
 
 #endif
+
+TEST_CASE("range-avio: a changed content selector on the same path is refused") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    // The locator keeps its path and the resource its length, but the query
+    // selects a different title on the second request. There are no validators,
+    // so nothing else could prove the bytes are the same.
+    REQUIRE(avio.open(srv.base() + "/redirect-id", err));
+    CHECK(avio.ranged());
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("content selector") != std::string::npos);
+}
+
+TEST_CASE("range-avio: rotating a signature is not a different resource") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/redirect-sig", err));
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == 1024);
+    INFO(avio.lastError());
+    CHECK(avio.lastError().empty());
+}
