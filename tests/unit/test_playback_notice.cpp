@@ -283,14 +283,14 @@ TEST_CASE("playback notice: a refusal survives the chooser closing and reaches t
     CHECK_FALSE(overlay.rectangles.empty());
 }
 
-TEST_CASE("playback notice: Back dismisses a menu first, then the notice, then the player") {
+TEST_CASE("playback notice: a passive notice never consumes Back (owner ruling 9)") {
     Scene scene("back-order");
     scene.openAndPlay();
     scene.player.refusalReason = "audio track 3 is not the routed one";
     scene.chooseSecondAudio();
     REQUIRE(scene.app->playbackNotice() != nullptr);
 
-    // Open a menu above the notice: Back closes the menu and keeps the notice.
+    // Open a menu above the notice: Back closes the top sheet and keeps the notice.
     scene.press(ui::RemoteKey::Enter); // focus is still on the Audio control
     REQUIRE(scene.app->snapshot().state.ui.hudMenu == "audio");
     scene.press(ui::RemoteKey::Back);
@@ -298,18 +298,14 @@ TEST_CASE("playback notice: Back dismisses a menu first, then the notice, then t
     REQUIRE(scene.app->playbackNotice() != nullptr);
     CHECK(scene.player.stopCalls == 0);
 
-    // With no menu open, Back dismisses the notice and stays in the player.
-    scene.press(ui::RemoteKey::Back);
-    CHECK(scene.app->playbackNotice() == nullptr);
-    CHECK(findNoticeElement(*scene.app, "playback-notice") == nullptr);
-    CHECK(scene.player.stopCalls == 0);
-    REQUIRE(scene.app->hud() != nullptr);
-    CHECK(scene.app->snapshot().state.route == "player");
-
-    // The ordinary Back behaviour is unchanged after the notice is gone.
+    // A notice is passive: with no sheet open, Back hides the interactive HUD
+    // (what is on screen), and does not stop to dismiss the notice.
     scene.press(ui::RemoteKey::Back); // hides the chrome
     CHECK_FALSE(scene.app->hud()->visible());
-    scene.press(ui::RemoteKey::Back); // leaves playback
+    CHECK(scene.player.stopCalls == 0);
+
+    // A second Back leaves playback; the notice disappears with the surface.
+    scene.press(ui::RemoteKey::Back);
     CHECK(scene.player.stopCalls == 1);
     CHECK(scene.app->hud() == nullptr);
 }

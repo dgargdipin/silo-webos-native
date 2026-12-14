@@ -1849,6 +1849,7 @@ int main(int argc, char** argv) {
             platform::recorder().frameHeartbeat(platform::FramePhase::CommandApply, frameIndex);
             const auto commandApplyStart = std::chrono::steady_clock::now();
             application->step(now, window);
+            if (application->exitRequested()) break; // owner ruling 9: Back at Home uses the platform exit flow
             platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::CommandApply,
                                           elapsedNs(commandApplyStart));
             // While the player owns the video plane the shell must not paint

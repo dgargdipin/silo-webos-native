@@ -215,6 +215,10 @@ public:
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.
     bool commitSearchText(std::string_view text, std::string& error);
+    // True once Back on the landing Home route requested the platform exit
+    // flow. main reads it after step() instead of trapping Back on "already
+    // at home".
+    bool exitRequested() const { return exitRequested_; }
     // Playback failures/status surface on the screens' own status line.
     void setSourceStatus(const std::string& text);
     const std::string& sourceStatus() const;
@@ -342,6 +346,7 @@ private:
     SourceOutcome lastSourceOutcome_ = SourceOutcome::Rejected;
     std::string lastSourceError_;
     bool reportedSourceOutcome_ = false;
+    bool exitRequested_ = false;
     // Read by submitting threads, bumped by the frame thread on route change.
     std::atomic<std::uint64_t> routeGeneration_{1};
     std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> playerInput_;

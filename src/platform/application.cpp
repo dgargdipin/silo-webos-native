@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdlib>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -48,6 +49,8 @@ const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept {
         case PlaybackNoticeReason::BufferingTimeout: return "buffering_timeout";
         case PlaybackNoticeReason::OperationRefused: return "operation_refused";
         case PlaybackNoticeReason::PreferenceRestored: return "preference_restored";
+        case PlaybackNoticeReason::DolbyVisionProfile7Unverified:
+            return "dolby_vision_profile7_unverified";
     }
     return "none";
 }
@@ -65,10 +68,12 @@ constexpr int kNoticeHeight = 104;
 constexpr int kNoticeTop = 48;
 constexpr int kNoticePadding = 16;
 constexpr int kNoticeGap = 4;
+constexpr int kNoticeActionHeight = 32;
 constexpr std::string_view kNoticeRootId = "playback-notice-root";
 constexpr std::string_view kNoticePanelId = "playback-notice-panel";
 constexpr std::string_view kNoticeTextId = "playback-notice";
 constexpr std::string_view kNoticeReasonId = "playback-notice-reason";
+constexpr std::string_view kNoticeActionsId = "playback-notice-actions";
 
 std::int64_t frameTimeMs(ui::FrameTime now) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
@@ -115,6 +120,16 @@ PlaybackNoticeReason classifyAudioRefusal(const std::string& error) {
 std::string choiceRefused(const char* what, const std::string& reason) {
     return reason.empty() ? std::string(what) + " refused"
                           : std::string(what) + " refused: " + reason;
+}
+
+// An explicit opt-in environment flag (off by default), matching the other
+// developer switches: truthy unless absent, empty or an explicit off token.
+bool devFlagEnabled(const char* name) {
+    const char* raw = std::getenv(name);
+    if (!raw || !*raw) return false;
+    std::string value(raw);
+    for (char& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return value != "0" && value != "off" && value != "false";
 }
 
 constexpr std::string_view kPreferenceOperation = "track.preference";
@@ -371,6 +386,7 @@ std::string Application::audioRefusalText(
 
 Application::Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player)
     : shell_(std::move(shell)), player_(std::move(player)) {
+    dvP7RawRouteAllowed_ = devFlagEnabled(kDolbyVisionP7RawFlag);
     shell_->setPlayerInput(
         [this](ui::RemoteKey key, ui::FrameTime now) { return handleKey(key, now); });
     refreshSnapshot();
@@ -627,6 +643,9 @@ void Application::publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason re
         case PlaybackNoticeKind::Refusal: notice.expiresAtMs = nowMs + kNoticeRefusalMs; break;
         case PlaybackNoticeKind::Persistent: notice.expiresAtMs = 0; break;
     }
+    // A refusal that offers recovery actions waits for the viewer's choice
+    // instead of expiring into an empty screen.
+    if (!notice.recoveryActions.empty()) notice.expiresAtMs = 0;
     noticeShownAtMs_ = nowMs;
     notice_ = std::move(notice);
     rebuildNoticeElement();
@@ -667,9 +686,12 @@ void Application::rebuildNoticeElement() {
     noticeRoot_.id = std::string(kNoticeRootId);
     noticeRoot_.style.flow = ui::Flow::Column;
     const int side = (ui::theme::kCanvasWidth - kNoticeWidth) / 2;
+    const int panelHeight = notice.recoveryActions.empty()
+                                ? kNoticeHeight
+                                : kNoticeHeight + kNoticeActionHeight;
     noticeRoot_.style.padding = ui::Insets{
         side, kNoticeTop, side,
-        ui::theme::kCanvasHeight - kNoticeTop - kNoticeHeight};
+        ui::theme::kCanvasHeight - kNoticeTop - panelHeight};
     ui::Element panel;
     panel.id = std::string(kNoticePanelId);
     panel.style.flow = ui::Flow::Column;
@@ -677,7 +699,7 @@ void Application::rebuildNoticeElement() {
     panel.style.padding =
         ui::Insets{kNoticePadding, kNoticePadding, kNoticePadding, kNoticePadding};
     panel.style.width = ui::AxisSize{kNoticeWidth};
-    panel.style.height = ui::AxisSize{kNoticeHeight};
+    panel.style.height = ui::AxisSize{panelHeight};
     panel.style.background = ui::theme::kSurfaceRaised;
     ui::Element text;
     text.type = ui::ElementType::Label;
@@ -693,6 +715,22 @@ void Application::rebuildNoticeElement() {
     reason.focusable = false;
     reason.style.height = ui::AxisSize{28};
     panel.children.push_back(std::move(reason));
+    if (!notice.recoveryActions.empty()) {
+        // Passive labels, like the notice itself: the actions name what the
+        // viewer can do next without entering the HUD's focus graph.
+        std::string actions;
+        for (const std::string& action : notice.recoveryActions) {
+            if (!actions.empty()) actions += " / ";
+            actions += action;
+        }
+        ui::Element actionsLabel;
+        actionsLabel.type = ui::ElementType::Label;
+        actionsLabel.id = std::string(kNoticeActionsId);
+        actionsLabel.text = std::move(actions);
+        actionsLabel.focusable = false;
+        actionsLabel.style.height = ui::AxisSize{28};
+        panel.children.push_back(std::move(actionsLabel));
+    }
     noticeRoot_.children.push_back(std::move(panel));
     ui::solveLayout(noticeRoot_,
                     ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
@@ -791,14 +829,12 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
             return true;
         case Phase::Probing:
             // The attempt owns the plane before it plays: Back abandons it and
-            // nothing may reach the list underneath. An open menu, then a
-            // notice, are dismissed first.
+            // nothing may reach the list underneath. An open menu (the top
+            // sheet) is dismissed first; a passive notice never blocks Back.
             if (!back) {
                 applyKeyToPlayer(key, now);
             } else if (hud_ && (hud_->trackMenu() || hud_->chapterMenu())) {
                 applyKeyToPlayer(key, now);
-            } else if (notice_) {
-                dismissNotice();
             } else {
                 cancelPending("Cancelled");
             }
@@ -814,11 +850,9 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
 
 void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     if (!hud_) return;
-    if (key == ui::RemoteKey::Back && notice_ && !hud_->trackMenu() && !hud_->chapterMenu()) {
-        // Back ordering: an open menu first, then the notice, then the player.
-        dismissNotice();
-        return;
-    }
+    // Back ordering lives in PlayerHud/phase handling: the top sheet, then the
+    // interactive chrome, then leaving playback. A notice is passive and never
+    // consumes Back; it goes away with the surface.
     const ui::PlayerHudModel model = player_.hudModel();
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
@@ -966,6 +1000,8 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    startRefused_ = false;
+    dvP7RawRoute_ = false;
     // A new attempt has proved nothing yet: the previous attempt's summary
     // must not describe it while the probe is still running.
     shell_->setProbeSummary(ProbeSummary{});
@@ -1064,7 +1100,33 @@ void Application::showAudioChooser(ui::FrameTime now) {
     hud_->openTrackMenu(ui::TrackMenuModel::Kind::Audio);
 }
 
+bool Application::hasDolbyVisionProfile7EnhancementLayer() const {
+    for (const player::StreamInfo& stream : probe_.streams) {
+        if (stream.kind != player::StreamKind::Video) continue;
+        if (stream.hasDovi && stream.dovi.profile == 7 && stream.dovi.elPresent) return true;
+    }
+    return false;
+}
+
+bool Application::refuseUnverifiedDolbyVisionProfile7(ui::FrameTime now) {
+    if (!hasDolbyVisionProfile7EnhancementLayer() || dvP7RawRouteAllowed_) return false;
+    startRefused_ = true;
+    hud_.reset();
+    resumePrompt_.reset();
+    resumeOfferPending_ = false;
+    resume_.offeredPositionNs.reset();
+    resume_.decision = "refused";
+    shell_->setSourceStatus(kDolbyVisionP7RefusalText);
+    publishNotice(PlaybackNoticeKind::Refusal,
+                  PlaybackNoticeReason::DolbyVisionProfile7Unverified,
+                  "start.dolbyVisionProfile7", kDolbyVisionP7RefusalText, now,
+                  {"Versions", "Back"});
+    return true;
+}
+
 void Application::showStartDecision(ui::FrameTime now) {
+    if (startRefused_) return;
+    if (refuseUnverifiedDolbyVisionProfile7(now)) return;
     if (resumeOfferPending_) {
         hud_.reset();
         resumePrompt_ =
@@ -1114,11 +1176,16 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
         }
         return true;
     }
-    if (!hud_) return true;
-    if (key == ui::RemoteKey::Back && notice_ && !hud_->trackMenu() && !hud_->chapterMenu()) {
-        dismissNotice();
+    if (startRefused_) {
+        // The refusal keeps the attempt open until the viewer leaves it; Back
+        // returns to the prior screen (Detail keeps its version list).
+        if (key == ui::RemoteKey::Back || key == ui::RemoteKey::LongPress) {
+            resume_.decision = "cancel";
+            cancelPending("Cancelled");
+        }
         return true;
     }
+    if (!hud_) return true;
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     if (result.kind == ui::PlayerHud::Result::Kind::AudioTrack) {
         decisionAudioIndex_ = result.streamIndex;
@@ -1141,6 +1208,8 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
 void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameTime now) {
     std::string error;
     resumePrompt_.reset();
+    if (refuseUnverifiedDolbyVisionProfile7(now)) return;
+    const bool dvP7EnhancementLayer = hasDolbyVisionProfile7EnhancementLayer();
     if (player_.start && !player_.start(startNs, audioIndex, error)) {
         // The session keeps the resource open when it refuses a chosen track:
         // the chooser stays up with the refusal named, and no other track is
@@ -1165,6 +1234,7 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
         return;
     }
     phase_ = Phase::Playing;
+    dvP7RawRoute_ = dvP7EnhancementLayer && dvP7RawRouteAllowed_;
     chapters_ = probe_.chapters;
     requestedChapter_ = -1;
     positionNs_.reset();
@@ -1464,6 +1534,7 @@ void Application::cancelPending(const std::string& status) {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    startRefused_ = false;
     dismissNotice();
     resetNoticeTracking();
     // The decision belonged to the attempt that was cancelled: no attempt, no
@@ -1481,6 +1552,7 @@ void Application::finishAttempt() {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    startRefused_ = false;
     dismissNotice();
     resetNoticeTracking();
     // The attempt's resume facts describe a decision about it, never the list
@@ -1613,9 +1685,23 @@ void Application::refreshSnapshot() {
                 projected.ageMs = std::max<std::int64_t>(0, frameNowMs_ - noticeShownAtMs_);
                 noticeEvidence = std::move(projected);
             }
-            snapshot_.state.player = withPreferenceEvidence(
+            std::string playerJson = withPreferenceEvidence(
                 playbackEvidenceWithNotice(evidence, noticeEvidence), preferenceAudio_,
                 preferenceSubtitle_);
+            if (dvP7RawRoute_) {
+                // Developer diagnostics: the original Profile 7 route was taken
+                // only because the explicit opt-in flag was set.
+                nlohmann::json parsed = nlohmann::json::parse(playerJson, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    if (!parsed.contains("video") || !parsed["video"].is_object())
+                        parsed["video"] = nlohmann::json::object();
+                    parsed["video"]["dolbyVisionProfile7Raw"] = true;
+                    parsed["video"]["dolbyVisionProfile7RawFlag"] = kDolbyVisionP7RawFlag;
+                    playerJson =
+                        parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                }
+            }
+            snapshot_.state.player = std::move(playerJson);
         }
     }
     // Resume facts belong to the attempt that is being decided, never to the
@@ -1652,6 +1738,7 @@ void Application::refreshSnapshot() {
     // "resume" is the resume question, "audio" the start decision's chooser:
     // both are decisions in which nothing plays yet.
     snapshot_.state.state = phase_ != Phase::Deciding ? "player"
+                            : startRefused_          ? "refused"
                             : resumePrompt_          ? "resume"
                                                      : "audio";
     if (resumePrompt_) {

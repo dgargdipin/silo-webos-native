@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2042,5 +2043,260 @@ TEST_CASE("refused or unproven subtitle choices are never stored") {
     CHECK(saved[0].kind == media::TrackKind::Subtitle);
     CHECK_FALSE(saved[0].explicitOff);
     CHECK(saved[0].codec == "ass");
+    removeSources(list);
+}
+
+// ---- owner ruling 9: Back decides by what is on screen ----
+
+namespace {
+
+class ScopedEnv {
+public:
+    ScopedEnv(const char* name, const char* value) : name_(name) {
+        if (const char* old = std::getenv(name)) previous_ = old;
+        if (value)
+            ::setenv(name_.c_str(), value, 1);
+        else
+            ::unsetenv(name_.c_str());
+    }
+    ~ScopedEnv() {
+        if (previous_)
+            ::setenv(name_.c_str(), previous_->c_str(), 1);
+        else
+            ::unsetenv(name_.c_str());
+    }
+
+private:
+    std::string name_;
+    std::optional<std::string> previous_;
+};
+
+player::StreamInfo dolbyVisionVideo(int profile, bool elPresent) {
+    player::StreamInfo video = stream(0, player::StreamKind::Video, "hevc");
+    video.hasDovi = true;
+    video.dovi.profile = profile;
+    video.dovi.elPresent = elPresent;
+    video.dovi.blPresent = true;
+    video.dovi.rpuPresent = true;
+    video.dovi.blSignalCompatibilityId = profile == 8 ? 1 : 6;
+    return video;
+}
+
+} // namespace
+
+TEST_CASE("Back with a track sheet open closes the sheet only") {
+    const auto list = sourcesWithOneMedia("back-sheet");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    REQUIRE(app.snapshot().state.ui.hudMenu == "audio");
+
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    CHECK(app.hud() != nullptr);
+    CHECK(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+    CHECK(player.audioPicks.empty());
+    CHECK(app.snapshot().state.route == "player");
+    removeSources(list);
+}
+
+TEST_CASE("Back with the interactive HUD visible hides the chrome, not playback") {
+    const auto list = sourcesWithOneMedia("back-hud");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.hud()->visible());
+
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    CHECK_FALSE(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+    CHECK(app.snapshot().playerOwnsSurface);
+    CHECK(app.snapshot().state.route == "player");
+    removeSources(list);
+}
+
+TEST_CASE("Back with only a notice on screen leaves playback") {
+    const auto list = sourcesWithOneMedia("back-notice");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.audioSelection.activeIndex = 1;
+    player.refusalReason = "audio track 2 is not the routed one";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.playbackNotice() != nullptr);
+
+    // Idle hides the interactive chrome while the notice stays on screen.
+    app.step(kStart + 4000ms, kReady);
+    REQUIRE(app.hud() != nullptr);
+    CHECK_FALSE(app.hud()->visible());
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->kind == platform::PlaybackNoticeKind::Refusal);
+    CHECK(app.snapshot().state.ui.hudVisible == false);
+
+    // The notice is not a Back target: with no HUD on screen Back leaves.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 4016ms, kReady);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.playbackNotice() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    removeSources(list);
+}
+
+TEST_CASE("Back at Home requests the platform exit flow") {
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart), player.binding());
+    CHECK(app.snapshot().state.route == "home");
+    CHECK_FALSE(app.exitRequested());
+
+    // Back from Sources returns to Home without requesting exit.
+    openSources(app);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(app.snapshot().state.route == "home");
+    CHECK_FALSE(app.exitRequested());
+
+    // Back on the landing route requests exit instead of a staying message.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    CHECK(app.exitRequested());
+    CHECK(app.snapshot().state.route == "home");
+    CHECK(app.sourceStatus().find("Already at home") == std::string::npos);
+}
+
+TEST_CASE("leaving playback restores focus to the played version and Home card") {
+    const auto list = sourcesWithOneMedia("back-focus");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    REQUIRE(app.snapshot().state.focusedElement == "home-ra-0");
+    press(app, ui::RemoteKey::Enter, 0ms); // Home card -> Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "detail-play");
+    press(app, ui::RemoteKey::Down, 16ms);
+    REQUIRE(app.snapshot().state.focusedElement == "version-row-0");
+    press(app, ui::RemoteKey::Enter, 32ms); // Play that exact version
+    REQUIRE(app.snapshot().playerOwnsSurface);
+    press(app, ui::RemoteKey::Back, 48ms); // hide the chrome
+    press(app, ui::RemoteKey::Back, 64ms); // leave playback -> Detail
+    CHECK(player.stopCalls == 1);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    press(app, ui::RemoteKey::Back, 80ms); // Detail -> Home
+    REQUIRE(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.focusedElement == "home-ra-0");
+    removeSources(list);
+}
+
+// ---- owner ruling 2: Dolby Vision Profile 7 enhancement layer refusal ----
+
+TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the start decision") {
+    ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+    const auto list = sourcesWithOneMedia("dv-p7-refused");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {dolbyVisionVideo(7, true),
+                                 stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    // Open the version from Detail, as the viewer does before choosing another.
+    press(app, ui::RemoteKey::Enter, 0ms); // Home card -> Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    press(app, ui::RemoteKey::Down, 16ms);
+    REQUIRE(app.snapshot().state.focusedElement == "version-row-0");
+    press(app, ui::RemoteKey::Enter, 32ms); // probe the chosen version
+    app.step(kStart + 48ms, kReady);        // poll answers: the start decision refuses
+
+    // Nothing was played raw: no Play reached the session.
+    CHECK(player.startCalls == 0);
+    CHECK(app.snapshot().playerOwnsSurface);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.state == "refused");
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->kind == platform::PlaybackNoticeKind::Refusal);
+    CHECK(app.playbackNotice()->reasonCode == "dolby_vision_profile7_unverified");
+    CHECK(app.playbackNotice()->text ==
+          "Dolby Vision Profile 7 enhancement-layer playback is not verified on this TV");
+    CHECK(app.playbackNotice()->recoveryActions ==
+          std::vector<std::string>{"Versions", "Back"});
+    const debugapi::Element* actions = element(app.snapshot(), "playback-notice-actions");
+    REQUIRE(actions != nullptr);
+    CHECK(actions->text.find("Versions") != std::string::npos);
+    CHECK(actions->text.find("Back") != std::string::npos);
+
+    // The attempt stays open at the decision point until Back leaves it,
+    // returning to Detail with the version list and focus intact.
+    CHECK(player.stopCalls == 0);
+    press(app, ui::RemoteKey::Back, 64ms);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    removeSources(list);
+}
+
+TEST_CASE("HDR10 and Dolby Vision profile 8 streams still start normally") {
+    {
+        ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+        const auto list = sourcesWithOneMedia("hdr10-start");
+        StubPlayer player;
+        awaitStartDecision(player);
+        player::StreamInfo video = stream(0, player::StreamKind::Video, "hevc");
+        video.colorTransfer = 16; // PQ / HDR10, no Dolby Vision record
+        player.probeFacts.streams = {video,
+                                     stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        probeAttempt(app, player);
+        CHECK(player.startCalls == 1);
+        CHECK(app.hud() != nullptr);
+        CHECK(app.playbackNotice() == nullptr);
+        removeSources(list);
+    }
+    {
+        ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+        const auto list = sourcesWithOneMedia("dv8-start");
+        StubPlayer player;
+        awaitStartDecision(player);
+        player.probeFacts.streams = {dolbyVisionVideo(8, false),
+                                     stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        probeAttempt(app, player);
+        CHECK(player.startCalls == 1);
+        CHECK(app.hud() != nullptr);
+        CHECK(app.playbackNotice() == nullptr);
+        removeSources(list);
+    }
+}
+
+TEST_CASE("the developer flag keeps the Dolby Vision Profile 7 raw route reachable and records it") {
+    ScopedEnv flag(Application::kDolbyVisionP7RawFlag, "1");
+    const auto list = sourcesWithOneMedia("dv-p7-dev");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {dolbyVisionVideo(7, true),
+                                 stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+
+    // The original route is still reachable with the explicit flag on.
+    CHECK(player.startCalls == 1);
+    CHECK(app.hud() != nullptr);
+    CHECK(app.playbackNotice() == nullptr);
+    const json evidence = playerJson(app);
+    CHECK(evidence["video"]["dolbyVisionProfile7Raw"] == true);
+    CHECK(evidence["video"]["dolbyVisionProfile7RawFlag"] == "SILO_DV_P7_RAW");
     removeSources(list);
 }

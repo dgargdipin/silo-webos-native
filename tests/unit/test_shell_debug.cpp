@@ -1818,3 +1818,24 @@ TEST_CASE("m3 search commits platform text intact or refuses it visibly") {
     CHECK_FALSE(rt.commitSearchText("x", error));
     CHECK(error == "Search is not open");
 }
+
+TEST_CASE("m3 Back on the landing Home route requests the exit flow") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    CHECK(rt.route() == "home");
+    CHECK_FALSE(rt.exitRequested());
+
+    // A sheet route dismisses Back without asking the process to exit.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "add-source");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK_FALSE(rt.exitRequested());
+
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.exitRequested());
+    CHECK(rt.route() == "home");
+}

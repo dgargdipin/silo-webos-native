@@ -960,8 +960,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         enterRoute("sources");
                         break;
                     case ui::HomeScreen::Result::Kind::Back:
-                        // Home is the landing route: there is nothing behind
-                        // it, so Back leaves the viewer where they are.
+                        // Home is the landing route: Back asks the platform
+                        // to exit instead of trapping the viewer on it.
+                        exitRequested_ = true;
                         break;
                     case ui::HomeScreen::Result::Kind::None:
                         break;

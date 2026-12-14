@@ -194,6 +194,7 @@ enum class PlaybackNoticeReason : std::uint8_t {
     BufferingTimeout,
     OperationRefused,
     PreferenceRestored,
+    DolbyVisionProfile7Unverified,
 };
 
 const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept;
@@ -242,6 +243,12 @@ public:
     // unknown duration retires only on a confirmed natural end.
     static constexpr std::int64_t kResumeOfferMinNs = 10'000'000'000LL;
     static constexpr int kResumeRetirePercent = 95;
+    // A Dolby Vision Profile 7 stream carrying an enhancement layer is refused
+    // on the unqualified route; the original route stays reachable only behind
+    // this explicit developer opt-in environment flag.
+    static constexpr const char* kDolbyVisionP7RefusalText =
+        "Dolby Vision Profile 7 enhancement-layer playback is not verified on this TV";
+    static constexpr const char* kDolbyVisionP7RawFlag = "SILO_DV_P7_RAW";
     static bool shouldOfferResume(media::IdentityStrength identityStrength, bool watched,
                                   std::int64_t positionNs);
     // `naturalEnd` must be observed, never assumed: a failed seek or a
@@ -267,6 +274,9 @@ public:
     bool openSavedSource(const std::string& uri);
     // Physical remote convenience: the same FIFO, false = queue full.
     bool enqueue(ui::RemoteKey key);
+    // True once Back on the landing Home route asked the platform to exit;
+    // main reads it after step().
+    bool exitRequested() const { return shell_->exitRequested(); }
     CommandResult completion(std::uint64_t id) const;
     // Applies at most ShellRuntime::kMaxCommandsPerFrame commands, advances the
     // pending-open lifecycle and refreshes snapshot().
@@ -330,8 +340,17 @@ private:
     // playback once nothing is owed.
     bool handleDecisionKey(ui::RemoteKey key, ui::FrameTime now);
     void showStartDecision(ui::FrameTime now);
+    // True while the probe's video stream is Dolby Vision profile 7 with an
+    // enhancement layer. Such an attempt may not play on the unqualified route.
+    bool hasDolbyVisionProfile7EnhancementLayer() const;
+    // Publishes the refusal notice and keeps the attempt at the decision point
+    // (nothing started) so the viewer can leave and choose another version.
+    bool refuseUnverifiedDolbyVisionProfile7(ui::FrameTime now);
     // The audio chooser: the HUD's audio menu, opened before anything plays.
     void showAudioChooser(ui::FrameTime now);
+    bool dvP7RawRouteAllowed_ = false;
+    bool startRefused_ = false;
+    bool dvP7RawRoute_ = false;
     // What the resume offer says about the audio answer, empty when none is owed.
     std::string audioDecisionLabel() const;
     void beginAttempt(const WindowState& window, ui::FrameTime now);

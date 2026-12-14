@@ -141,6 +141,23 @@ TEST_CASE("PlayerHud: Back closes the chrome before leaving playback") {
     CHECK(press(hud, RemoteKey::Back).kind == Kind::Back);
 }
 
+TEST_CASE("PlayerHud: Back decides from what is on screen, not key timing") {
+    const PlayerHudModel model = playing("Movie", 60 * kSecond, 600 * kSecond);
+    PlayerHud hud(model, kStart);
+    // Idle auto-hide leaves the chrome off screen: the next Back leaves playback.
+    hud.update(model, frameAt(int(PlayerHud::kAutoHideDelay.count())));
+    REQUIRE_FALSE(hud.visible());
+    CHECK(press(hud, RemoteKey::Back, frameAt(int(PlayerHud::kAutoHideDelay.count()))).kind ==
+          Kind::Back);
+
+    // Enter reveals the chrome; at the same clock instant Back only hides it.
+    const FrameTime same = frameAt(int(PlayerHud::kAutoHideDelay.count()));
+    CHECK(press(hud, RemoteKey::Enter, same).kind == Kind::None);
+    REQUIRE(hud.visible());
+    CHECK(press(hud, RemoteKey::Back, same).kind == Kind::None);
+    CHECK_FALSE(hud.visible());
+}
+
 TEST_CASE("PlayerHud: relative seek is clamped to the observed bounds") {
     const int64_t duration = 100 * kSecond;
 
