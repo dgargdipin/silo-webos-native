@@ -13,6 +13,10 @@ cd "$REPO"
 
 DESKTOP=${SILO_DESKTOP:-dgarg@100.74.93.2}
 TV_IP=${SILO_TV_IP:-192.168.1.13}
+# The player QA registers this link. The tool's own default is deliberately
+# unroutable (it only asserts an honest failure), so a batch that means to prove
+# playback must name a real one: the desktop range server serves the fixture.
+URI=${SILO_DEVICE_URI:-http://192.168.1.16:8768/spike-clear.mkv}
 TOKEN=${SILO_DEBUG_TOKEN:-t6token}
 IPK=dev.ether.silowebos.native_0.1.0_arm.ipk
 
@@ -64,5 +68,6 @@ if ! curl -s -m 5 -H "Authorization: Bearer $TOKEN" http://127.0.0.1:1997/state 
 fi
 say "debug API up"
 say "running the standalone-player QA"
-python3 tools/tv_assert_player.py --base-url http://127.0.0.1:1997 --token "$TOKEN" "$@"
+python3 tools/tv_assert_player.py --base-url http://127.0.0.1:1997 --token "$TOKEN" \
+  --uri "$URI" "$@"
 say "batch verdict: $?"
