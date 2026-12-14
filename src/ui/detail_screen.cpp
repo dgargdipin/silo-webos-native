@@ -81,9 +81,13 @@ void DetailScreen::build(std::string_view focusId) {
     progress.id = "detail-progress-line";
     progress.style.flow = Flow::Column;
     progress.style.gap = 8;
-    progress.children.push_back(
-        label("detail-resume", model_.resumeLabel.empty() ? "No resume point" : model_.resumeLabel,
-              kLineHeight));
+    // A named obstruction replaces the resume line: a position that cannot be
+    // carried to this release is not offered, and the reason is on screen.
+    const std::string resumeText = !model_.linkProblem.empty()
+                                       ? model_.linkProblem
+                                       : model_.resumeLabel.empty() ? "No resume point"
+                                                                   : model_.resumeLabel;
+    progress.children.push_back(label("detail-resume", resumeText, kLineHeight));
     if (model_.progressFraction) {
         const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
         Element bar;

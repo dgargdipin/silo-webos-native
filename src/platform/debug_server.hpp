@@ -210,6 +210,13 @@ public:
     void setSourceHandler(std::function<CommandAck(const std::string&, bool add)> handler) {
         sourceHandler_ = std::move(handler);
     }
+    // POST /open {"url": ...} opens an already-saved source by exact URI: the
+    // same admission a selected row uses, so QA and measurements do not have to
+    // drive focus. The reply is an admission (202 + command id), never a claim
+    // that playback started; /state remains the only evidence of that.
+    void setOpenHandler(std::function<CommandAck(const std::string&)> handler) {
+        openHandler_ = std::move(handler);
+    }
     // JSON for GET /commands/{id}: {"id":n,"state":...,"error":...,
     // "routeGeneration":n}. Empty string when the provider has no result; the
     // server then answers "pending" for an id it admitted itself and 404 for an
@@ -278,6 +285,7 @@ private:
     std::function<bool(std::string&)> screenshotProvider_;
     std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
+    std::function<CommandAck(const std::string&)> openHandler_;
     std::function<std::string(std::uint64_t)> commandLookup_;
     platform::Recorder* recorder_ = nullptr;
 

@@ -394,7 +394,7 @@ void StateWorker::executeCheckpoint(const ProgressUpdate& update, StateResult& o
 
     auto candidate = std::make_shared<LibraryStore>(*library_);
     candidate->recordProgress(update.id, update.title, update.sourceUri, update.identityStrength,
-                              update.positionNs, update.durationNs, atMs);
+                              update.positionNs, update.durationNs, atMs, update.sourceId);
     persistLibrary(std::move(candidate), out);
     if (out.outcome == StateOutcome::Applied ||
         out.outcome == StateOutcome::DurabilityUncertain)
@@ -419,7 +419,8 @@ void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult&
     if (isStale(update.id, update.revision, out)) return;
 
     auto candidate = std::make_shared<LibraryStore>(*library_);
-    candidate->recordCompletion(update.id, update.title, update.sourceUri, update.durationNs, atMs);
+    candidate->recordCompletion(update.id, update.title, update.sourceUri, update.durationNs, atMs,
+                                update.sourceId);
     persistLibrary(std::move(candidate), out);
     if (out.outcome == StateOutcome::Applied ||
         out.outcome == StateOutcome::DurabilityUncertain)

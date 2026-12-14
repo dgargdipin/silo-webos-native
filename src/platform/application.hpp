@@ -38,7 +38,7 @@ struct WindowState {
 // One externally initiated command. Physical remote and debug API input both
 // become this, so they share one bounded FIFO and one id sequence.
 struct AppCommand {
-    enum class Kind { Key, AddSource, RemoveSource };
+    enum class Kind { Key, AddSource, RemoveSource, OpenSource };
     Kind kind = Kind::Key;
     ui::RemoteKey key = ui::RemoteKey::Enter;
     std::string uri;
@@ -197,6 +197,10 @@ public:
 
     // The only admission path: physical and debug input both land here.
     CommandAck submit(const AppCommand& cmd);
+    // Debug/QA affordance: open a saved source by exact URI through the same
+    // admission a selected row uses. False = not saved, not available, or no
+    // route to open it.
+    bool openSavedSource(const std::string& uri);
     // Physical remote convenience: the same FIFO, false = queue full.
     bool enqueue(ui::RemoteKey key);
     CommandResult completion(std::uint64_t id) const;

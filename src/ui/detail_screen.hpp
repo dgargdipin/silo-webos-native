@@ -43,6 +43,10 @@ struct DetailModel {
     std::optional<DetailProbe> probe;
     std::vector<DetailVersion> versions;
     std::string preferredVersionId; // the version Play opens; empty = none
+    // Named obstruction that stops Play: the saved link is gone, or two saved
+    // links render identically. Shown instead of a resume position, because a
+    // position cannot be carried to a different release.
+    std::string linkProblem;
 };
 
 // The Detail route: title, resume state, the probe's own summary, and the

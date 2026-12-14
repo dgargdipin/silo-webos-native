@@ -26,7 +26,13 @@ std::string mediaIdentity(const std::string& sourceUri, const std::string& netwo
 struct LibraryEntry {
     std::string id;
     std::string title;
+    // The redacted delivery path, for display only: it is NOT identity (two
+    // signed links redact to the same text), so it never selects a source.
     std::string sourceUri;
+    // The saved link this progress belongs to (MediaSource::sourceId). Empty for
+    // a record written before ids existed; such a record is never guessed onto
+    // a source.
+    std::string sourceId;
     IdentityStrength identityStrength = IdentityStrength::Verified;
     int64_t positionNs = 0;
     int64_t durationNs = 0;
@@ -77,12 +83,14 @@ public:
     // cannot retire watched state, and does not reopen it either.
     void recordProgress(const std::string& id, const std::string& title,
                         const std::string& sourceUri, IdentityStrength identityStrength,
-                        int64_t positionNs, int64_t durationNs, int64_t nowMs);
+                        int64_t positionNs, int64_t durationNs, int64_t nowMs,
+                        const std::string& sourceId = {});
     // Natural completion. Upserts, so a first play that ends before any
     // checkpoint still records the item, and always retires the resume point,
     // so a completion dominates an earlier checkpoint for the same id.
     void recordCompletion(const std::string& id, const std::string& title,
-                          const std::string& sourceUri, int64_t durationNs, int64_t nowMs);
+                          const std::string& sourceUri, int64_t durationNs, int64_t nowMs,
+                          const std::string& sourceId = {});
     const LibraryEntry* find(const std::string& id) const;
     // Resume checkpoint for `id`; absent when unknown, retired or at zero.
     std::optional<Checkpoint> checkpoint(const std::string& id) const;

@@ -594,6 +594,46 @@ bool Server::start(const Config& cfg) {
                         "application/json");
     });
 
+    svr.Post("/open", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        auto reject = [&res](const char* why) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", why}}.dump(), "application/json");
+        };
+        if (req.body.size() > kMaxRequestBytes) return reject("body too large");
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception&) {
+            return reject("bad body");
+        }
+        if (!body.is_object()) return reject("bad body");
+        for (auto it = body.begin(); it != body.end(); ++it)
+            if (it.key() != "url") return reject("unknown field");
+        if (!body.contains("url") || !body["url"].is_string()) return reject("url required");
+        const std::string uri = body["url"].get<std::string>();
+        if (uri.empty()) return reject("missing url");
+        if (!openHandler_) {
+            res.status = 503;
+            res.set_content("{\"error\":\"open not accepted\"}", "application/json");
+            return;
+        }
+        const CommandAck ack = openHandler_(uri);
+        if (!ack.accepted || ack.id == 0) {
+            // A link that is not saved (or not available) is refused here, not
+            // opened on a guess: the caller saves it as a source first.
+            res.status = 409;
+            res.set_content(nlohmann::json{{"error", safeError(ack.error, "not opened")}}.dump(),
+                            "application/json");
+            return;
+        }
+        recordAdmission(ack.id);
+        logLine("open: queued");
+        res.status = 202;
+        res.set_content(nlohmann::json{{"queued", true}, {"id", ack.id}}.dump(),
+                        "application/json");
+    });
+
     svr.Get(R"(/commands/([^/]+))", [this](const httplib::Request& req, httplib::Response& res) {
         InflightGuard guard(this);
         std::uint64_t id = 0;

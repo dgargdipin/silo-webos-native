@@ -6,8 +6,15 @@
 #include <nlohmann/json.hpp>
 
 #include "media/redact.hpp"
+#include "player/artifact_hash.hpp"
 
 namespace media {
+
+std::string sourceIdFor(const std::string& uri) {
+    if (uri.empty()) return {};
+    const std::string hex = player::sha256Hex(uri.data(), uri.size());
+    return "src-" + hex.substr(0, 24);
+}
 namespace {
 
 constexpr int64_t kSchemaVersion = 1;
@@ -100,7 +107,11 @@ bool SourcesModel::load(const std::string& path, std::string& error) {
         return false;
     }
     for (const std::string& uri : uris) {
-        sources_.push_back(SourceResolver::probe(uri));
+        MediaSource src = SourceResolver::probe(uri);
+        // A file written before ids existed migrates to the id this build would
+        // assign for the same link: no history is invented, and nothing is lost.
+        src.sourceId = sourceIdFor(src.uri);
+        sources_.push_back(src);
     }
     selected_ = selected;
     select(selected_);
@@ -149,7 +160,7 @@ bool SourcesModel::add(const std::string& uri, std::string& error) {
         error = "source limit reached (" + std::to_string(kMaxSources) + ")";
         return false;
     }
-    const MediaSource src = SourceResolver::probe(uri);
+    MediaSource src = SourceResolver::probe(uri);
     if (!SourceResolver::supported(src.type)) {
         error = std::string("unsupported source type: ") + SourceResolver::typeName(src.type);
         return false;
@@ -158,6 +169,7 @@ bool SourcesModel::add(const std::string& uri, std::string& error) {
         error = "source not available: " + redactUri(uri);
         return false;
     }
+    src.sourceId = sourceIdFor(src.uri);
     sources_.push_back(src);
     if (selected_ < 0) selected_ = 0;
     return true;

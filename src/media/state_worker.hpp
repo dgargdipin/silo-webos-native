@@ -31,6 +31,7 @@ struct ProgressUpdate {
     std::string id;
     std::string title;
     std::string sourceUri;
+    std::string sourceId;
     IdentityStrength identityStrength = IdentityStrength::Unknown;
     int64_t positionNs = -1;
     int64_t durationNs = 0;
@@ -46,6 +47,7 @@ struct CompletionUpdate {
     std::string id;
     std::string title;
     std::string sourceUri;
+    std::string sourceId;
     IdentityStrength identityStrength = IdentityStrength::Unknown;
     int64_t durationNs = 0;
     uint64_t revision = 0;

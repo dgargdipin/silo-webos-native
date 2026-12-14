@@ -79,6 +79,7 @@ CommandAck Application::submit(const AppCommand& cmd) {
         case AppCommand::Kind::Key: op = ShellRuntime::CommandOp::Key; break;
         case AppCommand::Kind::AddSource: op = ShellRuntime::CommandOp::AddSource; break;
         case AppCommand::Kind::RemoveSource: op = ShellRuntime::CommandOp::RemoveSource; break;
+        case AppCommand::Kind::OpenSource: op = ShellRuntime::CommandOp::OpenSource; break;
     }
     ack.id = shell_->submit(op, cmd.key, cmd.uri, ack.error);
     ack.accepted = ack.id != 0;
@@ -628,6 +629,11 @@ void Application::finishAttempt() {
     phase_ = Phase::Idle;
     pendingUri_.clear();
     shell_->playerInputChanged();
+}
+
+bool Application::openSavedSource(const std::string& uri) {
+    if (!player_.open || !shell_) return false;
+    return shell_->openSavedSource(uri);
 }
 
 void Application::step(ui::FrameTime now, const WindowState& window) {

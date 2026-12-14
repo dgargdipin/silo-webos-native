@@ -60,6 +60,9 @@ bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
     if (!readString(j, "id", true, out.id, why)) return false;
     if (!readString(j, "title", false, out.title, why)) return false;
     if (!readString(j, "sourceUri", false, out.sourceUri, why)) return false;
+    // The saved link's opaque id. Absent in a file written before ids existed;
+    // such a record keeps an empty id and is never guessed onto a source.
+    if (!readString(j, "sourceId", false, out.sourceId, why)) return false;
     // Every identity an earlier build could store was strong (a verified digest
     // or a local file's stat identity), so an absent word means verified.
     std::string strength;
@@ -187,6 +190,7 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
         doc["entries"].push_back({{"id", e.id},
                                   {"title", e.title},
                                   {"sourceUri", e.sourceUri},
+                                  {"sourceId", e.sourceId},
                                   {"identityStrength", identityStrengthName(e.identityStrength)},
                                   {"positionNs", e.positionNs},
                                   {"durationNs", e.durationNs},
@@ -210,7 +214,8 @@ void LibraryStore::reset() {
 
 void LibraryStore::recordProgress(const std::string& id, const std::string& title,
                                   const std::string& sourceUri, IdentityStrength identityStrength,
-                                  int64_t positionNs, int64_t durationNs, int64_t nowMs) {
+                                  int64_t positionNs, int64_t durationNs, int64_t nowMs,
+                                  const std::string& sourceId) {
     LibraryEntry* e = findEntry(entries_, id);
     const bool observed = positionNs >= 0;
     if (!observed && e) return; // unobserved position never overwrites a resume point
@@ -230,10 +235,13 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
         position = std::min(position, e->durationNs);
     }
     if (!e) {
-        entries_.push_back(LibraryEntry{id, title, sourceUri, identityStrength, position,
+        entries_.push_back(LibraryEntry{id, title, sourceUri, sourceId, identityStrength, position,
                                         std::max<int64_t>(0, effectiveDuration), false, nowMs});
         return;
     }
+    // The saved link this progress came from, when it was observed: an empty id
+    // never erases the link an earlier write recorded.
+    if (!sourceId.empty()) e->sourceId = sourceId;
     e->title = title.empty() ? e->title : title;
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
     e->identityStrength = identityStrength;
@@ -261,17 +269,19 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
 
 void LibraryStore::recordCompletion(const std::string& id, const std::string& title,
                                     const std::string& sourceUri, int64_t durationNs,
-                                    int64_t nowMs) {
+                                    int64_t nowMs, const std::string& sourceId) {
     LibraryEntry* e = findEntry(entries_, id);
     const int64_t duration = durationNs > 0 ? durationNs : (e ? e->durationNs : 0);
     if (!e) {
         const int64_t clamped = std::max<int64_t>(0, duration);
-        entries_.push_back(LibraryEntry{id, title, sourceUri, IdentityStrength::Verified, clamped,
-                                        clamped, true, nowMs});
+        entries_.push_back(LibraryEntry{id, title, sourceUri, sourceId,
+                                        IdentityStrength::Verified, clamped, clamped, true,
+                                        nowMs});
         return;
     }
     e->title = title.empty() ? e->title : title;
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
+    if (!sourceId.empty()) e->sourceId = sourceId;
     e->durationNs = duration;
     e->watched = true;
     e->positionNs = duration;

@@ -20,6 +20,12 @@ enum class SourceOutcome {
 };
 const char* sourceOutcomeName(SourceOutcome outcome);
 
+// Opaque identity of a saved link: a digest of the exact URI it was saved as, so
+// two links that render identically (a signed URL redacts its query) remain
+// distinguishable. It is derived, not random, so a legacy file without ids
+// migrates to the same ids the running build would assign.
+std::string sourceIdFor(const std::string& uri);
+
 // Registered media sources (local files, HTTP(S) URLs) plus the focus
 // selection used by the Sources screen. Persisted as a small JSON file.
 class SourcesModel {

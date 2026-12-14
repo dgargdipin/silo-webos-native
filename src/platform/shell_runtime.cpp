@@ -247,6 +247,37 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     DetailBuild out;
     const media::LibraryEntry* entry = library_ ? library_->find(itemId) : nullptr;
     const media::MediaSource* saved = nullptr;
+    // WHICH SAVED LINK THIS HISTORY BELONGS TO. A display string never answers
+    // this: two signed links redact to the same text, and opening the wrong one
+    // plays a different release from someone else's position. The opaque id is
+    // the only key; a legacy record without one may be matched by its redacted
+    // path only when that path names exactly one saved link.
+    const media::MediaSource* entryLink = nullptr;
+    std::string linkProblem;
+    if (entry) {
+        if (!entry->sourceId.empty()) {
+            for (const media::MediaSource& source : sourcesModel_.sources())
+                if (source.sourceId == entry->sourceId) { entryLink = &source; break; }
+            if (!entryLink) linkProblem = "the link this item was watched from is no longer saved";
+        } else {
+            int matches = 0;
+            for (const media::MediaSource& source : sourcesModel_.sources()) {
+                if (media::redactUri(source.uri) != entry->sourceUri &&
+                    source.uri != entry->sourceUri)
+                    continue;
+                entryLink = &source;
+                ++matches;
+            }
+            if (matches > 1) {
+                // Two links that render identically: refusing is the only honest
+                // answer, because either choice could be the wrong release.
+                entryLink = nullptr;
+                linkProblem = "several saved links look identical; relink to resume";
+            } else if (matches == 0) {
+                linkProblem = "the link this item was watched from is no longer saved";
+            }
+        }
+    }
     if (entry) {
         out.model.itemId = entry->id;
         // A stored title is the viewer's label. Without one, the saved version
@@ -254,21 +285,19 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         // redacted), so the name parameter or basename can name the item.
         if (!entry->title.empty()) {
             out.model.title = entry->title;
+        } else if (entryLink) {
+            out.model.title = media::displayTitle(entryLink->uri);
         } else {
-            for (const media::MediaSource& source : sourcesModel_.sources()) {
-                if (source.uri != entry->sourceUri &&
-                    media::redactUri(source.uri) != entry->sourceUri)
-                    continue;
-                out.model.title = media::displayTitle(source.uri);
-                break;
-            }
-            if (out.model.title.empty()) out.model.title = media::redactUri(entry->sourceUri);
+            out.model.title = media::redactUri(entry->sourceUri);
         }
         if (entry->positionNs > 0 && entry->durationNs > 0)
             out.model.progressFraction = static_cast<float>(entry->positionNs) /
                                          static_cast<float>(entry->durationNs);
-        if (!entry->watched && entry->positionNs > 0)
+        // A resume point is offered only for a link that is still saved: the
+        // position cannot be carried to a different release.
+        if (!entry->watched && entry->positionNs > 0 && entryLink)
             out.model.resumeLabel = "Resume from " + timestampLabel(entry->positionNs);
+        if (!linkProblem.empty()) out.model.linkProblem = linkProblem;
     } else {
         for (const media::MediaSource& source : sourcesModel_.sources())
             if (source.uri == itemId) saved = &source;
@@ -305,12 +334,9 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         out.sources.push_back(source);
     };
     if (entry) {
-        for (const media::MediaSource& source : sourcesModel_.sources()) {
-            if (source.uri == entry->sourceUri ||
-                media::redactUri(source.uri) == entry->sourceUri) {
-                addVersion(source);
-            }
-        }
+        // Exactly the release this history belongs to. Not "every source that
+        // looks like it": that is how a resume lands on the wrong film.
+        if (entryLink) addVersion(*entryLink);
     } else {
         addVersion(*saved);
     }
@@ -353,6 +379,19 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailScreen_->refresh(std::move(built->model), now);
+}
+
+bool ShellRuntime::openSavedSource(const std::string& uri) {
+    for (const media::MediaSource& source : sourcesModel_.sources()) {
+        if (source.uri != uri) continue;
+        if (!source.available) return false;
+        pendingOpen_ = source;
+        SILO_EVENT(EventCode::UiOpenPending,
+                   {.routeBefore = routeIdOf(route_),
+                    .a = static_cast<std::int64_t>(sourceCategoryOf(source.type))});
+        return true;
+    }
+    return false;
 }
 
 bool ShellRuntime::playVersion(const std::string& versionId) {
@@ -826,6 +865,17 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     break;
             }
             finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+            return;
+        }
+        case CommandOp::OpenSource: {
+            // Opening is applied or refused here; playback itself is later and
+            // is only ever reported by the attempt's own evidence.
+            if (openSavedSource(cmd.uri)) {
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+            } else {
+                finishCommand(cmd.id, CommandResult::State::Rejected,
+                              "not a saved, available source", routeGeneration_);
+            }
             return;
         }
         case CommandOp::AddSource:

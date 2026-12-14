@@ -131,7 +131,7 @@ public:
     // externally initiated mutation goes through this one bounded FIFO and is
     // applied on the frame thread; the caller gets an id to poll, never a
     // claim that the work happened.
-    enum class CommandOp { Key, AddSource, RemoveSource };
+    enum class CommandOp { Key, AddSource, RemoveSource, OpenSource };
     struct CommandResult {
         enum class State {
             Idle,
@@ -204,6 +204,9 @@ public:
     // An OpenSelected request from the Sources screen, consumed once by the
     // playback owner (main creates the PlayerSession; the runtime owns UI).
     std::optional<media::MediaSource> takePendingOpen();
+    // Opens a saved source by its exact URI, the same admission a selected row
+    // uses. False when no saved source matches (nothing is opened on a guess).
+    bool openSavedSource(const std::string& uri);
     // Playback failures/status surface on the screens' own status line.
     void setSourceStatus(const std::string& text);
     const std::string& sourceStatus() const;

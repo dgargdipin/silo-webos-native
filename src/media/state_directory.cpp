@@ -26,6 +26,19 @@ std::string envOr(const char* name) {
 
 std::string errnoText(int err) { return std::strerror(err); }
 
+// The directory holding this executable, without following a symlink out of the
+// app tree. Empty when it cannot be determined.
+std::string selfDirectory() {
+    char buffer[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buffer, sizeof buffer - 1);
+    if (n <= 0) return {};
+    buffer[n] = '\0';
+    std::string path(buffer);
+    const std::size_t slash = path.rfind('/');
+    if (slash == std::string::npos || slash == 0) return {};
+    return path.substr(0, slash);
+}
+
 // Creates the directory if needed, then proves it is a real (non-symlink)
 // directory owned by this process, tightens it to 0700 and writes a probe file.
 bool probeDirectory(const std::string& path, std::string& error) {
@@ -109,10 +122,19 @@ std::vector<Candidate> candidateList() {
     candidates.push_back({"cryptofs",
                           "/media/cryptofs/apps/usr/palm/applications/dev.ether.silowebos.native",
                           "/media/cryptofs"});
-    candidates.push_back({"media-developer", "/media/developer/.dev.ether.silowebos.native",
+    // Dev-mode roots the packaged app may own, then the plain install root.
+    candidates.push_back({"dev-apps", "/media/developer/apps/dev.ether.silowebos.native",
+                          "/media/developer/apps"});
+    candidates.push_back({"dev-home", "/media/developer/.dev.ether.silowebos.native",
                           "/media/developer"});
     candidates.push_back({"media-internal", "/media/internal/.dev.ether.silowebos.native",
                           "/media/internal"});
+    // The directory the app was installed into (a dev-mode app can sometimes
+    // own its own tree; the probe decides, not the assumption).
+    if (const std::string self = selfDirectory(); !self.empty())
+        candidates.push_back({"install-dir", self + "/state", "own install directory"});
+    candidates.push_back({"prisoner", "/home/prisoner/.dev.ether.silowebos.native",
+                          "/home/prisoner"});
     if (const std::string xdg = envOr("XDG_STATE_HOME"); !xdg.empty())
         candidates.push_back({"xdg", xdg + "/silo", "$XDG_STATE_HOME"});
     else if (const std::string home = envOr("HOME"); !home.empty())

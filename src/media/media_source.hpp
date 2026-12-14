@@ -160,6 +160,11 @@ struct MediaSource {
     // Deadline of a time-limited URI (presigned HTTP), in Unix-epoch
     // nanoseconds; 0 = no deadline.
     int64_t expiresAtNs = 0;
+    // Opaque, stable identity of this saved link. Two links that render the same
+    // (a signed URL redacts to "?id=***") still carry different ids, so a saved
+    // position resolves to the release that was actually watched. Derived from
+    // the full URI, never displayed, never a substitute for byte identity.
+    std::string sourceId;
     bool operator==(const MediaSource&) const = default;
 };
 

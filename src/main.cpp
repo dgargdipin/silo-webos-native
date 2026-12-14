@@ -679,11 +679,11 @@ int main(int argc, char** argv) {
             const std::size_t colon = part.find(": ");
             if (colon != std::string::npos) {
                 const std::string head = part.substr(0, colon);
+                // Keep the errno phrase (the last "x: y" part), never a path.
                 std::string tail = part.substr(colon + 2);
-                std::size_t slash = tail.rfind('/');
-                if (slash != std::string::npos && slash + 1 < tail.size())
-                    tail = tail.substr(slash + 1);
-                if (tail.size() > 40) tail = tail.substr(0, 40);
+                const std::size_t lastColon = tail.rfind(": ");
+                if (lastColon != std::string::npos) tail = tail.substr(lastColon + 2);
+                if (tail.size() > 48) tail = tail.substr(0, 48);
                 part = head + ": " + tail;
             }
             if (!out.empty()) out.append(" | ");
@@ -721,6 +721,9 @@ int main(int argc, char** argv) {
     // The only media I/O owner: one thread, one demuxer, per attempt.
     player::MediaIoWorker mediaIo;
     std::string sessionUri;
+    // The saved link the current attempt was opened from, by its opaque id: a
+    // saved position belongs to a link, and two links can render identically.
+    std::string attemptSourceId;
     // Last frame-thread state published to /state (frame thread only reads
     // and writes it; the server keeps its own immutable copy).
     platform::PlaybackEvidence evidence;
@@ -811,6 +814,7 @@ int main(int argc, char** argv) {
             // stays a redacted delivery path.
             update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
+            update.sourceId = attemptSourceId;
             update.identityStrength = strength;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
@@ -821,6 +825,7 @@ int main(int argc, char** argv) {
             update.id = id;
             update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
+            update.sourceId = attemptSourceId;
             update.identityStrength = strength;
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
@@ -1067,6 +1072,7 @@ int main(int argc, char** argv) {
             probeRefusal.clear();
             if (session->open(req, error)) {
                 sessionUri = req.source.uri;
+                attemptSourceId = req.source.sourceId;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
                 attemptIdentityStrength = media::IdentityStrength::Unknown;
@@ -1616,6 +1622,16 @@ int main(int argc, char** argv) {
                 const platform::CommandAck admitted = app->submit(
                     platform::AppCommand{add ? platform::AppCommand::Kind::AddSource
                                              : platform::AppCommand::Kind::RemoveSource,
+                                         ui::RemoteKey::Enter, uri});
+                ack.accepted = admitted.accepted;
+                ack.id = admitted.id;
+                ack.error = admitted.error;
+                return ack;
+            });
+            server.setOpenHandler([app = application.get()](const std::string& uri) {
+                debugapi::Server::CommandAck ack;
+                const platform::CommandAck admitted = app->submit(
+                    platform::AppCommand{platform::AppCommand::Kind::OpenSource,
                                          ui::RemoteKey::Enter, uri});
                 ack.accepted = admitted.accepted;
                 ack.id = admitted.id;
