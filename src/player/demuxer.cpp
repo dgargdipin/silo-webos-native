@@ -118,6 +118,8 @@ void Demuxer::close() {
     eof_ = false;
     source_.clear();
     resourceIdentity_.clear();
+    uncertainIdentity_.clear();
+    identityStrength_ = media::IdentityStrength::Unknown;
     videoCursors_.clear();
     dedupeVideo_ = false;
     dedupeStream_ = -1;
@@ -340,6 +342,11 @@ bool Demuxer::finishOpen(std::string& error) {
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
                       : 0;
     resourceIdentity_ = impl_->avio ? impl_->avio->resourceIdentity() : std::string();
+    // The weak evidence travels with its own strength word: a length-only
+    // observation may support an uncertain resume offer, never a verified one.
+    identityStrength_ = impl_->avio ? impl_->avio->identityStrength()
+                                     : media::IdentityStrength::Unknown;
+    uncertainIdentity_ = impl_->avio ? impl_->avio->uncertainIdentity() : std::string();
     // The attempt's own origin, established here once and never rewritten by a
     // packet: a seek needs it before the first read, and a later discontinuity
     // must not re-baseline the positions already published. The container's own

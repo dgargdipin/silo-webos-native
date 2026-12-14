@@ -3,18 +3,10 @@
 #include <memory>
 #include <stop_token>
 #include <string>
+
+#include "media/media_source.hpp" // media::IdentityStrength
 struct AVIOContext;
 namespace player {
-
-// How much the observed evidence proves about the bytes behind an open
-// resource. Only a strong validator proves a DURABLE MEDIA IDENTITY; a length
-// observed on one locator is weak evidence, which may support an explicitly
-// uncertain resume offer and nothing else.
-enum class IdentityStrength {
-    Unknown,   // nothing observed that could identify the bytes
-    Uncertain, // locator and length only: the bytes could still differ
-    Verified,  // a strong validator proved the bytes for this locator
-};
 
 struct RangeImpl;
 // libcurl-backed AVIOContext for HTTP range reads (FFmpeg built
@@ -70,7 +62,7 @@ public:
     // observation must never be stored or compared as a verified identity.
     std::string resourceIdentity() const;
     // What the evidence behind resourceIdentity()/uncertainIdentity() is worth.
-    IdentityStrength identityStrength() const;
+    media::IdentityStrength identityStrength() const;
     // Weak durable identity: the same locator and total length with NO strong
     // validator, so different bytes of that length look identical. It may
     // support an explicitly uncertain resume offer ("continue where you left

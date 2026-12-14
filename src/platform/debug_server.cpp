@@ -791,6 +791,7 @@ std::string Server::stateJson() {
                 {"log", lines},
                 {"resume",
                  {{"identityKnown", s.resume.identityKnown},
+                  {"identityStrength", s.resume.identityStrength},
                   {"offeredPositionNs", s.resume.offeredPositionNs
                                             ? json(*s.resume.offeredPositionNs)
                                             : json(nullptr)},

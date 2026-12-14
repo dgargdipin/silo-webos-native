@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -412,12 +413,14 @@ public:
     }
 
     // A checkpoint a previous session already committed for this resource.
-    void seedCheckpoint(const std::string& id, std::int64_t positionNs) {
+    void seedCheckpoint(const std::string& id, std::int64_t positionNs,
+                        media::IdentityStrength strength = media::IdentityStrength::Verified) {
         ++progressRevision_;
         ++submitted_;
         media::ProgressUpdate update;
         update.id = id;
         update.sourceUri = "seeded";
+        update.identityStrength = strength;
         update.positionNs = positionNs;
         update.durationNs = kClipDurationNs;
         update.revision = progressRevision_;
@@ -491,6 +494,7 @@ private:
                 sessionUri_ = uri;
                 lastCheckpointPositionNs_ = 0;
                 attemptIdentity_.clear(); // captured from this attempt's probe
+                attemptIdentityStrength_ = media::IdentityStrength::Unknown;
                 servedSeeks_ = io_.seeks;
                 preparesAtOpen_ = io_.prepares;
                 serving_ = false;
@@ -519,15 +523,27 @@ private:
         binding.probe = [this] {
             platform::ProbeFacts facts;
             if (!session_) return facts;
+            media::IdentityStrength strength = media::IdentityStrength::Unknown;
+            std::string digest;
             if (const auto inventory = session_->inventory()) {
-                facts.resourceIdentity = inventory->resourceIdentity;
                 // The choosers' rows are the streams this probe actually read.
                 facts.streams = inventory->streams;
+                strength = inventory->identityStrength;
+                digest = strength == media::IdentityStrength::Verified
+                             ? inventory->resourceIdentity
+                         : strength == media::IdentityStrength::Uncertain
+                             ? inventory->uncertainIdentity
+                             : std::string();
             }
-            // This attempt's one identity: the digest the demuxer proved, or the
-            // local file's stat identity. Empty stays unknown.
-            attemptIdentity_ = media::mediaIdentity(sessionUri_, facts.resourceIdentity);
+            // This attempt's one identity and what it is worth: the digest the
+            // probe observed (weak or strong), or the local file's stat identity.
+            attemptIdentity_ = media::mediaIdentity(sessionUri_, digest);
+            attemptIdentityStrength_ =
+                attemptIdentity_.empty() ? media::IdentityStrength::Unknown
+                : digest.empty()         ? media::IdentityStrength::Verified
+                                         : strength;
             facts.resourceIdentity = attemptIdentity_;
+            facts.identityStrength = attemptIdentityStrength_;
             if (const player::ChapterNavigation* chapters = session_->chapters())
                 facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
             return facts;
@@ -566,6 +582,7 @@ private:
             facts.identity = attemptIdentity_;
             if (facts.identity.empty()) return facts;
             if (const media::LibraryEntry* entry = storedEntry(facts.identity)) {
+                facts.identityStrength = entry->identityStrength;
                 facts.watched = entry->watched;
                 facts.positionNs = entry->positionNs;
             }
@@ -650,6 +667,7 @@ private:
         session_.reset();
         sessionUri_.clear();
         attemptIdentity_.clear();
+        attemptIdentityStrength_ = media::IdentityStrength::Unknown;
         if (!stopped) app_->setSourceStatus("Stop failed: " + stopError);
         else app_->setSourceStatus(status);
     }
@@ -667,18 +685,23 @@ private:
     // by the attempt's own identity, retired by a confirmed end.
     void saveProgress(const media::SessionSnapshot& snap, bool naturalEnd,
                       const std::string& uri) {
-        if (attemptIdentity_.empty()) return;
+        if (attemptIdentity_.empty() ||
+            attemptIdentityStrength_ == media::IdentityStrength::Unknown)
+            return;
         const std::string& id = attemptIdentity_;
         const bool retire =
             Application::shouldRetireProgress(snap.positionNs, snap.durationNs, naturalEnd) &&
             (naturalEnd || (snap.hasPosition && snap.positionVerified));
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
+        // A weak identity may offer a resume point but never retire one.
+        if (retire && attemptIdentityStrength_ != media::IdentityStrength::Verified) return;
         ++progressRevision_;
         ++submitted_;
         if (retire) {
             media::CompletionUpdate update;
             update.id = id;
             update.sourceUri = media::redactUri(uri);
+            update.identityStrength = attemptIdentityStrength_;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision_;
             update.completedAtMs = clock_.nowMs();
@@ -687,6 +710,7 @@ private:
             media::ProgressUpdate update;
             update.id = id;
             update.sourceUri = media::redactUri(uri);
+            update.identityStrength = attemptIdentityStrength_;
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision_;
@@ -704,6 +728,10 @@ private:
                          const player::PipelineStats& stats) {
         evidenceDiag_.mode = "production";
         evidenceDiag_.snapshotSeq = ++evidenceSeq_;
+        evidenceDiag_.identityStrength =
+            attemptIdentityStrength_ == media::IdentityStrength::Unknown
+                ? std::nullopt
+                : std::optional<media::IdentityStrength>(attemptIdentityStrength_);
         // The audio switch transaction as this attempt observed it.
         evidenceDiag_.audioSelection =
             session_ ? std::optional<player::AudioSelectionResult>(session_->audioSelection())
@@ -769,6 +797,7 @@ private:
     std::unique_ptr<media::PlayerSession> session_;
     std::string sessionUri_;
     std::string attemptIdentity_;
+    media::IdentityStrength attemptIdentityStrength_ = media::IdentityStrength::Unknown;
     std::uint64_t nextAttempt_ = 1;
     std::int64_t lastCheckpointPositionNs_ = 0;
     std::uint64_t progressRevision_ = 0;
@@ -1372,6 +1401,7 @@ TEST_CASE("end to end: an unknown identity never resumes") {
     rehearsal.runUntil([&] { return rehearsal.playing(); }, "playback of an unknown resource");
     CHECK(rehearsal.app().resumePrompt() == nullptr);
     CHECK_FALSE(rehearsal.app().snapshot().state.resume.identityKnown);
+    CHECK(rehearsal.app().snapshot().state.resume.identityStrength == "unknown");
     CHECK_FALSE(rehearsal.app().snapshot().state.resume.offeredPositionNs.has_value());
     // The request was zero: the stored row was never applied through the URI.
     CHECK(rehearsal.startRequests().back() == 0);
@@ -1381,6 +1411,100 @@ TEST_CASE("end to end: an unknown identity never resumes") {
     rehearsal.settleState();
     CHECK(rehearsal.stateErrorEmpty());
     CHECK(rehearsal.storedEntries() == 0);
+}
+
+// The product bug this wave fixes: a server that sends no validator left the
+// attempt with no identity at all, so nothing was remembered, no offer
+// appeared and the viewer was told nothing. Weak evidence now supports an
+// explicitly uncertain offer -- and still never becomes a verified identity.
+TEST_CASE("end to end: a link without a validator still offers resume, marked uncertain") {
+    const std::string uri = "http://127.0.0.1:9/e2e-no-validator.mkv?token=s3cr3t";
+    const std::string digest = "a1b2c3d4-length-only-digest";
+    const std::int64_t seededNs = 11 * 60'000'000'000LL + 56 * 1'000'000'000LL;
+    Rehearsal rehearsal({uri});
+    // The probe observed the locator and the total length, no strong validator.
+    rehearsal.io().inventory->identityStrength = media::IdentityStrength::Uncertain;
+    rehearsal.io().inventory->uncertainIdentity = digest;
+    rehearsal.seedCheckpoint(digest, seededNs, media::IdentityStrength::Uncertain);
+
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.app().resumePrompt() != nullptr; },
+                       "the uncertain resume offer");
+    // The offer is real and names the remembered position.
+    CHECK(rehearsal.app().resumePrompt()->positionNs() == seededNs);
+    const debugapi::ResumeState& resume = rehearsal.app().snapshot().state.resume;
+    CHECK(resume.identityKnown);
+    CHECK(resume.identityStrength == "uncertain");
+    REQUIRE(resume.offeredPositionNs.has_value());
+    CHECK(*resume.offeredPositionNs == seededNs);
+    REQUIRE(resume.decision.has_value());
+    CHECK(*resume.decision == "pending");
+    // The screen says in words what the evidence cannot prove.
+    const ui::Element* answer =
+        ui::findElement(rehearsal.app().resumePrompt()->root(), ui::ResumePrompt::kResumeId);
+    REQUIRE(answer != nullptr);
+    CHECK(answer->text.find("not be verified") != std::string::npos);
+    CHECK(rehearsal.startRequests().empty()); // nothing started yet
+
+    // Accepting it starts at the remembered position on this same attempt.
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.playing(); },
+                       "playback from the uncertain checkpoint");
+    CHECK(rehearsal.startRequests().back() == seededNs);
+    REQUIRE(rehearsal.io().selection.has_value());
+    CHECK(rehearsal.io().selection->startNs == seededNs);
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->snapshot().positionVerified;
+        },
+        "a verified position on the uncertain link");
+    // The attempt's record keeps the strength: nothing here reads as verified.
+    CHECK(parseJson(rehearsal.playerJson())["session"]["identityStrength"] == "uncertain");
+
+    // A confirmed end on a weak identity does not retire the resume point and
+    // never claims the viewer finished the film.
+    rehearsal.endOfMedia();
+    rehearsal.runUntil([&] { return rehearsal.session() == nullptr; }, "the natural end");
+    rehearsal.settleState();
+    REQUIRE(rehearsal.storedEntry(digest) != nullptr);
+    CHECK_FALSE(rehearsal.storedEntry(digest)->watched);
+    CHECK(rehearsal.storedEntry(digest)->identityStrength == media::IdentityStrength::Uncertain);
+    CHECK(rehearsal.storedCheckpoint(digest) >= seededNs);
+    CHECK(rehearsal.stateErrorEmpty());
+
+    // The stored identity is the digest and nothing else: no locator, no query.
+    CHECK(rehearsal.storedEntry(digest)->id == digest);
+    // And the file records which evidence the identity is worth, with the
+    // credential redacted out of the delivery path beside it.
+    std::ifstream in(rehearsal.statePath("library.json"));
+    const std::string stored{std::istreambuf_iterator<char>(in),
+                             std::istreambuf_iterator<char>()};
+    REQUIRE_FALSE(stored.empty());
+    CHECK(stored.find("\"identityStrength\": \"uncertain\"") != std::string::npos);
+    CHECK(stored.find(digest) != std::string::npos);
+    CHECK(stored.find("s3cr3t") == std::string::npos);
+}
+
+TEST_CASE("end to end: a verified link is still offered as verified") {
+    // The control for the uncertain case: a strong validator keeps the plain
+    // answer, so the wording is a fact about the evidence and not a blanket
+    // warning.
+    const std::string uri = fixture("spike-long-aac.mkv");
+    const std::string identity = media::mediaIdentity(uri);
+    REQUIRE_FALSE(identity.empty());
+    Rehearsal rehearsal({uri});
+    const std::int64_t seededNs = 11 * 60'000'000'000LL + 56 * 1'000'000'000LL;
+    rehearsal.seedCheckpoint(identity, seededNs);
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.app().resumePrompt() != nullptr; },
+                       "the verified resume offer");
+    CHECK(rehearsal.app().snapshot().state.resume.identityStrength == "verified");
+    const ui::Element* answer =
+        ui::findElement(rehearsal.app().resumePrompt()->root(), ui::ResumePrompt::kResumeId);
+    REQUIRE(answer != nullptr);
+    CHECK(answer->text == "Resume from 11:56");
+    CHECK(rehearsal.storedEntry(identity)->identityStrength == media::IdentityStrength::Verified);
 }
 
 TEST_CASE("end to end: a session-only store never claims durability") {

@@ -5,6 +5,7 @@
 #include <string>
 
 #include "media/player_session.hpp"
+#include "media/media_source.hpp" // IdentityStrength
 #include "player/artifact_hash.hpp"
 #include "player/pipeline_adapter.hpp"
 
@@ -37,6 +38,10 @@ struct EvidenceDiagnostics {
     // unobserved. Unset means this attempt never resumed.
     std::optional<uint64_t> resumeCallbackBase;
     std::optional<bool> resumePending;
+    // What the attempt's resume identity is worth ("verified"|"uncertain"):
+    // unset when the attempt proved nothing, so an unproven resource is never
+    // published as a resumable one.
+    std::optional<media::IdentityStrength> identityStrength;
     TimingSummary loopMs;
     TimingSummary renderMs;
     TimingSummary swapMs;

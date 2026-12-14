@@ -36,10 +36,15 @@ struct AttemptKey {
 // packet is produced, so a source can offer its tracks (audio/subtitle
 // choice) without loading or preparing the playback pipeline.
 struct OpenedMedia {
-    // Stable digest of the bytes behind the resource (see
-    // RangeAvio::resourceIdentity). Empty when the source cannot prove one, so
-    // an unproven resource is never resumed against.
+    // Stable digest of the bytes behind the resource, and what it is worth:
+    // Verified for a strong validator, Uncertain when only the locator and
+    // total length were observed (see uncertainIdentity), Unknown when the
+    // source proved nothing (a local path has its own stat identity instead).
+    // A weak identity may support an explicitly uncertain resume offer and
+    // nothing else; neither digest ever contains the locator or its query.
     std::string resourceIdentity;
+    std::string uncertainIdentity;
+    media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
     std::vector<StreamInfo> streams;
     std::vector<Chapter> chapters;
     int64_t durationNs = 0;

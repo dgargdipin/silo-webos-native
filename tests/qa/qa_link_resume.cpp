@@ -84,7 +84,8 @@ TEST_CASE("QA a different object key cannot inherit another movie's resume point
     REQUIRE_MESSAGE(!idB.empty(), "the second object proved no identity");
     CHECK(idA != idB);
     media::LibraryStore library;
-    library.recordProgress(idA, "Episode 1", media::redactUri(a), position, one.durationNs(), 1);
+    library.recordProgress(idA, "Episode 1", media::redactUri(a),
+                           media::IdentityStrength::Verified, position, one.durationNs(), 1);
     const auto resume = library.checkpoint(idB);
     CAPTURE(one.durationNs());
     CAPTURE(two.durationNs());

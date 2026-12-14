@@ -24,10 +24,14 @@ using StateRequestId = uint64_t;
 // One observed playback checkpoint. `id` is a stable media identity (see
 // mediaIdentity() or a catalogue id), never a URL. `positionNs` is an observed
 // presentation time (< 0 means "not observed" and is rejected).
+// `identityStrength` is what the evidence behind `id` is worth and is stored
+// with the record: Verified or Uncertain, never Unknown (an identity that was
+// not observed is no key at all).
 struct ProgressUpdate {
     std::string id;
     std::string title;
     std::string sourceUri;
+    IdentityStrength identityStrength = IdentityStrength::Unknown;
     int64_t positionNs = -1;
     int64_t durationNs = 0;
     uint64_t revision = 0;
@@ -36,11 +40,13 @@ struct ProgressUpdate {
 
 // Natural end of playback. Completion is an upsert, so a first play that ends
 // before any checkpoint still records the item as watched, and it dominates an
-// earlier checkpoint for the same id.
+// earlier checkpoint for the same id. Only a verified identity may retire a
+// resume point: weak evidence cannot claim the viewer finished the film.
 struct CompletionUpdate {
     std::string id;
     std::string title;
     std::string sourceUri;
+    IdentityStrength identityStrength = IdentityStrength::Unknown;
     int64_t durationNs = 0;
     uint64_t revision = 0;
     int64_t completedAtMs = 0; // 0 = now

@@ -384,13 +384,17 @@ void StateWorker::executeCheckpoint(const ProgressUpdate& update, StateResult& o
         reject(out, StoreStatus::Ok, "checkpoint rejected: position was not observed");
         return;
     }
+    if (update.identityStrength == IdentityStrength::Unknown) {
+        reject(out, StoreStatus::Ok, "checkpoint rejected: identity strength was not observed");
+        return;
+    }
     if (libraryUnavailable(out)) return;
     const int64_t atMs = update.observedAtMs > 0 ? update.observedAtMs : nowMs_();
     if (isStale(update.id, update.revision, out)) return;
 
     auto candidate = std::make_shared<LibraryStore>(*library_);
-    candidate->recordProgress(update.id, update.title, update.sourceUri, update.positionNs,
-                              update.durationNs, atMs);
+    candidate->recordProgress(update.id, update.title, update.sourceUri, update.identityStrength,
+                              update.positionNs, update.durationNs, atMs);
     persistLibrary(std::move(candidate), out);
     if (out.outcome == StateOutcome::Applied ||
         out.outcome == StateOutcome::DurabilityUncertain)
@@ -400,6 +404,14 @@ void StateWorker::executeCheckpoint(const ProgressUpdate& update, StateResult& o
 void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult& out) {
     if (const std::string invalid = validateIdentity(update.id, "completion"); !invalid.empty()) {
         reject(out, StoreStatus::Ok, invalid);
+        return;
+    }
+    // Retiring a resume point is a claim about the resource as much as about the
+    // viewer: only a verified identity may make it, so weak evidence never
+    // turns an uncertain attempt into a finished film.
+    if (update.identityStrength != IdentityStrength::Verified) {
+        reject(out, StoreStatus::Ok,
+               "completion rejected: an unverified identity cannot retire a resume point");
         return;
     }
     if (libraryUnavailable(out)) return;

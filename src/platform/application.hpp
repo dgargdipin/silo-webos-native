@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "media/media_source.hpp" // media::IdentityStrength
 #include "platform/debug_server.hpp"
 #include "platform/shell_runtime.hpp"
 #include "player/demuxer.hpp"
@@ -59,10 +60,14 @@ using CommandResult = ShellRuntime::CommandResult;
 struct ProbeFacts {
     // The attempt's authoritative identity: what the probe proved about the
     // opened resource (a local file's canonical-path + size + mtime identity is
-    // one, a network resource's validated digest is another). Empty means
-    // nothing was identified: no durable checkpoint may be read or written for
-    // this attempt.
+    // one, a network resource's digest is another). Empty means nothing was
+    // identified: no durable checkpoint may be read or written for this attempt.
     std::string resourceIdentity;
+    // What that identity is worth. Verified may retire a resume point; Uncertain
+    // (a length-only match) may offer an explicitly uncertain one; Unknown never
+    // resumes and is the default, so a binding that states no evidence claims
+    // none.
+    media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
     // The immutable chapter list of the probed resource, null when it has none.
     std::shared_ptr<const player::ChapterNavigation> chapters;
     // The immutable stream inventory, in container order, exactly as the probe
@@ -75,6 +80,9 @@ struct ProbeFacts {
 // identity. An empty `identity` means none could be observed: no resume.
 struct ResumeFacts {
     std::string identity;
+    // What the stored record says its own identity is worth; an offer is worded
+    // from this, so a record written under weak evidence never reads as verified.
+    media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
     bool watched = false;
     std::int64_t positionNs = 0;
 };
@@ -153,12 +161,14 @@ public:
     // What the viewer sees while an attempt's teardown runs on its own thread:
     // Back returned, playback is over, the resources are still being released.
     static constexpr const char* kStoppingStatus = "Stopping…";
-    // Resume policy: an offer from 10 s onward, retirement on a confirmed
+    // Resume policy: an offer from 10 s onward for an identity the attempt
+    // observed (verified or explicitly uncertain), retirement on a confirmed
     // natural end or verified progress reaching 95% of a KNOWN duration. An
     // unknown duration retires only on a confirmed natural end.
     static constexpr std::int64_t kResumeOfferMinNs = 10'000'000'000LL;
     static constexpr int kResumeRetirePercent = 95;
-    static bool shouldOfferResume(bool identityKnown, bool watched, std::int64_t positionNs);
+    static bool shouldOfferResume(media::IdentityStrength identityStrength, bool watched,
+                                  std::int64_t positionNs);
     // `naturalEnd` must be observed, never assumed: a failed seek or a
     // cancelled open cannot retire progress.
     static bool shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,

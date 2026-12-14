@@ -1,6 +1,7 @@
 #include "ui/resume_prompt.hpp"
 
 #include <cstdio>
+#include <utility>
 
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
@@ -48,8 +49,9 @@ std::string resumeTimestampLabel(std::int64_t positionNs) {
     return buf;
 }
 
-ResumePrompt::ResumePrompt(std::int64_t positionNs, FrameTime now)
-    : positionNs_(positionNs < 0 ? kNoPosition : positionNs) {
+ResumePrompt::ResumePrompt(std::int64_t positionNs, media::IdentityStrength identityStrength,
+                           FrameTime now)
+    : positionNs_(positionNs < 0 ? kNoPosition : positionNs), identityStrength_(identityStrength) {
     build();
     animator_.reset(focus_.focusedId());
     (void)now;
@@ -76,8 +78,12 @@ void ResumePrompt::build() {
     panel.style.background = theme::kSurfaceRaised;
     panel.style.padding = Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
     panel.children.push_back(label(std::string(kTitleId), "Continue watching", 48));
-    panel.children.push_back(
-        answer(std::string(kResumeId), "Resume from " + resumeTimestampLabel(positionNs_)));
+    // The answer says what the offer is worth: a weak identity names the
+    // position it remembers and admits the link was not verified.
+    std::string resume = "Resume from " + resumeTimestampLabel(positionNs_);
+    if (identityStrength_ != media::IdentityStrength::Verified)
+        resume += std::string(kUnverifiedSuffix);
+    panel.children.push_back(answer(std::string(kResumeId), std::move(resume)));
     panel.children.push_back(answer(std::string(kStartOverId), "Start over"));
     panel.children.push_back(answer(std::string(kCancelId), "Cancel"));
     root_.children.push_back(std::move(panel));

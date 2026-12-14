@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "media/json_store.hpp"
+#include "media/media_source.hpp" // IdentityStrength
 
 namespace media {
 
@@ -19,11 +20,14 @@ std::string mediaIdentity(const std::string& sourceUri, const std::string& netwo
 
 // One resumable media version. `id` is the stable identity from mediaIdentity()
 // and `sourceUri` the playable URI; they are stored separately on purpose.
+// `identityStrength` says which evidence `id` is worth: a verified entry may
+// retire a resume point on completion, an uncertain one only ever offers it.
 // Progress is only ever written from observed presentation timestamps.
 struct LibraryEntry {
     std::string id;
     std::string title;
     std::string sourceUri;
+    IdentityStrength identityStrength = IdentityStrength::Verified;
     int64_t positionNs = 0;
     int64_t durationNs = 0;
     bool watched = false;
@@ -58,10 +62,12 @@ public:
     // Clamps to [0, effective duration]. An observed position always wins; a
     // negative `positionNs` means "not observed" and leaves an existing resume
     // point alone. A non-positive `durationNs` means unknown and the entry's
-    // known duration is used for clamping instead.
+    // known duration is used for clamping instead. An uncertain identity may
+    // store the position it observed but never changes `watched`: weak evidence
+    // cannot retire watched state, and does not reopen it either.
     void recordProgress(const std::string& id, const std::string& title,
-                        const std::string& sourceUri, int64_t positionNs,
-                        int64_t durationNs, int64_t nowMs);
+                        const std::string& sourceUri, IdentityStrength identityStrength,
+                        int64_t positionNs, int64_t durationNs, int64_t nowMs);
     // Natural completion. Upserts, so a first play that ends before any
     // checkpoint still records the item, and always retires the resume point,
     // so a completion dominates an earlier checkpoint for the same id.

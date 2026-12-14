@@ -22,7 +22,8 @@ const ui::Element* byId(const ui::Element& root, std::string_view id) {
 } // namespace
 
 TEST_CASE("resume offer names the remembered position") {
-    ui::ResumePrompt prompt{41 * 60'000'000'000LL + 12'000'000'000LL, kStart};
+    ui::ResumePrompt prompt{41 * 60'000'000'000LL + 12'000'000'000LL,
+                            media::IdentityStrength::Verified, kStart};
     CHECK(prompt.focusedId() == ui::ResumePrompt::kResumeId);
     const ui::Element* resume = byId(prompt.root(), ui::ResumePrompt::kResumeId);
     REQUIRE(resume != nullptr);
@@ -35,6 +36,22 @@ TEST_CASE("resume offer names the remembered position") {
     CHECK(ui::validateElementIds(prompt.root()));
 }
 
+TEST_CASE("an uncertain resume offer says the link was not verified") {
+    // A length-only identity may support the offer; it may never read as a
+    // verified position, so the answer names what it does not know.
+    ui::ResumePrompt prompt{11 * 60'000'000'000LL + 56'000'000'000LL,
+                            media::IdentityStrength::Uncertain, kStart};
+    const ui::Element* resume = byId(prompt.root(), ui::ResumePrompt::kResumeId);
+    REQUIRE(resume != nullptr);
+    CHECK(resume->text ==
+          "Resume from 11:56 - this link could not be verified");
+    CHECK(resume->text.find("verified") != std::string::npos);
+    // Nothing else about the offer changes: the answers and the position stay.
+    CHECK(byId(prompt.root(), ui::ResumePrompt::kStartOverId)->text == "Start over");
+    CHECK(prompt.positionNs() == 11 * 60'000'000'000LL + 56'000'000'000LL);
+    CHECK(prompt.handleKey(ui::RemoteKey::Enter, kStart) == ui::ResumePrompt::Choice::Resume);
+}
+
 TEST_CASE("resume timestamp is honest about hours") {
     CHECK(ui::resumeTimestampLabel(0) == "0:00");
     CHECK(ui::resumeTimestampLabel(41 * 60'000'000'000LL + 12'000'000'000LL) == "41:12");
@@ -43,7 +60,7 @@ TEST_CASE("resume timestamp is honest about hours") {
 }
 
 TEST_CASE("resume offer answers are keyed") {
-    ui::ResumePrompt prompt{60'000'000'000LL, kStart};
+    ui::ResumePrompt prompt{60'000'000'000LL, media::IdentityStrength::Verified, kStart};
     CHECK(prompt.handleKey(ui::RemoteKey::Enter, kStart) == ui::ResumePrompt::Choice::Resume);
     CHECK(prompt.handleKey(ui::RemoteKey::Down, kStart) == ui::ResumePrompt::Choice::None);
     CHECK(prompt.focusedId() == ui::ResumePrompt::kStartOverId);

@@ -112,12 +112,17 @@ std::vector<media::StateResult> drainQuiet(media::StateWorker& worker) {
     return results;
 }
 
+// These checkpoints model a resource whose bytes a strong validator proved;
+// the uncertain and unobserved cases below state their own strength.
 media::ProgressUpdate progress(const std::string& id, uint64_t revision, int64_t positionNs,
-                               int64_t durationNs, int64_t observedAtMs) {
+                               int64_t durationNs, int64_t observedAtMs,
+                               media::IdentityStrength identityStrength =
+                                   media::IdentityStrength::Verified) {
     media::ProgressUpdate update;
     update.id = id;
     update.title = "Title";
     update.sourceUri = "http://host/a.mkv";
+    update.identityStrength = identityStrength;
     update.positionNs = positionNs;
     update.durationNs = durationNs;
     update.revision = revision;
@@ -126,11 +131,14 @@ media::ProgressUpdate progress(const std::string& id, uint64_t revision, int64_t
 }
 
 media::CompletionUpdate completion(const std::string& id, uint64_t revision, int64_t durationNs,
-                                   int64_t completedAtMs) {
+                                   int64_t completedAtMs,
+                                   media::IdentityStrength identityStrength =
+                                       media::IdentityStrength::Verified) {
     media::CompletionUpdate update;
     update.id = id;
     update.title = "Title";
     update.sourceUri = "http://host/a.mkv";
+    update.identityStrength = identityStrength;
     update.durationNs = durationNs;
     update.revision = revision;
     update.completedAtMs = completedAtMs;
@@ -237,7 +245,7 @@ TEST_CASE("m3 state worker adopts the store's own state when a save is uncertain
     // destination no longer matches the committed state, so nothing about
     // durability can be claimed.
     media::LibraryStore foreign;
-    foreign.recordProgress("other", "Other", "http://host/other.mkv", 5, 10, 1);
+    foreign.recordProgress("other", "Other", "http://host/other.mkv", media::IdentityStrength::Verified, 5, 10, 1);
     std::string error;
     REQUIRE(foreign.save(path, error));
     const std::string foreignBytes = readFile(path);
@@ -651,6 +659,77 @@ TEST_CASE("m3 state worker keeps a network checkpoint keyed by a proved identity
     CHECK(loaded->library->checkpoint(identity)->positionNs == 40);
     // The stored delivery path is redacted: the credential never reaches disk.
     CHECK(readFile(libraryPath(dir)).find("s3cr3t") == std::string::npos);
+}
+
+TEST_CASE("m3 state worker keys an uncertain checkpoint to an uncertain record") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    // A link whose server sent no validator: the identity is length-only, so the
+    // record says so and the position is still an offerable one.
+    const std::string uri = "http://cdn.example/no-validator.mkv?token=s3cr3t";
+    const std::string identity = media::mediaIdentity(uri, "a1b2-length-only-digest");
+    REQUIRE(identity == "a1b2-length-only-digest");
+    {
+        media::StateWorker worker(dir);
+        media::ProgressUpdate update =
+            progress(identity, 1, 40, 100, 1000, media::IdentityStrength::Uncertain);
+        update.sourceUri = media::redactUri(uri);
+        worker.checkpoint(std::move(update));
+        const auto result = waitResult(worker);
+        REQUIRE(result.has_value());
+        CHECK(result->outcome == media::StateOutcome::Applied);
+        REQUIRE(result->library != nullptr);
+        REQUIRE(result->library->find(identity) != nullptr);
+        CHECK(result->library->find(identity)->identityStrength ==
+              media::IdentityStrength::Uncertain);
+    }
+    // The record says which evidence it is worth, and the locator's credential
+    // is nowhere in it (the entry keeps the redacted delivery path, the digest
+    // is what identifies the bytes).
+    const std::string bytes = readFile(libraryPath(dir));
+    CHECK(bytes.find("\"identityStrength\": \"uncertain\"") != std::string::npos);
+    CHECK(bytes.find("s3cr3t") == std::string::npos);
+}
+
+TEST_CASE("m3 state worker refuses an identity whose strength was not observed") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    media::StateWorker worker(dir);
+    // No strength stated is no evidence stated: never a verified default.
+    media::ProgressUpdate update = progress("media-1", 1, 25, 100, 1000);
+    update.identityStrength = media::IdentityStrength::Unknown;
+    worker.checkpoint(std::move(update));
+    const auto rejected = waitResult(worker);
+    REQUIRE(rejected.has_value());
+    CHECK(rejected->outcome == media::StateOutcome::Rejected);
+    CHECK(rejected->error.find("strength") != std::string::npos);
+    REQUIRE(rejected->library != nullptr);
+    CHECK_FALSE(rejected->library->find("media-1") != nullptr);
+}
+
+TEST_CASE("m3 state worker refuses a completion on an uncertain identity") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    media::StateWorker worker(dir);
+    // A weak identity may offer a resume point.
+    worker.checkpoint(progress("media-1", 1, 90, 100, 1000, media::IdentityStrength::Uncertain));
+    const auto applied = waitResult(worker);
+    REQUIRE(applied.has_value());
+    REQUIRE(applied->outcome == media::StateOutcome::Applied);
+    // It may not retire one: finishing the film is a claim about the resource,
+    // so the end of a weak attempt leaves the resume point alone.
+    worker.complete(completion("media-1", 2, 100, 2000, media::IdentityStrength::Uncertain));
+    const auto refused = waitResult(worker);
+    REQUIRE(refused.has_value());
+    CHECK(refused->outcome == media::StateOutcome::Rejected);
+    CHECK(refused->error.find("unverified identity") != std::string::npos);
+    REQUIRE(refused->library != nullptr);
+    REQUIRE(refused->library->find("media-1") != nullptr);
+    CHECK_FALSE(refused->library->find("media-1")->watched);
+    CHECK(refused->library->checkpoint("media-1") == media::Checkpoint{90, 100});
 }
 
 TEST_CASE("m3 state worker makes a checkpoint visible only when its result commits") {

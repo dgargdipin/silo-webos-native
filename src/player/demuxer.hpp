@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "media/media_source.hpp" // media::IdentityStrength
 #include "player/packet_queue.hpp"
 
 namespace player {
@@ -295,6 +296,14 @@ public:
     // Empty when the source cannot prove one, and for a local path, which has
     // no HTTP identity to compare.
     const std::string& resourceIdentity() const { return resourceIdentity_; }
+    // What that evidence is worth: Verified for a strong validator, Uncertain
+    // when only the locator and total length were observed, Unknown for a local
+    // path or nothing observed.
+    media::IdentityStrength identityStrength() const { return identityStrength_; }
+    // The weak identity of the same locator and length (RangeAvio's own weak
+    // accessor): the bytes could still differ. Empty unless identityStrength()
+    // is Uncertain.
+    const std::string& uncertainIdentity() const { return uncertainIdentity_; }
     // SHA-256 of the bytes behind the open AVIOContext (the same descriptor
     // FFmpeg reads), then rewinds to the pre-hash position. Empty when the
     // demuxer is closed, the context is not seekable, or the read/restore
@@ -377,6 +386,8 @@ private:
     CancelCheck cancel_;
     std::string source_; // exact path/URL passed to avformat_open_input
     std::string resourceIdentity_;
+    std::string uncertainIdentity_;
+    media::IdentityStrength identityStrength_ = media::IdentityStrength::Unknown;
     // Decode-order read cursor of the last returned packet, per video track
     // (a cursor from another track says nothing about the re-read one).
     struct VideoCursor {

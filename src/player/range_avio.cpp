@@ -312,19 +312,19 @@ std::string urlContentKey(const std::string& url) {
 // What the observed facts are worth. A strong validator proves the bytes of
 // the resource that issued it; a total on its own only says how many bytes
 // arrived from one locator, which any other resource of that length matches.
-static IdentityStrength strengthOf(const RangeImpl& im) {
-    if (im.origin.empty()) return IdentityStrength::Unknown;
-    if (strongValidator(im.etag)) return IdentityStrength::Verified;
-    if (im.size >= 0) return IdentityStrength::Uncertain;
-    return IdentityStrength::Unknown;
+static media::IdentityStrength strengthOf(const RangeImpl& im) {
+    if (im.origin.empty()) return media::IdentityStrength::Unknown;
+    if (strongValidator(im.etag)) return media::IdentityStrength::Verified;
+    if (im.size >= 0) return media::IdentityStrength::Uncertain;
+    return media::IdentityStrength::Unknown;
 }
 
 // DURABLE MEDIA IDENTITY, as a digest of the facts behind an opened locator.
 // The digest (never the facts) is what a caller publishes, so no header text or
 // URL part leaves this file. The strength word is part of the input, so an
 // uncertain identity can never hash to the same value as a verified one.
-static std::string digestOf(const RangeImpl& im, IdentityStrength strength) {
-    const bool verified = strength == IdentityStrength::Verified;
+static std::string digestOf(const RangeImpl& im, media::IdentityStrength strength) {
+    const bool verified = strength == media::IdentityStrength::Verified;
     const std::string facts = std::string(verified ? "verified" : "uncertain") + "\n" +
                               im.contentKey + "\n" + std::to_string(im.size) + "\n" +
                               (verified ? im.etag : std::string());
@@ -648,16 +648,18 @@ const std::string& RangeAvio::lastError() const { static const std::string kEmpt
 bool RangeAvio::ranged() const { return impl_ && impl_->ranged; }
 std::string RangeAvio::resourceIdentity() const {
     if (!impl_ || !impl_->ranged) return {};
-    const IdentityStrength strength = strengthOf(*impl_);
-    return strength == IdentityStrength::Verified ? digestOf(*impl_, strength) : std::string();
+    const media::IdentityStrength strength = strengthOf(*impl_);
+    return strength == media::IdentityStrength::Verified ? digestOf(*impl_, strength)
+                                                         : std::string();
 }
-IdentityStrength RangeAvio::identityStrength() const {
-    return impl_ && impl_->ranged ? strengthOf(*impl_) : IdentityStrength::Unknown;
+media::IdentityStrength RangeAvio::identityStrength() const {
+    return impl_ && impl_->ranged ? strengthOf(*impl_) : media::IdentityStrength::Unknown;
 }
 std::string RangeAvio::uncertainIdentity() const {
     if (!impl_ || !impl_->ranged) return {};
-    const IdentityStrength strength = strengthOf(*impl_);
-    return strength == IdentityStrength::Uncertain ? digestOf(*impl_, strength) : std::string();
+    const media::IdentityStrength strength = strengthOf(*impl_);
+    return strength == media::IdentityStrength::Uncertain ? digestOf(*impl_, strength)
+                                                          : std::string();
 }
 bool RangeAvio::cancelled() const { return impl_ && impl_->cancelled; }
 int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
@@ -695,7 +697,9 @@ int RangeAvio::httpCode() const { return 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return kEmpty; }
 bool RangeAvio::ranged() const { return false; }
 std::string RangeAvio::resourceIdentity() const { return {}; }
-IdentityStrength RangeAvio::identityStrength() const { return IdentityStrength::Unknown; }
+media::IdentityStrength RangeAvio::identityStrength() const {
+    return media::IdentityStrength::Unknown;
+}
 std::string RangeAvio::uncertainIdentity() const { return {}; }
 bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }

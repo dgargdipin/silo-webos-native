@@ -299,6 +299,8 @@ struct MediaIoWorker::Impl {
         }
         auto inventory = std::make_shared<OpenedMedia>();
         inventory->resourceIdentity = demuxer.resourceIdentity();
+        inventory->uncertainIdentity = demuxer.uncertainIdentity();
+        inventory->identityStrength = demuxer.identityStrength();
         inventory->streams = demuxer.streams();
         {
             // The probed inventory the caller-side subtitle admission reads.

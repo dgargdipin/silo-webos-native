@@ -60,6 +60,18 @@ bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
     if (!readString(j, "id", true, out.id, why)) return false;
     if (!readString(j, "title", false, out.title, why)) return false;
     if (!readString(j, "sourceUri", false, out.sourceUri, why)) return false;
+    // Every identity an earlier build could store was strong (a verified digest
+    // or a local file's stat identity), so an absent word means verified.
+    std::string strength;
+    if (!readString(j, "identityStrength", false, strength, why)) return false;
+    if (!strength.empty()) {
+        const std::optional<IdentityStrength> parsed = parseIdentityStrength(strength);
+        if (!parsed) {
+            why = "\"identityStrength\" is not a known strength";
+            return false;
+        }
+        out.identityStrength = *parsed;
+    }
     if (!readInt(j, "positionNs", out.positionNs, why)) return false;
     if (!readInt(j, "durationNs", out.durationNs, why)) return false;
     if (!readInt(j, "updatedAtMs", out.updatedAtMs, why)) return false;
@@ -167,6 +179,7 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
         doc["entries"].push_back({{"id", e.id},
                                   {"title", e.title},
                                   {"sourceUri", e.sourceUri},
+                                  {"identityStrength", identityStrengthName(e.identityStrength)},
                                   {"positionNs", e.positionNs},
                                   {"durationNs", e.durationNs},
                                   {"watched", e.watched},
@@ -188,8 +201,8 @@ void LibraryStore::reset() {
 }
 
 void LibraryStore::recordProgress(const std::string& id, const std::string& title,
-                                  const std::string& sourceUri, int64_t positionNs,
-                                  int64_t durationNs, int64_t nowMs) {
+                                  const std::string& sourceUri, IdentityStrength identityStrength,
+                                  int64_t positionNs, int64_t durationNs, int64_t nowMs) {
     LibraryEntry* e = findEntry(entries_, id);
     const bool observed = positionNs >= 0;
     if (!observed && e) return; // unobserved position never overwrites a resume point
@@ -209,18 +222,21 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
         position = std::min(position, e->durationNs);
     }
     if (!e) {
-        entries_.push_back(
-            LibraryEntry{id, title, sourceUri, position, std::max<int64_t>(0, effectiveDuration), false, nowMs});
+        entries_.push_back(LibraryEntry{id, title, sourceUri, identityStrength, position,
+                                        std::max<int64_t>(0, effectiveDuration), false, nowMs});
         return;
     }
     e->title = title.empty() ? e->title : title;
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
+    e->identityStrength = identityStrength;
     e->positionNs = position;
     if (durationNs > 0) e->durationNs = durationNs;
     // A verified progress sample from a new attempt re-opens a watched item:
     // below the end of a known duration, or at all when this attempt has no
-    // duration to compare against. A completion is still what retires it.
-    if (e->watched && (!durationKnown || replayingCompleted || e->durationNs <= 0 ||
+    // duration to compare against. A completion is still what retires it, and a
+    // weak sample never touches that state in either direction.
+    if (identityStrength == IdentityStrength::Verified &&
+        e->watched && (!durationKnown || replayingCompleted || e->durationNs <= 0 ||
                        position < e->durationNs))
         e->watched = false;
     e->updatedAtMs = nowMs;
@@ -233,7 +249,8 @@ void LibraryStore::recordCompletion(const std::string& id, const std::string& ti
     const int64_t duration = durationNs > 0 ? durationNs : (e ? e->durationNs : 0);
     if (!e) {
         const int64_t clamped = std::max<int64_t>(0, duration);
-        entries_.push_back(LibraryEntry{id, title, sourceUri, clamped, clamped, true, nowMs});
+        entries_.push_back(LibraryEntry{id, title, sourceUri, IdentityStrength::Verified, clamped,
+                                        clamped, true, nowMs});
         return;
     }
     e->title = title.empty() ? e->title : title;

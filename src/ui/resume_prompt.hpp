@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 
+#include "media/media_source.hpp" // IdentityStrength
 #include "ui/element.hpp"
 #include "ui/focus.hpp"
 #include "ui/input.hpp"
@@ -28,9 +29,15 @@ public:
     static constexpr std::string_view kCancelId = "resume-cancel";
     // The remembered position the offer names; never applied on its own.
     static constexpr std::int64_t kNoPosition = -1;
+    // What an uncertain offer adds to its answer: the position is remembered for
+    // this locator, not proven for these bytes, and the viewer is told so.
+    static constexpr std::string_view kUnverifiedSuffix = " - this link could not be verified";
 
     // positionNs: the stored checkpoint (kNoPosition is refused as an offer).
-    explicit ResumePrompt(std::int64_t positionNs, FrameTime now);
+    // identityStrength: whatever is not Verified is worded as unverified, so the
+    // offer never implies proof it does not have.
+    explicit ResumePrompt(std::int64_t positionNs, media::IdentityStrength identityStrength,
+                          FrameTime now);
 
     const Element& root() const { return root_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
@@ -45,6 +52,7 @@ private:
     void build();
 
     std::int64_t positionNs_ = kNoPosition;
+    media::IdentityStrength identityStrength_ = media::IdentityStrength::Unknown;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

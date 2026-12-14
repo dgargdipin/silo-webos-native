@@ -13,7 +13,8 @@ TEST_CASE("QA an unfinished replay with unknown duration returns to Continue Wat
     REQUIRE_FALSE(library.checkpoint(id).has_value());
 
     constexpr int64_t position = 720'000'000'000;
-    library.recordProgress(id, "Concert", uri, position, 0, 86'401'000);
+    library.recordProgress(id, "Concert", uri, media::IdentityStrength::Verified, position, 0,
+                           86'401'000);
     const auto* entry = library.find(id);
     REQUIRE(entry);
     REQUIRE(entry->positionNs == position);

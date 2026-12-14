@@ -21,11 +21,13 @@ std::string choiceRefused(const char* what, const std::string& reason) {
 
 } // namespace
 
-bool Application::shouldOfferResume(bool identityKnown, bool watched,
+bool Application::shouldOfferResume(media::IdentityStrength identityStrength, bool watched,
                                     std::int64_t positionNs) {
-    // A watched item has no resume point, and an unproven identity is never
-    // resumed against.
-    return identityKnown && !watched && positionNs >= kResumeOfferMinNs;
+    // A watched item has no resume point, and an identity nothing was observed
+    // for is never resumed against. A weak identity is offered as an explicitly
+    // uncertain question; it is never presented as verified.
+    return identityStrength != media::IdentityStrength::Unknown && !watched &&
+           positionNs >= kResumeOfferMinNs;
 }
 
 bool Application::shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
@@ -321,19 +323,29 @@ void Application::openDecision(ui::FrameTime now) {
         player_.resumeFacts ? player_.resumeFacts(pendingUri_) : ResumeFacts{};
     resume_ = debugapi::ResumeState{};
     // A remembered position is only meaningful for the resource this attempt
-    // proved: an empty probe identity means nothing was identified (a source
+    // observed: an empty probe identity means nothing was identified (a source
     // that proved no identity), so no stored checkpoint is read or re-keyed
     // through it, and a different proved identity is not the stored resource.
-    resume_.identityKnown = !stored.identity.empty() && !probe_.resourceIdentity.empty() &&
-                            probe_.resourceIdentity == stored.identity;
+    // The strengths must agree too: a record written under weak evidence is not
+    // the same claim as a verified digest, even when the locator matches.
+    const bool identityKnown = !stored.identity.empty() && !probe_.resourceIdentity.empty() &&
+                               probe_.resourceIdentity == stored.identity &&
+                               stored.identityStrength == probe_.identityStrength &&
+                               probe_.identityStrength != media::IdentityStrength::Unknown;
+    resume_.identityStrength = media::identityStrengthName(
+        identityKnown ? probe_.identityStrength : media::IdentityStrength::Unknown);
+    resume_.identityKnown = identityKnown;
     resume_.watched = stored.watched;
-    if (!shouldOfferResume(resume_.identityKnown, stored.watched, stored.positionNs)) {
+    if (!shouldOfferResume(identityKnown ? probe_.identityStrength
+                                         : media::IdentityStrength::Unknown,
+                           stored.watched, stored.positionNs)) {
         beginPlayback(0, now);
         return;
     }
     resume_.offeredPositionNs = stored.positionNs;
     resume_.decision = "pending";
-    resumePrompt_ = std::make_unique<ui::ResumePrompt>(stored.positionNs, now);
+    resumePrompt_ =
+        std::make_unique<ui::ResumePrompt>(stored.positionNs, probe_.identityStrength, now);
     phase_ = Phase::Deciding;
 }
 

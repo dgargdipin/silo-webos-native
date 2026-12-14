@@ -194,6 +194,11 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                    : json(nullptr)},
         {"resumePending", diagnostics.resumePending ? json(*diagnostics.resumePending)
                                                     : json(nullptr)},
+        // What the attempt's resume identity is worth: a weak identity is never
+        // published as a verified one.
+        {"identityStrength", diagnostics.identityStrength
+                                 ? json(media::identityStrengthName(*diagnostics.identityStrength))
+                                 : json(nullptr)},
         {"startupFailed", measuredBool(stats.startupFailed)},
         {"eosRequested", measured(stats.eosRequested)},
         {"eosCompleted", measured(stats.eosCompleted)},

@@ -70,6 +70,12 @@ struct StubPlayer {
     // facts the controller may read, never decide for itself.
     platform::ProbeFacts probeFacts;
     platform::ResumeFacts resumeData;
+    StubPlayer() {
+        // The identities these tests script are strong ones (a local file's stat
+        // identity); the uncertain offer has its own test below.
+        probeFacts.identityStrength = media::IdentityStrength::Verified;
+        resumeData.identityStrength = media::IdentityStrength::Verified;
+    }
     int startCalls = 0;
     std::int64_t startPositionNs = -1;
     // The wording the teardown completion will publish, and whether the
@@ -462,9 +468,16 @@ TEST_CASE("resume offer becomes a request only after it is chosen") {
     CHECK(player.startCalls == 0);
     CHECK(app.snapshot().state.route == "player");
     CHECK(app.snapshot().state.resume.identityKnown);
+    CHECK(app.snapshot().state.resume.identityStrength == "verified");
     CHECK(app.snapshot().state.resume.offeredPositionNs == kStoredNs);
     REQUIRE(app.snapshot().state.resume.decision.has_value());
     CHECK(*app.snapshot().state.resume.decision == "pending");
+    // A verified offer does not warn about the link.
+    REQUIRE(app.resumePrompt() != nullptr);
+    const ui::Element* resumeText =
+        ui::findElement(app.resumePrompt()->root(), ui::ResumePrompt::kResumeId);
+    REQUIRE(resumeText != nullptr);
+    CHECK(resumeText->text == "Resume from 41:12");
     // Time passing does not decide anything on the viewer's behalf.
     app.step(kStart + 32ms, kReady);
     app.step(kStart + 48ms, kReady);
@@ -550,7 +563,8 @@ TEST_CASE("watched retirement removes the session from Continue Watching") {
     const std::string id = "file:/media/film.mkv:9:9";
     const std::string uri = "/media/film.mkv";
     LibraryStore store;
-    store.recordProgress(id, "Film", uri, 41 * 60'000'000'000LL, 100 * 60'000'000'000LL, 1000);
+    store.recordProgress(id, "Film", uri, media::IdentityStrength::Verified,
+                        41 * 60'000'000'000LL, 100 * 60'000'000'000LL, 1000);
     REQUIRE(store.recent(10).size() == 1);
     // A confirmed natural end retires the point; an unconfirmed one does not.
     // Verified progress at 95% of a known duration retires it too.
@@ -581,6 +595,63 @@ TEST_CASE("watched retirement removes the session from Continue Watching") {
     CHECK(player.startPositionNs == 0);
     CHECK(app.snapshot().state.resume.watched);
     CHECK_FALSE(app.snapshot().state.resume.offeredPositionNs.has_value());
+    removeSources(list);
+}
+
+TEST_CASE("an uncertain identity offers an explicitly unverified resume") {
+    // A link whose server sends no validator: the identity is a length-only
+    // digest, recorded under the same weak strength.
+    constexpr std::int64_t kStoredNs = 41 * 60'000'000'000LL + 12'000'000'000LL;
+    const auto list = sourcesWithOneMedia("uncertain-resume");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.resourceIdentity = "length-only-digest";
+    player.probeFacts.identityStrength = media::IdentityStrength::Uncertain;
+    player.resumeData.identity = "length-only-digest";
+    player.resumeData.identityStrength = media::IdentityStrength::Uncertain;
+    player.resumeData.positionNs = kStoredNs;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    // The offer exists, names the remembered position and says what it is worth.
+    REQUIRE(app.resumePrompt() != nullptr);
+    CHECK(app.resumePrompt()->focusedId() == ui::ResumePrompt::kResumeId);
+    CHECK(player.startCalls == 0);
+    CHECK(app.snapshot().state.resume.identityKnown);
+    CHECK(app.snapshot().state.resume.identityStrength == "uncertain");
+    CHECK(app.snapshot().state.resume.offeredPositionNs == kStoredNs);
+    const ui::Element* resumeText =
+        ui::findElement(app.resumePrompt()->root(), ui::ResumePrompt::kResumeId);
+    REQUIRE(resumeText != nullptr);
+    CHECK(resumeText->text ==
+          "Resume from 41:12" + std::string(ui::ResumePrompt::kUnverifiedSuffix));
+    CHECK(resumeText->text.find("not be verified") != std::string::npos);
+    // The viewer's answer is still the only thing that starts playback.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kStoredNs);
+    removeSources(list);
+}
+
+TEST_CASE("an identity recorded as uncertain is not matched by a verified probe") {
+    // The two are different claims about the same bytes, so they are never
+    // collapsed into one: nothing plays from the stored position on a guess.
+    constexpr std::int64_t kStoredNs = 41 * 60'000'000'000LL;
+    const auto list = sourcesWithOneMedia("strength-mismatch");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.resourceIdentity = "same-digest";
+    player.probeFacts.identityStrength = media::IdentityStrength::Verified;
+    player.resumeData.identity = "same-digest";
+    player.resumeData.identityStrength = media::IdentityStrength::Uncertain;
+    player.resumeData.positionNs = kStoredNs;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK_FALSE(app.snapshot().state.resume.identityKnown);
+    CHECK(app.snapshot().state.resume.identityStrength == "unknown");
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
     removeSources(list);
 }
 
@@ -929,6 +1000,7 @@ TEST_CASE("home lands on Continue Watching and Recently Added") {
     const auto list = sourcesWithOneMedia("e1-rails");
     auto library = std::make_shared<media::LibraryStore>();
     library->recordProgress("file:/media/film.mkv:1:2", "Film", "/media/film.mkv",
+                            media::IdentityStrength::Verified,
                             41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000,
                             100LL * 60 * 1'000'000'000, 5000);
     StubPlayer player;
@@ -954,11 +1026,14 @@ TEST_CASE("continue watching shows the resume position and progress") {
     const auto list = sourcesWithOneMedia("e1-cw");
     auto library = std::make_shared<media::LibraryStore>();
     library->recordProgress("file:/media/newest.mkv:1:1", "Newest", "/media/newest.mkv",
+                            media::IdentityStrength::Verified,
                             41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000,
                             100LL * 60 * 1'000'000'000, 5000);
     library->recordProgress("file:/media/older.mkv:1:1", "Older", "/media/older.mkv",
+                            media::IdentityStrength::Verified,
                             10LL * 60 * 1'000'000'000, 50LL * 60 * 1'000'000'000, 1000);
-    library->recordProgress("file:/media/zero.mkv:1:1", "Zero", "/media/zero.mkv", 0, 0, 7000);
+    library->recordProgress("file:/media/zero.mkv:1:1", "Zero", "/media/zero.mkv",
+                            media::IdentityStrength::Verified, 0, 0, 7000);
     library->recordCompletion("file:/media/done.mkv:1:1", "Done", "/media/done.mkv",
                               10LL * 60 * 1'000'000'000, 9000);
     StubPlayer player;
@@ -1001,8 +1076,10 @@ TEST_CASE("a rail without ranking data is absent, not synthesised") {
     const auto list = sourcesWithOneMedia("e1-rank");
     auto library = std::make_shared<media::LibraryStore>();
     library->recordProgress("file:/media/a.mkv:1:1", "A", "/media/a.mkv",
+                            media::IdentityStrength::Verified,
                             1LL * 60 * 1'000'000'000, 10LL * 60 * 1'000'000'000, 5000);
     library->recordProgress("file:/media/b.mkv:1:1", "B", "/media/b.mkv",
+                            media::IdentityStrength::Verified,
                             2LL * 60 * 1'000'000'000, 10LL * 60 * 1'000'000'000, 6000);
     StubPlayer player;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
@@ -1139,7 +1216,8 @@ TEST_CASE("continue watching resumes through the existing offer") {
     REQUIRE_FALSE(identity.empty());
     constexpr std::int64_t kStoredNs = 41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000;
     auto library = std::make_shared<media::LibraryStore>();
-    library->recordProgress(identity, "Film", media::redactUri(mediaPath), kStoredNs,
+    library->recordProgress(identity, "Film", media::redactUri(mediaPath),
+                            media::IdentityStrength::Verified, kStoredNs,
                             100LL * 60 * 1'000'000'000, 5000);
     StubPlayer player;
     awaitStartDecision(player);

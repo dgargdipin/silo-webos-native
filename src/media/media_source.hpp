@@ -8,6 +8,24 @@
 
 namespace media {
 
+// How much the observed evidence proves about the bytes behind a resource. Only
+// a strong validator (or a local file's own canonical path + size + mtime)
+// proves a DURABLE MEDIA IDENTITY; a total length observed on one locator is
+// weak evidence, which may support an explicitly identified uncertain resume
+// offer under the owner's link policy and nothing else: it never becomes a
+// verified identity and never authorizes substitution.
+enum class IdentityStrength {
+    Unknown,   // nothing usable was observed
+    Uncertain, // locator and length only: bytes of that length look the same
+    Verified,  // a strong validator (or the file itself) proved these bytes
+};
+
+// The word a stored record and /state publish for a strength.
+const char* identityStrengthName(IdentityStrength strength);
+// The inverse, for a stored record. nullopt for a word this build does not
+// know, so an unreadable claim is refused instead of guessed.
+std::optional<IdentityStrength> parseIdentityStrength(std::string_view name);
+
 // Where a media resource comes from. Ether is optional: independent
 // playback must never require it. Unknown is a rejected scheme, never a
 // local path guess.

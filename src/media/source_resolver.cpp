@@ -86,6 +86,22 @@ const char* SourceResolver::typeName(SourceType type) {
     return "unknown";
 }
 
+const char* identityStrengthName(IdentityStrength strength) {
+    switch (strength) {
+        case IdentityStrength::Verified: return "verified";
+        case IdentityStrength::Uncertain: return "uncertain";
+        case IdentityStrength::Unknown: return "unknown";
+    }
+    return "unknown";
+}
+
+std::optional<IdentityStrength> parseIdentityStrength(std::string_view name) {
+    if (name == "verified") return IdentityStrength::Verified;
+    if (name == "uncertain") return IdentityStrength::Uncertain;
+    if (name == "unknown") return IdentityStrength::Unknown;
+    return std::nullopt;
+}
+
 MediaSource SourceResolver::probe(const std::string& uri) {
     MediaSource src;
     src.uri = normalizeScheme(uri);

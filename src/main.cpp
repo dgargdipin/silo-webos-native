@@ -721,9 +721,12 @@ int main(int argc, char** argv) {
     uint64_t progressRevision = 0;
     stateWorker.load();
     // The attempt's one authoritative identity, captured at its probe and used
-    // for lookup, checkpoint and completion alike. Empty means the resource
-    // proved nothing, so no durable checkpoint may be keyed to it.
+    // for lookup, checkpoint and completion alike, with what it is worth:
+    // Verified (a strong validator or a local file's own identity), Uncertain
+    // (locator and length only, which may offer an explicitly uncertain resume
+    // and never retires one) or Unknown (nothing usable: no checkpoint at all).
     std::string attemptIdentity;
+    player::IdentityStrength attemptIdentityStrength = player::IdentityStrength::Unknown;
     // Drains committed state results without blocking this thread. The mirror
     // only ever moves to a state a result committed, so a checkpoint becomes
     // resumable on the frame after its write finished, and a failure is reported
@@ -751,15 +754,19 @@ int main(int argc, char** argv) {
     // the current segment; a confirmed natural end (or verified progress at 95%
     // of a KNOWN duration) retires the point through the completion update. An
     // unknown duration retires only on that confirmed end.
-    auto saveProgress = [&](const std::string& identity, const media::SessionSnapshot& snap,
-                            bool naturalEnd, const std::string& uri) {
-        if (identity.empty()) return;
+    auto saveProgress = [&](const std::string& identity, player::IdentityStrength strength,
+                            const media::SessionSnapshot& snap, bool naturalEnd,
+                            const std::string& uri) {
+        if (identity.empty() || strength == player::IdentityStrength::Unknown) return;
         const std::string& id = identity;
         const bool retire =
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
                                                         naturalEnd) &&
             (naturalEnd || (snap.hasPosition && snap.positionVerified));
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
+        // A weak identity may offer a resume point but never retire one: it
+        // cannot prove the viewer finished this resource.
+        if (retire && strength != player::IdentityStrength::Verified) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
@@ -768,6 +775,7 @@ int main(int argc, char** argv) {
             media::CompletionUpdate update;
             update.id = id;
             update.sourceUri = media::redactUri(uri);
+            update.identityStrength = strength;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
             update.completedAtMs = nowMs;
@@ -776,6 +784,7 @@ int main(int argc, char** argv) {
             media::ProgressUpdate update;
             update.id = id;
             update.sourceUri = media::redactUri(uri);
+            update.identityStrength = strength;
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
@@ -791,7 +800,7 @@ int main(int argc, char** argv) {
         if (!snap.hasPosition || !snap.positionVerified) return;
         if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
         lastCheckpointPositionNs = snap.positionNs;
-        saveProgress(attemptIdentity, snap, false, sessionUri);
+        saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri);
     };
 
     // The per-attempt facts the evidence record is built from. Captured when the
@@ -799,6 +808,9 @@ int main(int argc, char** argv) {
     // after another attempt began still publishes its own attempt's numbers.
     struct EvidenceContext {
         int64_t startedNs = -1;
+        // What this attempt's resume identity was worth, published so a weak
+        // identity is never recorded as a verified one.
+        player::IdentityStrength identityStrength = player::IdentityStrength::Unknown;
         std::optional<uint64_t> resumeBase;
         bool resumePending = false;
         std::optional<player::AudioSelectionResult> audioSelection;
@@ -819,6 +831,10 @@ int main(int argc, char** argv) {
         evidenceDiag.resumeCallbackBase = ctx.resumeBase;
         evidenceDiag.resumePending =
             ctx.resumeBase ? std::optional<bool>(ctx.resumePending) : std::nullopt;
+        evidenceDiag.identityStrength =
+            ctx.identityStrength == player::IdentityStrength::Unknown
+                ? std::nullopt
+                : std::optional<player::IdentityStrength>(ctx.identityStrength);
         // The audio switch transaction as this attempt observed it; without one
         // the tracks group publishes nulls instead of an applied-looking state.
         evidenceDiag.audioSelection = ctx.audioSelection;
@@ -828,6 +844,7 @@ int main(int argc, char** argv) {
     auto liveEvidenceContext = [&]() {
         EvidenceContext ctx;
         ctx.startedNs = attemptStartedNs;
+        ctx.identityStrength = attemptIdentityStrength;
         ctx.resumeBase = resumeCallbackBase;
         ctx.resumePending = resumePending;
         if (session) ctx.audioSelection = session->audioSelection();
@@ -845,6 +862,7 @@ int main(int argc, char** argv) {
         std::uint64_t attemptId = 0;
         std::string uri;
         std::string identity;
+        player::IdentityStrength identityStrength = player::IdentityStrength::Unknown;
         EvidenceContext evidence;
     };
     std::deque<EndingAttempt> ending;
@@ -861,6 +879,8 @@ int main(int argc, char** argv) {
         entry.attemptId = currentAttemptId;
         entry.uri = sessionUri;
         entry.identity = attemptIdentity;
+        entry.identityStrength = attemptIdentityStrength;
+        entry.evidence.identityStrength = attemptIdentityStrength;
         entry.evidence.startedNs = attemptStartedNs;
         entry.evidence.resumeBase = resumeCallbackBase;
         entry.evidence.resumePending = resumePending;
@@ -901,7 +921,8 @@ int main(int argc, char** argv) {
             const player::PipelineStats terminalStats = it->session->pipelineStats();
             const bool naturalEnd = it->reason == media::SessionOutcome::NaturalEnd;
             // A teardown that did not happen must not retire the resume point.
-            saveProgress(it->identity, terminal, naturalEnd && stopped, it->uri);
+            saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
+                         it->uri);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,
@@ -948,6 +969,7 @@ int main(int argc, char** argv) {
                 attemptStartedNs = -1;
                 sessionUri.clear();
                 attemptIdentity.clear();
+                attemptIdentityStrength = player::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
                 resumePending = false;
                 if (application) {
@@ -1009,6 +1031,7 @@ int main(int argc, char** argv) {
                 sessionUri = req.source.uri;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
+                attemptIdentityStrength = player::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
                 resumePending = false;
                 // Admission is not playback: the inventory and the phase come
@@ -1053,22 +1076,36 @@ int main(int argc, char** argv) {
         playbackBinding.probe = [&]() {
             platform::ProbeFacts facts;
             if (!session) return facts;
+            player::IdentityStrength strength = player::IdentityStrength::Unknown;
+            std::string digest;
             if (const auto inventory = session->inventory()) {
-                facts.resourceIdentity = inventory->resourceIdentity;
                 // The choosers' rows are the streams the probe actually read.
                 facts.streams = inventory->streams;
+                strength = inventory->identityStrength;
+                // One digest per strength, never both: a weak observation is
+                // kept apart from a verified one for its whole life.
+                digest = strength == player::IdentityStrength::Verified
+                             ? inventory->resourceIdentity
+                         : strength == player::IdentityStrength::Uncertain
+                             ? inventory->uncertainIdentity
+                             : std::string();
             }
-            // The identity of THIS attempt: the digest the demuxer proved for
+            // The identity of THIS attempt: the digest the probe observed for
             // the opened bytes, or the local file's stat identity. A network
-            // resource that proved no digest leaves it empty, which stays
+            // resource that observed nothing leaves it empty, which stays
             // unknown instead of becoming a URI-derived guess.
             // Policy for a digest backed only by origin+path+length (no strong
             // validator): durable network resume is OFFERED as a question and
             // never claimed verified, because the viewer answers it before
             // anything plays. Withholding it instead would drop every server
             // that sends no validator, which is the case this fix is for.
-            attemptIdentity = media::mediaIdentity(sessionUri, facts.resourceIdentity);
+            attemptIdentity = media::mediaIdentity(sessionUri, digest);
+            attemptIdentityStrength =
+                attemptIdentity.empty() ? player::IdentityStrength::Unknown
+                : digest.empty()        ? player::IdentityStrength::Verified
+                                        : strength;
             facts.resourceIdentity = attemptIdentity;
+            facts.identityStrength = attemptIdentityStrength;
             if (const player::ChapterNavigation* chapters = session->chapters())
                 facts.chapters = std::make_shared<const player::ChapterNavigation>(*chapters);
             return facts;
@@ -1123,6 +1160,7 @@ int main(int argc, char** argv) {
             facts.identity = attemptIdentity;
             if (facts.identity.empty()) return facts;
             if (const media::LibraryEntry* entry = libraryFind(facts.identity)) {
+                facts.identityStrength = entry->identityStrength;
                 facts.watched = entry->watched;
                 facts.positionNs = entry->positionNs;
             }

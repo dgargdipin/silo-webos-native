@@ -93,9 +93,13 @@ void appendElementTree(const ui::Element& root, std::vector<Element>& out);
 // not answered yet, never a decision already taken: `decision` is null until
 // an offer exists, "pending" while it is on screen and the chosen answer after
 // that. A remembered position is only ever used when the resource identity is
-// known (`identityKnown`), so an unproven source never resumes.
+// known (`identityKnown`), so an unproven source never resumes, and
+// `identityStrength` says what that identity is worth: "verified", "uncertain"
+// (a length-only match, offered as an explicitly uncertain question) or
+// "unknown" (no offer at all).
 struct ResumeState {
     bool identityKnown = false;
+    std::string identityStrength = "unknown";
     std::optional<std::int64_t> offeredPositionNs;
     std::optional<std::string> decision;
     bool watched = false;

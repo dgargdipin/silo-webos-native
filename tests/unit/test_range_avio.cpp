@@ -418,7 +418,10 @@ private:
             sendAll(fd, std::string((const char*)data.data() + s + 8 * chunk, len - 8 * chunk));
             return;
         }
-        if (path == "/norange.mkv" || (path == "/file.mkv" && rangeHdr.empty())) {
+        // A locator that carries a query still names this resource: the query is
+        // part of the identity, not part of the routing.
+        const bool fileLike = path == "/file.mkv" || path.rfind("/file.mkv?", 0) == 0;
+        if (path == "/norange.mkv" || (fileLike && rangeHdr.empty())) {
             // Range ignored: only the status line/Content-Length are sent
             // before the client must refuse; the loop is bounded here.
             std::string h = "HTTP/1.1 200 OK\r\nContent-Length: 999999999\r\nConnection: close\r\n\r\n";
@@ -428,7 +431,7 @@ private:
                 if (!sendAll(fd, chunk)) return;
             return;
         }
-        if (path == "/file.mkv") {
+        if (fileLike) {
             serveWindow("", total);
             return;
         }
@@ -841,8 +844,8 @@ TEST_CASE("range-avio: an identical ETag on a different path is not continuity")
         player::RangeAvio first, second;
         REQUIRE(first.open(srv.base() + "/stable-etag.mkv", err));
         REQUIRE(second.open(srv.base() + "/stable-other.mkv", err));
-        CHECK(first.identityStrength() == player::IdentityStrength::Verified);
-        CHECK(second.identityStrength() == player::IdentityStrength::Verified);
+        CHECK(first.identityStrength() == media::IdentityStrength::Verified);
+        CHECK(second.identityStrength() == media::IdentityStrength::Verified);
         CHECK_FALSE(first.resourceIdentity().empty());
         CHECK(first.resourceIdentity() != second.resourceIdentity());
     }
@@ -892,7 +895,7 @@ TEST_CASE("range-avio: durable identity needs a strong validator and stays scope
         REQUIRE(second.open(srv.base() + "/stable-etag.mkv", err));
         const std::string identity = first.resourceIdentity();
         CHECK_FALSE(identity.empty());
-        CHECK(first.identityStrength() == player::IdentityStrength::Verified);
+        CHECK(first.identityStrength() == media::IdentityStrength::Verified);
         CHECK(second.resourceIdentity() == identity);
     }
     SUBCASE("a token parameter that selects content is not dropped") {
@@ -936,21 +939,36 @@ TEST_CASE("range-avio: durable identity needs a strong validator and stays scope
         // explicitly uncertain resume offer, never as a verified identity.
         player::RangeAvio lengthOnly;
         REQUIRE(lengthOnly.open(srv.base() + "/file.mkv", err));
-        CHECK(lengthOnly.identityStrength() == player::IdentityStrength::Uncertain);
+        CHECK(lengthOnly.identityStrength() == media::IdentityStrength::Uncertain);
         CHECK(lengthOnly.resourceIdentity().empty());
         CHECK(lengthOnly.uncertainIdentity().size() == 64);
+    }
+    SUBCASE("an uncertain identity never carries the locator or its query") {
+        // A query parameter that selects content is part of the identity, so it
+        // is digested like the path: two tokens are two resources, and no part
+        // of the locator survives into what may be stored.
+        player::RangeAvio tokenA, tokenB;
+        REQUIRE(tokenA.open(srv.base() + "/file.mkv?token=AAA", err));
+        REQUIRE(tokenB.open(srv.base() + "/file.mkv?token=BBB", err));
+        INFO(err);
+        CHECK(tokenA.identityStrength() == media::IdentityStrength::Uncertain);
+        CHECK(tokenA.uncertainIdentity().size() == 64);
+        CHECK(tokenA.uncertainIdentity() != tokenB.uncertainIdentity());
+        CHECK(tokenA.uncertainIdentity().find("AAA") == std::string::npos);
+        CHECK(tokenA.uncertainIdentity().find("file.mkv") == std::string::npos);
+        CHECK(tokenA.uncertainIdentity().find("token") == std::string::npos);
     }
     SUBCASE("neither a length nor a strong validator") {
         // "unknown" stays unknown: no weak identity is invented to resume on.
         player::RangeAvio noFacts;
         REQUIRE(noFacts.open(srv.base() + "/nostartotal.mkv", err));
         CHECK(noFacts.size() == -1);
-        CHECK(noFacts.identityStrength() == player::IdentityStrength::Unknown);
+        CHECK(noFacts.identityStrength() == media::IdentityStrength::Unknown);
         CHECK(noFacts.resourceIdentity().empty());
         CHECK(noFacts.uncertainIdentity().empty());
         player::RangeAvio weakValidator;
         REQUIRE(weakValidator.open(srv.base() + "/weak.mkv", err));
-        CHECK(weakValidator.identityStrength() == player::IdentityStrength::Unknown);
+        CHECK(weakValidator.identityStrength() == media::IdentityStrength::Unknown);
         CHECK(weakValidator.resourceIdentity().empty());
         CHECK(weakValidator.uncertainIdentity().empty());
     }

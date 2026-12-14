@@ -58,7 +58,8 @@ TEST_CASE("m3 library store round-trips through a temp directory") {
     CHECK_FALSE(store.needsReset());
     CHECK(store.size() == 0);
 
-    store.recordProgress("movie-1", "Movie", "http://host/a.mkv", 5000000000LL, 10000000000LL, 1000);
+    store.recordProgress("movie-1", "Movie", "http://host/a.mkv",
+                         media::IdentityStrength::Verified, 5000000000LL, 10000000000LL, 1000);
     REQUIRE(store.save(tmp.file(), error));
     CHECK(store.status() == media::StoreStatus::Ok);
     CHECK(readFile(tmp.file()).find("\"version\": 1") != std::string::npos);
@@ -85,13 +86,13 @@ TEST_CASE("m3 library store reports corruption and never overwrites it") {
     CHECK(store.size() == 0);
     CHECK(error.find("corrupt") != std::string::npos);
 
-    store.recordProgress("a", "A", "u", 10, 100, 1);
+    store.recordProgress("a", "A", "u", media::IdentityStrength::Verified, 10, 100, 1);
     CHECK_FALSE(store.save(tmp.file(), error)); // refused: the old bytes still matter
     CHECK(error.find("reset") != std::string::npos);
     CHECK(readFile(tmp.file()) == "{ this is not json");
 
     store.reset();
-    store.recordProgress("a", "A", "u", 10, 100, 2);
+    store.recordProgress("a", "A", "u", media::IdentityStrength::Verified, 10, 100, 2);
     REQUIRE(store.save(tmp.file(), error));
     CHECK(store.size() == 1);
 }
@@ -126,39 +127,39 @@ TEST_CASE("m3 library store clamping uses the last known duration") {
     media::LibraryStore store;
     // A previously observed duration clamps a later position even when the new
     // duration is unknown (0) and the caller reports beyond the end.
-    store.recordProgress("a", "A", "u1", 500, 1000, 1);
-    store.recordProgress("a", "A", "u1", 9000, 0, 2);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 500, 1000, 1);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 9000, 0, 2);
     CHECK(store.find("a")->positionNs == 1000);
     CHECK(store.find("a")->durationNs == 1000);
     // A new entry with no known duration keeps the observed position.
-    store.recordProgress("b", "B", "u2", 250, 0, 3);
+    store.recordProgress("b", "B", "u2", media::IdentityStrength::Verified, 250, 0, 3);
     CHECK(store.find("b")->positionNs == 250);
     CHECK(store.find("b")->durationNs == 0);
     // An unobserved position (-1) never replaces a saved resume point.
-    store.recordProgress("a", "A", "u1", -1, 0, 4);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, -1, 0, 4);
     CHECK(store.find("a")->positionNs == 1000);
     // Negative values are rejected outright for a fresh entry.
-    store.recordProgress("c", "C", "u3", -5, 1000, 5);
+    store.recordProgress("c", "C", "u3", media::IdentityStrength::Verified, -5, 1000, 5);
     CHECK(store.find("c")->positionNs == 0);
     // A known duration is never exceeded.
-    store.recordProgress("c", "C", "u3", 5000, 1000, 6);
+    store.recordProgress("c", "C", "u3", media::IdentityStrength::Verified, 5000, 1000, 6);
     CHECK(store.find("c")->positionNs == 1000);
 }
 
 TEST_CASE("m3 library store retires watched items on natural completion") {
     media::LibraryStore store;
-    store.recordProgress("a", "A", "u1", 900, 1000, 1);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 900, 1000, 1);
     store.recordCompletion("a", "A", "u1", 1000, 2); // natural completion
     CHECK(store.find("a")->watched);
     CHECK(store.find("a")->positionNs == 1000);
     CHECK_FALSE(store.checkpoint("a").has_value()); // no resume point for a finished item
     CHECK(store.recent(10).empty());
 
-    store.recordProgress("b", "B", "u2", 10, 100, 3);
+    store.recordProgress("b", "B", "u2", media::IdentityStrength::Verified, 10, 100, 3);
     CHECK(store.recent(10).size() == 1);
     CHECK(store.recent(10)[0].id == "b");
     // Progress below the end re-opens a retired item.
-    store.recordProgress("a", "A", "u1", 500, 1000, 4);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 500, 1000, 4);
     CHECK_FALSE(store.find("a")->watched);
     CHECK(store.recent(10)[0].id == "a"); // newest first
     CHECK(store.recent(1).size() == 1);   // limit honored
@@ -175,7 +176,7 @@ TEST_CASE("m3 library store records a first-play completion without a checkpoint
     CHECK(store.recent(10).empty());
 
     // A completion dominates an earlier checkpoint for the same id.
-    store.recordProgress("b", "B", "u2", 250, 1000, 6);
+    store.recordProgress("b", "B", "u2", media::IdentityStrength::Verified, 250, 1000, 6);
     store.recordCompletion("b", "B", "u2", 1000, 7);
     CHECK(store.find("b")->watched);
     CHECK(store.find("b")->positionNs == 1000);
@@ -190,14 +191,15 @@ TEST_CASE("m3 library store refuses a document larger than its read limit") {
     TempDir tmp;
     media::LibraryStore store;
     std::string error;
-    store.recordProgress("a", "A", "u1", 10, 100, 1);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 10, 100, 1);
     REQUIRE(store.save(tmp.file(), error));
     const std::string before = readFile(tmp.file());
 
     // A document this large is refused on write instead of being saved and
     // then read back as corrupt.
     media::LibraryStore oversized;
-    oversized.recordProgress("b", std::string(4u << 20, 'x'), "u2", 10, 100, 2);
+    oversized.recordProgress("b", std::string(4u << 20, 'x'), "u2",
+                                  media::IdentityStrength::Verified, 10, 100, 2);
     CHECK_FALSE(oversized.save(tmp.file(), error));
     CHECK(error.find("larger than") != std::string::npos);
     CHECK(readFile(tmp.file()) == before);
@@ -208,13 +210,14 @@ TEST_CASE("m3 library store refuses a write that cannot be serialized") {
     TempDir tmp;
     media::LibraryStore store;
     std::string error;
-    store.recordProgress("a", "A", "u1", 10, 100, 1);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 10, 100, 1);
     REQUIRE(store.save(tmp.file(), error));
     const std::string before = readFile(tmp.file());
 
     media::LibraryStore bad;
     // Invalid UTF-8 cannot be serialized: the old file must survive.
-    bad.recordProgress("b", std::string("B\xff"), "u2", 10, 100, 2);
+    bad.recordProgress("b", std::string("B\xff"), "u2", media::IdentityStrength::Verified, 10,
+                       100, 2);
     CHECK_FALSE(bad.save(tmp.file(), error));
     CHECK_FALSE(error.empty());
     CHECK(readFile(tmp.file()) == before);
@@ -229,19 +232,88 @@ TEST_CASE("m3 library store failed io leaves the previous file intact") {
     TempDir tmp;
     media::LibraryStore store;
     std::string error;
-    store.recordProgress("a", "A", "u1", 10, 100, 1);
+    store.recordProgress("a", "A", "u1", media::IdentityStrength::Verified, 10, 100, 1);
     REQUIRE(store.save(tmp.file(), error));
     const std::string before = readFile(tmp.file());
     std::filesystem::permissions(tmp.path, std::filesystem::perms::owner_read |
                                                 std::filesystem::perms::owner_exec,
                                  std::filesystem::perm_options::replace);
     media::LibraryStore second;
-    second.recordProgress("b", "B", "u2", 20, 200, 2);
+    second.recordProgress("b", "B", "u2", media::IdentityStrength::Verified, 20, 200, 2);
     CHECK_FALSE(second.save(tmp.file(), error));
     CHECK_FALSE(error.empty());
     std::filesystem::permissions(tmp.path, std::filesystem::perms::owner_all,
                                  std::filesystem::perm_options::replace);
     CHECK(readFile(tmp.file()) == before);
+}
+
+TEST_CASE("m3 library store records which evidence an identity is worth") {
+    TempDir tmp;
+    media::LibraryStore store;
+    std::string error;
+    // Two records with the same shape, one strong and one weak.
+    store.recordProgress("verified-digest", "Film", "u", media::IdentityStrength::Verified, 500, 1000, 1);
+    store.recordProgress("length-only", "Film", "u", media::IdentityStrength::Uncertain, 600, 1000, 2);
+    REQUIRE(store.save(tmp.file(), error));
+    const std::string bytes = readFile(tmp.file());
+    CHECK(bytes.find("\"identityStrength\": \"verified\"") != std::string::npos);
+    CHECK(bytes.find("\"identityStrength\": \"uncertain\"") != std::string::npos);
+
+    media::LibraryStore loaded;
+    REQUIRE(loaded.load(tmp.file(), error));
+    REQUIRE(loaded.find("verified-digest") != nullptr);
+    CHECK(loaded.find("verified-digest")->identityStrength == media::IdentityStrength::Verified);
+    REQUIRE(loaded.find("length-only") != nullptr);
+    CHECK(loaded.find("length-only")->identityStrength == media::IdentityStrength::Uncertain);
+    // A weak identity is still an offerable resume point: what it may not do is
+    // retire one or claim the bytes.
+    CHECK(loaded.checkpoint("length-only") == media::Checkpoint{600, 1000});
+}
+
+TEST_CASE("m3 library store refuses a record whose strength word it cannot read") {
+    TempDir tmp;
+    writeFile(tmp.file(),
+              R"({"version": 1, "entries": [{"id": "a", "identityStrength": "probably", "positionNs": 1}]})");
+    media::LibraryStore store;
+    std::string error;
+    CHECK_FALSE(store.load(tmp.file(), error));
+    CHECK(error.find("identityStrength") != std::string::npos);
+    CHECK(store.size() == 0);
+}
+
+TEST_CASE("m3 library store treats an older record without a strength as verified") {
+    // Every identity an earlier build could write was strong (a verified digest
+    // or a local file's stat identity), so absence means verified, not unknown.
+    TempDir tmp;
+    writeFile(tmp.file(),
+              R"({"version": 1, "entries": [{"id": "a", "positionNs": 500, "durationNs": 1000}]})");
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(tmp.file(), error));
+    REQUIRE(store.find("a") != nullptr);
+    CHECK(store.find("a")->identityStrength == media::IdentityStrength::Verified);
+}
+
+TEST_CASE("m3 an uncertain resume cannot retire watched state") {
+    media::LibraryStore store;
+    // A weak sample never marks an item finished, however far it got.
+    store.recordProgress("weak", "Film", "u", media::IdentityStrength::Uncertain, 999, 1000, 1);
+    REQUIRE(store.find("weak") != nullptr);
+    CHECK_FALSE(store.find("weak")->watched);
+    CHECK(store.checkpoint("weak") == media::Checkpoint{999, 1000});
+    // It does not re-open a finished item either: that claim needs proof, so
+    // the state it cannot prove is left exactly as it was.
+    store.recordCompletion("done", "Film", "u", 1000, 2);
+    REQUIRE(store.find("done") != nullptr);
+    REQUIRE(store.find("done")->watched);
+    store.recordProgress("done", "Film", "u", media::IdentityStrength::Uncertain, 10, 1000, 3);
+    CHECK(store.find("done")->watched);
+    CHECK_FALSE(store.checkpoint("done").has_value());
+    // A verified sample still does both, so the rule is the strength, not the
+    // absence of the behaviour.
+    store.recordProgress("done", "Film", "u", media::IdentityStrength::Verified, 10, 1000, 4);
+    CHECK_FALSE(store.find("done")->watched);
+    CHECK(store.checkpoint("done") == media::Checkpoint{10, 1000});
 }
 
 TEST_CASE("m3 media identity is not the uri") {
