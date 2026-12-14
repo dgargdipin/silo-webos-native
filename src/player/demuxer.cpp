@@ -386,7 +386,16 @@ bool Demuxer::finishOpen(std::string& error) {
         StreamInfo info;
         info.index = (int)i;
         switch (par->codec_type) {
-            case AVMEDIA_TYPE_VIDEO: info.kind = StreamKind::Video; break;
+            case AVMEDIA_TYPE_VIDEO:
+                // Cover art is a picture stored in the container, not a second
+                // timed video: the disposition is the container's own statement
+                // and such a stream has no presentation timeline. Counting it
+                // as Video made an ordinary MP4 with artwork refuse as
+                // "multiple video tracks". It stays in the inventory at its
+                // source index so audio/subtitle indexes still line up.
+                info.attachedPic = (st->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0;
+                info.kind = info.attachedPic ? StreamKind::Unknown : StreamKind::Video;
+                break;
             case AVMEDIA_TYPE_AUDIO: info.kind = StreamKind::Audio; break;
             case AVMEDIA_TYPE_SUBTITLE: info.kind = StreamKind::Subtitle; break;
             default: info.kind = StreamKind::Unknown; break;

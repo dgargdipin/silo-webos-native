@@ -49,6 +49,11 @@ inline StreamRole classifyStreamRole(bool commentary, bool hearingImpaired,
 struct StreamInfo {
     int index = -1;
     StreamKind kind = StreamKind::Unknown;
+    // A video stream whose only content is artwork stored in the container
+    // (AV_DISPOSITION_ATTACHED_PIC, e.g. an MP4 cover image). It is inventory,
+    // never media: it has no timeline and no packets, so its kind is Unknown
+    // and it can neither be routed nor counted as a second video track.
+    bool attachedPic = false;
     std::string codecName; // FFmpeg name, e.g. "h264", "aac", "ass", "subrip"
     std::string codecTag; // fourcc from codecpar.codec_tag, e.g. "dvhe"/"dvh1"/"hvc1"
     int width = 0;

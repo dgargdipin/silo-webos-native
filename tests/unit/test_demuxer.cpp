@@ -19,6 +19,7 @@
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/load_payload.hpp"
+#include "player/playback_core.hpp" // planPlaybackRoute: the artwork inventory's route
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -911,6 +912,89 @@ TEST_CASE("demuxer: stream language, title, disposition and role") {
         CHECK(audio[0]->defaultTrack);
         CHECK_FALSE(audio[1]->defaultTrack);
     }
+}
+
+TEST_CASE("demuxer: an MP4 cover image is not a second video track") {
+    // Committed pair with identical H.264/AAC content: the control, and the
+    // same file with a 640x360 mjpeg cover appended as stream 2 with
+    // AV_DISPOSITION_ATTACHED_PIC. Generated with ffmpeg 9:
+    //   ffmpeg -f lavfi -i testsrc2=size=320x180:rate=15:duration=2
+    //          -f lavfi -i sine=frequency=440:duration=2:sample_rate=44100
+    //          -map 0:v -map 1:a -c:v libx264 -pix_fmt yuv420p -c:a aac -b:a 64k
+    //          mp4-cover-control.mp4
+    //   ffmpeg -i mp4-cover-control.mp4 -i cover.jpg -map 0 -map 1 -c copy
+    //          -disposition:v:1 attached_pic mp4-cover-artwork.mp4
+    const std::string path = timelineFixture("mp4-cover-artwork.mp4");
+    REQUIRE_MESSAGE(!path.empty(), "run the fixture commands above");
+    player::Demuxer d;
+    std::string err;
+    REQUIRE_MESSAGE(d.open(path, err), err);
+    REQUIRE(d.streams().size() == 3);
+    // Source stream indexes survive: a selection made by index still names the
+    // stream the container stores, so audio/subtitle indexes cannot shift.
+    for (size_t i = 0; i < d.streams().size(); ++i) CHECK(d.streams()[i].index == (int)i);
+
+    const player::StreamInfo& artwork = d.streams()[2];
+    CHECK(artwork.attachedPic);
+    CHECK(artwork.codecName == "mjpeg");
+    CHECK(artwork.kind != player::StreamKind::Video);
+
+    const player::StreamInfo* video = d.findStream(player::StreamKind::Video);
+    REQUIRE(video != nullptr);
+    CHECK(video->index == 0);
+    CHECK(video->codecName == "h264");
+    CHECK(video->width == 320);
+    CHECK(video->height == 180);
+    CHECK_FALSE(video->attachedPic);
+    REQUIRE(d.streams()[1].kind == player::StreamKind::Audio);
+    CHECK(d.streams()[1].codecName == "aac");
+
+    // Artwork contributes no media: if the container still hands its cover out
+    // as a packet, it is classified as neither video nor audio, so no lane can
+    // ever feed it as the picture.
+    player::Packet p;
+    int videoPackets = 0, audioPackets = 0;
+    while (d.readNext(p)) {
+        if (p.streamIndex == artwork.index) {
+            CHECK(p.kind != player::StreamKind::Video);
+            CHECK(p.kind != player::StreamKind::Audio);
+            continue;
+        }
+        if (p.kind == player::StreamKind::Video) ++videoPackets;
+        if (p.kind == player::StreamKind::Audio) ++audioPackets;
+    }
+    CHECK(videoPackets > 0);
+    CHECK(audioPackets > 0);
+}
+
+TEST_CASE("demuxer: a cover image never changes the chosen codec or resolution") {
+    const std::string controlPath = timelineFixture("mp4-cover-control.mp4");
+    const std::string artworkPath = timelineFixture("mp4-cover-artwork.mp4");
+    REQUIRE_MESSAGE(!controlPath.empty(), "mp4-cover-control.mp4 missing");
+    REQUIRE_MESSAGE(!artworkPath.empty(), "mp4-cover-artwork.mp4 missing");
+    player::Demuxer control;
+    player::Demuxer artwork;
+    std::string err;
+    REQUIRE_MESSAGE(control.open(controlPath, err), err);
+    REQUIRE_MESSAGE(artwork.open(artworkPath, err), err);
+
+    const player::RoutePlan plain = player::planPlaybackRoute(control);
+    const player::RoutePlan withArt = player::planPlaybackRoute(artwork);
+    // The control routes; the cover image neither refuses it nor substitutes
+    // the picture the firmware is configured for.
+    CHECK(plain.playable());
+    CHECK(withArt.playable());
+    CHECK(withArt.disposition == plain.disposition);
+    CHECK(withArt.videoStreamIndex == plain.videoStreamIndex);
+    CHECK(withArt.videoSourceCodec == plain.videoSourceCodec);
+    CHECK(withArt.videoCodec == plain.videoCodec);
+    CHECK(withArt.width == plain.width);
+    CHECK(withArt.height == plain.height);
+    CHECK(withArt.fpsRate == plain.fpsRate);
+    CHECK(withArt.fpsScale == plain.fpsScale);
+    CHECK(withArt.needAnnexB == plain.needAnnexB);
+    CHECK(withArt.audio.streamIndex == plain.audio.streamIndex);
+    CHECK(withArt.error.empty());
 }
 
 TEST_CASE("demuxer: classifyStreamRole keeps flagged tracks off the programme") {

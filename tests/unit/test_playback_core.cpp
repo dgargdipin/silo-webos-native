@@ -238,6 +238,18 @@ player::StreamInfo audioStream(int index, const char* codec) {
     return s;
 }
 
+// Inventory entry for an MP4 cover image as the demuxer publishes it: kept at
+// its source index, flagged attachedPic and never typed as timed video.
+player::StreamInfo artworkStream(int index, const char* codec = "mjpeg") {
+    player::StreamInfo s;
+    s.index = index;
+    s.attachedPic = true;
+    s.codecName = codec;
+    s.width = 640;
+    s.height = 360;
+    return s;
+}
+
 // The probe inventory a worker publishes for a two-audio-track file.
 std::shared_ptr<player::OpenedMedia> mediaInventory() {
     auto inventory = std::make_shared<player::OpenedMedia>();
@@ -608,6 +620,51 @@ TEST_CASE("m3 core refuses multiple video tracks and a DV tag without config") {
         CHECK(plan.error.find("Dolby Vision") != std::string::npos);
         CHECK_FALSE(plan.playable());
     }
+}
+
+TEST_CASE("m3 core: a cover image never routes and never hides a real second video") {
+    const std::vector<player::StreamInfo> control = {videoStream(0, "h264", "avc1"),
+                                                     audioStream(1, "aac")};
+    const player::RoutePlan plain = player::planPlaybackRoute(control, 1000000000);
+    REQUIRE(plain.playable());
+
+    // A cover image is inventory, not a picture: routing it would configure the
+    // firmware for the artwork's codec and 640x360 size.
+    const player::RoutePlan onlyArtwork =
+        player::planPlaybackRoute({artworkStream(0)}, 1000000000);
+    CHECK(onlyArtwork.disposition == player::RouteDisposition::Unsupported);
+    CHECK(onlyArtwork.error == "no video stream");
+
+    // Position in the inventory is not evidence of anything: artwork first or
+    // last leaves the chosen video stream, codec and resolution unchanged.
+    const struct {
+        std::vector<player::StreamInfo> streams;
+        int videoIndex;
+    } orders[] = {
+        {{videoStream(0, "h264", "avc1"), audioStream(1, "aac"), artworkStream(2)}, 0},
+        {{artworkStream(0), videoStream(1, "h264", "avc1"), audioStream(2, "aac")}, 1},
+    };
+    for (const auto& order : orders) {
+        const player::RoutePlan plan = player::planPlaybackRoute(order.streams, 1000000000);
+        REQUIRE(plan.playable());
+        CHECK(plan.videoStreamIndex == order.videoIndex);
+        CHECK(plan.videoSourceCodec == plain.videoSourceCodec);
+        CHECK(plan.videoCodec == plain.videoCodec);
+        CHECK(plan.width == plain.width);
+        CHECK(plan.height == plain.height);
+        CHECK(plan.needAnnexB == plain.needAnnexB);
+    }
+
+    // Two real timed pictures are still refused deliberately, artwork or not:
+    // silently picking one would feed the wrong picture.
+    const player::RoutePlan dual = player::planPlaybackRoute(
+        {videoStream(0, "h264", "avc1"), videoStream(1, "h264", "avc1"),
+         audioStream(2, "aac"), artworkStream(3)},
+        1000000000);
+    CHECK(dual.disposition == player::RouteDisposition::Unsupported);
+    CHECK(dual.error == "multiple video tracks are not supported");
+    CHECK(dual.videoStreamIndex == -1);
+    CHECK_FALSE(dual.playable());
 }
 
 TEST_CASE("m3 core asks for an audio choice instead of substituting a track") {
