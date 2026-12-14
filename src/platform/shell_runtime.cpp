@@ -2,6 +2,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "media/redact.hpp"
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
 
@@ -409,7 +410,11 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
         debugapi::Element out;
         out.type = std::string(ui::elementTypeName(e.type));
         out.id = e.id;
-        out.text = e.text;
+        // A pasted link is a capability, and the editor's element text carries
+        // it verbatim. The diagnostic snapshot is a boundary to the outside
+        // world, so it publishes the redacted spelling: the transport value
+        // stays in the model, the signature never leaves the app.
+        out.text = media::redactText(e.text);
         out.x = e.rect.x;
         out.y = e.rect.y;
         out.w = e.rect.w;
