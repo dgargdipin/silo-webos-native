@@ -290,6 +290,7 @@ struct MediaIoWorker::Impl {
         const bool opened = isHttpResource(resource)
                                 ? demuxer.openUrl(resource, error, cancelled, attempt->stop)
                                 : demuxer.open(resource, error, cancelled, attempt->stop);
+        refreshIoStats();
         if (!opened) {
             if (attempt->cancelled || attempt->closing) return;
             // The demuxer names the failure and never the resource: URLs can
@@ -432,6 +433,7 @@ struct MediaIoWorker::Impl {
             publishFailed(key, attempt, "seek failed: " + demuxer.error());
             return false;
         }
+        refreshIoStats();
         if (converter && !converter->reset()) {
             publishFailed(key, attempt, "bitstream reset failed");
             return false;
@@ -570,7 +572,9 @@ struct MediaIoWorker::Impl {
             // instead of waiting for the whole source to be read.
             if (hasPendingCommand()) return;
             Packet packet;
-            if (!demuxer.readNext(packet)) {
+            const bool readOk = demuxer.readNext(packet);
+            refreshIoStats();
+            if (!readOk) {
                 if (demuxer.errorClass() == DemuxError::Cancelled || attempt.cancelled) return;
                 if (attempt.closing) return;
                 if (demuxer.eof()) {
@@ -741,6 +745,7 @@ struct MediaIoWorker::Impl {
         if (owner && owner.get() == &attempt) {
             reading = false;
             demuxer.close();
+            refreshIoStats();
             converter.reset();
             owner.reset();
         }
@@ -785,6 +790,17 @@ struct MediaIoWorker::Impl {
     // Worker-thread state: the demuxer and its AVIO for the attempt's whole
     // lifetime, the attempt's conversion and its packet cursor.
     Demuxer demuxer;
+    // Snapshot of the current attempt's transport counters. The worker refreshes
+    // it after open/read/seek, so a frame-thread poll never touches the demuxer
+    // the worker may be closing.
+    std::mutex ioStatsMutex;
+    std::optional<RangeAvio::Stats> ioStatsSnapshot;
+
+    void refreshIoStats() {
+        std::optional<RangeAvio::Stats> snapshot = demuxer.ioStats();
+        std::lock_guard<std::mutex> lock(ioStatsMutex);
+        ioStatsSnapshot = std::move(snapshot);
+    }
     std::unique_ptr<AnnexBConverter> converter;
     // The attempt whose resources the demuxer currently holds. Only this thread
     // opens and closes it.
@@ -913,6 +929,11 @@ SubtitleIoState MediaIoWorker::subtitleState() const {
     out.produced = impl_->subtitleProduced;
     out.stale = impl_->subtitleStaleDropped;
     return out;
+}
+
+std::optional<RangeAvio::Stats> MediaIoWorker::ioStats() const {
+    std::lock_guard<std::mutex> lock(impl_->ioStatsMutex);
+    return impl_->ioStatsSnapshot;
 }
 
 std::optional<IoEvent> MediaIoWorker::pollControl() {

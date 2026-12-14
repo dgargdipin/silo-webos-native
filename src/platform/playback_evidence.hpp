@@ -54,7 +54,7 @@ struct EvidenceDiagnostics {
 };
 
 // The `player` object of /state, schemaVersion 1: run/session/clock/video/
-// audio/pipeline/timing groups. Every fact the player did not observe is
+// audio/pipeline/io/timing groups. Every fact the player did not observe is
 // null; no field is a guess (an unmeasured timing is not 0 ms, an
 // unconfirmed output mode is not false). Adapter counters are gated on the
 // adapter having observed this attempt at all (stats.loads > 0): with no

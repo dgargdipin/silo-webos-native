@@ -110,8 +110,9 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
 
     CHECK(j["schemaVersion"] == 1);
     for (const char* group :
-         {"run", "session", "clock", "video", "audio", "pipeline", "timing"})
+         {"run", "session", "clock", "video", "audio", "pipeline", "io", "timing"})
         CHECK(j.contains(group));
+    CHECK(j["io"].is_null()); // a local source has no HTTP transport evidence
 
     CHECK(j["session"]["phase"] == "idle");
     CHECK(j["session"]["outcome"].is_null());
@@ -182,6 +183,41 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
 
     // No delivery URI (or a credential in one) can reach /state from here.
     CHECK(text.find("http") == std::string::npos);
+}
+
+TEST_CASE("m3 evidence publishes the attempt's transport throughput") {
+    media::SessionSnapshot session;
+    player::RangeAvio::Stats transport;
+    transport.bytesRead = 6 * 1024 * 1024;
+    transport.bytesTransferred = 8 * 1024 * 1024;
+    transport.windows = 4;
+    transport.prefetchedWindows = 3;
+    transport.waitNs = 2000000;  // 2 ms
+    transport.copyNs = 3000000;  // 3 ms
+    transport.averageBytesPerSecond = 42.5 * 1024 * 1024;
+    transport.rollingWindows = 4;
+    transport.windowBytes = 2 * 1024 * 1024;
+    session.io = transport;
+
+    const json j = parseEvidence(platform::playbackEvidenceJson(
+        session, player::RoutePlan{}, player::PipelineStats{},
+        platform::EvidenceDiagnostics{}));
+    REQUIRE_FALSE(j["io"].is_null());
+    CHECK(j["io"]["bytesRead"] == 6 * 1024 * 1024);
+    CHECK(j["io"]["windows"] == 4);
+    CHECK(j["io"]["prefetchedWindows"] == 3);
+    CHECK(j["io"]["waitMs"] == doctest::Approx(2.0));
+    CHECK(j["io"]["copyMs"] == doctest::Approx(3.0));
+    CHECK(j["io"]["averageBytesPerSecond"] == doctest::Approx(42.5 * 1024 * 1024));
+    CHECK(j["io"]["windowBytes"] == 2 * 1024 * 1024);
+
+    // No transfer landed yet: the average is unknown, never a measured-looking 0.
+    session.io = player::RangeAvio::Stats{};
+    const json empty = parseEvidence(platform::playbackEvidenceJson(
+        session, player::RoutePlan{}, player::PipelineStats{},
+        platform::EvidenceDiagnostics{}));
+    CHECK(empty["io"]["averageBytesPerSecond"].is_null());
+    CHECK(empty["io"]["windows"] == 0);
 }
 
 TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {

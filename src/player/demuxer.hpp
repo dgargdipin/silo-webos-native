@@ -4,12 +4,14 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
 
 #include "media/media_source.hpp" // media::IdentityStrength
 #include "player/packet_queue.hpp"
+#include "player/range_avio.hpp"
 
 namespace player {
 
@@ -304,6 +306,10 @@ public:
     // accessor): the bytes could still differ. Empty unless identityStrength()
     // is Uncertain.
     const std::string& uncertainIdentity() const { return uncertainIdentity_; }
+    // Transport evidence of an HTTP attempt (RangeAvio::Stats); nullopt for a
+    // local path or a build without libcurl. Safe to poll from another thread:
+    // RangeAvio publishes under its own lock.
+    std::optional<RangeAvio::Stats> ioStats() const;
     // SHA-256 of the bytes behind the open AVIOContext (the same descriptor
     // FFmpeg reads), then rewinds to the pre-hash position. Empty when the
     // demuxer is closed, the context is not seekable, or the read/restore

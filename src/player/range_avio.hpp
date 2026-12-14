@@ -10,15 +10,18 @@ namespace player {
 
 struct RangeImpl;
 // libcurl-backed AVIOContext for HTTP range reads (FFmpeg built
-// --disable-network, so no FFmpeg http protocol). 256KB readahead
-// window; seek outside the window resets it and refills via a new
-// Range request. Strict: a 200 for a ranged request, a malformed or
-// inconsistent Content-Range, a changed or disappearing ETag/Last-Modified/
-// total, an overflowing range or seek, or a truncated body fails with a
-// classified error instead of corrupting the stream; every transfer stays
-// bounded to the requested window. Error strings never echo the URL (it may
-// carry credentials/signatures) and server-supplied header values are capped
-// to printable text.
+// --disable-network, so no FFmpeg http protocol). One easy handle is owned by
+// the attempt and reused for every window (redirects included), so the
+// connection cache survives between reads. The read window is 2 MiB and one
+// successor window is prefetched on a worker thread while the caller consumes
+// the current one: at most two windows (4 MiB) are resident per attempt.
+// Seek outside the window resets it and refills via a new Range request. Strict:
+// a 200 for a ranged request, a malformed or inconsistent Content-Range, a
+// changed or disappearing ETag/Last-Modified/ total, an overflowing range or
+// seek, or a truncated body fails with a classified error instead of corrupting
+// the stream; every transfer stays bounded to the requested window. Error
+// strings never echo the URL (it may carry credentials/signatures) and
+// server-supplied header values are capped to printable text.
 // Three separate questions are answered here and never conflated:
 //   LOCATOR CONTINUITY  did every window come from the same locator?  A
 //     redirect may move the transfer within one locator (origin, path and
@@ -77,6 +80,24 @@ public:
     static bool redirectHopAllowed(bool secureLocator, const std::string& nextUrl);
     bool cancelled() const;
     int64_t size() const;
+    // Transport evidence of one attempt, reset by open(). `windows` counts the
+    // validated 206 transfers; `prefetchedWindows` the ones already waiting in
+    // the read-ahead slot when the caller needed them; `waitNs`/`copyNs` split
+    // the caller's time between waiting for a transfer and copying buffered
+    // bytes; `averageBytesPerSecond` is over the last kRollingWindows transfers
+    // and stays 0 until one lands (check `windows`).
+    struct Stats {
+        uint64_t bytesRead = 0;         // media bytes handed to the caller
+        uint64_t bytesTransferred = 0;  // body bytes of validated windows
+        uint64_t windows = 0;           // completed validated 206 transfers
+        uint64_t prefetchedWindows = 0; // already buffered when the caller asked
+        uint64_t waitNs = 0;            // caller time waiting for a transfer
+        uint64_t copyNs = 0;            // caller time copying buffered bytes
+        double averageBytesPerSecond = 0;
+        uint64_t rollingWindows = 0; // samples in the rolling average
+        int64_t windowBytes = 0;     // configured read window (bytes)
+    };
+    Stats stats() const;
 private:
     std::unique_ptr<RangeImpl> impl_;
     AVIOContext* ctx_ = nullptr;

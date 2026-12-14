@@ -802,6 +802,15 @@ bool Demuxer::seekToNs(int64_t targetNs) {
     return true;
 }
 
+std::optional<RangeAvio::Stats> Demuxer::ioStats() const {
+#ifdef SILO_HAVE_LIBCURL
+    if (!impl_ || !impl_->avio) return std::nullopt;
+    return impl_->avio->stats();
+#else
+    return std::nullopt;
+#endif
+}
+
 } // namespace player
 
 #endif // SILO_HAVE_FFMPEG

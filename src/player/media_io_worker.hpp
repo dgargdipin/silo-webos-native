@@ -122,6 +122,7 @@ public:
     bool selectSubtitle(AttemptKey key, int streamIndex) override;
     std::optional<IoSubtitlePacket> pollSubtitlePacket() override;
     SubtitleIoState subtitleState() const override;
+    std::optional<RangeAvio::Stats> ioStats() const override;
 
     void cancel(AttemptKey key) noexcept override;
     void close(AttemptKey key) noexcept override;

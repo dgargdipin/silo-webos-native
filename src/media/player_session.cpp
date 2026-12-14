@@ -77,6 +77,9 @@ void PlayerSession::publish() {
     // The subtitle worker's facts belong to the attempt whatever its phase: an
     // attempt that never used subtitles publishes the honest "none"/null object.
     snapshot_.subtitles = subtitleState();
+    // Transport evidence belongs to the attempt whatever its phase; the media
+    // producer publishes a lock-protected snapshot, never the live demuxer.
+    snapshot_.io = io_.ioStats();
     if (!core_) {
         // Terminal state published by teardown, an open failure or an owed
         // audio choice.

@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -153,6 +154,9 @@ struct SessionSnapshot {
     // The subtitle worker's published state, nulls included: /state publishes it
     // as the `subtitles` object (see player::subtitleStateJson).
     player::SubtitleService::State subtitles;
+    // This attempt's HTTP transport evidence (bytes, windows, rolling
+    // throughput, wait vs copy time, window size); null for a local source.
+    std::optional<player::RangeAvio::Stats> io;
 };
 
 // Owns one playback attempt: source resolution, the media producer's probe

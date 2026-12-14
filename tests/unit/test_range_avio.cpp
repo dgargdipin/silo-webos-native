@@ -11,6 +11,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/error.h>
 }
+#include <curl/curl.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -37,7 +38,7 @@ extern "C" {
 #endif
 
 namespace {
-constexpr int64_t kWin = 256 * 1024;
+constexpr int64_t kWin = 2 * 1024 * 1024;
 
 std::string fixtureBytesPath(const char* name = "spike-clear.mkv") {
     for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"), std::string("/src/tests/fixtures")}) {
@@ -54,12 +55,19 @@ std::vector<uint8_t> fixturePayload(const char* name = "spike-clear.mkv") {
     return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
 }
 
-// 600KB of deterministic bytes: larger than one 256KB readahead window so a
-// seek forces a second ranged request.
+// 8 MiB of deterministic bytes: several 2 MiB readahead windows, so a seek and
+// a read-ahead refill both force another ranged request.
 std::vector<uint8_t> syntheticPayload() {
-    std::vector<uint8_t> v(600 * 1024);
+    std::vector<uint8_t> v(8 * 1024 * 1024);
     for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t)(i * 31 + (i >> 8));
     return v;
+}
+
+size_t appendBytes(void* p, size_t n, size_t m, void* u) {
+    auto* out = static_cast<std::vector<uint8_t>*>(u);
+    const auto* c = static_cast<const uint8_t*>(p);
+    out->insert(out->end(), c, c + n * m);
+    return n * m;
 }
 
 bool sendAll(int fd, const std::string& s) {
@@ -124,6 +132,12 @@ struct Server {
     std::atomic<bool> stop{false};
     std::thread th;
     std::vector<uint8_t> data;
+    // Keep-alive endpoint /keepalive.mkv: how many TCP connections it served
+    // and a simulated handshake cost paid once per connection.
+    std::atomic<int> tcpConnections{0};
+    int firstRequestDelayMs = 0;
+    bool keepOpen = false;
+    int requestIndexOnConn = 0;
 
 private:
     void loop() {
@@ -135,12 +149,18 @@ private:
             if (::select(listenFd + 1, &rf, nullptr, nullptr, &tv) <= 0) continue;
             int fd = ::accept(listenFd, nullptr, nullptr);
             if (fd < 0) continue;
-            handle(fd);
+            tcpConnections.fetch_add(1);
+            int index = 0;
+            do {
+                requestIndexOnConn = index++;
+                handle(fd);
+            } while (keepOpen && !stop.load());
             ::close(fd);
         }
     }
 
     void handle(int fd) {
+        keepOpen = false;
         std::string req;
         char buf[4096];
         while (req.find("\r\n\r\n") == std::string::npos && req.size() < 65536) {
@@ -198,6 +218,30 @@ private:
             cv.wait_for(wait, std::chrono::seconds(10), [&] { return released; });
         };
 
+        if (path == "/keepalive.mkv") {
+            // Connection reuse is observable: a fresh easy handle per window
+            // would show one TCP connection per request.
+            if (requestIndexOnConn == 0 && firstRequestDelayMs > 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(firstRequestDelayMs));
+            if (s < 0) s = 0;
+            if (s >= total) {
+                sendAll(fd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            if (e >= total) e = total - 1;
+            if (e < s) {
+                sendAll(fd, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+                            std::to_string(e - s + 1) + "\r\nContent-Range: bytes " +
+                            std::to_string(s) + "-" + std::to_string(e) + "/" +
+                            std::to_string(total) + "\r\nAccept-Ranges: bytes\r\nConnection: keep-alive\r\n\r\n";
+            if (!sendAll(fd, h)) return;
+            if (!sendAll(fd, std::string((const char*)data.data() + s, (size_t)(e - s + 1)))) return;
+            keepOpen = true;
+            return;
+        }
         if (path == "/redirswitch") {
             // The effective resource after the redirect changes between
             // requests: identity continuity is broken.
@@ -282,6 +326,12 @@ private:
         }
         if (path == "/cdn-a.mkv" || path == "/cdn-b.mkv") {
             serveWindow("ETag: \"same\"\r\n", total);
+            return;
+        }
+        if (path == "/etaglate.mkv") {
+            // ETag only from the SECOND response on: it can guard the rest of
+            // the stream but says nothing about the bytes already accepted.
+            serveWindow(reqNo == 1 ? std::string() : std::string("ETag: \"v1\"\r\n"), total);
             return;
         }
         if (path == "/etagonce.mkv") {
@@ -707,6 +757,10 @@ TEST_CASE("range-avio: no successful read survives cancellation") {
     REQUIRE(avio.open(srv.base() + "/file.mkv", err));
     auto* pb = avio.context();
     stop.request_stop();
+    // The read-ahead request already in flight is counted; settle it before
+    // capturing the floor, then prove no later transfer was issued.
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    const int requestsAfterStop = srv.requestCount();
     uint8_t buf[1024];
     SUBCASE("buffered window") {
         CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR_EXIT);
@@ -716,7 +770,7 @@ TEST_CASE("range-avio: no successful read survives cancellation") {
         CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR_EXIT);
     }
     CHECK(avio.cancelled());
-    CHECK(srv.requestCount() == 1); // no refill was issued after cancellation
+    CHECK(srv.requestCount() == requestsAfterStop); // no refill after cancellation
 }
 
 TEST_CASE("range-avio: demuxer cancellation aborts a stalled initial fetch") {
@@ -764,6 +818,27 @@ TEST_CASE("range-avio: a validator that disappears invalidates the identity") {
     auto* retry = avio.context();
     REQUIRE(avio_seek(retry, 2 * kWin, SEEK_SET) == 2 * kWin);
     CHECK(avio_read(retry, buf, sizeof(buf)) == 1024);
+}
+
+TEST_CASE("range-avio: a validator that first appears late never verifies the attempt") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/etaglate.mkv", err));
+    // Pinned at the first accepted window, which carried no validator.
+    CHECK(avio.identityStrength() == media::IdentityStrength::Uncertain);
+    CHECK(avio.resourceIdentity().empty());
+    auto* pb = avio.context();
+    REQUIRE(avio_seek(pb, 2 * kWin, SEEK_SET) == 2 * kWin);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == 1024); // the later ETag is consistent
+    // The bytes already read were never covered by that tag, so the attempt
+    // stays uncertain: no confirmed identity, no substitution authority.
+    CHECK(avio.identityStrength() == media::IdentityStrength::Uncertain);
+    CHECK(avio.resourceIdentity().empty());
+    CHECK_FALSE(avio.uncertainIdentity().empty());
 }
 
 TEST_CASE("range-avio: a range window overflow is a failure, not EOF") {
@@ -1040,15 +1115,20 @@ TEST_CASE("range-avio: demuxer separates cancellation and transfer failure from 
         CHECK(d.errorClass() == player::DemuxError::Cancelled);
     }
     SUBCASE("transfer failure") {
-        Server srv(fixturePayload("spike3.mkv"));
+        // A fixture with a third 2 MiB window, so a seek past the prefetched
+        // second one must issue the truncated transfer this case is about.
+        Server srv(fixturePayload("chapter-fixture.mkv"));
         REQUIRE(srv.start());
         player::Demuxer d;
         std::string err;
         INFO(err);
         REQUIRE(d.openUrl(srv.base() + "/failafter.mkv", err));
-        // Every later transfer is truncated behind a valid Content-Range.
+        // Let the automatic read-ahead of window 2 finish before arming, so the
+        // failure lands on the seek's refill and not on a prefetch nobody reads.
+        srv.waitForRequests(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
         srv.failNextBody();
-        const int64_t target = d.durationNs() > 0 ? d.durationNs() * 9 / 10 : 1000000000LL;
+        const int64_t target = d.durationNs() > 0 ? d.durationNs() * 95 / 100 : 1000000000LL;
         if (d.seekToNs(target)) {
             player::Packet p;
             while (d.readNext(p)) {}
@@ -1059,6 +1139,161 @@ TEST_CASE("range-avio: demuxer separates cancellation and transfer failure from 
         INFO(d.error());
         CHECK_FALSE(d.error().empty());
     }
+}
+
+TEST_CASE("range-avio: one easy handle serves every window of an attempt") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/keepalive.mkv", err));
+    auto* pb = avio.context();
+    std::vector<uint8_t> buf(64 * 1024);
+    // Sequential reads across three windows: each successor is prefetched on
+    // the same handle, so the server sees one TCP connection for all requests.
+    int64_t need = 2 * kWin + 4096;
+    while (need > 0) {
+        const int want = (int)std::min<int64_t>(need, (int64_t)buf.size());
+        const int got = avio_read(pb, buf.data(), want);
+        REQUIRE(got == want);
+        need -= got;
+    }
+    CHECK(avio.stats().windows >= 2);
+    CHECK(srv.requestCount() >= 2);
+    CHECK(srv.tcpConnections.load() == 1);
+}
+
+TEST_CASE("range-avio: a large window prefetches without serialising reads") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    // The first window is fast; every later transfer takes >300 ms. Once the
+    // read-ahead slot is filled, consuming both windows must not wait for a
+    // transfer at all.
+    REQUIRE(avio.open(srv.base() + "/slowbody.mkv", err));
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (avio.stats().windows < 2 && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    REQUIRE(avio.stats().windows >= 2);
+    // `windows` is published just before the worker hands the slot to the
+    // reader; give the (already complete) transfer a moment to become ready.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto* pb = avio.context();
+    std::vector<uint8_t> buf(64 * 1024);
+    // One boundary: the first window plus the head of the prefetched second.
+    int64_t need = kWin + 4096;
+    const auto began = std::chrono::steady_clock::now();
+    while (need > 0) {
+        const int want = (int)std::min<int64_t>(need, (int64_t)buf.size());
+        const int got = avio_read(pb, buf.data(), want);
+        REQUIRE(got == want);
+        need -= got;
+    }
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - began)
+                        .count();
+    INFO("read after prefetch: " << us << " us");
+    CHECK(us < 150000); // one delayed transfer costs ~320 ms
+    const player::RangeAvio::Stats st = avio.stats();
+    CHECK(st.prefetchedWindows >= 1);
+    CHECK(st.waitNs < 20000000); // the successor was already resident, not a transfer
+    CHECK(st.copyNs > 0);
+}
+
+TEST_CASE("range-avio: a cancelled transfer interrupts promptly and the next attempt still reads") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    std::stop_source stop;
+    player::RangeAvio avio;
+    avio.setStopToken(stop.get_token());
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/slowbody.mkv", err));
+    auto* pb = avio.context();
+    // Outside the first window: this read must refill, and the server delays
+    // that body in eight chunks.
+    REQUIRE(avio_seek(pb, kWin, SEEK_SET) == kWin);
+    std::jthread canceller([&] {
+        srv.waitForRequests(2);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        stop.request_stop();
+    });
+    const auto began = std::chrono::steady_clock::now();
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR_EXIT);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - began)
+                        .count();
+    CHECK(avio.cancelled());
+    CHECK(ms < 5000);
+
+    // A new attempt replaces the cancelled token and reuses the object: the
+    // cancelled transfer left nothing that corrupts the next read.
+    std::stop_source next;
+    avio.setStopToken(next.get_token());
+    REQUIRE(avio.open(srv.base() + "/keepalive.mkv", err));
+    auto* retry = avio.context();
+    CHECK(avio_read(retry, buf, sizeof(buf)) == (int)sizeof(buf));
+    CHECK_FALSE(avio.cancelled());
+}
+
+TEST_CASE("range-avio: reused handle beats the per-window connection floor") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    const int64_t total = 4 * 1024 * 1024;
+    // Simulated per-connection setup cost, paid once per TCP connection. The
+    // assertion is a ratio, never an absolute MB/s.
+    srv.firstRequestDelayMs = 15;
+
+    // Old floor: one fresh easy handle (and so one fresh connection) per
+    // 256 KiB window, exactly the shape this change removes.
+    const auto legacyBegins = std::chrono::steady_clock::now();
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    for (int64_t done = 0; done < total;) {
+        const int64_t chunk = std::min<int64_t>(256 * 1024, total - done);
+        CURL* c = curl_easy_init();
+        REQUIRE(c != nullptr);
+        std::vector<uint8_t> body;
+        const std::string url = srv.base() + "/keepalive.mkv";
+        const std::string range = std::to_string(done) + "-" +
+                                  std::to_string(done + chunk - 1);
+        curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+        curl_easy_setopt(c, CURLOPT_RANGE, range.c_str());
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, appendBytes);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, &body);
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        const CURLcode rc = curl_easy_perform(c);
+        curl_easy_cleanup(c);
+        REQUIRE(rc == CURLE_OK);
+        REQUIRE((int64_t)body.size() == chunk);
+        done += chunk;
+    }
+    const int64_t legacyUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - legacyBegins)
+                                 .count();
+
+    // New path: one handle, one connection, 2 MiB windows and read-ahead.
+    const auto reusedBegins = std::chrono::steady_clock::now();
+    player::RangeAvio avio;
+    std::string err;
+    REQUIRE(avio.open(srv.base() + "/keepalive.mkv", err));
+    auto* pb = avio.context();
+    std::vector<uint8_t> buf(64 * 1024);
+    for (int64_t done = 0; done < total;) {
+        const int want = (int)std::min<int64_t>(total - done, (int64_t)buf.size());
+        const int got = avio_read(pb, buf.data(), want);
+        REQUIRE(got == want);
+        done += got;
+    }
+    const int64_t reusedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - reusedBegins)
+                                 .count();
+    INFO("per-window floor " << legacyUs << " us, reused handle " << reusedUs << " us");
+    CHECK(reusedUs * 3 < legacyUs);
 }
 
 #endif

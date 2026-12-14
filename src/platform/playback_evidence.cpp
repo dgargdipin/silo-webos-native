@@ -350,6 +350,26 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"recentEvents", std::move(events)},
     };
 
+    // Transport evidence of the attempt's HTTP source. Null for a local source
+    // or a producer that does not measure; inside a measured group the rolling
+    // average is null until at least one transfer completed.
+    json io = nullptr;
+    if (session.io) {
+        const player::RangeAvio::Stats& transport = *session.io;
+        io = json{{"bytesRead", transport.bytesRead},
+                  {"bytesTransferred", transport.bytesTransferred},
+                  {"windows", transport.windows},
+                  {"prefetchedWindows", transport.prefetchedWindows},
+                  {"waitMs", (double)transport.waitNs / 1e6},
+                  {"copyMs", (double)transport.copyNs / 1e6},
+                  {"averageBytesPerSecond", transport.windows > 0
+                                                      ? json(transport.averageBytesPerSecond)
+                                                      : json(nullptr)},
+                  {"rollingWindows", transport.rollingWindows},
+                  {"windowBytes", transport.windowBytes}};
+    }
+    pj["io"] = std::move(io);
+
     pj["timing"] = {
         {"loopMs", timingJson(diagnostics.loopMs)},
         {"renderMs", timingJson(diagnostics.renderMs)},

@@ -8,6 +8,7 @@
 
 #include "player/demuxer.hpp"      // StreamInfo, Chapter
 #include "player/packet_queue.hpp" // Packet, StreamKind
+#include "player/range_avio.hpp"   // RangeAvio::Stats
 
 namespace player {
 
@@ -168,6 +169,10 @@ public:
     }
     virtual std::optional<IoSubtitlePacket> pollSubtitlePacket() { return std::nullopt; }
     virtual SubtitleIoState subtitleState() const { return {}; }
+    // Transport evidence for the attempt's HTTP source; nullopt for a local
+    // source or a producer that does not measure. Safe to poll from the frame
+    // thread: the producer publishes a snapshot under its own lock.
+    virtual std::optional<RangeAvio::Stats> ioStats() const { return std::nullopt; }
 
     // Wake blocked work immediately; resource reclamation follows close().
     virtual void cancel(AttemptKey key) noexcept = 0;

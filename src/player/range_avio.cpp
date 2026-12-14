@@ -31,16 +31,23 @@ extern "C" {
 }
 #include <curl/curl.h>
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #ifndef ENOSUP
 #define ENOSUP ENOTSUP
 #endif
 #include <limits>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "media/redact.hpp"
@@ -49,9 +56,15 @@ extern "C" {
 namespace player {
 namespace {
 
-constexpr int64_t kWindow = 256 * 1024;
+// One validated range window. Evidence: a fresh TLS connection per 256 KiB
+// window delivered 6.8 Mbit/s on the device, so a 90.9 Mbit/s remux needed
+// roughly 17 windows/s; 2 MiB carries ~0.18 s of that stream per round trip.
+// With the one prefetched successor this bounds an attempt at 4 MiB resident.
+constexpr int64_t kWindow = 2 * 1024 * 1024;
 constexpr long kMaxRedirects = 10;
 constexpr int64_t kMaxErrorField = 64;
+// Rolling average horizon: the last N validated transfers.
+constexpr size_t kRollingWindows = 8;
 
 // Per-response facts, reset on every status line so a redirect hop cannot
 // leak its Content-Range/validators into the final response.
@@ -67,8 +80,17 @@ struct TransferSink {
     std::vector<uint8_t> body;
     const ResponseMeta* meta = nullptr;
     std::stop_token stop;
+    const std::atomic<bool>* abort = nullptr;
     size_t cap = 0;
     bool overflow = false;
+};
+
+// Cancellation reaches curl through either the attempt's stop token or the
+// internal abort flag (a seek that superseded the transfer). Both are checked
+// by the write and progress callbacks, so neither waits for a body to finish.
+struct TransferControl {
+    std::stop_token stop;
+    const std::atomic<bool>* abort = nullptr;
 };
 
 enum class FetchOutcome { Ok, Cancelled, Refused, Overflow, Transport };
@@ -82,7 +104,7 @@ struct RangeInfo {
 
 size_t writeCb(void* p, size_t n, size_t m, void* u) {
     auto* s = static_cast<TransferSink*>(u);
-    if (s->stop.stop_requested()) return 0;      // abort: cancellation
+    if (s->stop.stop_requested() || (s->abort && s->abort->load())) return 0; // abort
     if (s->meta->status == 200) return 0;        // abort: whole-body response
     const size_t bytes = n * m;
     if (bytes > s->cap - s->body.size()) {
@@ -95,7 +117,8 @@ size_t writeCb(void* p, size_t n, size_t m, void* u) {
 }
 
 int xferinfoCb(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return static_cast<const std::stop_token*>(u)->stop_requested() ? 1 : 0;
+    const auto* c = static_cast<const TransferControl*>(u);
+    return c->stop.stop_requested() || (c->abort && c->abort->load()) ? 1 : 0;
 }
 
 int64_t parseLength(const std::string& v) {
@@ -233,7 +256,7 @@ std::string shortField(const std::string& v) {
 
 struct RangeImpl {
     std::string url;
-    std::vector<uint8_t> window;      // ranged mode
+    std::vector<uint8_t> window;      // ranged mode: window the reader consumes
     int64_t windowPos = 0;            // file offset of window[0]
     int64_t pos = 0;
     uint8_t* avioBuf = nullptr;
@@ -244,6 +267,14 @@ struct RangeImpl {
     std::stop_token stop;
     std::string etag;                 // strong validator, from the locator's responses
     std::string lastModified;
+    // IDENTITY IS PINNED AT THE FIRST ACCEPTED WINDOW. A validator that only
+    // appears on a later window says nothing about the bytes already read, so it
+    // can guard the rest of the stream but can never upgrade this attempt.
+    bool pinned = false;
+    media::IdentityStrength pinnedStrength = media::IdentityStrength::Unknown;
+    std::string pinnedEtag;           // empty unless pinnedStrength == Verified
+    std::string pinnedContentKey;
+    int64_t pinnedSize = -1;
     // LOCATOR CONTINUITY: the effective locator of the first window. Every
     // later window must resolve to the same one.
     std::string origin;
@@ -252,6 +283,35 @@ struct RangeImpl {
     // hop can never relax it.
     bool secure = false;
     std::string lastError;
+
+    // ONE ATTEMPT-OWNED EASY HANDLE. Every window and every redirect hop
+    // reuses this one, so curl keeps its connection, DNS and TLS caches for
+    // the attempt. It is only touched by open() and the worker below, never
+    // concurrently.
+    CURL* easy = nullptr;
+
+    // READ-AHEAD. The worker fetches into `readyBody` while the reader copies
+    // from `window`; with both resident an attempt holds at most 4 MiB.
+    mutable std::mutex m;
+    std::condition_variable cv;
+    std::thread prefetch;
+    bool shutdown = false;
+    std::atomic<bool> abortTransfer{false};
+    uint64_t windowToken = 0; // invalidates a transfer a seek superseded
+    int64_t wantStart = -1;   // window the worker should fetch (-1 = none)
+    uint64_t wantToken = 0;
+    bool inFlight = false;
+    bool ready = false;
+    int64_t readyStart = -1;
+    std::vector<uint8_t> readyBody;
+    int readyError = 0;
+    std::string readyDetail;
+
+    RangeAvio::Stats stats;
+    // Rolling throughput horizon (bytes, elapsed ns) of completed transfers.
+    std::array<std::pair<uint64_t, uint64_t>, kRollingWindows> rolling{};
+    size_t rollingCount = 0;
+    size_t rollingNext = 0;
 };
 
 // Query parameters that carry authentication material only, and so may rotate
@@ -313,10 +373,8 @@ std::string urlContentKey(const std::string& url) {
 // the resource that issued it; a total on its own only says how many bytes
 // arrived from one locator, which any other resource of that length matches.
 static media::IdentityStrength strengthOf(const RangeImpl& im) {
-    if (im.origin.empty()) return media::IdentityStrength::Unknown;
-    if (strongValidator(im.etag)) return media::IdentityStrength::Verified;
-    if (im.size >= 0) return media::IdentityStrength::Uncertain;
-    return media::IdentityStrength::Unknown;
+    if (!im.pinned) return media::IdentityStrength::Unknown;
+    return im.pinnedStrength;
 }
 
 // DURABLE MEDIA IDENTITY, as a digest of the facts behind an opened locator.
@@ -326,65 +384,86 @@ static media::IdentityStrength strengthOf(const RangeImpl& im) {
 static std::string digestOf(const RangeImpl& im, media::IdentityStrength strength) {
     const bool verified = strength == media::IdentityStrength::Verified;
     const std::string facts = std::string(verified ? "verified" : "uncertain") + "\n" +
-                              im.contentKey + "\n" + std::to_string(im.size) + "\n" +
-                              (verified ? im.etag : std::string());
+                              im.pinnedContentKey + "\n" + std::to_string(im.pinnedSize) + "\n" +
+                              (verified ? im.pinnedEtag : std::string());
     return sha256Hex(facts.data(), facts.size());
 }
 
-// One Range GET into `body`. Returns the classified outcome; `detail` names
-// the transport failure for a non-Ok result.
-static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
-                          std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
-                          std::string& detail, std::string& effective) {
-    if (im->stop.stop_requested()) {
-        im->cancelled = true;
-        return FetchOutcome::Cancelled;
-    }
+int64_t steadyNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// The attempt's one easy handle. Stable options are set here; per-transfer data
+// (Range, sink, metadata, error buffer, cancellation) is set by fetch().
+static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
+    if (im->easy) return im->easy;
     CURL* c = curl_easy_init();
     if (!c) {
         detail = "curl_easy_init failed";
-        return FetchOutcome::Transport;
+        return nullptr;
     }
-    TransferSink sink;
-    sink.meta = &meta;
-    sink.stop = im->stop;
-    sink.cap = (size_t)(end - start + 1);
-    char range[64];
-    std::snprintf(range, sizeof(range), "%lld-%lld", (long long)start, (long long)end);
-    struct curl_slist* hdrs = curl_slist_append(nullptr, (std::string("Range: bytes=") + range).c_str());
-    std::string errbuf(CURL_ERROR_SIZE, '\0');
     curl_easy_setopt(c, CURLOPT_URL, im->url.c_str());
-    curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeCb);
-    curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
-    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
-    curl_easy_setopt(c, CURLOPT_HEADERDATA, &meta);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xferinfoCb);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &sink.stop);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, kMaxRedirects);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
-    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
     // Only plain HTTP(S), and the locator's own scheme is a floor for every hop:
     // an https locator may not be redirected to http at any point of the chain.
     // curl then refuses the hop before it issues the request.
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS,
                      im->secure ? (long)CURLPROTO_HTTPS : (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    im->easy = c;
+    return c;
+}
+
+// One Range GET into `body` on the attempt's handle. Returns the classified
+// outcome; `detail` names the transport failure for a non-Ok result.
+static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
+                          std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
+                          std::string& detail, std::string& effective,
+                          const TransferControl& control) {
+    if (control.stop.stop_requested() ||
+        (control.abort && control.abort->load())) {
+        return FetchOutcome::Cancelled;
+    }
+    std::string initDetail;
+    CURL* c = ensureHandle(im, initDetail);
+    if (!c) {
+        detail = initDetail;
+        return FetchOutcome::Transport;
+    }
+    TransferSink sink;
+    sink.meta = &meta;
+    sink.stop = control.stop;
+    sink.abort = control.abort;
+    sink.cap = (size_t)(end - start + 1);
+    char range[64];
+    std::snprintf(range, sizeof(range), "%lld-%lld", (long long)start, (long long)end);
+    std::string errbuf(CURL_ERROR_SIZE, '\0');
+    // Per-transfer options only: the handle (and its connection cache) lives
+    // for the whole attempt.
+    curl_easy_setopt(c, CURLOPT_RANGE, range);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeCb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
+    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, headerCb);
+    curl_easy_setopt(c, CURLOPT_HEADERDATA, &meta);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &control);
+    curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
     const CURLcode rc = curl_easy_perform(c);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
     char* effectiveUrl = nullptr;
     curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &effectiveUrl);
     if (effectiveUrl) effective = effectiveUrl;
-    curl_slist_free_all(hdrs);
-    curl_easy_cleanup(c);
     body = std::move(sink.body);
-    if (sink.stop.stop_requested() || rc == CURLE_ABORTED_BY_CALLBACK) {
-        im->cancelled = true;
+    if (control.stop.stop_requested() || (control.abort && control.abort->load()) ||
+        rc == CURLE_ABORTED_BY_CALLBACK) {
         return FetchOutcome::Cancelled;
     }
     if (meta.status == 200 || http == 200) {
@@ -408,40 +487,65 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     return FetchOutcome::Ok;
 }
 
-// Fill the window at im->pos. 0 ok, <0 AVERROR (AVERROR_EXIT when cancelled).
-static int fillWindow(RangeImpl* im) {
-    if (im->stop.stop_requested()) {
-        im->cancelled = true;
-        im->lastError = "cancelled";
-        return AVERROR_EXIT;
-    }
-    const int64_t start = im->pos;
+// Fetch and validate one window starting at `start`. `token` identifies the
+// request: a seek advances it, so a transfer whose result arrives after the
+// seek is discarded instead of being published as the new position's window.
+// On success `body` holds the validated bytes and continuity/validator state has
+// been advanced; placement (current window or read-ahead slot) is up to the
+// caller. The caller must not hold `im->m`.
+static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
+                            std::vector<uint8_t>& body, std::string& error) {
     int64_t end = 0;
-    if (!addChecked(start, kWindow - 1, end)) {
-        // A wrapped end would look like EOF and be reported as a clean end.
-        im->lastError = "range window overflows at offset " + std::to_string(start);
-        return AVERROR(EIO);
+    {
+        std::lock_guard<std::mutex> lk(im->m);
+        if (im->stop.stop_requested()) {
+            im->cancelled = true;
+            im->lastError = "cancelled";
+            error = im->lastError;
+            return AVERROR_EXIT;
+        }
+        if (!addChecked(start, kWindow - 1, end)) {
+            // A wrapped end would look like EOF and be reported as a clean end.
+            im->lastError = "range window overflows at offset " + std::to_string(start);
+            error = im->lastError;
+            return AVERROR(EIO);
+        }
+        if (im->size >= 0 && end >= im->size) end = im->size - 1;
+        if (end < start) return AVERROR_EOF;
     }
-    if (im->size >= 0 && end >= im->size) end = im->size - 1;
-    if (end < start) return AVERROR_EOF;
 
-    std::vector<uint8_t> body;
+    TransferControl control{im->stop, &im->abortTransfer};
+    std::vector<uint8_t> got;
     long http = 0;
     ResponseMeta meta;
     std::string detail;
     std::string effective;
-    const FetchOutcome outcome = fetch(im, start, end, body, http, meta, detail, effective);
+    const int64_t began = steadyNs();
+    const FetchOutcome outcome =
+        fetch(im, start, end, got, http, meta, detail, effective, control);
+    const int64_t elapsed = steadyNs() - began;
+
+    std::lock_guard<std::mutex> lk(im->m);
     im->httpCode = (int)http;
+    if (token != im->windowToken) {
+        // A seek superseded this transfer: its position belongs to a window the
+        // reader no longer wants, so nothing from it may be published.
+        return AVERROR_EXIT;
+    }
     switch (outcome) {
         case FetchOutcome::Cancelled:
+            if (im->stop.stop_requested()) im->cancelled = true;
             im->lastError = "cancelled";
+            error = im->lastError;
             return AVERROR_EXIT;
         case FetchOutcome::Refused:
         case FetchOutcome::Overflow:
             im->lastError = detail;
+            error = im->lastError;
             return AVERROR(EIO);
         case FetchOutcome::Transport:
             im->lastError = detail + " (HTTP " + std::to_string(http) + ")";
+            error = im->lastError;
             return AVERROR(EIO);
         case FetchOutcome::Ok:
             break;
@@ -449,6 +553,7 @@ static int fillWindow(RangeImpl* im) {
     if (http != 206) {
         im->lastError = "HTTP " + std::to_string(http) + " for range " +
                         std::to_string(start) + "-" + std::to_string(end);
+        error = im->lastError;
         return AVERROR(EIO);
     }
     // Validate the returned range against the request: a server that lies
@@ -456,27 +561,32 @@ static int fillWindow(RangeImpl* im) {
     const RangeInfo info = parseContentRange(meta.contentRange);
     if (!info.ok) {
         im->lastError = "malformed Content-Range \"" + shortField(meta.contentRange) + "\"";
+        error = im->lastError;
         return AVERROR(EIO);
     }
     if (info.start != start) {
         im->lastError = "Content-Range start " + std::to_string(info.start) +
                         " != requested " + std::to_string(start);
+        error = im->lastError;
         return AVERROR(EIO);
     }
     if (info.end > end) {
         im->lastError = "Content-Range end " + std::to_string(info.end) +
                         " beyond requested window end " + std::to_string(end);
+        error = im->lastError;
         return AVERROR(EIO);
     }
     if (info.total >= 0) {
         if (info.end >= info.total) {
             im->lastError = "Content-Range end " + std::to_string(info.end) +
                             " past total " + std::to_string(info.total);
+            error = im->lastError;
             return AVERROR(EIO);
         }
         if (im->size >= 0 && info.total != im->size) {
             im->lastError = "resource total changed mid-stream (" + std::to_string(im->size) +
                             " -> " + std::to_string(info.total) + ")";
+            error = im->lastError;
             return AVERROR(EIO);
         }
     }
@@ -485,19 +595,22 @@ static int fillWindow(RangeImpl* im) {
     if (info.end != windowEnd) {
         im->lastError = "Content-Range end " + std::to_string(info.end) +
                         " != requested window end " + std::to_string(windowEnd);
+        error = im->lastError;
         return AVERROR(EIO);
     }
     const int64_t rangeLen = info.end - info.start + 1;
-    if ((int64_t)body.size() != rangeLen) {
-        im->lastError = body.size() < (size_t)rangeLen
-                            ? "truncated body: " + std::to_string(body.size()) + " of " +
+    if ((int64_t)got.size() != rangeLen) {
+        im->lastError = got.size() < (size_t)rangeLen
+                            ? "truncated body: " + std::to_string(got.size()) + " of " +
                                   std::to_string(rangeLen) + " range bytes"
                             : "body larger than the validated Content-Range";
+        error = im->lastError;
         return AVERROR(EIO);
     }
     if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
         im->lastError = "Content-Length " + std::to_string(meta.contentLength) +
                         " != Content-Range length " + std::to_string(rangeLen);
+        error = im->lastError;
         return AVERROR(EIO);
     }
     // LOCATOR CONTINUITY, checked before any validator from this response is
@@ -517,6 +630,7 @@ static int fillWindow(RangeImpl* im) {
         // on a scheme the locator did not authorize.
         if (!RangeAvio::redirectHopAllowed(im->secure, effective)) {
             im->lastError = "effective resource downgraded from https to " + show(origin);
+            error = im->lastError;
             return AVERROR(EIO);
         }
         const std::string key = urlContentKey(effective);
@@ -529,6 +643,7 @@ static int fillWindow(RangeImpl* im) {
             im->lastError = "effective resource changed across requests: content selector " +
                             shortField(sha256Hex(im->contentKey.data(), im->contentKey.size())) +
                             " -> " + shortField(sha256Hex(key.data(), key.size()));
+            error = im->lastError;
             return AVERROR(EIO);
         }
     }
@@ -536,33 +651,110 @@ static int fillWindow(RangeImpl* im) {
     // same locator are different, so continuing would splice two resources. A
     // validator that first appears says nothing about earlier windows, but
     // once held it must stay present and equal: losing it drops the proof.
-    const auto checkValidator = [&](const std::string& got, std::string& held, const char* name) {
+    const auto checkValidator = [&](const std::string& observed, std::string& held,
+                                    const char* name) {
         if (held.empty()) {
-            if (!got.empty()) held = got;
+            if (!observed.empty()) held = observed;
             return true;
         }
-        if (got == held) return true;
+        if (observed == held) return true;
         im->lastError = std::string("resource changed mid-stream: ") + name + " " +
                         shortField(held) +
-                        (got.empty() ? " is missing from this response"
-                                     : " -> " + shortField(got));
+                        (observed.empty() ? " is missing from this response"
+                                          : " -> " + shortField(observed));
         return false;
     };
-    if (!checkValidator(meta.etag, im->etag, "ETag")) return AVERROR(EIO);
-    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) return AVERROR(EIO);
+    if (!checkValidator(meta.etag, im->etag, "ETag")) {
+        error = im->lastError;
+        return AVERROR(EIO);
+    }
+    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) {
+        error = im->lastError;
+        return AVERROR(EIO);
+    }
 
     im->ranged = true;
     if (info.total >= 0) im->size = info.total;
-    im->window = std::move(body);
-    im->windowPos = start;
+    if (!im->pinned) {
+        im->pinned = true;
+        im->pinnedContentKey = im->contentKey;
+        im->pinnedSize = im->size;
+        im->pinnedStrength = im->origin.empty()
+                                 ? media::IdentityStrength::Unknown
+                                 : strongValidator(im->etag)
+                                       ? media::IdentityStrength::Verified
+                                       : im->size >= 0 ? media::IdentityStrength::Uncertain
+                                                       : media::IdentityStrength::Unknown;
+        if (im->pinnedStrength == media::IdentityStrength::Verified) im->pinnedEtag = im->etag;
+    }
+    // Throughput evidence: one sample per validated transfer, the average over
+    // the last kRollingWindows.
+    im->stats.bytesTransferred += (uint64_t)rangeLen;
+    im->stats.windows++;
+    im->rolling[im->rollingNext] = {(uint64_t)rangeLen, (uint64_t)std::max<int64_t>(0, elapsed)};
+    im->rollingNext = (im->rollingNext + 1) % kRollingWindows;
+    if (im->rollingCount < kRollingWindows) im->rollingCount++;
+    uint64_t rollingBytes = 0;
+    uint64_t rollingNs = 0;
+    for (size_t i = 0; i < im->rollingCount; ++i) {
+        rollingBytes += im->rolling[i].first;
+        rollingNs += im->rolling[i].second;
+    }
+    im->stats.rollingWindows = im->rollingCount;
+    im->stats.averageBytesPerSecond =
+        rollingNs == 0 ? 0.0 : (double)rollingBytes * 1e9 / (double)rollingNs;
+    im->stats.windowBytes = kWindow;
+    body = std::move(got);
     // lastError describes the most recent transfer: a later success clears it,
     // so a stale failure cannot turn a genuine end of input into a fault.
     im->lastError.clear();
     return 0;
 }
 
+// The read-ahead worker: fetch the window the reader asked for while the
+// reader consumes the current one. It never runs two transfers at once (one
+// easy handle), and a seek advances `windowToken` so a superseded result is
+// discarded instead of being published under the new position.
+static void prefetchMain(RangeImpl* im, std::stop_token stop) {
+    for (;;) {
+        int64_t start = -1;
+        uint64_t token = 0;
+        {
+            std::unique_lock<std::mutex> lk(im->m);
+            im->cv.wait(lk, [&] {
+                return im->shutdown || stop.stop_requested() ||
+                       (im->wantStart >= 0 && !im->ready && !im->inFlight);
+            });
+            if (im->shutdown || stop.stop_requested()) return;
+            start = im->wantStart;
+            token = im->wantToken;
+            im->inFlight = true;
+            im->abortTransfer.store(false);
+        }
+        std::vector<uint8_t> body;
+        std::string detail;
+        const int rc = fetchAndValidate(im, start, token, body, detail);
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            im->inFlight = false;
+            if (!im->shutdown && token == im->windowToken) {
+                im->ready = true;
+                im->readyStart = start;
+                im->readyBody = std::move(body);
+                im->readyError = rc;
+                im->readyDetail = std::move(detail);
+                // The window is owed to the reader now; the reader schedules the
+                // successor when it adopts this one. A failure is never refetched.
+                im->wantStart = -1;
+            }
+        }
+        im->cv.notify_all();
+    }
+}
+
 static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
     RangeImpl* im = static_cast<RangeImpl*>(opaque);
+    std::unique_lock<std::mutex> lk(im->m);
     // No stale success after cancellation, even from an already buffered window.
     if (im->cancelled || im->stop.stop_requested()) {
         im->cancelled = true;
@@ -570,22 +762,74 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
         return AVERROR_EXIT;
     }
     if (im->size >= 0 && im->pos >= im->size) return AVERROR_EOF;
-    const int64_t inWin = im->pos - im->windowPos;
+    int64_t inWin = im->pos - im->windowPos;
     if (inWin < 0 || inWin >= (int64_t)im->window.size()) {
-        int rc = fillWindow(im);
-        if (rc < 0) return rc;
-        if (im->window.empty()) return AVERROR_EOF;
+        const int64_t waitBegan = steadyNs();
+        // The window for im->pos is not resident: adopt the read-ahead one, or
+        // request it and wait. Every branch re-checks cancellation because a
+        // waiting read must wake on stop, not on the next transfer boundary.
+        for (;;) {
+            if (im->cancelled || im->stop.stop_requested()) {
+                im->cancelled = true;
+                im->lastError = "cancelled";
+                return AVERROR_EXIT;
+            }
+            if (im->ready) {
+                if (im->readyStart == im->pos) {
+                    im->window = std::move(im->readyBody);
+                    im->windowPos = im->readyStart;
+                    im->ready = false;
+                    im->stats.prefetchedWindows++;
+                    const int rc = im->readyError;
+                    if (rc < 0) {
+                        if (!im->readyDetail.empty()) im->lastError = im->readyDetail;
+                        return rc;
+                    }
+                    break;
+                }
+                // A read-ahead window for another position: drop it and request
+                // the one this read needs.
+                im->ready = false;
+                im->readyBody.clear();
+            }
+            if (im->wantStart != im->pos || im->wantToken != im->windowToken ||
+                im->wantStart < 0) {
+                // A transfer for another position must not hold this read up: it
+                // is aborted and its result invalidated by the token change.
+                if (im->inFlight) im->abortTransfer.store(true);
+                im->windowToken++;
+                im->wantStart = im->pos;
+                im->wantToken = im->windowToken;
+                im->cv.notify_all();
+            }
+            im->cv.wait_for(lk, std::chrono::milliseconds(100));
+        }
+        im->stats.waitNs += (uint64_t)std::max<int64_t>(0, steadyNs() - waitBegan);
+        // Prefetch the successor while this window is consumed.
+        if (im->size < 0 || im->windowPos + (int64_t)im->window.size() < im->size) {
+            im->wantStart = im->windowPos + (int64_t)im->window.size();
+            im->wantToken = im->windowToken;
+            im->cv.notify_all();
+        } else {
+            im->wantStart = -1;
+        }
+        inWin = im->pos - im->windowPos;
+        if (inWin < 0 || inWin >= (int64_t)im->window.size()) return AVERROR(EIO);
     }
     const int64_t off = im->pos - im->windowPos;
-    int64_t avail = (int64_t)im->window.size() - off;
-    int n = (int)std::min<int64_t>(avail, bufSize);
+    const int64_t avail = (int64_t)im->window.size() - off;
+    const int n = (int)std::min<int64_t>(avail, bufSize);
+    const int64_t began = steadyNs();
     std::memcpy(buf, im->window.data() + off, n);
+    im->stats.copyNs += (uint64_t)std::max<int64_t>(0, steadyNs() - began);
+    im->stats.bytesRead += (uint64_t)n;
     im->pos += n;
     return n;
 }
 
 static int64_t seekCb(void* opaque, int64_t offset, int whence) {
     RangeImpl* im = static_cast<RangeImpl*>(opaque);
+    std::lock_guard<std::mutex> lk(im->m);
     if (whence & AVSEEK_SIZE) {
         if (im->size >= 0) return im->size;
         return AVERROR(ENOSUP);
@@ -600,11 +844,21 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
     if (!ok) return AVERROR(EOVERFLOW);
     if (absPos < 0) return AVERROR(EINVAL);
     im->pos = absPos;
-    // Inside the current window: keep it. Outside: drop (next read refills).
+    // Inside the current window: keep it, and the read-ahead window at the old
+    // successor position is still the next window this read will need. Outside:
+    // drop it and invalidate any transfer for the old position, so its bytes
+    // can never be adopted as the new position's window.
     const int64_t off = absPos - im->windowPos;
     if (off < 0 || off >= (int64_t)im->window.size()) {
         im->window.clear();
         im->windowPos = absPos;
+        im->windowToken++;
+        im->wantStart = -1;
+        im->wantToken = im->windowToken;
+        im->ready = false;
+        im->readyBody.clear();
+        im->abortTransfer.store(true);
+        im->cv.notify_all();
     }
     return absPos;
 }
@@ -616,57 +870,126 @@ void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
 
 bool RangeAvio::open(const std::string& url, std::string& error) {
     close();
-    impl_->url = url;
-    impl_->lastError.clear(); impl_->httpCode = 0; impl_->size = -1; impl_->ranged = false;
-    impl_->pos = 0; impl_->window.clear(); impl_->windowPos = 0;
-    impl_->cancelled = false; impl_->etag.clear(); impl_->lastModified.clear();
-    impl_->origin.clear(); impl_->contentKey.clear();
+    auto* im = impl_.get();
+    // The stop token belongs to the attempt and was set before open().
+    const std::stop_token stop = im->stop;
+    im->url = url;
+    im->window.clear(); im->windowPos = 0; im->pos = 0;
+    im->lastError.clear(); im->httpCode = 0; im->size = -1; im->ranged = false;
+    im->cancelled = false; im->etag.clear(); im->lastModified.clear();
+    im->pinned = false; im->pinnedStrength = media::IdentityStrength::Unknown;
+    im->pinnedEtag.clear(); im->pinnedContentKey.clear(); im->pinnedSize = -1;
+    im->origin.clear(); im->contentKey.clear();
+    im->shutdown = false; im->abortTransfer.store(false);
+    im->windowToken = 1; im->wantStart = -1; im->wantToken = im->windowToken;
+    im->inFlight = false; im->ready = false; im->readyStart = -1;
+    im->readyBody.clear(); im->readyError = 0; im->readyDetail.clear();
+    im->stats = RangeAvio::Stats{};
+    im->stats.windowBytes = kWindow;
+    im->rollingCount = 0; im->rollingNext = 0;
     // The transport policy belongs to the locator we were asked to open, not to
     // whatever a redirect resolves to: an https locator never downgrades.
-    impl_->secure = secureLocator(url);
+    im->secure = secureLocator(url);
     curl_global_init(CURL_GLOBAL_DEFAULT);
-    impl_->avioBuf = (uint8_t*)av_malloc(64 * 1024);
-    if (!impl_->avioBuf) { error = "range-avio: av_malloc failed"; return false; }
-    ctx_ = avio_alloc_context(impl_->avioBuf, 64 * 1024, 0, impl_.get(), readPacket, nullptr, seekCb);
+    std::string handleDetail;
+    if (!ensureHandle(im, handleDetail)) {
+        error = "range-avio: " + handleDetail;
+        return false;
+    }
+    im->avioBuf = (uint8_t*)av_malloc(64 * 1024);
+    if (!im->avioBuf) { error = "range-avio: av_malloc failed"; close(); return false; }
+    ctx_ = avio_alloc_context(im->avioBuf, 64 * 1024, 0, im, readPacket, nullptr, seekCb);
     if (!ctx_) { error = "range-avio: avio_alloc_context failed"; close(); return false; }
     ctx_->seekable = AVIO_SEEKABLE_NORMAL;
-    // Probe first window now so HTTP errors surface at open, not mid-read.
-    impl_->pos = 0;
-    if (fillWindow(impl_.get()) < 0) {
+    // Probe the first window now so HTTP errors surface at open, not mid-read.
+    // The same handle then serves every later window of this attempt.
+    std::vector<uint8_t> body;
+    std::string detail;
+    if (fetchAndValidate(im, 0, im->windowToken, body, detail) < 0) {
         // URL may carry credentials/signature: never echo it.
-        error = impl_->cancelled ? "range-avio open cancelled"
-                                 : "range-avio open failed: " + impl_->lastError;
+        error = im->cancelled ? "range-avio open cancelled"
+                              : "range-avio open failed: " + im->lastError;
         close();
         return false;
     }
-    impl_->pos = 0;
+    {
+        std::lock_guard<std::mutex> lk(im->m);
+        im->window = std::move(body);
+        im->windowPos = 0;
+        im->pos = 0;
+        const int64_t next = im->windowPos + (int64_t)im->window.size();
+        if (im->size < 0 || next < im->size) {
+            im->wantStart = next;
+            im->wantToken = im->windowToken;
+        }
+    }
+    im->prefetch = std::thread([im, stop] { prefetchMain(im, stop); });
     return true;
 }
 
 int RangeAvio::httpCode() const { return impl_ ? impl_->httpCode : 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return impl_ ? impl_->lastError : kEmpty; }
-bool RangeAvio::ranged() const { return impl_ && impl_->ranged; }
+bool RangeAvio::ranged() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->ranged;
+}
 std::string RangeAvio::resourceIdentity() const {
-    if (!impl_ || !impl_->ranged) return {};
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->m);
+    if (!impl_->ranged) return {};
     const media::IdentityStrength strength = strengthOf(*impl_);
     return strength == media::IdentityStrength::Verified ? digestOf(*impl_, strength)
                                                          : std::string();
 }
 media::IdentityStrength RangeAvio::identityStrength() const {
-    return impl_ && impl_->ranged ? strengthOf(*impl_) : media::IdentityStrength::Unknown;
+    if (!impl_) return media::IdentityStrength::Unknown;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->ranged ? strengthOf(*impl_) : media::IdentityStrength::Unknown;
 }
 std::string RangeAvio::uncertainIdentity() const {
-    if (!impl_ || !impl_->ranged) return {};
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->m);
+    if (!impl_->ranged) return {};
     const media::IdentityStrength strength = strengthOf(*impl_);
     return strength == media::IdentityStrength::Uncertain ? digestOf(*impl_, strength)
                                                           : std::string();
 }
-bool RangeAvio::cancelled() const { return impl_ && impl_->cancelled; }
-int64_t RangeAvio::size() const { return impl_ ? impl_->size : -1; }
+bool RangeAvio::cancelled() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->cancelled;
+}
+int64_t RangeAvio::size() const {
+    if (!impl_) return -1;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->size;
+}
+RangeAvio::Stats RangeAvio::stats() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->stats;
+}
 
 void RangeAvio::releaseContext() { ctx_ = nullptr; }
 
 void RangeAvio::close() {
+    if (impl_) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->m);
+            impl_->shutdown = true;
+            impl_->wantStart = -1;
+            impl_->abortTransfer.store(true);
+        }
+        impl_->cv.notify_all();
+        if (impl_->prefetch.joinable()) impl_->prefetch.join();
+        // The handle is attempt-owned: destroy it only after the worker that
+        // used it has stopped, never while a transfer is in flight.
+        if (impl_->easy) {
+            curl_easy_cleanup(impl_->easy);
+            impl_->easy = nullptr;
+        }
+    }
     // FFmpeg does not own a caller-supplied AVIO buffer: it must be
     // freed here (pinned FFmpeg leaves it to the embedder).
     if (ctx_) {
@@ -677,7 +1000,10 @@ void RangeAvio::close() {
     }
     if (impl_) {
         if (impl_->avioBuf) { av_free(impl_->avioBuf); impl_->avioBuf = nullptr; }
+        std::lock_guard<std::mutex> lk(impl_->m);
         impl_->window.clear();
+        impl_->readyBody.clear();
+        impl_->ready = false;
         impl_->pos = 0;
     }
     // curl_global_cleanup omitted: one-shot process, and global state
@@ -703,5 +1029,6 @@ media::IdentityStrength RangeAvio::identityStrength() const {
 std::string RangeAvio::uncertainIdentity() const { return {}; }
 bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }
+RangeAvio::Stats RangeAvio::stats() const { return {}; }
 } // namespace player
 #endif // SILO_HAVE_LIBCURL
