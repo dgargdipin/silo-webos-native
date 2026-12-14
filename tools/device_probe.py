@@ -198,8 +198,16 @@ def wait_until(pred, seconds, label):
 
 
 def open_uri(uri):
-    """Select the newest source row (Down moves to the list) and play it."""
-    key("down", 0.3)
+    """Focus a source row and play it.
+
+    The list always ends with the "+ Add source" row, so a blind Down can land
+    on the editor instead of the movie. Read the focus and move deliberately.
+    """
+    for _ in range(4):
+        focus = obs().get("focus") or ""
+        if focus.startswith("source-") and focus != "source-add":
+            break
+        key("up" if focus == "source-add" else "down", 0.3)
     key("enter", 0.5)
     return wait_until(lambda o: o["route"] == "player" and o["phase"] not in (None, "terminal"),
                       20, "open")
@@ -321,9 +329,18 @@ def scenario_subs():
     note(step="subtitles", **subs)
     results.append(("subtitle state is exported", bool(subs)))
     opened = activate("subtitles")
-    note(step="subtitle-menu", opened=opened,
-         menu=(player(state()).get("hud") or {}).get("menu"))
+    note(step="subtitle-menu", opened=opened, focus=obs().get("focus"))
     results.append(("the subtitle menu opens from the HUD", opened))
+    if opened:
+        # Off is the first row, so the first track is one Down away; choosing it
+        # must produce a rendered ASS frame, not a silent nothing.
+        key("down", 0.4)
+        key("enter", 1.5)
+        subs = (player(state()).get("subtitles") or {})
+        note(step="subtitle-selected", **subs)
+        results.append(("selecting the ASS track renders through libass",
+                        subs.get("backend") == "ass" and subs.get("selected") is not None))
+        results.append(("the cue becomes visible", subs.get("visible") is True))
     leave_player()
     return results
 
