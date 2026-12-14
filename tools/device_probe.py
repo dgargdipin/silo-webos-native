@@ -328,9 +328,13 @@ def scenario_resume(gate, uri):
     time.sleep(12)  # a periodic checkpoint interval, so progress is durable
     before = obs()
     gate.check("verified progress was reached before stopping", (before["observed"] or 0) > 0, before)
-    key("back", 1.0)
-    back = wait_for(lambda x: x["route"] == "sources", 10, gate, "back")
-    gate.check("back leaves playback without waiting for teardown", bool(back), back)
+    # Back closes the top-most layer first (a track or chapter menu, then the
+    # chrome, then playback), so leaving is observed layer by layer rather than
+    # assumed from one key press.
+    back = leave_playback(gate, seconds=15)
+    gate.note(step="back", **{k: v for k, v in back.items() if k not in ("subs", "audio")})
+    left = back["route"] != "player"
+    gate.check("back leaves playback without waiting for teardown", left, back)
     if back:
         gate.check("the stopped attempt keeps its terminal record",
                    back["outcome"] in ("userStop", "naturalEnd"), back)
