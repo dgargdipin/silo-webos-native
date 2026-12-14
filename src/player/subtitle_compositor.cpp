@@ -153,7 +153,8 @@ size_t SubtitleCompositor::activeCues(int64_t presentationNs) const {
 bool SubtitleCompositor::open(const Config& cfg, SubtitleError& error, std::string& detail) {
     close();
     cfg_ = cfg;
-    if (cfg_.width <= 0 || cfg_.height <= 0 || cfg_.sourceWidth <= 0 || cfg_.sourceHeight <= 0) {
+    if (cfg_.canvasWidth <= 0 || cfg_.canvasHeight <= 0 || cfg_.sourceWidth <= 0 ||
+        cfg_.sourceHeight <= 0) {
         error = SubtitleError::Malformed;
         detail = "subtitle canvas has no usable size";
         return false;
@@ -174,8 +175,8 @@ bool SubtitleCompositor::open(const Config& cfg, SubtitleError& error, std::stri
         detail = "libass renderer could not be initialized";
         return false;
     }
-    ass_set_frame_size(impl_->renderer, cfg_.width, cfg_.height);
-    ass_set_storage_size(impl_->renderer, cfg_.width, cfg_.height);
+    ass_set_frame_size(impl_->renderer, cfg_.canvasWidth, cfg_.canvasHeight);
+    ass_set_storage_size(impl_->renderer, cfg_.canvasWidth, cfg_.canvasHeight);
     ass_set_pixel_aspect(impl_->renderer, 1.0);
     ass_set_margins(impl_->renderer, 0, 0, 0, 0);
     ass_set_use_margins(impl_->renderer, 0);
@@ -222,10 +223,10 @@ bool SubtitleCompositor::useDefaultStyle(SubtitleError& error, std::string& deta
         return false;
     }
     if (impl_->headerSeen) return true;
-    const int size = std::max(16, cfg_.height * 48 / 1080);
+    const int size = std::max(16, cfg_.canvasHeight * 48 / 1080);
     std::string header =
-        "[Script Info]\nScriptType: v4.00+\nPlayResX: " + std::to_string(cfg_.width) +
-        "\nPlayResY: " + std::to_string(cfg_.height) +
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: " + std::to_string(cfg_.canvasWidth) +
+        "\nPlayResY: " + std::to_string(cfg_.canvasHeight) +
         "\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, "
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
@@ -412,13 +413,14 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     for (const SubtitleBitmapRect& cue : bitmapCues_) {
         if (nowMs < cue.startMs || nowMs >= cue.startMs + cue.durationMs) continue;
         Layer layer;
-        // Position, extent and pixels are scaled together: a bitmap authored on
-        // a smaller canvas than the video would otherwise draw unscaled pixels
-        // in a scaled rect, losing its last word off the frame edge.
-        layer.x = (int)((int64_t)cue.x * cfg_.width / cfg_.sourceWidth);
-        layer.y = (int)((int64_t)cue.y * cfg_.height / cfg_.sourceHeight);
-        layer.w = std::max(1, (int)((int64_t)cue.w * cfg_.width / cfg_.sourceWidth));
-        layer.h = std::max(1, (int)((int64_t)cue.h * cfg_.height / cfg_.sourceHeight));
+        // Position, extent and pixels are scaled together from the canvas the
+        // cue is authored on to the layout canvas: a bitmap authored on a
+        // smaller canvas would otherwise draw unscaled pixels in a scaled rect,
+        // losing its last word off the canvas edge.
+        layer.x = (int)((int64_t)cue.x * cfg_.canvasWidth / cfg_.sourceWidth);
+        layer.y = (int)((int64_t)cue.y * cfg_.canvasHeight / cfg_.sourceHeight);
+        layer.w = std::max(1, (int)((int64_t)cue.w * cfg_.canvasWidth / cfg_.sourceWidth));
+        layer.h = std::max(1, (int)((int64_t)cue.h * cfg_.canvasHeight / cfg_.sourceHeight));
         layer.srcW = cue.w;
         layer.srcH = cue.h;
         layer.rgba = cue.rgba.data();
@@ -429,14 +431,15 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     frame.visible = true;
     frame.cueStartMs = cueStartMs;
     frame.cueEndMs = cueEndMs;
-    // Clip every layer to the video frame and compose the union of them: the
-    // overlay submission is one quad, not one per glyph.
-    int x0 = cfg_.width, y0 = cfg_.height, x1 = 0, y1 = 0;
+    // Clip every layer to the canvas and compose their union bounding box: the
+    // overlay submission is one quad, not one per glyph, and its cost follows
+    // the cue rather than the frame.
+    int x0 = cfg_.canvasWidth, y0 = cfg_.canvasHeight, x1 = 0, y1 = 0;
     for (const Layer& layer : layers) {
         x0 = std::min(x0, std::max(0, layer.x));
         y0 = std::min(y0, std::max(0, layer.y));
-        x1 = std::max(x1, std::min(cfg_.width, layer.x + layer.w));
-        y1 = std::max(y1, std::min(cfg_.height, layer.y + layer.h));
+        x1 = std::max(x1, std::min(cfg_.canvasWidth, layer.x + layer.w));
+        y1 = std::max(y1, std::min(cfg_.canvasHeight, layer.y + layer.h));
     }
     if (x1 <= x0 || y1 <= y0) {
         frame.visible = false;

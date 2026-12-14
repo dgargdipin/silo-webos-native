@@ -1213,4 +1213,49 @@ TEST_CASE("subtitle service: visibility requires a display that took the frame")
     CHECK(harness.worker.waitClosed(harness.key, 10000ms));
 }
 
+TEST_CASE("the published rect matches the composited bbox") {
+    // subs-dense.mkv is a 320x180 video on a 1920x1080 panel: the cue is laid out
+    // for the display canvas, and /state publishes that very box, so the drawn
+    // quad and the evidence cannot disagree about where the cue is.
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 130));
+    REQUIRE(harness.subtitle >= 0);
+
+    player::SubtitleService::Config config = serviceConfig();
+    config.displayWidth = 1920;
+    config.displayHeight = 1080;
+    config.videoWidth = 320;
+    config.videoHeight = 180;
+    player::SubtitleService service(harness.worker, config);
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(2000000000));
+
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    service.present(frame.renderSerial);
+
+    const player::SubtitleService::State state = service.state();
+    REQUIRE(state.visible);
+    const nlohmann::json published = nlohmann::json::parse(player::subtitleStateJson(state));
+    REQUIRE(published["rect"].is_object());
+    CHECK(published["rect"]["x"] == frame.x);
+    CHECK(published["rect"]["y"] == frame.y);
+    CHECK(published["rect"]["w"] == frame.width);
+    CHECK(published["rect"]["h"] == frame.height);
+    // The box is display-relative: a bottom-centred line under the panel's
+    // midline, in the display's own pixels instead of the 320x180 video's.
+    CHECK(frame.y + frame.height / 2 > 1080 / 2);
+    CHECK(frame.height > 24);
+    CHECK(frame.x + frame.width <= 1920);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
 #endif // SILO_HAVE_FFMPEG && SILO_HAVE_LIBASS

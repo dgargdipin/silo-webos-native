@@ -133,7 +133,9 @@ public:
     void clearOverlay();
     // Playback subtitle overlay (SubtitleService's composed frame): drawn above
     // the exported video plane and below the HUD, at most one quad per frame,
-    // and uploaded only when the render serial changes. An invisible frame
+    // and uploaded only when the render serial changes. The quad is drawn at the
+    // frame's own canvas rect with no further scaling, so the compositor's
+    // canvas is the surface (the display), not the video. An invisible frame
     // withdraws the quad at once, so a seek or "off" clears immediately instead
     // of leaving the previous cue on the new picture. Thread-safe: the frame
     // thread calls it, render() uploads.

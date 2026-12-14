@@ -926,6 +926,11 @@ int main(int argc, char** argv) {
             // nothing and says so ("no_font") instead of showing text.
             sessionConfig.subtitleFontPath =
                 fontLoaded ? textEngine.fontPath() : appDir + "/DejaVuSans.ttf";
+            // The subtitle canvas is the display surface, not the video: a cue
+            // laid out for a 320x180 stream would land tiny in the corner of
+            // the panel.
+            sessionConfig.displayWidth = surface.width();
+            sessionConfig.displayHeight = surface.height();
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
             // Bound once per attempt: the session hands over each newly composed

@@ -882,6 +882,46 @@ TEST_CASE("m3 session unknown duration does not invent a timeline") {
     CHECK(f.session->snapshot().durationNs == 0);
 }
 
+TEST_CASE("an unknown display size degrades visibly") {
+    // The canvas is the display surface (libass positions cues, scales fonts and
+    // applies margins against it), so a caller that observed no display size
+    // falls back to the routed video. That substitution is published as a
+    // degradation reason instead of leaving a silently thumbnail-scale layout.
+    const auto degradationFor = [](int displayWidth, int displayHeight, const char* codec) {
+        media::SessionConfig config;
+        config.displayWidth = displayWidth;
+        config.displayHeight = displayHeight;
+        // The face the renderer registers: a text track needs one to install.
+        config.subtitleFontPath = fixture("DejaVuSans.ttf");
+        SessionFixture f(config);
+        f.io.inventory = mediaInventoryWithSubtitle();
+        f.io.inventory->streams.front().width = 1920;
+        f.io.inventory->streams.front().height = 1080;
+        f.io.inventory->streams.back().codecName = codec;
+        REQUIRE(f.session->open(SessionFixture::request(), f.error));
+        REQUIRE(f.tickTo(media::SessionPhase::Playing));
+        REQUIRE(f.session->selectSubtitle(3));
+        for (int i = 0; i < 400 && f.session->subtitleSelection().applied != 3; ++i) {
+            f.session->tick(f.nowNs);
+            f.nowNs += 1000000;
+            std::this_thread::sleep_for(2ms);
+        }
+        REQUIRE(f.session->subtitleSelection().applied == 3);
+        const std::string degradation = f.session->subtitleState().degradation;
+        REQUIRE(f.session->stop(f.error));
+        return degradation;
+    };
+
+    // A known display is the canvas: nothing was substituted, so nothing is
+    // published as degraded.
+    CHECK(degradationFor(1920, 1080, "pgssub").empty());
+    // An unknown display says why the layout is not the display's.
+    CHECK(degradationFor(0, 0, "pgssub") == "display_canvas_unknown");
+    // Both substitutions at once are both published, so neither reason hides the
+    // other for a plain-text track on a caller with no display size.
+    CHECK(degradationFor(0, 0, "subrip") == "built_in_style,display_canvas_unknown");
+}
+
 TEST_CASE("a seek and an off withdraw the subtitle overlay on the same call") {
     SessionFixture f;
     f.io.inventory = mediaInventoryWithSubtitle();

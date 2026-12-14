@@ -422,13 +422,24 @@ struct SubtitleService::Impl {
         }
         ensureDefaultFont();
         const bool bitmap = decoderCandidate->isBitmapCodec();
+        // The layout canvas is the display surface, not the video: libass
+        // positions cues, scales fonts and applies margins against it, so a
+        // 320x180 video on a 1080p panel still lands bottom-centre at a
+        // readable size. An unobserved display falls back to the routed video
+        // and is published, never a silent thumbnail layout.
+        const bool displayKnown = cfg.displayWidth > 0 && cfg.displayHeight > 0;
         SubtitleCompositor candidate;
         SubtitleError error = SubtitleError::None;
         SubtitleCompositor::Config cc;
-        cc.width = cfg.canvasWidth;
-        cc.height = cfg.canvasHeight;
-        cc.sourceWidth = taken.stream.width > 0 ? taken.stream.width : cfg.canvasWidth;
-        cc.sourceHeight = taken.stream.height > 0 ? taken.stream.height : cfg.canvasHeight;
+        if (displayKnown) {
+            cc.canvasWidth = cfg.displayWidth;
+            cc.canvasHeight = cfg.displayHeight;
+        } else if (cfg.videoWidth > 0 && cfg.videoHeight > 0) {
+            cc.canvasWidth = cfg.videoWidth;
+            cc.canvasHeight = cfg.videoHeight;
+        }
+        cc.sourceWidth = taken.stream.width > 0 ? taken.stream.width : cc.canvasWidth;
+        cc.sourceHeight = taken.stream.height > 0 ? taken.stream.height : cc.canvasHeight;
         if (!candidate.open(cc, error, detail)) {
             failedInstall(taken, error, detail);
             return;
@@ -492,8 +503,14 @@ struct SubtitleService::Impl {
             // A text track that carries no script of its own (an external SRT or
             // WebVTT) has no styling to honour: it is drawn with the built-in
             // style, and that substitution is published instead of looking
-            // authored.
-            degradation = (!bitmap && !styled) ? std::string("built_in_style") : std::string();
+            // authored. A canvas that had to fall back to the video is the same
+            // kind of fact and is published beside it.
+            degradation.clear();
+            if (!bitmap && !styled) degradation = "built_in_style";
+            if (!displayKnown) {
+                if (!degradation.empty()) degradation += ',';
+                degradation += "display_canvas_unknown";
+            }
             // A restored previous selection keeps the reason the refused one
             // published: putting the old track back does not retract it.
             if (!taken.restoring) {

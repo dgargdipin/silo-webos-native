@@ -70,6 +70,12 @@ struct SessionConfig {
     // path that is not a readable face refuses a text selection with
     // SubtitleError::NoFont instead of drawing nothing.
     std::string subtitleFontPath;
+    // The display surface the subtitles are laid out against: libass positions
+    // cues, scales fonts and applies margins against the canvas, so it is the
+    // screen and not the video. 0 = the caller observed no display size: the
+    // canvas falls back to the routed video and says so in `degradation`.
+    int displayWidth = 1920;
+    int displayHeight = 1080;
 };
 
 struct SessionSnapshot {

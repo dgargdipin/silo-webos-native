@@ -47,8 +47,9 @@ struct Fixture {
     player::SubtitleError error = player::SubtitleError::None;
     std::string detail;
 
-    explicit Fixture(const std::string& header) {
-        REQUIRE(compositor.open(openConfig(), error, detail));
+    explicit Fixture(const std::string& header,
+                     player::SubtitleCompositor::Config config = openConfig()) {
+        REQUIRE(compositor.open(config, error, detail));
         compositor.addFont("DejaVuSans.ttf", readFixture("DejaVuSans.ttf"));
         std::vector<uint8_t> script(header.begin(), header.end());
         REQUIRE(compositor.processCodecPrivate(script, error, detail));
@@ -56,8 +57,8 @@ struct Fixture {
 
     static player::SubtitleCompositor::Config openConfig() {
         player::SubtitleCompositor::Config config;
-        config.width = kWidth;
-        config.height = kHeight;
+        config.canvasWidth = kWidth;
+        config.canvasHeight = kHeight;
         config.sourceWidth = kWidth;
         config.sourceHeight = kHeight;
         config.defaultFontFamily = "DejaVu Sans";
@@ -341,8 +342,8 @@ TEST_CASE("subtitle compositor: a downscaled bitmap cue keeps its last word") {
     player::SubtitleError error = player::SubtitleError::None;
     std::string detail;
     player::SubtitleCompositor::Config config;
-    config.width = 320;
-    config.height = 180;
+    config.canvasWidth = 320;
+    config.canvasHeight = 180;
     config.sourceWidth = 640;
     config.sourceHeight = 360;
     REQUIRE(compositor.open(config, error, detail));
@@ -375,8 +376,8 @@ TEST_CASE("subtitle compositor: a downscaled bitmap cue keeps its last word") {
     CHECK(frame.y == 150);
     CHECK(frame.width == 100);
     CHECK(frame.height == 30);
-    CHECK(frame.x + frame.width <= config.width);
-    CHECK(frame.y + frame.height <= config.height);
+    CHECK(frame.x + frame.width <= config.canvasWidth);
+    CHECK(frame.y + frame.height <= config.canvasHeight);
     // The final word (the red tail) is inside the composed frame, at its right
     // edge, instead of being cut off past the canvas.
     const uint8_t* tail = pixelAt(frame, frame.x + frame.width - 1, frame.y + frame.height / 2);
@@ -388,6 +389,75 @@ TEST_CASE("subtitle compositor: a downscaled bitmap cue keeps its last word") {
     REQUIRE(head != nullptr);
     CHECK(head[1] > 200); // green
     CHECK(head[0] < 60);
+}
+
+TEST_CASE("subtitle compositor: the subtitle canvas is the display, not the video") {
+    // A cue is authored on the video's own 320x180 canvas and the canvas is the
+    // 1920x1080 panel: position and extent are mapped source -> canvas and the
+    // canvas is drawn 1:1, so a cue covering the video covers the display and a
+    // quarter-canvas cue lands on the display's quarter.
+    player::SubtitleCompositor compositor;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    player::SubtitleCompositor::Config config;
+    config.canvasWidth = 1920;
+    config.canvasHeight = 1080;
+    config.sourceWidth = 320;
+    config.sourceHeight = 180;
+    REQUIRE(compositor.open(config, error, detail));
+    REQUIRE(compositor.addBitmapCue(solidRect(0, 0, 320, 180, 255, 255, 255, 0, 1000), error,
+                                    detail));
+    REQUIRE(compositor.addBitmapCue(solidRect(80, 45, 160, 90, 255, 255, 255, 1000, 1000),
+                                    error, detail));
+
+    const player::SubtitleFrame whole = compositor.render(500000000);
+    REQUIRE(whole.visible);
+    CHECK(whole.x == 0);
+    CHECK(whole.y == 0);
+    CHECK(whole.width == 1920);
+    CHECK(whole.height == 1080);
+
+    const player::SubtitleFrame quarter = compositor.render(1500000000);
+    REQUIRE(quarter.visible);
+    CHECK(quarter.x == 480);
+    CHECK(quarter.y == 270);
+    CHECK(quarter.width == 960);
+    CHECK(quarter.height == 540);
+}
+
+TEST_CASE("subtitle compositor: a cue is positioned for the display canvas") {
+    // The device case: a 320x180 video on a 1920x1080 panel. libass lays the cue
+    // out against the display, so a bottom-centred line lands in the lower half
+    // at a readable size instead of tiny in the top-left corner.
+    constexpr int kDisplayWidth = 1920;
+    constexpr int kDisplayHeight = 1080;
+    player::SubtitleCompositor::Config display = Fixture::openConfig();
+    display.canvasWidth = kDisplayWidth;
+    display.canvasHeight = kDisplayHeight;
+    display.sourceWidth = 320;
+    display.sourceHeight = 180;
+    Fixture fixture(assHeader("DejaVu Sans"), display);
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,CUE 4 at 18.5s", 0, 2000};
+    REQUIRE(fixture.compositor.addTextChunk(cue, fixture.error, fixture.detail));
+
+    const player::SubtitleFrame frame = fixture.compositor.render(1000000000);
+    REQUIRE(frame.visible);
+    CHECK(opaquePixels(frame) > 0);
+    // The vertical centre of the composed box sits below the panel's midline:
+    // the cue is positioned for the display canvas, not for the 320x180 video.
+    CHECK(frame.y + frame.height / 2 > kDisplayHeight / 2);
+    // Bottom margin of the built-in style, scaled with the canvas instead of
+    // being measured in video pixels.
+    CHECK(frame.y + frame.height > kDisplayHeight * 8 / 10);
+    CHECK(frame.y + frame.height <= kDisplayHeight);
+    // A readable fraction of the panel, and centred on it.
+    CHECK(frame.width > kDisplayWidth / 10);
+    CHECK(frame.x < kDisplayWidth / 2);
+    CHECK(frame.x + frame.width > kDisplayWidth / 2);
+    // The composite buffer is the cue's bounding box, not the frame.
+    CHECK(frame.width < kDisplayWidth);
+    CHECK(frame.height < kDisplayHeight / 2);
+    CHECK(frame.width * frame.height < kDisplayWidth * kDisplayHeight / 4);
 }
 
 #endif // SILO_HAVE_LIBASS

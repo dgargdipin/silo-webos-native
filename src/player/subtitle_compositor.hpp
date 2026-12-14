@@ -27,12 +27,12 @@ const char* subtitleErrorName(SubtitleError error);
 
 // The composed overlay for one presentation time. `rgba` is the union of the
 // visible cue layers (straight alpha, width*height*4) placed at (x, y) inside
-// the video frame, so the overlay submission is one quad per frame.
+// the layout canvas, so the overlay submission is one quad per frame.
 struct SubtitleFrame {
     SubtitleKey key;             // subtitle identity the frame was composed for
     uint64_t renderSerial = 0;   // advances once per composed picture, never for a clear
     bool visible = false;        // false = clear the overlay
-    int x = 0, y = 0;            // canvas placement inside the video frame
+    int x = 0, y = 0;            // bounding box placement in canvas pixels
     int width = 0, height = 0;
     std::vector<uint8_t> rgba;
     // Span of the cues that produced the frame (0/0 when nothing is visible).
@@ -50,10 +50,16 @@ struct SubtitleFrame {
 class SubtitleCompositor {
 public:
     struct Config {
-        // Video canvas the overlay is composed against.
-        int width = 1920;
-        int height = 1080;
-        // Canvas the bitmap cues are authored on (scaled to width/height).
+        // The LAYOUT canvas: the display surface the cues are positioned on.
+        // libass needs it for alignment, font scale and margins, so it is the
+        // screen and not the video: a cue laid out for a 320x180 video would
+        // land tiny in the corner of a 1080p panel. The composed frame stays
+        // the cue's own bounding box inside this canvas, so the buffer never
+        // grows to the frame.
+        int canvasWidth = 1920;
+        int canvasHeight = 1080;
+        // Canvas the bitmap cues are authored on (the video's own size, scaled
+        // to the layout canvas).
         int sourceWidth = 1920;
         int sourceHeight = 1080;
         // Family the built-in style asks for (external subtitles carry no

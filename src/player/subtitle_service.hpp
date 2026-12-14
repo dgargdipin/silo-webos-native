@@ -58,9 +58,16 @@ struct SelectionResult {
 class SubtitleService {
 public:
     struct Config {
-        // Video canvas the overlay is composed against.
-        int canvasWidth = 1920;
-        int canvasHeight = 1080;
+        // The LAYOUT canvas the cues are positioned against: the display surface
+        // (libass needs it for positioning, font scale and margins), not the
+        // video. 0 = the caller observed no display size: the canvas falls back
+        // to the routed video and State::degradation says so.
+        int displayWidth = 1920;
+        int displayHeight = 1080;
+        // The video the attempt routes, which an unknown display falls back to.
+        // 0 = unknown, which leaves the compositor's own canvas.
+        int videoWidth = 0;
+        int videoHeight = 0;
         // Bounds on every input the worker accepts: oversized or malformed
         // input is classified, never silently truncated.
         size_t maxCodecPrivateBytes = 256u * 1024u;
@@ -101,7 +108,7 @@ public:
         // Pixels are on the display path: the frame was composed AND the display
         // owner accepted it for drawing (presentedSerial).
         bool visible = false;
-        // Placement of the visible overlay inside the video frame.
+        // Placement of the visible overlay inside the display surface.
         int x = 0, y = 0, width = 0, height = 0;
         uint64_t renderSerial = 0;
         // The render serial the display path accepted. Behind renderSerial means
@@ -111,8 +118,10 @@ public:
         uint64_t staleRejected = 0;
         size_t cues = 0;  // cue history the compositor holds
         size_t fonts = 0; // faces registered with the renderer
-        // Empty when the picture is what the track authored. Otherwise why not:
-        // a substitution is published, never silent.
+        // Empty when the picture is what the track authored. Otherwise why not,
+        // comma-separated when more than one substitution applies (e.g.
+        // "built_in_style,display_canvas_unknown"): a substitution is published,
+        // never silent.
         std::string degradation;
         SubtitleError error = SubtitleError::None;
         std::string errorDetail;

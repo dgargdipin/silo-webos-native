@@ -452,8 +452,13 @@ bool PlayerSession::selectSubtitle(int streamIndex) {
     }
     if (!subtitle_) {
         player::SubtitleService::Config config;
-        if (route_.width > 0) config.canvasWidth = route_.width;
-        if (route_.height > 0) config.canvasHeight = route_.height;
+        // The canvas is the display surface (libass positions cues, scales fonts
+        // and applies margins against it); the routed video is what an unknown
+        // display falls back to, published as a degradation reason.
+        config.displayWidth = cfg_.displayWidth;
+        config.displayHeight = cfg_.displayHeight;
+        config.videoWidth = route_.width;
+        config.videoHeight = route_.height;
         config.defaultFontPath = cfg_.subtitleFontPath;
         subtitle_ = std::make_unique<player::SubtitleService>(io_, config);
     }
