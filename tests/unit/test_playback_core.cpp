@@ -2367,3 +2367,67 @@ TEST_CASE("PlayerHud: buffering notice is informational, never focusable, and sh
     CHECK_FALSE(ui::findElement(hud.bufferingNotice(), "player-hud-buffering")->visible);
     CHECK(hud.focusedId() != "player-hud-buffering");
 }
+
+// The packet queue never fills on a real attempt, because feeding is gated by
+// what the pipeline accepts. The cushion that actually runs out is the
+// firmware's own lead (last fed PTS minus presented PTS). This is the signal a
+// starving 2160p remux shows: lead 0.0-0.4 s with 4-12 dropped frames/s.
+TEST_CASE("hold: a collapsing firmware lead enters refilling and recovers on a restored lead") {
+    HoldHarness h;
+    // A stream with no end: an ingested end retires the refill goal by design.
+    scriptPackets(h.io, 400);
+    startPlayingWithCushion(h);
+    REQUIRE(h.core->snapshot().holdReason == player::HoldReason::None);
+    REQUIRE(h.adapter.pauses == 0);
+    // Feed no longer publishes the presentation: the lead is scripted exactly.
+    h.adapter.publishFrames = false;
+
+    // Healthy lead: 2 s of data delivered ahead of the picture.
+    h.adapter.st.hasLastFedVideoPts = true;
+    h.adapter.st.lastFedVideoPtsNs = 10'000'000'000LL;
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = 8'000'000'000LL;
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+
+    // The lead collapses to 200 ms: the decoder is about to run dry.
+    h.adapter.st.lastFedVideoPtsNs = 8'200'000'000LL;
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+    CHECK(h.core->snapshot().underruns == 1);
+    CHECK(h.adapter.pauses == 1);
+
+    // A hold is not cleared by Play admission: without fresh lead it stays.
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // Restored lead (1.6 s) is real renewed data, so the hold clears and the
+    // transport is reopened exactly once.
+    h.adapter.st.lastFedVideoPtsNs = 9'800'000'000LL;
+    h.tick(); // one Play is issued; the hold waits for observed progress
+    CHECK(h.adapter.plays == 1);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+    // Observed progress after the resume is what actually clears it.
+    h.adapter.publishFrames = true;
+    for (int i = 0; i < 6 && h.core->snapshot().holdReason != player::HoldReason::None; ++i)
+        h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+}
+
+TEST_CASE("hold: a lead that was never healthy does not pause a healthy start") {
+    HoldHarness h;
+    scriptPackets(h.io, 400);
+    std::string error;
+    REQUIRE(h.core->start({}, error)); // initial fill, no cushion yet
+    h.adapter.refuseAfterAccepted = 1;
+    for (int i = 0; i < 4; ++i) h.io.pushVideo(0, i * 40'000'000LL, kHoldPacketBytes);
+    // Lead starts at zero on every attempt; that alone must not be read as
+    // starvation, or every film would pause before its first picture.
+    h.adapter.st.hasLastFedVideoPts = true;
+    h.adapter.st.lastFedVideoPtsNs = 100'000'000LL;
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = 0;
+    for (int i = 0; i < 6; ++i) h.tick();
+    CHECK(h.adapter.pauses == 0);
+    CHECK(h.core->snapshot().underruns == 0);
+}

@@ -158,6 +158,12 @@ struct CoreConfig {
     // Wall-clock budget a cushion refill may consume before the attempt stops
     // with a named reason instead of buffering forever.
     int64_t holdBudgetNs = 20LL * 1000 * 1000 * 1000;
+    // Firmware lead marks, in milliseconds. A lead of 1.5 s is data the decoder
+    // can still spend; at 0.5 s it is about to run dry and the firmware starts
+    // dropping frames. Measured on the 2160p remux: healthy runs held 1.5-1.6 s,
+    // starving runs sat at 0.0-0.4 s with 4-12 drops/s.
+    int64_t healthyLeadMs = 1500;
+    int64_t starvedLeadMs = 500;
     // Feed pacing/backpressure policy (lead targets, feed-ahead horizon).
     FeedSchedulerConfig feed;
 };

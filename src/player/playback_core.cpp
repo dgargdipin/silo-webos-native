@@ -1008,6 +1008,17 @@ void PlaybackCore::resumeFromHold(int64_t nowNs) {
     holdAwaitingProgress_ = true;
 }
 
+// The decoder's own cushion, in milliseconds: how far the elementary data we
+// have delivered runs ahead of the picture the panel is showing. This is the
+// quantity the firmware itself runs out of - our packet queue never fills,
+// because feeding is gated by what the pipeline accepts, so queue bytes can
+// never be the early-warning signal on a real attempt.
+static bool firmwareLeadMs(const player::PipelineStats& st, int64_t& outMs) {
+    if (!st.hasLastFedVideoPts || !st.hasPresentationPts) return false;
+    outMs = (st.lastFedVideoPtsNs - st.presentationPtsNs) / 1000000;
+    return true;
+}
+
 void PlaybackCore::serviceHold(int64_t nowNs) {
     const PipelineStats st = pipe_.stats();
     snap_.bufferedVideoBytes = videoQ_.bytes();
@@ -1016,6 +1027,14 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     const size_t target = videoQ_.limits().targetBytes;
     const size_t lowWater = videoLowWaterBytes();
     if (target > 0 && videoQ_.bytes() >= lowWater) cushionEstablished_ = true;
+    // The same fact measured where it actually degrades: a lead that reached
+    // the healthy mark once, then fell under the low mark, is a starvation in
+    // progress whether or not any packet queue ever filled.
+    int64_t leadMs = 0;
+    const bool leadKnown = firmwareLeadMs(st, leadMs);
+    if (leadKnown) {
+        if (leadMs >= cfg_.healthyLeadMs) cushionEstablished_ = true;
+    }
 
     if (holdReason_ == HoldReason::Switching) {
         if (!audioSwitch_.active) endHold();
@@ -1078,6 +1097,10 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
             resumeFromHold(nowNs);
             return;
         }
+        if (leadKnown && leadMs >= cfg_.healthyLeadMs) {
+            resumeFromHold(nowNs);
+            return;
+        }
         if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
             holdTimedOut();
             return;
@@ -1088,9 +1111,11 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     // None: enter Refilling only after a cushion was established and only once
     // it is genuinely exhausted (at or below the 1/8 target low-water mark),
     // never for a brief dip that still has cushion left or a verified tail.
+    const bool leadStarved = leadKnown && leadMs <= cfg_.starvedLeadMs;
+    const bool queueStarved = target > 0 && videoQ_.bytes() <= lowWater;
     if (snap_.state == CoreState::Playing && snap_.firstFrameSeen &&
-        !audioSwitch_.active && !awaitingLanding_ && target > 0 && cushionEstablished_ &&
-        !mediaEndIngested() && videoQ_.bytes() <= lowWater) {
+        !audioSwitch_.active && !awaitingLanding_ && cushionEstablished_ &&
+        !mediaEndIngested() && (leadStarved || queueStarved)) {
         enterHold(HoldReason::Refilling, nowNs);
         ++snap_.underruns;
         holdGoalBaseBytes_ = videoQ_.bytes();
