@@ -52,6 +52,15 @@ constexpr std::string_view kDurationId = "player-hud-duration";
 constexpr std::string_view kProgressId = "player-hud-progress";
 constexpr std::string_view kChapterId = "player-hud-chapter";
 constexpr std::string_view kNextChapterId = "player-hud-next-chapter";
+constexpr std::string_view kBufferingRootId = "player-hud-buffering-root";
+constexpr std::string_view kBufferingId = "player-hud-buffering";
+constexpr int kBufferingWidth = 320;
+constexpr int kBufferingHeight = 64;
+// Top-centre band: the panel lives at the bottom and forced subtitles are
+// normally bottom-anchored, so the notice sits clear of both. No subtitle rect
+// is consulted here; if a subtitle ever occupies this band, it is the one place
+// the notice could overlap.
+constexpr int kBufferingTop = 48;
 constexpr std::int64_t kSecondNs = 1'000'000'000LL;
 
 // A timeline exists only from values the session observed: an unknown
@@ -90,10 +99,14 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
     state_.positionNs = model.positionNs;
     state_.durationNs = model.durationNs;
     state_.paused = model.paused;
+    state_.buffering = model.buffering;
     state_.chapterName = std::move(model.chapterName);
     if (model.chapters)
         chapters_ = std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters));
     build();
+    buildBufferingNotice();
+    bufferingNotice_.style.visible = state_.buffering;
+    solveLayout(bufferingNotice_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
     // The initial focus is lifted like any other, so exactly one control reads
     // as focused from the first painted frame.
     animator_.retarget(focus_.focusedId(), now);
@@ -274,6 +287,24 @@ void PlayerHud::build() {
     focus_.restore(root_, graph_, focus_.focusedId());
 }
 
+void PlayerHud::buildBufferingNotice() {
+    bufferingNotice_ = Element{};
+    bufferingNotice_.id = std::string(kBufferingRootId);
+    bufferingNotice_.style.flow = Flow::Column;
+    const int side = (kCanvasWidth - kBufferingWidth) / 2;
+    bufferingNotice_.style.padding =
+        Insets{side, kBufferingTop, side, kCanvasHeight - kBufferingTop - kBufferingHeight};
+    Element notice;
+    notice.type = ElementType::Label;
+    notice.id = std::string(kBufferingId);
+    notice.text = "Buffering\xe2\x80\xa6";
+    notice.focusable = false;
+    notice.style.width = AxisSize{kBufferingWidth};
+    notice.style.height = AxisSize{kBufferingHeight};
+    notice.style.background = theme::kSurfaceRaised;
+    bufferingNotice_.children.push_back(std::move(notice));
+}
+
 void PlayerHud::rebuild(FrameTime now) {
     const std::string previous = focus_.focusedId();
     build();
@@ -390,9 +421,14 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
     } else {
         state_.positionNs = state.positionNs;
         state_.durationNs = state.durationNs;
+        state_.buffering = state.buffering;
         updateClockLabels();
         updateChapterLabels();
         updateProgress();
+    }
+    if (bufferingNotice_.style.visible != state_.buffering) {
+        bufferingNotice_.style.visible = state_.buffering;
+        solveLayout(bufferingNotice_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
     }
     if (menu_) {
         if (hasChapters())
@@ -414,21 +450,31 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
     state.positionNs = model.positionNs;
     state.durationNs = model.durationNs;
     state.paused = model.paused;
+    state.buffering = model.buffering;
     state.chapterName = std::move(model.chapterName);
     updatePlayback(state, now);
 }
 
 void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) const {
-    if (!visible_) return; // hidden chrome contributes no geometry at all
-    painter.append(root_, context);
-    if (!trackMenuOpen_) return;
-    // The track menu is a mode of the chrome, painted over it: its own focus and
-    // easing ride the same frame, sampled at the time this frame was driven with.
-    PaintContext menu = context;
-    menu.focusedId = trackMenu_.focusedId();
-    const PoseSource pose = [this](std::string_view id) { return trackMenu_.pose(id, frameTime_); };
-    menu.pose = &pose;
-    painter.append(trackMenu_.root(), menu);
+    if (visible_) {
+        painter.append(root_, context);
+        if (trackMenuOpen_) {
+            // The track menu is a mode of the chrome, painted over it: its own
+            // focus and easing ride the same frame, sampled at the time this
+            // frame was driven with.
+            PaintContext menu = context;
+            menu.focusedId = trackMenu_.focusedId();
+            const PoseSource pose = [this](std::string_view id) {
+                return trackMenu_.pose(id, frameTime_);
+            };
+            menu.pose = &pose;
+            painter.append(trackMenu_.root(), menu);
+        }
+    }
+    // The buffering notice is informational, not chrome: it shows while playback
+    // is held even when the bottom HUD has auto-hidden.
+    if (state_.buffering && bufferingNotice_.style.visible)
+        painter.append(bufferingNotice_, context);
 }
 
 void PlayerHud::openChapterMenu() {

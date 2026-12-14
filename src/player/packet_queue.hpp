@@ -33,7 +33,34 @@ struct Packet {
 struct QueueLimits {
     size_t maxPackets = 256;
     size_t maxBytes = 16u * 1024u * 1024u;
+    // Cushion fill goal for the playback hold policy, in bytes. 0 = the hold
+    // policy does not refill this lane. Never above maxBytes.
+    size_t targetBytes = 0;
 };
+
+// Per-lane cushion capacity policy sized from the 2026-12-14 device
+// measurement: the 81.6 GB 2160p remux averages 90.9 Mbit/s, so 1 s of video is
+// ~11.4 MB. Video target fill is 48 MiB (~4.4 s): the cushion a refill restores
+// before playback resumes; the hard cap is 64 MiB (~5.9 s), so a full lane
+// rejects the next packet instead of growing. Audio is bounded at 8 MiB (its
+// byte rate is not the measured limiter, so it has no hold target). Queued
+// bytes per attempt stay <= 72 MiB (75.5 MB); with the 16 MiB producer handoff
+// and one retained 16 MiB pending packet the whole attempt stays under the
+// ~120 MB budget. Each lane is bounded independently, so a full lane never
+// stalls the other.
+inline constexpr size_t kHoldVideoQueueMaxPackets = 256;
+inline constexpr size_t kHoldVideoQueueTargetBytes = 48u * 1024u * 1024u;
+inline constexpr size_t kHoldVideoQueueCapBytes = 64u * 1024u * 1024u;
+inline constexpr size_t kHoldAudioQueueMaxPackets = 256;
+inline constexpr size_t kHoldAudioQueueCapBytes = 8u * 1024u * 1024u;
+
+inline QueueLimits defaultVideoQueueLimits() {
+    return QueueLimits{kHoldVideoQueueMaxPackets, kHoldVideoQueueCapBytes,
+                       kHoldVideoQueueTargetBytes};
+}
+inline QueueLimits defaultAudioQueueLimits() {
+    return QueueLimits{kHoldAudioQueueMaxPackets, kHoldAudioQueueCapBytes, 0};
+}
 
 enum class PushResult { Ok, FullPackets, FullBytes };
 

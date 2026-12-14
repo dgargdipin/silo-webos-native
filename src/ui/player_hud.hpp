@@ -27,6 +27,9 @@ struct PlayerHudModel {
     std::optional<std::int64_t> positionNs;
     std::optional<std::int64_t> durationNs;
     bool paused = false;
+    // Playback is held by the player (initial fill, cushion refill, seek or
+    // track switch): the HUD shows a small informational "Buffering…" notice.
+    bool buffering = false;
     // The attempt's chapter list; null when the container has none, so the
     // chapter controls are absent rather than disabled-but-visible.
     std::optional<player::ChapterNavigation> chapters;
@@ -45,6 +48,7 @@ struct HudPlaybackState {
     std::optional<std::int64_t> positionNs;
     std::optional<std::int64_t> durationNs;
     bool paused = false;
+    bool buffering = false;
     std::string chapterName;
 };
 
@@ -99,6 +103,9 @@ public:
     PlayerHud(PlayerHudModel model, FrameTime now);
 
     const Element& root() const { return root_; }
+    // The independent top-centre notice painted while buffering; never part of
+    // the focus graph and shown even when the bottom chrome is hidden.
+    const Element& bufferingNotice() const { return bufferingNotice_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
     bool visible() const { return visible_; }
     // The open chapter list, or null. The caller paints it over the HUD.
@@ -166,6 +173,7 @@ private:
     Result activate();
     Result seekRelative(bool forward) const;
     void build();
+    void buildBufferingNotice();
     void rebuild(FrameTime now);
     bool structuralChange(const HudPlaybackState& state) const;
     void updateClockLabels();
@@ -174,6 +182,7 @@ private:
     HudPlaybackState state_;
     std::shared_ptr<const player::ChapterNavigation> chapters_;
     Element root_;
+    Element bufferingNotice_;
     FocusGraph graph_;
     FocusController focus_;
     FocusAnimator animator_;

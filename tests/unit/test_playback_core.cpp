@@ -4,8 +4,12 @@
 #include <string>
 #include <vector>
 
+#include <nlohmann/json.hpp>
+
 #include "../support/scripted_media_io.hpp"
+#include "platform/playback_evidence.hpp"
 #include "player/playback_core.hpp"
+#include "ui/player_hud.hpp"
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -22,6 +26,7 @@ struct RecordingAdapter : player::PipelineAdapter {
     bool loadOk = true, unloadOk = true, eosOk = true, hdrOk = true;
     // A pipeline that refuses the resume Play: no transport is reopened.
     bool playOk = true;
+    bool pauseOk = true;
     // The deferred signalling path: setHdrInfo() stores the payload and the
     // firmware answers later (the real adapter's LOADCOMPLETED dispatch).
     bool hdrDeferred = false;
@@ -57,7 +62,7 @@ struct RecordingAdapter : player::PipelineAdapter {
     std::string hdrPayload;
     player::LoadSpec lastSpec;
     mutable player::PipelineStats st;
-    int loads = 0, plays = 0, unloads = 0, eosCalls = 0;
+    int loads = 0, plays = 0, pauses = 0, unloads = 0, eosCalls = 0;
     uint64_t requests = 0;
 
     bool load(const player::LoadSpec& spec, std::string& error) override {
@@ -138,7 +143,10 @@ struct RecordingAdapter : player::PipelineAdapter {
         st.playingObserved = true;
         ++st.playingCallbacks;
     }
-    bool pause() override { return true; }
+    bool pause() override {
+        ++pauses;
+        return pauseOk;
+    }
     bool setHdrInfo(const std::string& payload) override {
         hdrPayload = payload;
         if (hdrDeferred) {
@@ -2054,4 +2062,308 @@ TEST_CASE("core: a presentation outside the attempt's duration is never a positi
         CHECK(control.snapshot().verifiedPositionNs < 40'000'000'000LL);
         CHECK(control.snapshot().presentationOutOfFile == 0);
     }
+}
+
+// ---- Cushion hold/resume policy ----
+//
+// Small per-lane limits keep the measured policy (target fill, target/8
+// low-water mark, hard cap) reachable with scripted packets: target 400 B,
+// low-water 50 B, 40 B packets.
+namespace {
+
+constexpr size_t kHoldTargetBytes = 400;
+constexpr size_t kHoldCapBytes = 4000;
+constexpr size_t kHoldPacketBytes = 40;
+constexpr int64_t kHoldStepNs = 10'000'000;
+
+struct HoldHarness {
+    ScriptedMediaIo io;
+    RecordingAdapter adapter;
+    FakeClock clock;
+    std::unique_ptr<player::PlaybackCore> core;
+
+    explicit HoldHarness(int64_t holdBudgetNs = 20LL * 1000 * 1000 * 1000) {
+        io.inventory = mediaInventory();
+        player::CoreConfig cfg = clock.config();
+        cfg.videoLimits =
+            player::QueueLimits{64, kHoldCapBytes, kHoldTargetBytes};
+        cfg.audioLimits = player::QueueLimits{64, kHoldCapBytes, 0};
+        cfg.feed.maxAttemptsPerWake = 2;
+        cfg.holdBudgetNs = holdBudgetNs;
+        core = std::make_unique<player::PlaybackCore>(io, attemptKey(), io.inventory, adapter, cfg);
+    }
+
+    void tick() { core->tick(clock.step(kHoldStepNs)); }
+};
+
+// Starts playing with a cushion above the target: the first video packet is
+// accepted (one observed frame), then the adapter refuses so the queue fills
+// while the track is running.
+void startPlayingWithCushion(HoldHarness& h) {
+    std::string error;
+    REQUIRE(h.core->start({}, error));
+    REQUIRE(h.core->snapshot().holdReason == player::HoldReason::InitialFill);
+    h.adapter.refuseAfterAccepted = 1;
+    for (int i = 0; i < 12; ++i)
+        h.io.pushVideo(0, i * 40'000'000LL, kHoldPacketBytes);
+    for (int i = 0; i < 20; ++i) h.tick();
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    REQUIRE(snap.state == player::CoreState::Playing);
+    REQUIRE(snap.firstFrameSeen);
+    REQUIRE(snap.holdReason == player::HoldReason::None);
+    REQUIRE(snap.bufferedVideoBytes >= kHoldTargetBytes);
+    h.adapter.refuseAfterAccepted = -1;
+}
+
+void enterRefilling(HoldHarness& h) {
+    runUntil(*h.core, h.clock,
+             [&] { return h.core->snapshot().holdReason == player::HoldReason::Refilling; },
+             200);
+    REQUIRE(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+}
+
+} // namespace
+
+TEST_CASE("hold: a brief dip with cushion left does not enter refilling and issues no pause") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+
+    // Feed a few packets: the cushion dips below the target but stays well
+    // above the low-water mark (target/8).
+    for (int i = 0; i < 3; ++i) h.tick();
+
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    CHECK(snap.bufferedVideoBytes > kHoldTargetBytes / 8);
+    CHECK(snap.holdReason == player::HoldReason::None);
+    CHECK(snap.underruns == 0);
+    CHECK(h.adapter.pauses == 0);
+    CHECK(h.adapter.plays == 0);
+    CHECK(snap.state == player::CoreState::Playing);
+}
+
+TEST_CASE("hold: exhausting the cushion enters refilling once, pauses once, and resumes once "
+          "only after observed progress") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+
+    player::CoreSnapshot snap = h.core->snapshot();
+    CHECK(snap.underruns == 1);
+    CHECK(h.adapter.pauses == 1);
+    CHECK(h.adapter.plays == 0);
+    CHECK(snap.state == player::CoreState::Playing);
+
+    // Data arrives while the firmware is held: the queue refills past target.
+    for (int i = 0; i < 12; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.tick();
+    snap = h.core->snapshot();
+    CHECK(snap.bufferedVideoBytes >= kHoldTargetBytes);
+    CHECK(h.adapter.plays == 1); // one resume issued
+    CHECK(h.adapter.pauses == 1); // never a second pause
+    // Play admission alone does not clear the hold.
+    CHECK(snap.holdReason == player::HoldReason::Refilling);
+
+    // The resumed transport feeds a packet and the adapter observes a frame:
+    // only now does the hold clear.
+    h.tick();
+    snap = h.core->snapshot();
+    CHECK(snap.holdReason == player::HoldReason::None);
+    CHECK(h.adapter.plays == 1);
+    CHECK(h.adapter.pauses == 1);
+    CHECK(snap.state == player::CoreState::Playing);
+}
+
+TEST_CASE("hold: a seek during refilling invalidates the hold and its fill goal") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+
+    // A partial old-segment refill (below the old target).
+    for (int i = 0; i < 6; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+    CHECK(h.core->snapshot().bufferedVideoBytes < kHoldTargetBytes);
+    CHECK(h.adapter.plays == 0);
+
+    std::string error;
+    REQUIRE(h.core->seek(2'000'000'000LL, error));
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Seeking);
+    CHECK(h.adapter.plays == 0); // the old hold does not resume anything
+    CHECK(h.adapter.pauses == 1);
+
+    // The old segment's queued bytes are discarded and cannot complete a goal.
+    h.tick();
+    CHECK(h.core->snapshot().bufferedVideoBytes == 0);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Seeking);
+    CHECK(h.adapter.plays == 0);
+
+    // The same byte count as the old partial fill, from the new segment, is
+    // still below the invalidated (fresh) target: no resume.
+    for (int i = 0; i < 6; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.tick();
+    CHECK(h.core->snapshot().bufferedVideoBytes < kHoldTargetBytes);
+    CHECK(h.adapter.plays == 0);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Seeking);
+
+    // Reach the new segment's target: one play, and the hold still waits for
+    // the landing/progress from the new segment.
+    for (int i = 6; i < 12; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.tick();
+    CHECK(h.adapter.plays == 1);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Seeking);
+    for (int i = 0; i < 5 && h.core->snapshot().holdReason != player::HoldReason::None; ++i)
+        h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    CHECK(h.core->snapshot().hasLanding);
+    CHECK(h.adapter.plays == 1);
+    CHECK(h.core->snapshot().state == player::CoreState::Playing);
+}
+
+TEST_CASE("hold: a verified short tail near EOF does not enter refilling") {
+    HoldHarness h;
+    std::string error;
+    REQUIRE(h.core->start({}, error));
+    h.adapter.refuseAfterAccepted = 1;
+    for (int i = 0; i < 12; ++i)
+        h.io.pushVideo(0, i * 40'000'000LL, kHoldPacketBytes);
+    for (int i = 0; i < 5; ++i) h.tick();
+    REQUIRE(h.core->snapshot().firstFrameSeen);
+    REQUIRE(h.core->snapshot().bufferedVideoBytes >= kHoldTargetBytes);
+
+    // The producer's end is known and every remaining packet is already in
+    // hand: the short tail drains to completion, never to an unreachable target.
+    h.adapter.refuseAfterAccepted = -1;
+    h.io.publishEndOfInput(h.io.lastSequence());
+    const int ticks = runUntil(*h.core, h.clock, [&] {
+        return h.core->snapshot().state == player::CoreState::Done ||
+               h.core->snapshot().state == player::CoreState::Failed;
+    }, 2000);
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    CHECK(snap.state == player::CoreState::Done);
+    CHECK(snap.error.empty());
+    CHECK(snap.underruns == 0);
+    CHECK(h.adapter.pauses == 0);
+    CHECK(ticks < 2000);
+}
+
+TEST_CASE("hold: the bounded refill budget expires into a named stop reason") {
+    HoldHarness h(3'000'000'000LL); // 3 s wall-clock budget
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+
+    // No renewed data ever arrives: the hole is named instead of hanging.
+    for (int i = 0; i < 50 && h.core->snapshot().state != player::CoreState::Failed; ++i)
+        h.core->tick(h.clock.step(100'000'000LL));
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    REQUIRE(snap.state == player::CoreState::Failed);
+    CHECK(snap.error.find("buffering timed out") != std::string::npos);
+    CHECK(snap.error.find("refilled") != std::string::npos);
+    CHECK(snap.holdReason == player::HoldReason::None);
+    CHECK(h.adapter.plays == 0);
+}
+
+TEST_CASE("hold: a user pause during refilling stays paused and never auto-resumes") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+    REQUIRE(h.adapter.pauses == 1);
+
+    std::string error;
+    REQUIRE(h.core->pause(error));
+    CHECK(h.core->snapshot().state == player::CoreState::Paused);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    // The firmware was already paused by the hold: the user pause does not
+    // issue a second firmware pause.
+    CHECK(h.adapter.pauses == 1);
+
+    for (int i = 0; i < 12; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    for (int i = 0; i < 20; ++i) h.tick();
+    CHECK(h.core->snapshot().state == player::CoreState::Paused);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    CHECK(h.adapter.plays == 0);
+    CHECK(h.adapter.pauses == 1);
+}
+
+TEST_CASE("hold: evidence publishes null unknowns and bufferedSeconds only with a parsed bitrate") {
+    player::CoreSnapshot snap;
+    snap.holdReason = player::HoldReason::Refilling;
+    snap.holdSinceNs = 100'000'000;
+    snap.holdCount = 2;
+    snap.underruns = 1;
+    snap.bufferedVideoBytes = 11'400'000;
+    snap.bufferedAudioBytes = 200'000;
+    const platform::PlaybackHoldDiagnostics hold =
+        platform::playbackHoldFromCore(snap, 3'600'000'000LL);
+    platform::EvidenceDiagnostics diag;
+    diag.hold = hold;
+    const nlohmann::json j = nlohmann::json::parse(platform::playbackEvidenceJson(
+        media::SessionSnapshot{}, player::RoutePlan{}, player::PipelineStats{}, diag));
+    CHECK(j["hold"]["reason"] == "refilling");
+    CHECK(j["hold"]["sinceMs"] == 3500);
+    CHECK(j["hold"]["count"] == 2);
+    CHECK(j["hold"]["underruns"] == 1);
+    CHECK(j["hold"]["bufferedBytes"]["video"] == 11'400'000);
+    CHECK(j["hold"]["bufferedBytes"]["audio"] == 200'000);
+    CHECK(j["hold"]["bufferedSeconds"].is_null()); // no parsed container bitrate
+
+    // With a parsed container bitrate the queued seconds are computable; no
+    // percentage is ever published.
+    platform::PlaybackHoldDiagnostics withRate = hold;
+    withRate.videoBitrateBitsPerSecond = 90'900'000.0;
+    diag.hold = withRate;
+    const nlohmann::json rated = nlohmann::json::parse(platform::playbackEvidenceJson(
+        media::SessionSnapshot{}, player::RoutePlan{}, player::PipelineStats{}, diag));
+    CHECK(rated["hold"]["bufferedSeconds"].get<double>() ==
+          doctest::Approx(11'400'000.0 / (90'900'000.0 / 8.0)));
+    CHECK_FALSE(rated.contains("percentage"));
+
+    // Nothing observed: every hold field is null, never a plausible default.
+    const nlohmann::json none = nlohmann::json::parse(platform::playbackEvidenceJson(
+        media::SessionSnapshot{}, player::RoutePlan{}, player::PipelineStats{},
+        platform::EvidenceDiagnostics{}));
+    CHECK(none["hold"]["reason"].is_null());
+    CHECK(none["hold"]["sinceMs"].is_null());
+    CHECK(none["hold"]["count"].is_null());
+    CHECK(none["hold"]["bufferedBytes"]["video"].is_null());
+    CHECK(none["hold"]["bufferedBytes"]["audio"].is_null());
+    CHECK(none["hold"]["bufferedSeconds"].is_null());
+    CHECK(none["hold"]["underruns"].is_null());
+}
+
+TEST_CASE("PlayerHud: buffering notice is informational, never focusable, and shows while held") {
+    ui::PlayerHudModel model;
+    model.title = "Movie";
+    model.positionNs = 60'000'000'000LL;
+    model.durationNs = 600'000'000'000LL;
+    model.buffering = true;
+    const ui::FrameTime start{};
+    ui::PlayerHud hud(model, start);
+    const ui::Element& notice = hud.bufferingNotice();
+    const ui::Element* label = ui::findElement(notice, "player-hud-buffering");
+    REQUIRE(label != nullptr);
+    CHECK(label->text == "Buffering\xe2\x80\xa6");
+    CHECK_FALSE(label->focusable);
+    CHECK(label->visible);
+    // The notice sits in the top band, clear of the bottom HUD panel.
+    CHECK(label->rect.y < 200);
+
+    // Hiding the chrome never hides the hold notice.
+    hud.handleKey(ui::RemoteKey::Back, start);
+    CHECK_FALSE(hud.visible());
+    CHECK(ui::findElement(hud.bufferingNotice(), "player-hud-buffering")->visible);
+
+    // It disappears only when the model stops holding playback.
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.positionNs = 60'000'000'000LL;
+    state.durationNs = 600'000'000'000LL;
+    state.buffering = false;
+    hud.updatePlayback(state, start);
+    CHECK_FALSE(ui::findElement(hud.bufferingNotice(), "player-hud-buffering")->visible);
+    CHECK(hud.focusedId() != "player-hud-buffering");
 }

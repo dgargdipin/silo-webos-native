@@ -7,6 +7,7 @@
 #include "media/player_session.hpp"
 #include "media/media_source.hpp" // IdentityStrength
 #include "player/artifact_hash.hpp"
+#include "player/playback_core.hpp"
 #include "player/pipeline_adapter.hpp"
 
 namespace platform {
@@ -23,6 +24,29 @@ struct TimingSummary {
         if (ns > maxNs) maxNs = ns;
     }
 };
+
+// One attempt's cushion hold evidence. Every field is optional: anything the
+// attempt did not observe publishes null, never a default or a guessed
+// percentage.
+struct PlaybackHoldDiagnostics {
+    std::optional<player::HoldReason> reason;
+    std::optional<int64_t> sinceMs;
+    std::optional<uint64_t> count;
+    // Bytes currently queued in each lane, as the packet queues report them.
+    std::optional<uint64_t> bufferedVideoBytes;
+    std::optional<uint64_t> bufferedAudioBytes;
+    // Container video bitrate, in bits per second, only when actually parsed.
+    // bufferedSeconds is derived from it and the queued video bytes; with no
+    // parsed bitrate (nobody parses one today) it stays null.
+    std::optional<double> videoBitrateBitsPerSecond;
+    std::optional<uint64_t> underruns;
+};
+
+// Projects a core snapshot's hold/cushion facts onto the evidence shape; a
+// parsed container bitrate is passed only when one actually exists.
+PlaybackHoldDiagnostics playbackHoldFromCore(const player::CoreSnapshot& snapshot, int64_t nowNs,
+                                            std::optional<double> videoBitrateBitsPerSecond =
+                                                std::nullopt);
 
 // Everything /state.player needs that the session and the pipeline do not
 // own. Empty strings and negative numbers mean "not measured" and are
@@ -51,6 +75,9 @@ struct EvidenceDiagnostics {
     // the one the pipeline is proven to decode, the revision and the refusal
     // reason. Unset means this attempt never asked for a switch.
     std::optional<player::AudioSelectionResult> audioSelection;
+    // The attempt's cushion hold facts. Unset means the core did not report
+    // them, so the whole hold group publishes nulls.
+    std::optional<PlaybackHoldDiagnostics> hold;
 };
 
 // The `player` object of /state, schemaVersion 1: run/session/clock/video/

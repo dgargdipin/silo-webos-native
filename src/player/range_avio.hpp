@@ -19,9 +19,13 @@ struct RangeImpl;
 // a 200 for a ranged request, a malformed or inconsistent Content-Range, a
 // changed or disappearing ETag/Last-Modified/ total, an overflowing range or
 // seek, or a truncated body fails with a classified error instead of corrupting
-// the stream; every transfer stays bounded to the requested window. Error
-// strings never echo the URL (it may carry credentials/signatures) and
-// server-supplied header values are capped to printable text.
+// the stream; every transfer stays bounded to the requested window. Transient
+// refusals (408/425/429/5xx, connection or curl transfer errors, timeouts, a
+// truncated body, and a 400 on a later window of an accepted representation)
+// are retried within a bounded budget on the same easy handle and Range; only a
+// terminal condition fails the read at once. Error strings never echo the URL
+// (it may carry credentials/signatures) and server-supplied header values are
+// capped to printable text.
 // Three separate questions are answered here and never conflated:
 //   LOCATOR CONTINUITY  did every window come from the same locator?  A
 //     redirect may move the transfer within one locator (origin, path and
@@ -96,6 +100,13 @@ public:
         double averageBytesPerSecond = 0;
         uint64_t rollingWindows = 0; // samples in the rolling average
         int64_t windowBytes = 0;     // configured read window (bytes)
+        // Retry evidence: retries launched, transient failures observed, the
+        // HTTP status of the last transient failure (0 = none), and the current
+        // consecutive transient failure streak (reset by a validated window).
+        uint64_t retries = 0;
+        uint64_t transientFailures = 0;
+        int lastTransientStatus = 0;
+        int consecutiveFailures = 0;
     };
     Stats stats() const;
 private:

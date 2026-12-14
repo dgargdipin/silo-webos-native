@@ -93,7 +93,7 @@ struct TransferControl {
     const std::atomic<bool>* abort = nullptr;
 };
 
-enum class FetchOutcome { Ok, Cancelled, Refused, Overflow, Transport };
+enum class FetchOutcome { Ok, Cancelled, Refused, Overflow, TerminalTransport, TransientTransport };
 
 struct RangeInfo {
     int64_t start = -1;
@@ -437,7 +437,7 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     CURL* c = ensureHandle(im, initDetail);
     if (!c) {
         detail = initDetail;
-        return FetchOutcome::Transport;
+        return FetchOutcome::TerminalTransport;
     }
     TransferSink sink;
     sink.meta = &meta;
@@ -478,11 +478,16 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
         if (rc == CURLE_UNSUPPORTED_PROTOCOL && im->secure) {
             // curl refused a hop rather than downgrade the locator's transport.
             detail = "redirect refused: an https locator may not continue over http";
-            return FetchOutcome::Transport;
+            return FetchOutcome::TerminalTransport;
+        }
+        if (rc == CURLE_TOO_MANY_REDIRECTS || rc == CURLE_URL_MALFORMAT ||
+            rc == CURLE_OUT_OF_MEMORY) {
+            detail = std::string("curl: ") + media::redactText(errbuf);
+            return FetchOutcome::TerminalTransport;
         }
         const bool cut = rc == CURLE_PARTIAL_FILE || rc == CURLE_GOT_NOTHING || rc == CURLE_RECV_ERROR;
         detail = std::string(cut ? "truncated or disconnected: " : "curl: ") + media::redactText(errbuf);
-        return FetchOutcome::Transport;
+        return FetchOutcome::TransientTransport;
     }
     return FetchOutcome::Ok;
 }
@@ -515,200 +520,304 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
     }
 
     TransferControl control{im->stop, &im->abortTransfer};
-    std::vector<uint8_t> got;
-    long http = 0;
-    ResponseMeta meta;
-    std::string detail;
-    std::string effective;
-    const int64_t began = steadyNs();
-    const FetchOutcome outcome =
-        fetch(im, start, end, got, http, meta, detail, effective, control);
-    const int64_t elapsed = steadyNs() - began;
+    // Retry policy: at most kMaxAttempts attempts for the same byte range. The
+    // wait between attempts doubles from 200 ms, capped at 1600 ms, and the
+    // whole retry window stays within kRetryBudgetNs so a dead origin cannot
+    // hang the attempt. A retry reuses the attempt-owned easy handle and the
+    // same Range and re-runs every response validation below.
+    constexpr int kMaxAttempts = 4;
+    constexpr int64_t kBackoffBaseMs = 200;
+    constexpr int64_t kBackoffCapMs = 1600;
+    constexpr int64_t kRetryBudgetNs = 5 * 1000 * 1000 * 1000LL;
+    const int64_t retryBegan = steadyNs();
+    int attempts = 0;
+    for (;;) {
+        ++attempts;
+        std::vector<uint8_t> got;
+        long http = 0;
+        ResponseMeta meta;
+        std::string detail;
+        std::string effective;
+        const int64_t began = steadyNs();
+        const FetchOutcome outcome =
+            fetch(im, start, end, got, http, meta, detail, effective, control);
+        const int64_t elapsed = steadyNs() - began;
 
-    std::lock_guard<std::mutex> lk(im->m);
-    im->httpCode = (int)http;
-    if (token != im->windowToken) {
-        // A seek superseded this transfer: its position belongs to a window the
-        // reader no longer wants, so nothing from it may be published.
-        return AVERROR_EXIT;
-    }
-    switch (outcome) {
-        case FetchOutcome::Cancelled:
-            if (im->stop.stop_requested()) im->cancelled = true;
-            im->lastError = "cancelled";
-            error = im->lastError;
-            return AVERROR_EXIT;
-        case FetchOutcome::Refused:
-        case FetchOutcome::Overflow:
-            im->lastError = detail;
-            error = im->lastError;
-            return AVERROR(EIO);
-        case FetchOutcome::Transport:
-            im->lastError = detail + " (HTTP " + std::to_string(http) + ")";
-            error = im->lastError;
-            return AVERROR(EIO);
-        case FetchOutcome::Ok:
-            break;
-    }
-    if (http != 206) {
-        im->lastError = "HTTP " + std::to_string(http) + " for range " +
-                        std::to_string(start) + "-" + std::to_string(end);
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    // Validate the returned range against the request: a server that lies
-    // about offsets would silently corrupt playback.
-    const RangeInfo info = parseContentRange(meta.contentRange);
-    if (!info.ok) {
-        im->lastError = "malformed Content-Range \"" + shortField(meta.contentRange) + "\"";
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    if (info.start != start) {
-        im->lastError = "Content-Range start " + std::to_string(info.start) +
-                        " != requested " + std::to_string(start);
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    if (info.end > end) {
-        im->lastError = "Content-Range end " + std::to_string(info.end) +
-                        " beyond requested window end " + std::to_string(end);
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    if (info.total >= 0) {
-        if (info.end >= info.total) {
-            im->lastError = "Content-Range end " + std::to_string(info.end) +
-                            " past total " + std::to_string(info.total);
-            error = im->lastError;
-            return AVERROR(EIO);
-        }
-        if (im->size >= 0 && info.total != im->size) {
-            im->lastError = "resource total changed mid-stream (" + std::to_string(im->size) +
-                            " -> " + std::to_string(info.total) + ")";
-            error = im->lastError;
-            return AVERROR(EIO);
-        }
-    }
-    // A server may only shorten the window at EOF, never arbitrarily.
-    const int64_t windowEnd = (info.total >= 0 && end >= info.total) ? info.total - 1 : end;
-    if (info.end != windowEnd) {
-        im->lastError = "Content-Range end " + std::to_string(info.end) +
-                        " != requested window end " + std::to_string(windowEnd);
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    const int64_t rangeLen = info.end - info.start + 1;
-    if ((int64_t)got.size() != rangeLen) {
-        im->lastError = got.size() < (size_t)rangeLen
-                            ? "truncated body: " + std::to_string(got.size()) + " of " +
-                                  std::to_string(rangeLen) + " range bytes"
-                            : "body larger than the validated Content-Range";
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
-        im->lastError = "Content-Length " + std::to_string(meta.contentLength) +
-                        " != Content-Range length " + std::to_string(rangeLen);
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    // LOCATOR CONTINUITY, checked before any validator from this response is
-    // adopted: every window must resolve to the locator the first one did.
-    // A redirect may re-resolve the transfer inside one locator (a CDN hands out
-    // edges that way), but a different origin, path or content-selecting query
-    // is a different resource: it can carry any bytes at all — another episode,
-    // of the same length, with the same ETag string — and an entity tag is
-    // scoped to the resource that issued it, so a matching tag on another path
-    // proves nothing about the bytes already read from this one.
-    const std::string origin = urlOrigin(effective);
-    // Userinfo/query values may carry credentials: the diagnostic shows the
-    // same redacted form used for any other URI.
-    const auto show = [](const std::string& url) { return shortField(media::redactUri(url)); };
-    if (!origin.empty()) {
-        // Transport policy again, after the transfer: the chain must never end
-        // on a scheme the locator did not authorize.
-        if (!RangeAvio::redirectHopAllowed(im->secure, effective)) {
-            im->lastError = "effective resource downgraded from https to " + show(origin);
-            error = im->lastError;
-            return AVERROR(EIO);
-        }
-        const std::string key = urlContentKey(effective);
-        if (im->origin.empty()) {
-            im->origin = origin;
-            im->contentKey = key;
-        } else if (key != im->contentKey) {
-            // The selector can contain content identifiers; publish only a
-            // short digest of each side, never the query text itself.
-            im->lastError = "effective resource changed across requests: content selector " +
-                            shortField(sha256Hex(im->contentKey.data(), im->contentKey.size())) +
-                            " -> " + shortField(sha256Hex(key.data(), key.size()));
-            error = im->lastError;
-            return AVERROR(EIO);
-        }
-    }
-    // REPRESENTATION VALIDATION: a changed validator means the bytes behind the
-    // same locator are different, so continuing would splice two resources. A
-    // validator that first appears says nothing about earlier windows, but
-    // once held it must stay present and equal: losing it drops the proof.
-    const auto checkValidator = [&](const std::string& observed, std::string& held,
-                                    const char* name) {
-        if (held.empty()) {
-            if (!observed.empty()) held = observed;
-            return true;
-        }
-        if (observed == held) return true;
-        im->lastError = std::string("resource changed mid-stream: ") + name + " " +
-                        shortField(held) +
-                        (observed.empty() ? " is missing from this response"
-                                          : " -> " + shortField(observed));
-        return false;
-    };
-    if (!checkValidator(meta.etag, im->etag, "ETag")) {
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
-    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) {
-        error = im->lastError;
-        return AVERROR(EIO);
-    }
+        bool transient = false;
+        std::string transientReason;
+        int64_t delayMs = 0;
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            im->httpCode = (int)http;
+            if (token != im->windowToken) {
+                // A seek superseded this transfer: its position belongs to a
+                // window the reader no longer wants, so nothing from it may be
+                // published.
+                return AVERROR_EXIT;
+            }
+            const auto failTerminal = [&](const std::string& message) {
+                im->lastError = message;
+                error = im->lastError;
+                return AVERROR(EIO);
+            };
+            switch (outcome) {
+                case FetchOutcome::Cancelled:
+                    if (im->stop.stop_requested()) im->cancelled = true;
+                    im->lastError = "cancelled";
+                    error = im->lastError;
+                    return AVERROR_EXIT;
+                case FetchOutcome::Refused:
+                case FetchOutcome::Overflow:
+                    return failTerminal(detail);
+                case FetchOutcome::TerminalTransport:
+                    return failTerminal(detail + " (HTTP " + std::to_string(http) + ")");
+                case FetchOutcome::TransientTransport:
+                    transient = true;
+                    transientReason = detail + " (HTTP " + std::to_string(http) + ")";
+                    break;
+                case FetchOutcome::Ok:
+                    if (http != 206) {
+                        // 400 is ambiguous on this CDN. On a later window of an
+                        // already-accepted representation it is treated as
+                        // transient (a delayed or edge-refused range); on the
+                        // first window it means the request itself is wrong and
+                        // is terminal. 403/404/410 and all other non-206 statuses
+                        // are terminal: the representation is gone or refused.
+                        const bool firstWindow = !im->ranged;
+                        const bool transientStatus =
+                            http == 408 || http == 425 || http == 429 ||
+                            (http >= 500 && http <= 599) ||
+                            (http == 400 && !firstWindow);
+                        if (transientStatus) {
+                            transient = true;
+                            transientReason = "HTTP " + std::to_string(http);
+                            break;
+                        }
+                        return failTerminal("HTTP " + std::to_string(http) + " for range " +
+                                            std::to_string(start) + "-" + std::to_string(end));
+                    }
+                    // Validate the returned range against the request: a server
+                    // that lies about offsets would silently corrupt playback.
+                    const RangeInfo info = parseContentRange(meta.contentRange);
+                    if (!info.ok) {
+                        return failTerminal("malformed Content-Range \"" +
+                                            shortField(meta.contentRange) + "\"");
+                    }
+                    if (info.start != start) {
+                        return failTerminal("Content-Range start " + std::to_string(info.start) +
+                                            " != requested " + std::to_string(start));
+                    }
+                    if (info.end > end) {
+                        return failTerminal("Content-Range end " + std::to_string(info.end) +
+                                            " beyond requested window end " + std::to_string(end));
+                    }
+                    if (info.total >= 0) {
+                        if (info.end >= info.total) {
+                            return failTerminal("Content-Range end " + std::to_string(info.end) +
+                                                " past total " + std::to_string(info.total));
+                        }
+                        if (im->size >= 0 && info.total != im->size) {
+                            return failTerminal("resource total changed mid-stream (" +
+                                                std::to_string(im->size) + " -> " +
+                                                std::to_string(info.total) + ")");
+                        }
+                    }
+                    // A server may only shorten the window at EOF, never arbitrarily.
+                    const int64_t windowEnd =
+                        (info.total >= 0 && end >= info.total) ? info.total - 1 : end;
+                    if (info.end != windowEnd) {
+                        return failTerminal("Content-Range end " + std::to_string(info.end) +
+                                            " != requested window end " +
+                                            std::to_string(windowEnd));
+                    }
+                    const int64_t rangeLen = info.end - info.start + 1;
+                    if ((int64_t)got.size() != rangeLen) {
+                        const std::string message =
+                            got.size() < (size_t)rangeLen
+                                ? "truncated body: " + std::to_string(got.size()) + " of " +
+                                      std::to_string(rangeLen) + " range bytes"
+                                : "body larger than the validated Content-Range";
+                        if (got.size() < (size_t)rangeLen) {
+                            transient = true;
+                            transientReason = message;
+                            break;
+                        }
+                        return failTerminal(message);
+                    }
+                    if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
+                        return failTerminal("Content-Length " +
+                                            std::to_string(meta.contentLength) +
+                                            " != Content-Range length " +
+                                            std::to_string(rangeLen));
+                    }
+                    // LOCATOR CONTINUITY, checked before any validator from this
+                    // response is adopted: every window must resolve to the
+                    // locator the first one did. A redirect may re-resolve the
+                    // transfer inside one locator (a CDN hands out edges that
+                    // way), but a different origin, path or content-selecting
+                    // query is a different resource: it can carry any bytes at
+                    // all — another episode, of the same length, with the same
+                    // ETag string — and an entity tag is scoped to the resource
+                    // that issued it, so a matching tag on another path proves
+                    // nothing about the bytes already read from this one.
+                    const std::string origin = urlOrigin(effective);
+                    // Userinfo/query values may carry credentials: the diagnostic
+                    // shows the same redacted form used for any other URI.
+                    const auto show = [](const std::string& url) {
+                        return shortField(media::redactUri(url));
+                    };
+                    if (!origin.empty()) {
+                        // Transport policy again, after the transfer: the chain
+                        // must never end on a scheme the locator did not
+                        // authorize.
+                        if (!RangeAvio::redirectHopAllowed(im->secure, effective)) {
+                            return failTerminal("effective resource downgraded from https to " +
+                                                show(origin));
+                        }
+                        const std::string key = urlContentKey(effective);
+                        if (im->origin.empty()) {
+                            im->origin = origin;
+                            im->contentKey = key;
+                        } else if (key != im->contentKey) {
+                            // The selector can contain content identifiers; publish
+                            // only a short digest of each side, never the query text
+                            // itself.
+                            return failTerminal(
+                                "effective resource changed across requests: content selector " +
+                                shortField(sha256Hex(im->contentKey.data(),
+                                                     im->contentKey.size())) +
+                                " -> " +
+                                shortField(sha256Hex(key.data(), key.size())));
+                        }
+                    }
+                    // REPRESENTATION VALIDATION: a changed validator means the
+                    // bytes behind the same locator are different, so continuing
+                    // would splice two resources. A validator that first appears
+                    // says nothing about earlier windows, but once held it must
+                    // stay present and equal: losing it drops the proof.
+                    const auto checkValidator = [&](const std::string& observed,
+                                                    std::string& held, const char* name) {
+                        if (held.empty()) {
+                            if (!observed.empty()) held = observed;
+                            return true;
+                        }
+                        if (observed == held) return true;
+                        im->lastError =
+                            std::string("resource changed mid-stream: ") + name + " " +
+                            shortField(held) +
+                            (observed.empty()
+                                 ? " is missing from this response"
+                                 : " -> " + shortField(observed));
+                        return false;
+                    };
+                    if (!checkValidator(meta.etag, im->etag, "ETag")) {
+                        error = im->lastError;
+                        return AVERROR(EIO);
+                    }
+                    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) {
+                        error = im->lastError;
+                        return AVERROR(EIO);
+                    }
 
-    im->ranged = true;
-    if (info.total >= 0) im->size = info.total;
-    if (!im->pinned) {
-        im->pinned = true;
-        im->pinnedContentKey = im->contentKey;
-        im->pinnedSize = im->size;
-        im->pinnedStrength = im->origin.empty()
-                                 ? media::IdentityStrength::Unknown
-                                 : strongValidator(im->etag)
-                                       ? media::IdentityStrength::Verified
-                                       : im->size >= 0 ? media::IdentityStrength::Uncertain
-                                                       : media::IdentityStrength::Unknown;
-        if (im->pinnedStrength == media::IdentityStrength::Verified) im->pinnedEtag = im->etag;
+                    im->ranged = true;
+                    if (info.total >= 0) im->size = info.total;
+                    if (!im->pinned) {
+                        im->pinned = true;
+                        im->pinnedContentKey = im->contentKey;
+                        im->pinnedSize = im->size;
+                        im->pinnedStrength =
+                            im->origin.empty()
+                                ? media::IdentityStrength::Unknown
+                                : strongValidator(im->etag)
+                                      ? media::IdentityStrength::Verified
+                                      : im->size >= 0 ? media::IdentityStrength::Uncertain
+                                                      : media::IdentityStrength::Unknown;
+                        if (im->pinnedStrength == media::IdentityStrength::Verified)
+                            im->pinnedEtag = im->etag;
+                    }
+                    // Throughput evidence: one sample per validated transfer,
+                    // the average over the last kRollingWindows.
+                    im->stats.bytesTransferred += (uint64_t)rangeLen;
+                    im->stats.windows++;
+                    im->stats.consecutiveFailures = 0;
+                    im->rolling[im->rollingNext] = {
+                        (uint64_t)rangeLen,
+                        (uint64_t)std::max<int64_t>(0, elapsed)};
+                    im->rollingNext = (im->rollingNext + 1) % kRollingWindows;
+                    if (im->rollingCount < kRollingWindows) im->rollingCount++;
+                    uint64_t rollingBytes = 0;
+                    uint64_t rollingNs = 0;
+                    for (size_t i = 0; i < im->rollingCount; ++i) {
+                        rollingBytes += im->rolling[i].first;
+                        rollingNs += im->rolling[i].second;
+                    }
+                    im->stats.rollingWindows = im->rollingCount;
+                    im->stats.averageBytesPerSecond =
+                        rollingNs == 0 ? 0.0 : (double)rollingBytes * 1e9 / (double)rollingNs;
+                    im->stats.windowBytes = kWindow;
+                    body = std::move(got);
+                    // lastError describes the most recent transfer: a later
+                    // success clears it, so a stale failure cannot turn a genuine
+                    // end of input into a fault.
+                    im->lastError.clear();
+                    return 0;
+            }
+            if (transient) {
+                im->stats.transientFailures++;
+                im->stats.consecutiveFailures++;
+                im->stats.lastTransientStatus = http > 0 ? (int)http : 0;
+                const int64_t shift = std::min(attempts - 1, 4);
+                delayMs = std::min<int64_t>(kBackoffBaseMs << shift, kBackoffCapMs);
+                const int64_t budgetLeft = kRetryBudgetNs - (steadyNs() - retryBegan);
+                if (attempts >= kMaxAttempts || budgetLeft <= delayMs * 1000 * 1000LL) {
+                    // A 400 on a later window of a stream that was accepted
+                    // means the origin stopped honouring this link, which on the
+                    // measured CDN is what expiry looks like. Say what it means
+                    // to the viewer instead of only naming the range.
+                    const std::string hint =
+                        (http == 400 || http == 401 || http == 403)
+                            ? "; the link may have expired - reopen it from its source"
+                            : std::string();
+                    return failTerminal("range " + std::to_string(start) + "-" +
+                                        std::to_string(end) + " failed after " +
+                                        std::to_string(attempts) + " attempts: " +
+                                        transientReason + hint);
+                }
+            }
+        }
+        if (!transient) return AVERROR(EIO);
+        // Backoff wait: interrupted promptly by the attempt's stop token, by an
+        // abort (a seek superseding this window) or by close(). The wait is
+        // sliced so a stop request wakes even when nothing notifies the cv.
+        {
+            std::unique_lock<std::mutex> lk(im->m);
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+            const auto interrupted = [&] {
+                return im->stop.stop_requested() || im->abortTransfer.load() ||
+                       im->shutdown || token != im->windowToken;
+            };
+            while (!interrupted()) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) break;
+                const auto slice =
+                    std::min(deadline, now + std::chrono::milliseconds(10));
+                im->cv.wait_until(lk, slice);
+            }
+            if (interrupted()) {
+                if (im->stop.stop_requested()) {
+                    im->cancelled = true;
+                    im->lastError = "cancelled";
+                    error = im->lastError;
+                } else if (token == im->windowToken) {
+                    im->lastError = "cancelled";
+                    error = im->lastError;
+                }
+                return AVERROR_EXIT;
+            }
+            im->stats.retries++;
+        }
     }
-    // Throughput evidence: one sample per validated transfer, the average over
-    // the last kRollingWindows.
-    im->stats.bytesTransferred += (uint64_t)rangeLen;
-    im->stats.windows++;
-    im->rolling[im->rollingNext] = {(uint64_t)rangeLen, (uint64_t)std::max<int64_t>(0, elapsed)};
-    im->rollingNext = (im->rollingNext + 1) % kRollingWindows;
-    if (im->rollingCount < kRollingWindows) im->rollingCount++;
-    uint64_t rollingBytes = 0;
-    uint64_t rollingNs = 0;
-    for (size_t i = 0; i < im->rollingCount; ++i) {
-        rollingBytes += im->rolling[i].first;
-        rollingNs += im->rolling[i].second;
-    }
-    im->stats.rollingWindows = im->rollingCount;
-    im->stats.averageBytesPerSecond =
-        rollingNs == 0 ? 0.0 : (double)rollingBytes * 1e9 / (double)rollingNs;
-    im->stats.windowBytes = kWindow;
-    body = std::move(got);
-    // lastError describes the most recent transfer: a later success clears it,
-    // so a stale failure cannot turn a genuine end of input into a fault.
-    im->lastError.clear();
-    return 0;
 }
 
 // The read-ahead worker: fetch the window the reader asked for while the

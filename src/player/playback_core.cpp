@@ -64,6 +64,17 @@ const char* firstCodecName(const std::vector<const StreamInfo*>& audios) {
 
 } // namespace
 
+const char* holdReasonName(HoldReason reason) {
+    switch (reason) {
+        case HoldReason::None: return "none";
+        case HoldReason::InitialFill: return "initialFill";
+        case HoldReason::Refilling: return "refilling";
+        case HoldReason::Seeking: return "seeking";
+        case HoldReason::Switching: return "switching";
+    }
+    return "none";
+}
+
 RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t durationNs,
                             int chosenAudioStream) {
     RoutePlan plan;
@@ -310,6 +321,7 @@ bool PlaybackCore::presentationInFile(int64_t presentationNs) const {
 }
 
 void PlaybackCore::fail(const std::string& why) {
+    endHold();
     snap_.state = CoreState::Failed;
     if (snap_.error.empty()) snap_.error = why;
 }
@@ -417,6 +429,10 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     stageStartNs_ = nowNs();
     lastProgressNs_ = stageStartNs_;
     lastTickNs_ = stageStartNs_;
+    // Playback is not running yet: the initial fill is what holds it until
+    // playback is observed (or the loading deadline names the failure).
+    cushionEstablished_ = false;
+    enterHold(HoldReason::InitialFill, stageStartNs_);
     return true;
 }
 
@@ -637,6 +653,7 @@ void PlaybackCore::enterDraining(int64_t nowNs) {
     // Never end a segment whose seek has not landed: an early EOS suppresses
     // the tail permanently.
     if (awaitingLanding_) return;
+    endHold();
     const PipelineStats before = pipe_.stats();
     eosGeneration_ = before.generation;
     if (!pipe_.pushEos()) {
@@ -821,6 +838,11 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                          " ms of the target from the new segment");
                 return;
             }
+            // A cushion hold owns its own wall-clock budget: the stall and
+            // no-frame watchdogs must not fire because this layer paused the
+            // picture to refill it.
+            if (holdReason_ == HoldReason::Refilling || holdReason_ == HoldReason::Seeking)
+                return;
             if (!snap_.firstFrameSeen) {
                 // Absolute: accepted packets can never defer it.
                 if (nowNs >= firstFrameDeadlineNs_) fail("no first frame");
@@ -889,6 +911,13 @@ void PlaybackCore::pumpMedia(int64_t nowNs) {
     // Preroll is fed from Loading too: accepted Play admits bounded decoder
     // input, while the PLAYING callback stays an independent observation.
     const PipelineStats st = pipe_.stats();
+    if (holdPausedFirmware_) {
+        // Held on the cushion: keep pulling the producer into the queues (the
+        // reader stays alive so the cushion can actually refill) but submit
+        // nothing to the transport this layer paused.
+        drainFromIo();
+        return;
+    }
     if (!mayPump(st)) return;
 
     if (!drainFromIo()) return;
@@ -924,17 +953,170 @@ void PlaybackCore::pumpMedia(int64_t nowNs) {
     snap_.nextWakeDelayNs = sched_.nextWakeDelayNs(nowNs, videoQ_, audioQ_);
 }
 
+size_t PlaybackCore::videoLowWaterBytes() const {
+    const size_t target = videoQ_.limits().targetBytes;
+    return target == 0 ? 0 : std::max<size_t>(1, target / 8);
+}
+
+bool PlaybackCore::observedProgressSince(const PipelineStats& st) const {
+    if (st.frameReady > holdProgressFrameBase_) return true;
+    if (!st.hasPresentationPts) return false;
+    return !holdProgressHadPts_ || st.presentationPtsNs > holdProgressPtsBase_;
+}
+
+void PlaybackCore::enterHold(HoldReason reason, int64_t nowNs) {
+    if (reason == HoldReason::None) {
+        endHold();
+        return;
+    }
+    if (holdReason_ == reason) return;
+    if (holdReason_ == HoldReason::None) ++snap_.holdCount;
+    holdReason_ = reason;
+    holdSinceNs_ = nowNs;
+    snap_.holdReason = reason;
+    snap_.holdSinceNs = nowNs;
+}
+
+void PlaybackCore::endHold() {
+    holdReason_ = HoldReason::None;
+    holdSinceNs_ = 0;
+    holdPausedFirmware_ = false;
+    holdAwaitingProgress_ = false;
+    holdGoalBaseBytes_ = 0;
+    snap_.holdReason = HoldReason::None;
+    snap_.holdSinceNs = 0;
+}
+
+void PlaybackCore::holdTimedOut() {
+    const std::string ms = std::to_string(cfg_.holdBudgetNs / 1000000);
+    endHold();
+    fail("buffering timed out: video cushion was not refilled within " + ms + " ms");
+}
+
+void PlaybackCore::resumeFromHold(int64_t nowNs) {
+    (void)nowNs;
+    const PipelineStats before = pipe_.stats();
+    holdProgressFrameBase_ = before.frameReady;
+    holdProgressHadPts_ = before.hasPresentationPts;
+    holdProgressPtsBase_ = before.presentationPtsNs;
+    if (!pipe_.play()) {
+        endHold();
+        fail("pipeline refused to resume after buffering");
+        return;
+    }
+    holdPausedFirmware_ = false;
+    holdAwaitingProgress_ = true;
+}
+
+void PlaybackCore::serviceHold(int64_t nowNs) {
+    const PipelineStats st = pipe_.stats();
+    snap_.bufferedVideoBytes = videoQ_.bytes();
+    snap_.bufferedAudioBytes = audioQ_.bytes();
+
+    const size_t target = videoQ_.limits().targetBytes;
+    const size_t lowWater = videoLowWaterBytes();
+    if (target > 0 && videoQ_.bytes() >= lowWater) cushionEstablished_ = true;
+
+    if (holdReason_ == HoldReason::Switching) {
+        if (!audioSwitch_.active) endHold();
+        return;
+    }
+
+    if (holdReason_ == HoldReason::Seeking) {
+        if (holdPausedFirmware_) {
+            // A seek invalidated the old goal: only this segment's own bytes (or
+            // its verified end) can reopen a transport this layer paused.
+            if (mediaEndIngested() ||
+                (target > 0 && videoQ_.bytes() >= target && videoQ_.bytes() > 0)) {
+                resumeFromHold(nowNs);
+            } else if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
+                holdTimedOut();
+            }
+            return;
+        }
+        if (holdAwaitingProgress_) {
+            if (!awaitingLanding_ && observedProgressSince(st))
+                endHold();
+            else if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs)
+                holdTimedOut();
+            return;
+        }
+        // A plain seek: the landing is the observed progress that ends the hold.
+        if (!awaitingLanding_ && snap_.hasLanding) endHold();
+        return;
+    }
+
+    if (holdReason_ == HoldReason::InitialFill) {
+        // Playback is observed running only once a frame or presentation arrived;
+        // the label clears then, not when Load or Play merely returned.
+        if (snap_.state == CoreState::Playing &&
+            (snap_.firstFrameSeen || snap_.hasPresentation || st.frameReady > 0 ||
+             st.hasPresentationPts))
+            endHold();
+        else
+            return;
+    }
+
+    if (holdReason_ == HoldReason::Refilling) {
+        if (holdAwaitingProgress_) {
+            // Never clear on Play admission alone: this transport must produce
+            // fresh progress first.
+            if (observedProgressSince(st)) {
+                endHold();
+            } else if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
+                holdTimedOut();
+            }
+            return;
+        }
+        // A verified end makes the target unreachable as a goal: the remaining
+        // short tail resumes instead of buffering forever.
+        if (mediaEndIngested()) {
+            resumeFromHold(nowNs);
+            return;
+        }
+        if (target > 0 && videoQ_.bytes() >= target && videoQ_.bytes() > holdGoalBaseBytes_) {
+            resumeFromHold(nowNs);
+            return;
+        }
+        if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
+            holdTimedOut();
+            return;
+        }
+        return;
+    }
+
+    // None: enter Refilling only after a cushion was established and only once
+    // it is genuinely exhausted (at or below the 1/8 target low-water mark),
+    // never for a brief dip that still has cushion left or a verified tail.
+    if (snap_.state == CoreState::Playing && snap_.firstFrameSeen &&
+        !audioSwitch_.active && !awaitingLanding_ && target > 0 && cushionEstablished_ &&
+        !mediaEndIngested() && videoQ_.bytes() <= lowWater) {
+        enterHold(HoldReason::Refilling, nowNs);
+        ++snap_.underruns;
+        holdGoalBaseBytes_ = videoQ_.bytes();
+        if (pipe_.pause()) {
+            holdPausedFirmware_ = true;
+        } else {
+            endHold();
+            fail("pipeline refused the buffering pause");
+        }
+    }
+}
+
 void PlaybackCore::tick(int64_t nowNs) {
     if (snap_.state == CoreState::Failed || snap_.state == CoreState::Done ||
         snap_.state == CoreState::Idle)
         return;
-    // Active playback only: a paused session consumes no deadline budget.
-    if (snap_.state == CoreState::Playing) activeNs_ += nowNs - lastTickNs_;
+    // Active playback only: a paused session or a picture this layer paused for
+    // a cushion refill consumes no landing/switch deadline budget.
+    if (snap_.state == CoreState::Playing && !holdPausedFirmware_)
+        activeNs_ += nowNs - lastTickNs_;
     lastTickNs_ = nowNs;
 
     serviceIo();
     serviceLifecycle(nowNs);
     pumpMedia(nowNs);
+    serviceHold(nowNs);
     // After the feed, so target audio the pipeline accepted this tick counts as
     // this tick's evidence instead of waiting for the next one.
     serviceAudioSwitch();
@@ -1095,6 +1277,18 @@ bool PlaybackCore::selectAudio(int streamIndex, std::string& error) {
     std::string retireError;
     if (!retirePipeline(retireError)) return refuse(retireError);
 
+    // The reload is a new pipeline generation: any hold that paused the retired
+    // pipeline and its fill goal are invalidated (the fresh Load owns its own
+    // transport, so no extra Play is posted here).
+    holdPausedFirmware_ = false;
+    holdAwaitingProgress_ = false;
+    cushionEstablished_ = false;
+    holdGoalBaseBytes_ = 0;
+    if (snap_.state == CoreState::Playing)
+        enterHold(HoldReason::Switching, nowNs());
+    else
+        endHold();
+
     // Snapshot what the reload must come back to: the working route, the
     // verified position, and the transport. The committed route_ keeps naming
     // the track that was proven until the switch (or its rollback) settles.
@@ -1223,10 +1417,15 @@ bool PlaybackCore::pause(std::string& error) {
         error = "not playing";
         return false;
     }
-    if (!pipe_.pause()) {
+    // A hold-paused transport is already paused: never issue a second firmware
+    // pause for the user's pause, and clear the hold so its refill can never
+    // auto-resume a viewer pause.
+    const bool alreadyPaused = holdPausedFirmware_;
+    if (!alreadyPaused && !pipe_.pause()) {
         error = "pipeline refused pause";
         return false;
     }
+    endHold();
     snap_.state = CoreState::Paused;
     return true;
 }
@@ -1253,6 +1452,8 @@ bool PlaybackCore::resume(std::string& error) {
     const int64_t now = nowNs();
     startingStartNs_ = now;
     lastTickNs_ = now;
+    cushionEstablished_ = false;
+    enterHold(HoldReason::InitialFill, now);
     return true;
 }
 
@@ -1320,12 +1521,26 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     // segment can land, and it stays closed until SeekCompleted arrives.
     armLanding(targetNs);
     snap_.segment = landingGeneration_;
-    lastProgressNs_ = nowNs();
-    lastTickNs_ = lastProgressNs_;
+    const int64_t now = nowNs();
+    lastProgressNs_ = now;
+    lastTickNs_ = now;
+    // The new segment invalidates the old hold and its fill goal: no old
+    // completion may resume it. A hold that paused the firmware stays paused
+    // until the new segment's own cushion reaches the target (or its verified
+    // end); an unpaused transport keeps running and the landing ends the hold.
+    holdAwaitingProgress_ = false;
+    cushionEstablished_ = false;
+    holdGoalBaseBytes_ = 0;
+    if (snap_.state == CoreState::Playing) {
+        enterHold(HoldReason::Seeking, now);
+    } else {
+        endHold();
+    }
     return true;
 }
 
 bool PlaybackCore::stop(std::string& cleanupError) {
+    endHold();
     videoQ_.clear();
     audioQ_.clear();
     pending_.reset();

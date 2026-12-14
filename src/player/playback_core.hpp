@@ -16,6 +16,14 @@
 
 namespace player {
 
+// What is holding playback, separated from what the viewer asked for (play or
+// pause). None means nothing internal holds the picture; InitialFill is the
+// startup window before playback is observed running; Refilling is an
+// exhausted cushion the firmware was paused for; Seeking and Switching are the
+// two transitions that invalidate any older hold and its fill goal.
+enum class HoldReason { None, InitialFill, Refilling, Seeking, Switching };
+const char* holdReasonName(HoldReason reason);
+
 // What the route can do, decided before any pipeline call so a refusal is
 // never discovered after quality was dropped.
 enum class RouteDisposition {
@@ -144,8 +152,12 @@ struct CoreConfig {
     // Upper bound for one packet; clamped to the destination queue's byte
     // capacity (a packet above it can never be queued).
     size_t maxPacketBytes = 16u * 1024u * 1024u;
-    QueueLimits videoLimits;
-    QueueLimits audioLimits;
+    // Per-lane cushion policy (see packet_queue.hpp for the measured sizing).
+    QueueLimits videoLimits = defaultVideoQueueLimits();
+    QueueLimits audioLimits = defaultAudioQueueLimits();
+    // Wall-clock budget a cushion refill may consume before the attempt stops
+    // with a named reason instead of buffering forever.
+    int64_t holdBudgetNs = 20LL * 1000 * 1000 * 1000;
     // Feed pacing/backpressure policy (lead targets, feed-ahead horizon).
     FeedSchedulerConfig feed;
 };
@@ -223,6 +235,17 @@ struct CoreSnapshot {
     bool cancelled = false;
     // Scheduler's next eligible feed; 0 when something can be fed now.
     int64_t nextWakeDelayNs = 0;
+    // Cushion hold evidence: what is holding playback (independent of the
+    // viewer's pause), when that hold began, how many hold episodes began and
+    // how many were refills (underruns). Queued bytes are what each lane
+    // currently holds; a lane that was not measured reports 0 bytes only when
+    // the attempt has queues to report.
+    HoldReason holdReason = HoldReason::None;
+    int64_t holdSinceNs = 0;
+    uint64_t holdCount = 0;
+    uint64_t underruns = 0;
+    uint64_t bufferedVideoBytes = 0;
+    uint64_t bufferedAudioBytes = 0;
 };
 
 // Exact EOS completion: the request this layer reserved, settled in the
@@ -365,6 +388,19 @@ private:
     void feedQueues(int64_t nowNs);
     bool pushPacket(Packet&& pkt);
     void serviceLifecycle(int64_t nowNs);
+    // Playback cushion hold policy: enters Refilling only when the established
+    // video cushion falls below the low-water mark, pauses the firmware once,
+    // resumes once after the cushion is back above the target, and clears only
+    // after observed progress. A seek or switch invalidates the hold and its
+    // fill goal; a verified short tail near EOF never enters Refilling.
+    void serviceHold(int64_t nowNs);
+    void enterHold(HoldReason reason, int64_t nowNs);
+    void endHold();
+    void resumeFromHold(int64_t nowNs);
+    void holdTimedOut();
+    bool observedProgressSince(const PipelineStats& st) const;
+    bool mediaEndIngested() const { return eofSeen_ && lastSeq_ >= eofWatermark_; }
+    size_t videoLowWaterBytes() const;
     // Drain, feed and the EOS decision for one tick; false when the attempt
     // may not pump (startup, setup acknowledgement or transport missing).
     void pumpMedia(int64_t nowNs);
@@ -477,6 +513,18 @@ private:
     uint64_t lastFrameReady_ = 0;
     uint64_t eosRequestId_ = 0;
     uint64_t eosGeneration_ = 0;
+    // Cushion hold state. The viewer's pause is CoreState::Paused; these
+    // fields describe only the internal hold. A hold that paused the firmware
+    // stops feeding while the reader keeps filling the queues.
+    HoldReason holdReason_ = HoldReason::None;
+    int64_t holdSinceNs_ = 0;
+    bool holdPausedFirmware_ = false;
+    bool holdAwaitingProgress_ = false;
+    bool cushionEstablished_ = false; // this segment reached the low-water mark
+    uint64_t holdGoalBaseBytes_ = 0;
+    uint64_t holdProgressFrameBase_ = 0;
+    bool holdProgressHadPts_ = false;
+    int64_t holdProgressPtsBase_ = 0;
 };
 
 } // namespace player

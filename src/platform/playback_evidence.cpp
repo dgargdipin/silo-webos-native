@@ -134,6 +134,22 @@ json declarationAcceptedJson(const player::PipelineStats& stats) {
 
 } // namespace
 
+PlaybackHoldDiagnostics playbackHoldFromCore(const player::CoreSnapshot& snapshot, int64_t nowNs,
+                                            std::optional<double> videoBitrateBitsPerSecond) {
+    PlaybackHoldDiagnostics hold;
+    hold.reason = snapshot.holdReason;
+    if (snapshot.holdReason != player::HoldReason::None && snapshot.holdSinceNs > 0) {
+        const int64_t elapsedNs = nowNs - snapshot.holdSinceNs;
+        hold.sinceMs = elapsedNs > 0 ? elapsedNs / 1000000 : 0;
+    }
+    hold.count = snapshot.holdCount;
+    hold.bufferedVideoBytes = snapshot.bufferedVideoBytes;
+    hold.bufferedAudioBytes = snapshot.bufferedAudioBytes;
+    hold.videoBitrateBitsPerSecond = videoBitrateBitsPerSecond;
+    hold.underruns = snapshot.underruns;
+    return hold;
+}
+
 std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                  const player::RoutePlan& route,
                                  const player::PipelineStats& stats,
@@ -377,6 +393,35 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"demuxMs", timingJson(diagnostics.demuxMs)},
         {"feedMs", timingJson(diagnostics.feedMs)},
     };
+
+    // hold: the cushion/hold state machine's observations. Null for every fact
+    // not observed; bufferedSeconds requires BOTH queued video bytes and a
+    // container bitrate that was actually parsed, so it stays null otherwise.
+    json hold = {{"reason", nullptr},
+                 {"sinceMs", nullptr},
+                 {"count", nullptr},
+                 {"bufferedBytes", {{"video", nullptr}, {"audio", nullptr}}},
+                 {"bufferedSeconds", nullptr},
+                 {"underruns", nullptr}};
+    if (diagnostics.hold) {
+        const PlaybackHoldDiagnostics& h = *diagnostics.hold;
+        if (h.reason) hold["reason"] = player::holdReasonName(*h.reason);
+        if (h.sinceMs) hold["sinceMs"] = *h.sinceMs;
+        if (h.count) hold["count"] = *h.count;
+        if (h.bufferedVideoBytes) hold["bufferedBytes"]["video"] = *h.bufferedVideoBytes;
+        if (h.bufferedAudioBytes) hold["bufferedBytes"]["audio"] = *h.bufferedAudioBytes;
+        if (h.bufferedVideoBytes && h.videoBitrateBitsPerSecond &&
+            *h.videoBitrateBitsPerSecond > 0.0) {
+            hold["bufferedSeconds"] = double(*h.bufferedVideoBytes) /
+                                       (*h.videoBitrateBitsPerSecond / 8.0);
+        }
+        if (h.underruns) hold["underruns"] = *h.underruns;
+        // The per-lane queue fields the schema already owns publish the same
+        // reported queue bytes when the core measured them.
+        if (h.bufferedVideoBytes) pj["video"]["queueBytes"] = *h.bufferedVideoBytes;
+        if (h.bufferedAudioBytes) pj["audio"]["queueBytes"] = *h.bufferedAudioBytes;
+    }
+    pj["hold"] = std::move(hold);
 
     // subtitles: the worker's own published facts, published verbatim. A fact it
     // did not observe stays null there, so an attempt that never selected a
