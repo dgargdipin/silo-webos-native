@@ -156,7 +156,7 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Threads REQUIRED)
   add_executable(unit tests/unit/test_main.cpp tests/unit/test_smoke.cpp
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
-    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp tests/unit/test_library_store.cpp tests/unit/test_sources_model.cpp tests/unit/test_sources_screen.cpp tests/unit/test_redact.cpp tests/unit/test_state_directory.cpp tests/unit/test_state_worker.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/ui/sources_screen.cpp
+    tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp tests/unit/test_library_store.cpp tests/unit/test_sources_model.cpp tests/unit/test_sources_screen.cpp tests/unit/test_redact.cpp tests/unit/test_state_directory.cpp tests/unit/test_state_worker.cpp tests/unit/test_json_store.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/ui/sources_screen.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp tests/unit/test_glyph_atlas.cpp tests/unit/test_text_engine.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/remote_input.cpp src/platform/diagnostics.cpp tests/unit/test_diagnostics.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/platform/application.cpp tests/unit/test_application.cpp
@@ -194,7 +194,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp src/ui/sources_screen.cpp
     src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/home_screen.cpp src/ui/detail_screen.cpp src/ui/version_picker.cpp src/media/sources_model.cpp src/media/library_store.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
-    src/platform/diagnostics.cpp src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
+    src/platform/diagnostics.cpp src/platform/shell_runtime.cpp src/media/state_worker.cpp src/media/state_directory.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
   target_link_libraries(silo_shell_golden PRIVATE Threads::Threads Freetype::Freetype)
   option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)

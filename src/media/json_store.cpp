@@ -7,13 +7,35 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <string>
+#include <thread>
 
 namespace media {
 namespace {
 
 // A library/sources document is tiny; anything this large is not our store.
 constexpr std::size_t kMaxDocumentBytes = 4u * 1024u * 1024u;
+
+struct WriteFaultState {
+    std::atomic<int> fault{static_cast<int>(WriteFault::None)};
+    std::atomic<int> delayMs{0};
+};
+
+WriteFaultState& writeFaultState() {
+    static WriteFaultState state;
+    return state;
+}
+
+WriteFault currentWriteFault() {
+    return static_cast<WriteFault>(writeFaultState().fault.load());
+}
+
+void sleepLikeSlowStorage() {
+    if (currentWriteFault() != WriteFault::SlowBarrier) return;
+    const int delayMs = writeFaultState().delayMs.load();
+    if (delayMs > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+}
 
 std::string errnoText(int err) { return std::strerror(err); }
 
@@ -65,6 +87,11 @@ bool writeAll(int fd, const std::string& bytes, int& error) {
 }
 
 } // namespace
+
+void setWriteFault(WriteFault fault, int delayMs) {
+    writeFaultState().fault.store(static_cast<int>(fault));
+    writeFaultState().delayMs.store(delayMs < 0 ? 0 : delayMs);
+}
 
 const char* storeStatusName(StoreStatus status) {
     switch (status) {
@@ -192,6 +219,7 @@ StoreWrite writeJsonStoreAtomic(const std::string& path, const nlohmann::json& d
 
     if (!writeAll(temp.fd, bytes, err))
         return discard(StoreStatus::WriteFailed, dir + "/" + temp.name + ": write failed: " + errnoText(err));
+    sleepLikeSlowStorage();
     if (::fsync(temp.fd) != 0)
         return discard(StoreStatus::WriteFailed, dir + "/" + temp.name + ": fsync failed: " + errnoText(errno));
     if (::close(temp.fd) != 0) {
@@ -202,13 +230,28 @@ StoreWrite writeJsonStoreAtomic(const std::string& path, const nlohmann::json& d
     }
     temp.fd = -1;
 
+    if (currentWriteFault() == WriteFault::BeforeRename)
+        return discard(StoreStatus::WriteFailed,
+                       dir + "/" + base + ": rename failed: injected fault (before rename)");
     if (::renameat(dirFd, temp.name.c_str(), dirFd, base.c_str()) != 0)
         return discard(StoreStatus::WriteFailed, dir + "/" + base + ": rename failed: " + errnoText(errno));
 
     // The new file is in place; only directory metadata durability is unproven.
-    if (::fsync(dirFd) != 0)
-        return discard(StoreStatus::DurabilityUncertain,
-                       dir + ": rename landed but directory fsync failed: " + errnoText(errno));
+    // Nothing is unlinked here: the temp name was consumed by the rename.
+    if (currentWriteFault() == WriteFault::AfterRename) {
+        ::close(dirFd);
+        result.status = StoreStatus::DurabilityUncertain;
+        result.error = dir + ": rename landed but the directory fsync failed: injected fault";
+        return result;
+    }
+    sleepLikeSlowStorage();
+    const int barrierErr = ::fsync(dirFd) != 0 ? errno : 0;
+    if (barrierErr != 0) {
+        ::close(dirFd);
+        result.status = StoreStatus::DurabilityUncertain;
+        result.error = dir + ": rename landed but directory fsync failed: " + errnoText(barrierErr);
+        return result;
+    }
     if (::close(dirFd) != 0) {
         result.status = StoreStatus::DurabilityUncertain;
         result.error = dir + ": close failed after rename: " + errnoText(errno);

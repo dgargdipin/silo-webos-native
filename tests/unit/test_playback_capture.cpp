@@ -91,7 +91,7 @@ std::filesystem::path oneSource() {
     media::SourcesModel model;
     std::string error;
     REQUIRE(model.add(media.string(), error));
-    REQUIRE(model.save(list.string(), error));
+    REQUIRE(model.save(list.string()).status == media::StoreStatus::Ok);
     return list;
 }
 
@@ -125,10 +125,15 @@ TEST_CASE("no full-screen opaque clear during playback") {
     // enableSources: the real Sources route even without a durable list.
     auto shell = std::make_unique<platform::ShellRuntime>(ui::FrameTime{}, "",
                                                           /*enableSources=*/true);
-    // The Sources route with the fixture row focused: Enter opens it.
-    const platform::SourceResult added = shell->addSource(
-        (std::filesystem::temp_directory_path() / "silo-capture-playback.mkv").string());
-    REQUIRE(added.outcome == platform::SourceOutcome::SessionOnly);
+    // The Sources route with the fixture row focused: Enter opens it. No store
+    // is bound, so the add applies in memory and says session-only.
+    std::string addError;
+    REQUIRE(shell->submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                          (std::filesystem::temp_directory_path() /
+                           "silo-capture-playback.mkv").string(),
+                          addError) != 0);
+    shell->step(ui::FrameTime{});
+    REQUIRE(shell->snapshot(0, 0).sources.outcome == "session-only");
     platform::Application app(std::move(shell), playbackBinding());
     // Home is the landing route: Up to the action cards, Right to the Sources
     // card, Enter to the list, then Enter on the focused row opens it.

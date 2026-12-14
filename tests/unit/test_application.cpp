@@ -43,7 +43,7 @@ std::filesystem::path sourcesWithOneMedia(const std::string& name) {
     media::SourcesModel model;
     std::string error;
     REQUIRE(model.add(media.string(), error));
-    REQUIRE(model.save(list.string(), error));
+    REQUIRE(model.save(list.string()).status == media::StoreStatus::Ok);
     return list;
 }
 
@@ -415,7 +415,13 @@ TEST_CASE("Back restores source focus after playback") {
     const fs::path second = fs::temp_directory_path() / "silo-app-focus-2.mkv";
     std::ofstream(second) << "x";
     auto shell = std::make_unique<ShellRuntime>(kStart, list.string());
-    REQUIRE(shell->addSource(second.string()).outcome == platform::SourceOutcome::Applied);
+    // No store is bound, so the add applies in memory only and says so; this
+    // test is about focus, not durability.
+    std::string addError;
+    REQUIRE(shell->submit(ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                          second.string(), addError) != 0);
+    shell->step(kStart);
+    REQUIRE(shell->snapshot(0, 0).sources.count == 2);
     StubPlayer player;
     Application app(std::move(shell), player.binding());
     // Move off the first row, then play the second: focus travels with the
@@ -899,7 +905,7 @@ std::filesystem::path sourcesWithTwoMedia(const std::string& name) {
     std::string error;
     REQUIRE(model.add(first.string(), error));
     REQUIRE(model.add(second.string(), error));
-    REQUIRE(model.save(list.string(), error));
+    REQUIRE(model.save(list.string()).status == media::StoreStatus::Ok);
     return list;
 }
 
@@ -1061,7 +1067,7 @@ TEST_CASE("an unavailable version cannot play") {
         media::SourcesModel model;
         std::string error;
         REQUIRE(model.add(media.string(), error));
-        REQUIRE(model.save(list.string(), error));
+        REQUIRE(model.save(list.string()).status == media::StoreStatus::Ok);
     }
     fs::remove(media); // the saved source no longer resolves
     const ui::FrameTime t0{};

@@ -16,6 +16,9 @@ int64_t systemNowMs() {
         .count();
 }
 
+// Why a session-only result is not durable, in one spelling for every caller.
+constexpr const char* kSessionOnlyReason = "session only: nothing durable was written";
+
 std::string joinErrors(const std::vector<std::string>& errors) {
     std::string out;
     for (const std::string& error : errors) {
@@ -25,30 +28,73 @@ std::string joinErrors(const std::vector<std::string>& errors) {
     return out;
 }
 
-// LibraryStore::save() returns false for both "the write did not land" and
-// "the rename landed but its directory fsync failed". Re-read the file to tell
-// them apart: an unchanged document means it did not land, anything else (or a
-// file we can no longer read) means durability is unproven.
-StoreStatus classifyLibrarySaveFailure(const std::string& path, const LibraryStore& committed) {
+// A failed save is not one fact: the write may have changed nothing, or the
+// rename may have landed and only its directory barrier failed. Re-read the
+// destination and let the file say what it holds. `committed` is the state the
+// caller must adopt: the file's contents when it can be read, the attempted
+// state when the file itself cannot be read (the rename most likely landed and
+// nothing better is knowable).
+template <typename Store>
+struct SaveFailure {
+    StoreStatus status = StoreStatus::WriteFailed;
+    Store committed; // the state the store holds now
+};
+
+SaveFailure<LibraryStore> classifyLibrarySaveFailure(const std::string& path,
+                                                    const LibraryStore& previous,
+                                                    const LibraryStore& attempted) {
+    SaveFailure<LibraryStore> out;
     LibraryStore probe;
     std::string error;
-    if (!probe.load(path, error)) return StoreStatus::DurabilityUncertain;
-    if (probe.entries() == committed.entries()) return StoreStatus::WriteFailed;
-    return StoreStatus::DurabilityUncertain;
+    if (!probe.load(path, error)) {
+        // Unreadable or absent after a failed save: keep the attempted state,
+        // which is the one the rename would have published.
+        out.status = StoreStatus::DurabilityUncertain;
+        out.committed = attempted;
+        return out;
+    }
+    out.committed = probe;
+    if (probe.entries() == previous.entries()) {
+        out.status = StoreStatus::WriteFailed; // nothing landed
+        return out;
+    }
+    out.status = StoreStatus::DurabilityUncertain;
+    return out;
 }
 
-StoreStatus classifySourcesSaveFailure(const std::string& path, const SourcesModel& committed) {
+SaveFailure<SourcesModel> classifySourcesSaveFailure(const std::string& path,
+                                                    const SourcesModel& previous,
+                                                    const SourcesModel& attempted) {
+    SaveFailure<SourcesModel> out;
     SourcesModel probe;
     std::string error;
-    if (!probe.load(path, error)) return StoreStatus::DurabilityUncertain;
-    if (probe.sources() == committed.sources() && probe.selectedIndex() == committed.selectedIndex())
-        return StoreStatus::WriteFailed;
-    return StoreStatus::DurabilityUncertain;
+    if (!probe.load(path, error)) {
+        out.status = StoreStatus::DurabilityUncertain;
+        out.committed = attempted;
+        return out;
+    }
+    out.committed = probe;
+    if (probe.sources() == previous.sources() && probe.selectedIndex() == previous.selectedIndex()) {
+        out.status = StoreStatus::WriteFailed; // nothing landed
+        return out;
+    }
+    out.status = StoreStatus::DurabilityUncertain;
+    return out;
 }
 
 StateOutcome outcomeForFailedWrite(StoreStatus status) {
-    return status == StoreStatus::DurabilityUncertain ? StateOutcome::Uncertain
+    return status == StoreStatus::DurabilityUncertain ? StateOutcome::DurabilityUncertain
                                                       : StateOutcome::Failed;
+}
+
+// What the store's own outcome means to a caller of a source mutation.
+SourceOutcome sourceOutcomeFor(StateOutcome outcome) {
+    switch (outcome) {
+        case StateOutcome::Applied: return SourceOutcome::Applied;
+        case StateOutcome::SessionOnly: return SourceOutcome::SessionOnly;
+        case StateOutcome::DurabilityUncertain: return SourceOutcome::DurabilityUncertain;
+        default: return SourceOutcome::Rejected;
+    }
 }
 
 } // namespace
@@ -122,6 +168,19 @@ std::optional<StateResult> StateWorker::poll() {
     return result;
 }
 
+std::optional<SourceCommit> StateWorker::takeSourceCommit() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (sourceCommits_.empty()) return std::nullopt;
+    SourceCommit commit = std::move(sourceCommits_.front());
+    sourceCommits_.pop_front();
+    return commit;
+}
+
+std::shared_ptr<const SourcesModel> StateWorker::sourcesSnapshot() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sourcesCommitted_;
+}
+
 void StateWorker::requestShutdown() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,11 +192,21 @@ void StateWorker::requestShutdown() {
 StateRequestId StateWorker::submit(Request request) {
     request.id = nextRequestId_.fetch_add(1);
     const StateRequestId id = request.id;
+    const Kind kind = request.kind;
     std::lock_guard<std::mutex> lock(mutex_);
-    if (shuttingDown_) {
-        results_.push_back({refusedResult(id, "state worker is shutting down; request not queued"), nowMs_()});
-    } else if (pending_.size() >= kMaxPendingRequests) {
-        results_.push_back({refusedResult(id, "state worker backlog is full; request not queued"), nowMs_()});
+    const char* refusal = nullptr;
+    if (shuttingDown_)
+        refusal = "state worker is shutting down; request not queued";
+    else if (pending_.size() >= kMaxPendingRequests)
+        refusal = "state worker backlog is full; request not queued";
+    if (refusal != nullptr) {
+        results_.push_back({refusedResult(id, refusal), nowMs_()});
+        // A source request owes its caller a commit as well: a runtime waiting
+        // for that answer would otherwise never finish its command.
+        if (kind == Kind::AddSource || kind == Kind::RemoveSource || kind == Kind::Load ||
+            kind == Kind::Reset)
+            sourceCommits_.push_back(
+                SourceCommit{id, SourceOutcome::Rejected, refusal, sourcesCommitted_});
     } else {
         pending_.push_back(std::move(request));
         cv_.notify_all();
@@ -176,7 +245,6 @@ void StateWorker::initialize() {
 StateResult StateWorker::execute(const Request& request) {
     StateResult out;
     out.id = request.id;
-    out.durable = directory_.durable;
     switch (request.kind) {
         case Kind::Load:
             executeLoad(out);
@@ -204,6 +272,18 @@ StateResult StateWorker::execute(const Request& request) {
     }
     out.library = library_;
     out.sources = sources_;
+    // One commit per request that touched the source list, including a refused
+    // one: a caller that admitted a mutation always gets an answer.
+    switch (request.kind) {
+        case Kind::AddSource:
+        case Kind::RemoveSource:
+        case Kind::Load:
+        case Kind::Reset:
+            publishSourceCommit(out);
+            break;
+        default:
+            break;
+    }
     return out;
 }
 
@@ -216,7 +296,7 @@ void StateWorker::executeLoad(StateResult& out) {
         sourcesStatus_ = StoreStatus::Absent;
         libraryBlocked_ = sourcesBlocked_ = false;
         libraryUncertain_ = sourcesUncertain_ = false;
-        out.outcome = StateOutcome::Applied;
+        out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Absent;
         out.error = directory_.error.empty() ? "session-only: no verified state directory"
                                              : directory_.error;
@@ -312,7 +392,8 @@ void StateWorker::executeCheckpoint(const ProgressUpdate& update, StateResult& o
     candidate->recordProgress(update.id, update.title, update.sourceUri, update.positionNs,
                               update.durationNs, atMs);
     persistLibrary(std::move(candidate), out);
-    if (out.outcome == StateOutcome::Applied || out.outcome == StateOutcome::Uncertain)
+    if (out.outcome == StateOutcome::Applied ||
+        out.outcome == StateOutcome::DurabilityUncertain)
         lastRevision_[update.id] = update.revision;
 }
 
@@ -328,7 +409,8 @@ void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult&
     auto candidate = std::make_shared<LibraryStore>(*library_);
     candidate->recordCompletion(update.id, update.title, update.sourceUri, update.durationNs, atMs);
     persistLibrary(std::move(candidate), out);
-    if (out.outcome == StateOutcome::Applied || out.outcome == StateOutcome::Uncertain)
+    if (out.outcome == StateOutcome::Applied ||
+        out.outcome == StateOutcome::DurabilityUncertain)
         lastRevision_[update.id] = update.revision;
 }
 
@@ -343,7 +425,7 @@ void StateWorker::executeFlush(StateResult& out) {
         return;
     }
     if (!directory_.durable) {
-        out.outcome = StateOutcome::Applied;
+        out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Ok;
         return;
     }
@@ -381,15 +463,16 @@ void StateWorker::executeReset(StateResult& out) {
         out.error = "no store needed a reset";
         return;
     }
-    out.outcome = StateOutcome::Applied;
+    out.outcome = directory_.durable ? StateOutcome::Applied : StateOutcome::SessionOnly;
     out.status = StoreStatus::Ok;
 }
 
 void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateResult& out) {
     if (!directory_.durable) {
         library_ = std::move(candidate);
-        out.outcome = StateOutcome::Applied;
+        out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Ok;
+        out.error = kSessionOnlyReason;
         return;
     }
     std::string error;
@@ -401,15 +484,18 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
         out.status = StoreStatus::Ok;
         return;
     }
-    out.status = classifyLibrarySaveFailure(libraryPath(), *library_);
+    // Nothing is claimed about durability here: re-read the destination and let
+    // it decide which state the store holds now.
+    const SaveFailure<LibraryStore> failure =
+        classifyLibrarySaveFailure(libraryPath(), *library_, *candidate);
+    out.status = failure.status;
     out.outcome = outcomeForFailedWrite(out.status);
     out.error = error;
-    if (out.outcome == StateOutcome::Uncertain) {
-        // The rename may have landed. Serving the old model here would let the
-        // next mutation overwrite state that is already on disk, so the
-        // attempted state becomes the committed state and the store refuses
-        // mutations until flush() verifies it.
-        library_ = std::move(candidate);
+    if (out.outcome == StateOutcome::DurabilityUncertain) {
+        // The rename may have landed. Adopting the file's own state is what
+        // keeps the next mutation from overwriting a change that is already
+        // on disk, and the store refuses mutations until flush() verifies it.
+        library_ = std::make_shared<LibraryStore>(failure.committed);
         libraryUncertain_ = true;
         libraryBlockedError_ = out.error;
     }
@@ -418,12 +504,13 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
 void StateWorker::persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out) {
     if (!directory_.durable) {
         sources_ = std::move(candidate);
-        out.outcome = StateOutcome::Applied;
+        out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Ok;
+        out.error = kSessionOnlyReason;
         return;
     }
-    std::string error;
-    if (candidate->save(sourcesPath(), error)) {
+    const StoreWrite write = candidate->save(sourcesPath());
+    if (write.status == StoreStatus::Ok) {
         sourcesStatus_ = candidate->status();
         sources_ = std::move(candidate);
         sourcesUncertain_ = false;
@@ -431,13 +518,28 @@ void StateWorker::persistSources(std::shared_ptr<SourcesModel> candidate, StateR
         out.status = StoreStatus::Ok;
         return;
     }
-    out.status = classifySourcesSaveFailure(sourcesPath(), *sources_);
+    const SaveFailure<SourcesModel> failure =
+        classifySourcesSaveFailure(sourcesPath(), *sources_, *candidate);
+    out.status = failure.status;
     out.outcome = outcomeForFailedWrite(out.status);
-    out.error = error;
-    if (out.outcome == StateOutcome::Uncertain) {
-        sources_ = std::move(candidate);
+    out.error = write.error;
+    if (out.outcome == StateOutcome::DurabilityUncertain) {
+        // Adopt what the store actually has, never the older view: a rename
+        // that already reached the disk must not be replaced by the next add.
+        sources_ = std::make_shared<SourcesModel>(failure.committed);
         sourcesUncertain_ = true;
         sourcesBlockedError_ = out.error;
+    }
+}
+
+void StateWorker::publishSourceCommit(const StateResult& result) {
+    const auto commit = std::make_shared<const SourcesModel>(*sources_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        sourcesCommitted_ = commit;
+        sourceCommits_.push_back(SourceCommit{result.id, sourceOutcomeFor(result.outcome),
+                                              result.error, commit});
+        while (sourceCommits_.size() > maxRetainedResults_) sourceCommits_.pop_front();
     }
 }
 
@@ -515,7 +617,6 @@ StateResult StateWorker::refusedResult(StateRequestId id, std::string error) con
     out.id = id;
     out.outcome = StateOutcome::Rejected;
     out.status = StoreStatus::Ok;
-    out.durable = directory_.durable;
     out.error = std::move(error);
     return out;
 }

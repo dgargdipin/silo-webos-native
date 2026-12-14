@@ -47,36 +47,46 @@ struct CompletionUpdate {
 };
 
 enum class StateOutcome {
-    Applied,   // committed to the worker's state; `durable` says whether that is on disk
-    Ignored,   // stale ordering: the previous state was kept, nothing was written
-    Rejected,  // invalid request or blocked store: nothing changed
-    Failed,    // the write failed; the previous state and file were kept
-    Uncertain, // the write may or may not have landed. The attempted state is the
-               // committed state, and that store stays blocked until a flush()
-               // writes it successfully or reset() discards it.
+    Applied,            // committed to the worker's state and to disk
+    SessionOnly,        // committed in memory; nothing durable was written
+    Ignored,            // stale ordering: the previous state was kept, nothing was written
+    Rejected,           // invalid request or blocked store: nothing changed
+    Failed,             // the write failed; the previous state and file were kept
+    DurabilityUncertain, // the rename may have landed; its barrier failed. The
+                         // committed state is what the store now holds (re-read),
+                         // and that store refuses mutations until flush() verifies it
+                         // or reset() discards it.
 };
 
 // Outcome of one request. `status` is the store status of the operation;
-// `durable` describes the worker (a verified directory exists), not the
-// individual request. `library`/`sources` are the committed state when the
-// request finished, shared and immutable, and are null only when the request
-// was never executed (backlog full or worker already shut down).
+// `library`/`sources` are the committed state when the request finished, shared
+// and immutable, and are null only when the request was never executed (backlog
+// full or worker already shut down).
 struct StateResult {
     StateRequestId id = 0;
     uint64_t revision = 0;
     StateOutcome outcome = StateOutcome::Rejected;
     StoreStatus status = StoreStatus::Ok;
-    bool durable = false;
     std::string error;
     std::shared_ptr<const LibraryStore> library;
+    std::shared_ptr<const SourcesModel> sources;
+};
+
+// The store's answer to one admitted source mutation: what it did and the exact
+// list it holds now. A DurabilityUncertain commit carries the re-read state, so
+// a caller can never keep an older view than the file has.
+struct SourceCommit {
+    StateRequestId requestId = 0;
+    SourceOutcome outcome = SourceOutcome::Rejected;
+    std::string error;
     std::shared_ptr<const SourcesModel> sources;
 };
 
 // Serializes every library/sources mutation onto its own thread. Callers only
 // enqueue a request and poll for bounded results; disk I/O never happens on the
 // calling thread. One mutation is executed at a time, so two writers cannot
-// interleave, and a result is only Applied when the mutation is part of the
-// committed state (persisted when `durable`).
+// interleave, and a result is only Applied when the mutation is both in the
+// committed state and on disk.
 // A worker loads its stores before it executes any request, so a mutation can
 // never run against empty models and overwrite an existing store; requests
 // submitted in the meantime queue behind that initialization.
@@ -93,8 +103,8 @@ public:
 
     // `directory` comes from resolveStateDirectory(). durable == false means
     // session-only: nothing is read or written, every mutation still applies in
-    // memory and reports durable == false. `nowMs` may be called from the
-    // worker and from caller threads, so it must be thread-safe.
+    // memory and reports SessionOnly. `nowMs` may be called from the worker and
+    // from caller threads, so it must be thread-safe.
     explicit StateWorker(StateDirectory directory, std::function<int64_t()> nowMs = {},
                          std::size_t maxRetainedResults = kMaxRetainedResults);
     ~StateWorker(); // requests shutdown and joins the worker
@@ -119,6 +129,13 @@ public:
     // Non-blocking. Results are expired by age and retained up to the
     // configured bound; the oldest are dropped first.
     std::optional<StateResult> poll();
+    // The same retention for source mutations, one commit per request that
+    // touched the source list (add, remove, load, reset). The frame thread
+    // adopts them; an id it did not admit (another owner's load) is ignored.
+    std::optional<SourceCommit> takeSourceCommit();
+    // The committed source list as it stands, for a first paint before any
+    // commit has landed.
+    std::shared_ptr<const SourcesModel> sourcesSnapshot() const;
     // Processes everything already queued, then stops. Results stay pollable.
     void requestShutdown();
 
@@ -152,6 +169,8 @@ private:
 
     void persistLibrary(std::shared_ptr<LibraryStore> candidate, StateResult& out);
     void persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out);
+    // Publishes the answer for a request that touched the source list.
+    void publishSourceCommit(const StateResult& result);
     void reject(StateResult& out, StoreStatus status, std::string error) const;
     // True when the store cannot be mutated; `out` is already rejected.
     bool libraryUnavailable(StateResult& out) const;
@@ -186,10 +205,13 @@ private:
     std::string sourcesBlockedError_;
     std::unordered_map<std::string, uint64_t> lastRevision_;
 
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Request> pending_;
     std::deque<StoredResult> results_;
+    std::deque<SourceCommit> sourceCommits_;
+    // The committed source list as the frame thread may read it.
+    std::shared_ptr<const SourcesModel> sourcesCommitted_;
     bool shuttingDown_ = false;
     std::atomic<StateRequestId> nextRequestId_{1};
     std::thread thread_;

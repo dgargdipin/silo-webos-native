@@ -256,6 +256,105 @@ TEST_CASE("debug commands: /commands reports pending then terminal results") {
     srv.stop();
 }
 
+TEST_CASE("debug commands: /commands carries the durability of a source result") {
+    debugapi::Config cfg = testConfig();
+    std::mutex mutex;
+    std::map<std::uint64_t, std::string> results;
+    debugapi::Server srv;
+    srv.setCommandLookup([&](std::uint64_t id) {
+        std::lock_guard<std::mutex> lk(mutex);
+        const auto it = results.find(id);
+        return it == results.end() ? std::string() : it->second;
+    });
+    srv.setSourceHandler([](const std::string&, bool) {
+        debugapi::Server::CommandAck ack;
+        ack.accepted = true;
+        ack.id = 9;
+        return ack;
+    });
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    addAuth(cli);
+    REQUIRE(cli.Post("/sources", R"({"url":"http://host/a.mkv"})", "application/json"));
+
+    struct Case {
+        const char* state;
+        bool durable; // the bit the response must carry
+    };
+    // Only "applied" certifies storage; a session-only or uncertain mutation
+    // can never be read as stored, and a state that says nothing about storage
+    // carries null instead of a comfortable true.
+    for (const Case& c : {Case{"applied", true}, Case{"session-only", false},
+                          Case{"durability-uncertain", false}, Case{"rejected", false}}) {
+        {
+            std::lock_guard<std::mutex> lk(mutex);
+            results[9] = json{{"id", 9}, {"state", c.state}, {"error", ""}, {"routeGeneration", 1}}
+                             .dump();
+        }
+        auto res = cli.Get("/commands/9");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const json body = json::parse(res->body);
+        CHECK(body.value("state", "") == c.state);
+        REQUIRE(body.contains("durable"));
+        CHECK(body["durable"].is_boolean());
+        CHECK(body["durable"].get<bool>() == c.durable);
+    }
+
+    // A key the player consumed but did not apply is a nameable outcome, not
+    // an "unknown" protocol bug.
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        results[9] = R"({"id":9,"state":"no-effect","error":"Seek refused","routeGeneration":1})";
+    }
+    auto res = cli.Get("/commands/9");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json body = json::parse(res->body);
+    CHECK(body.value("state", "") == "no-effect");
+    CHECK(body.value("error", "") == "Seek refused");
+    CHECK(body["durable"].is_null()); // a key press claims nothing about storage
+    srv.stop();
+}
+
+TEST_CASE("debug commands: /state publishes the source outcome with its durability bit") {
+    debugapi::Config cfg = testConfig();
+    debugapi::Server srv;
+    debugapi::State state;
+    state.route = "sources";
+    state.sources.outcome = "session-only";
+    state.sources.durable = false;
+    state.sources.count = 2;
+    state.sources.selectedIndex = 1;
+    state.sources.error = "session only: nothing durable was written";
+    srv.publishState(state);
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    addAuth(cli);
+
+    auto res = cli.Get("/state");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json sources = json::parse(res->body)["sources"];
+    CHECK(sources.value("outcome", "") == "session-only");
+    CHECK(sources["durable"] == false);
+    CHECK(sources.value("count", 0) == 2);
+    CHECK(sources.value("selectedIndex", 0) == 1);
+    CHECK_FALSE(sources.value("error", "").empty());
+
+    // A durable commit is the only state that says so.
+    state.sources.outcome = "applied";
+    state.sources.durable = true;
+    state.sources.error.clear();
+    srv.publishState(state);
+    res = cli.Get("/state");
+    REQUIRE(res);
+    const json applied = json::parse(res->body)["sources"];
+    CHECK(applied.value("outcome", "") == "applied");
+    CHECK(applied["durable"] == true);
+    srv.stop();
+}
+
 TEST_CASE("debug commands: invalid and unknown command ids") {
     debugapi::Config cfg = testConfig();
     debugapi::Server srv;

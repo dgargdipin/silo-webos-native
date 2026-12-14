@@ -67,6 +67,16 @@ bool readSources(const nlohmann::json& doc, std::vector<std::string>& uris, int&
 
 } // namespace
 
+const char* sourceOutcomeName(SourceOutcome outcome) {
+    switch (outcome) {
+        case SourceOutcome::Rejected: return "rejected";
+        case SourceOutcome::SessionOnly: return "session-only";
+        case SourceOutcome::Applied: return "applied";
+        case SourceOutcome::DurabilityUncertain: return "durability-uncertain";
+    }
+    return "unknown";
+}
+
 bool SourcesModel::load(const std::string& path, std::string& error) {
     sources_.clear();
     selected_ = -1;
@@ -97,11 +107,10 @@ bool SourcesModel::load(const std::string& path, std::string& error) {
     return true;
 }
 
-bool SourcesModel::save(const std::string& path, std::string& error) {
-    error.clear();
+StoreWrite SourcesModel::save(const std::string& path) {
     if (needsReset_) {
-        error = path + ": refusing to save over a store that could not be read (reset it first)";
-        return false;
+        return {StoreStatus::WriteFailed,
+                path + ": refusing to save over a store that could not be read (reset it first)"};
     }
     using nlohmann::json;
     json doc;
@@ -109,13 +118,9 @@ bool SourcesModel::save(const std::string& path, std::string& error) {
     doc["sources"] = json::array();
     for (const MediaSource& s : sources_) doc["sources"].push_back({{"uri", s.uri}});
     doc["selected"] = selected_;
-    const StoreWrite write = writeJsonStoreAtomic(path, doc);
-    if (write.status != StoreStatus::Ok) {
-        error = write.error;
-        return false;
-    }
-    status_ = StoreStatus::Ok;
-    return true;
+    StoreWrite write = writeJsonStoreAtomic(path, doc);
+    if (write.status == StoreStatus::Ok) status_ = StoreStatus::Ok;
+    return write;
 }
 
 void SourcesModel::reset() {

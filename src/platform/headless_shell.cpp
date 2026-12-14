@@ -2,11 +2,13 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 
 #include <nlohmann/json.hpp>
 
+#include "media/state_worker.hpp"
 #include "platform/frame_png.hpp"
 #include "platform/shell_runtime.hpp"
 #include "platform/software_frame.hpp"
@@ -22,9 +24,19 @@ int runHeadlessShell(const debugapi::Config& config) {
     // app opens the same sources route instead of the M2 fixture shell, so the
     // QA rehearsal exercises the real navigation.
     std::string sourcesPath;
-    if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir)
-        sourcesPath = std::string(dir) + "/sources.json";
+    std::unique_ptr<media::StateWorker> stateWorker;
+    if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir) {
+        // The rehearsal opts into a state directory, so it gets the same
+        // worker-owned write path the device uses: the frame loop only adopts
+        // what the worker committed.
+        media::StateDirectory state;
+        state.path = dir;
+        state.durable = true;
+        stateWorker = std::make_unique<media::StateWorker>(state);
+        sourcesPath = std::string(dir) + "/" + media::StateWorker::kSourcesFile;
+    }
     ShellRuntime runtime(frameNow, sourcesPath);
+    if (stateWorker) runtime.setSourceStore(stateWorker.get());
     debugapi::Server server;
     // A valid snapshot exists before the listener starts (pollers must
     // never observe the default empty state).
@@ -60,6 +72,10 @@ int runHeadlessShell(const debugapi::Config& config) {
             case ShellRuntime::CommandResult::State::Cancelled: name = "cancelled"; break;
             case ShellRuntime::CommandResult::State::Expired: name = "expired"; break;
             case ShellRuntime::CommandResult::State::SessionOnly: name = "session-only"; break;
+            case ShellRuntime::CommandResult::State::DurabilityUncertain:
+                name = "durability-uncertain";
+                break;
+            case ShellRuntime::CommandResult::State::NoEffect: name = "no-effect"; break;
             default: break;
         }
         return nlohmann::json{{"id", id}, {"state", name}, {"error", error},

@@ -85,7 +85,7 @@ TEST_CASE("m3 sources model persists across loads") {
     REQUIRE(model.add(tmp.media.string(), error));
     REQUIRE(model.add("http://host/a.mkv", error));
     model.select(1);
-    REQUIRE(model.save(tmp.config.string(), error));
+    REQUIRE(model.save(tmp.config.string()).status == media::StoreStatus::Ok);
     CHECK(model.status() == media::StoreStatus::Ok);
 
     media::SourcesModel loaded;
@@ -137,15 +137,39 @@ TEST_CASE("m3 sources model reports corruption and never overwrites it") {
     CHECK(model.needsReset());
     CHECK(model.sources().empty());
     CHECK(model.selected() == nullptr);
-    CHECK_FALSE(model.save(tmp.config.string(), error)); // never silently replaced
-    CHECK(error.find("reset") != std::string::npos);
+    // Never silently replaced, and the refusal says how to recover.
+    const media::StoreWrite refused = model.save(tmp.config.string());
+    CHECK(refused.status == media::StoreStatus::WriteFailed);
+    CHECK(refused.error.find("reset") != std::string::npos);
     CHECK(readFile(tmp.config) == corrupt);
 
     model.reset();
     CHECK_FALSE(model.needsReset());
     REQUIRE(model.add(tmp.media.string(), error));
-    REQUIRE(model.save(tmp.config.string(), error));
+    REQUIRE(model.save(tmp.config.string()).status == media::StoreStatus::Ok);
     CHECK(readFile(tmp.config).find(tmp.media.string()) != std::string::npos);
+}
+
+TEST_CASE("m3 a source save reports durability-uncertain after a post-rename failure") {
+    TempFile tmp;
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add(tmp.media.string(), error));
+    REQUIRE(model.save(tmp.config.string()).status == media::StoreStatus::Ok);
+
+    // The rename lands and only its barrier fails: the file already holds the
+    // new list, so the outcome must say exactly that instead of "rejected".
+    media::setWriteFault(media::WriteFault::AfterRename);
+    REQUIRE(model.add("http://host/second.mkv", error));
+    const media::StoreWrite write = model.save(tmp.config.string());
+    media::setWriteFault(media::WriteFault::None);
+    CHECK(write.status == media::StoreStatus::DurabilityUncertain);
+    CHECK_FALSE(write.error.empty());
+
+    media::SourcesModel reread;
+    REQUIRE(reread.load(tmp.config.string(), error));
+    REQUIRE(reread.sources().size() == 2);
+    CHECK(reread.sources()[1].uri == "http://host/second.mkv");
 }
 
 TEST_CASE("m3 a link's scheme case cannot create a duplicate source") {

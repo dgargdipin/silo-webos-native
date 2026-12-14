@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "media/json_store.hpp"
 #include "media/library_store.hpp"
 #include "media/redact.hpp"
 #include "media/sources_model.hpp"
@@ -76,6 +77,14 @@ media::StateDirectory sessionOnlyDir() {
 
 std::string libraryPath(const media::StateDirectory& dir) {
     return dir.path + "/" + media::StateWorker::kLibraryFile;
+}
+
+std::optional<media::SourceCommit> waitSourceCommit(media::StateWorker& worker) {
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        if (auto commit = worker.takeSourceCommit()) return commit;
+        std::this_thread::sleep_for(1ms);
+    }
+    return std::nullopt;
 }
 
 std::optional<media::StateResult> waitResult(media::StateWorker& worker) {
@@ -144,7 +153,6 @@ TEST_CASE("m3 state worker refuses mutations on a corrupt store until reset") {
     REQUIRE(loaded.has_value());
     CHECK(loaded->outcome == media::StateOutcome::Failed);
     CHECK(loaded->status == media::StoreStatus::Corrupt);
-    CHECK(loaded->durable);
     CHECK(loaded->error.find("corrupt") != std::string::npos);
 
     worker.checkpoint(progress("ether:item-1:rel-1", 1, 100, 1000, 1000));
@@ -199,7 +207,6 @@ TEST_CASE("m3 state worker reports a failed save and keeps the previous file") {
     REQUIRE(failed.has_value());
     CHECK(failed->outcome == media::StateOutcome::Failed);
     CHECK(failed->status == media::StoreStatus::WriteFailed);
-    CHECK(failed->durable); // the directory is durable; this write was not
     CHECK_FALSE(failed->error.empty());
     CHECK(readFile(path) == before);
     setMode(dir.path, std::filesystem::perms::owner_all);
@@ -210,7 +217,7 @@ TEST_CASE("m3 state worker reports a failed save and keeps the previous file") {
     CHECK(failed->library->find("media-1")->positionNs == 50);
 }
 
-TEST_CASE("m3 state worker reports uncertainty, adopts the attempted state and blocks the store") {
+TEST_CASE("m3 state worker adopts the store's own state when a save is uncertain and blocks it") {
     if (::geteuid() == 0) {
         MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
         return;
@@ -239,17 +246,17 @@ TEST_CASE("m3 state worker reports uncertainty, adopts the attempted state and b
     worker.checkpoint(progress("media-1", 2, 60, 100, 2000));
     const auto uncertain = waitResult(worker);
     REQUIRE(uncertain.has_value());
-    CHECK(uncertain->outcome == media::StateOutcome::Uncertain);
+    CHECK(uncertain->outcome == media::StateOutcome::DurabilityUncertain);
     CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
     CHECK_FALSE(uncertain->error.empty());
     CHECK(readFile(path) == foreignBytes);
 
-    // The write may have landed, so its state is the committed state: serving
-    // the old model here is what lets the next mutation overwrite a rename
-    // that already reached the disk.
+    // The committed view is what the store actually holds, not the older
+    // in-memory list: keeping the old one is what lets the next mutation
+    // overwrite a rename that already reached the disk.
     REQUIRE(uncertain->library != nullptr);
-    REQUIRE(uncertain->library->find("media-1") != nullptr);
-    CHECK(uncertain->library->find("media-1")->positionNs == 60);
+    REQUIRE(uncertain->library->find("other") != nullptr);
+    CHECK(uncertain->library->find("media-1") == nullptr);
 
     // ...and further mutations of that store are refused until it is verified.
     worker.checkpoint(progress("media-1", 3, 70, 100, 3000));
@@ -266,7 +273,7 @@ TEST_CASE("m3 state worker reports uncertainty, adopts the attempted state and b
     const auto flushed = waitResult(worker);
     REQUIRE(flushed.has_value());
     REQUIRE(flushed->outcome == media::StateOutcome::Applied);
-    CHECK(readFile(path).find("media-1") != std::string::npos); // the verified state landed
+    CHECK(readFile(path).find("other") != std::string::npos); // the adopted state landed
 
     worker.checkpoint(progress("media-1", 4, 70, 100, 3000));
     const auto recovered = waitResult(worker);
@@ -487,39 +494,34 @@ TEST_CASE("m3 state worker keeps working session-only without claiming durabilit
     worker.load();
     const auto loaded = waitResult(worker);
     REQUIRE(loaded.has_value());
-    CHECK(loaded->outcome == media::StateOutcome::Applied);
+    CHECK(loaded->outcome == media::StateOutcome::SessionOnly);
     CHECK(loaded->status == media::StoreStatus::Absent);
-    CHECK_FALSE(loaded->durable);
     CHECK(loaded->error.find("session-only") != std::string::npos);
 
     worker.checkpoint(progress("media-1", 1, 25, 100, 1000));
     const auto checkpoint = waitResult(worker);
     REQUIRE(checkpoint.has_value());
-    CHECK(checkpoint->outcome == media::StateOutcome::Applied);
-    CHECK_FALSE(checkpoint->durable);
+    CHECK(checkpoint->outcome == media::StateOutcome::SessionOnly);
     REQUIRE(checkpoint->library->find("media-1") != nullptr);
     CHECK(checkpoint->library->find("media-1")->positionNs == 25);
 
     worker.addSource("http://host/a.mkv");
     const auto added = waitResult(worker);
     REQUIRE(added.has_value());
-    CHECK(added->outcome == media::StateOutcome::Applied);
-    CHECK_FALSE(added->durable);
+    CHECK(added->outcome == media::StateOutcome::SessionOnly);
     REQUIRE(added->sources->sources().size() == 1);
 
     worker.complete(completion("media-1", 2, 100, 2000));
     const auto complete = waitResult(worker);
     REQUIRE(complete.has_value());
-    CHECK(complete->outcome == media::StateOutcome::Applied);
-    CHECK_FALSE(complete->durable);
+    CHECK(complete->outcome == media::StateOutcome::SessionOnly);
     CHECK(complete->library->find("media-1")->watched);
 
     worker.flush();
     const auto flushed = waitResult(worker);
     REQUIRE(flushed.has_value());
-    CHECK(flushed->outcome == media::StateOutcome::Applied);
+    CHECK(flushed->outcome == media::StateOutcome::SessionOnly);
     CHECK(flushed->status == media::StoreStatus::Ok);
-    CHECK_FALSE(flushed->durable);
 }
 
 TEST_CASE("m3 state worker drains queued writes on shutdown and reports them") {
@@ -638,7 +640,6 @@ TEST_CASE("m3 state worker keeps a network checkpoint keyed by a proved identity
         const auto result = waitResult(worker);
         REQUIRE(result.has_value());
         CHECK(result->outcome == media::StateOutcome::Applied);
-        CHECK(result->durable);
     }
 
     media::StateWorker restarted(dir);
@@ -678,4 +679,84 @@ TEST_CASE("m3 state worker makes a checkpoint visible only when its result commi
     mirror = applied->library;
     REQUIRE(mirror->checkpoint("media-1").has_value());
     CHECK(mirror->checkpoint("media-1")->positionNs == 25);
+}
+
+TEST_CASE("m3 a post-rename sources failure is durability-uncertain and adopts the disk state") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    const std::string path = dir.path + "/" + media::StateWorker::kSourcesFile;
+
+    media::StateWorker worker(dir);
+    worker.addSource("http://host/a.mkv");
+    const auto first = waitResult(worker);
+    REQUIRE(first.has_value());
+    REQUIRE(first->outcome == media::StateOutcome::Applied);
+    REQUIRE(waitSourceCommit(worker).has_value()); // its commit is spent here
+
+    // The rename lands and only its barrier fails, so the file already lists B.
+    media::setWriteFault(media::WriteFault::AfterRename);
+    worker.addSource("http://host/b.mkv");
+    const auto uncertain = waitResult(worker);
+    media::setWriteFault(media::WriteFault::None);
+    REQUIRE(uncertain.has_value());
+    CHECK(uncertain->outcome == media::StateOutcome::DurabilityUncertain);
+    CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
+
+    // The commit carries the state the store actually has, never the older one.
+    const auto commit = waitSourceCommit(worker);
+    REQUIRE(commit.has_value());
+    CHECK(commit->outcome == media::SourceOutcome::DurabilityUncertain);
+    REQUIRE(commit->sources != nullptr);
+    REQUIRE(commit->sources->sources().size() == 2);
+    CHECK(commit->sources->sources()[1].uri == "http://host/b.mkv");
+
+    // Disk, committed store and commit agree.
+    media::SourcesModel onDisk;
+    std::string error;
+    REQUIRE(onDisk.load(path, error));
+    REQUIRE(onDisk.sources().size() == 2);
+    CHECK(onDisk.sources()[1].uri == "http://host/b.mkv");
+
+    // The uncertain store refuses the next write instead of replacing the file
+    // that is already there.
+    worker.addSource("http://host/c.mkv");
+    const auto blocked = waitResult(worker);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->outcome == media::StateOutcome::Rejected);
+    CHECK(blocked->error.find("durability-uncertain") != std::string::npos);
+    const auto blockedCommit = waitSourceCommit(worker);
+    REQUIRE(blockedCommit.has_value());
+    CHECK(blockedCommit->outcome == media::SourceOutcome::Rejected);
+    REQUIRE(blockedCommit->sources != nullptr);
+    CHECK(blockedCommit->sources->sources().size() == 2);
+
+    // Reconciled by a flush, then writes apply again and the disk follows.
+    worker.flush();
+    const auto flushed = waitResult(worker);
+    REQUIRE(flushed.has_value());
+    REQUIRE(flushed->outcome == media::StateOutcome::Applied);
+    worker.addSource("http://host/c.mkv");
+    const auto recovered = waitResult(worker);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->outcome == media::StateOutcome::Applied);
+    media::SourcesModel rereloaded;
+    REQUIRE(rereloaded.load(path, error));
+    REQUIRE(rereloaded.sources().size() == 3);
+    CHECK(rereloaded.sources()[2].uri == "http://host/c.mkv");
+}
+
+TEST_CASE("m3 a session-only worker reports source mutations session-only, never applied") {
+    const media::StateDirectory dir = sessionOnlyDir();
+    REQUIRE_FALSE(dir.durable);
+
+    media::StateWorker worker(dir);
+    worker.addSource("http://host/a.mkv");
+    const auto commit = waitSourceCommit(worker);
+    REQUIRE(commit.has_value());
+    CHECK(commit->outcome == media::SourceOutcome::SessionOnly);
+    CHECK_FALSE(commit->error.empty());
+    REQUIRE(commit->sources != nullptr);
+    REQUIRE(commit->sources->sources().size() == 1);
+    CHECK(worker.sourcesSnapshot()->sources().size() == 1);
 }

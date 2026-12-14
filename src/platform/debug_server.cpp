@@ -84,7 +84,20 @@ std::string safeError(const std::string& error, const char* fallback) {
 
 bool knownCommandState(const std::string& state) {
     return state == "pending" || state == "applied" || state == "rejected" ||
-           state == "cancelled" || state == "expired" || state == "session-only";
+           state == "cancelled" || state == "expired" || state == "session-only" ||
+           state == "durability-uncertain" || state == "no-effect";
+}
+
+// The durability a command state carries, as the one fact a caller can trust
+// when it reads a source mutation. It is derived from the state name, not from
+// a provider flag: a provider cannot certify a session-only or uncertain
+// mutation as stored. null means the state says nothing about storage (a key
+// press, a cancelled or unknown command).
+nlohmann::json commandDurable(const std::string& state) {
+    if (state == "applied") return true;
+    if (state == "session-only" || state == "durability-uncertain" || state == "rejected")
+        return false;
+    return nullptr;
 }
 
 // Digits only, no sign/space, and no unsigned overflow.
@@ -619,6 +632,7 @@ bool Server::start(const Config& cfg) {
         }
         nlohmann::json out = {{"id", id}, {"state", state}};
         out["routeGeneration"] = haveResult ? routeGenerationJson(result) : nlohmann::json(nullptr);
+        out["durable"] = haveResult ? commandDurable(state) : nlohmann::json(nullptr);
         // Provider errors can quote a rejected URI; redact before answering.
         out["error"] = media::redactText(haveResult ? resultError(result) : std::string());
         res.set_content(out.dump(), "application/json");
@@ -788,6 +802,13 @@ std::string Server::stateJson() {
                  {{"backend", s.font.backend},
                   {"fallbackReason", s.font.fallbackReason ? json(*s.font.fallbackReason)
                                                            : json(nullptr)}}},
+                // The last committed source mutation with its durability bit.
+                {"sources",
+                 {{"outcome", s.sources.outcome},
+                  {"durable", s.sources.durable},
+                  {"count", s.sources.count},
+                  {"selectedIndex", s.sources.selectedIndex},
+                  {"error", media::redactText(s.sources.error)}}},
                 // Backward-compatible Task 5 fields.
                 {"state", s.state},
                 {"width", s.width},

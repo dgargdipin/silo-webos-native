@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "platform/debug_server.hpp"
@@ -16,6 +17,7 @@
 #include "ui/focus.hpp"
 #include "media/library_store.hpp"
 #include "media/sources_model.hpp"
+#include "media/state_worker.hpp"
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
 #include "ui/home_screen.hpp"
@@ -47,15 +49,29 @@ struct PlayerDiagnostics {
 std::string playerSnapshotJson(const player::PipelineStats& stats,
                                const PlayerDiagnostics& diagnostics);
 
-// Result of a source mutation, classified by what was actually stored.
-// Applied: written durably before the visible model changed. SessionOnly: the
-// runtime has no durable path, the model changed in memory only, and the status
-// line says so. Rejected: refused or the write failed, and the visible model is
-// unchanged.
-enum class SourceOutcome { Applied, SessionOnly, Rejected };
-struct SourceResult {
-    SourceOutcome outcome = SourceOutcome::Rejected;
-    std::string reason; // refusal/failure reason, or why nothing was stored
+// Result of a source mutation, classified by what the store actually did. The
+// store owns it (media::SourceOutcome): Rejected changed nothing, SessionOnly
+// is in memory only, Applied is durable, and DurabilityUncertain means the
+// rename may already be on disk and the store was re-read to adopt its state.
+using SourceOutcome = media::SourceOutcome;
+
+// What the player did with one admitted key. Consumed is not "applied": an
+// action it refused, or one that had no effect, reports that with the reason so
+// the command result never certifies a key press that did nothing.
+struct KeyResult {
+    enum class Kind { NotConsumed, Applied, Refused };
+    Kind kind = Kind::NotConsumed;
+    std::string reason;
+    // A bool binding means "consumed is applied"; an owner that can tell a
+    // refusal apart returns the explicit form.
+    KeyResult(bool consumed) : kind(consumed ? Kind::Applied : Kind::NotConsumed) {}
+    static KeyResult applied() { return KeyResult(true); }
+    static KeyResult refused(std::string reason) {
+        KeyResult result(false);
+        result.kind = Kind::Refused;
+        result.reason = std::move(reason);
+        return result;
+    }
 };
 
 // What the last probe reported about the version it opened. `reported` is
@@ -89,11 +105,18 @@ public:
     // Continue Watching is bounded like the source list: the rail scrolls, the
     // model does not grow with the library.
     static constexpr std::size_t kMaxContinueWatching = 20;
-    // `sourcesPath`: when set, the source list is loaded from that JSON file
-    // and every mutation must be durable before it is Applied; when empty the
-    // list is session-only and says so. Home is the landing route either way.
+    // `sourcesPath`: when set, the source list is loaded from that JSON file for
+    // the first paint. Mutations are never written from here: they are admitted
+    // to the state store (setSourceStore) and only its committed answer changes
+    // the visible list. With no store bound the list is session-only and says
+    // so. Home is the landing route either way.
     explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "",
                           bool /*enableSources*/ = false);
+    // The one worker-owned source store. Every mutation is admitted to it and
+    // the visible list, the status line and the command result follow its
+    // committed answer on a later step; the frame thread never writes. The
+    // worker must outlive the runtime. Unset means session-only.
+    void setSourceStore(media::StateWorker* store);
 
     // The committed library snapshot Home's Continue Watching and the Detail
     // resume facts read. Owned by the caller (the state worker's committed
@@ -114,13 +137,17 @@ public:
             Idle,
             Pending,
             Applied,
-            // Applied in memory only: the runtime has no durable path. The
-            // completion of such a mutation is published as Applied with
-            // durable=false plus the reason; naming it "session-only" on the
-            // wire is the /commands vocabulary in the platform lane
-            // (debug_server + main), which maps durable=false to this state.
+            // Applied in memory only: nothing durable was written, and the
+            // reason says why.
             SessionOnly,
             Rejected,
+            // The store's rename may have landed while its barrier failed: the
+            // visible list is the state the store was re-read to hold, and no
+            // further source mutation is admitted until it is reconciled.
+            DurabilityUncertain,
+            // A key the player consumed but that applied nothing (a refused
+            // seek, a control that had no effect). Not an applied command.
+            NoEffect,
             Cancelled,
             Expired,
         };
@@ -128,29 +155,25 @@ public:
         State state = State::Idle;
         std::string error;
         std::uint64_t routeGeneration = 0;
-        // False only when the mutation applied in memory and nothing durable
-        // was written. Rejected and Cancelled commands changed nothing.
-        bool durable = true;
     };
     // Returns 0 with a reason when the queue is full or the payload is
     // invalid; otherwise the command id.
     std::uint64_t submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
                          std::string& error);
-    // Pending until the frame thread applies it; then Applied, Rejected or
-    // Cancelled (route changed). Ids outside the queue and the bounded
-    // completion retention report Expired. durable (optional) reports whether
-    // the outcome is backed by durable storage.
+    // Pending until the frame thread applies it; then Applied, SessionOnly,
+    // DurabilityUncertain, NoEffect, Rejected or Cancelled (route changed). Ids
+    // outside the queue and the bounded completion retention report Expired.
     CommandResult::State completion(std::uint64_t id, std::string& error,
-                                    std::uint64_t& routeGeneration,
-                                    bool* durable = nullptr) const;
+                                    std::uint64_t& routeGeneration) const;
     // The same result as one value, for a frame-owned caller that only polls.
     CommandResult completion(std::uint64_t id) const;
     bool enqueue(ui::RemoteKey key);
     // Frame-owned player input. While set, every admitted key is offered here
-    // after the route-generation check: true means the player consumed it (its
-    // keys are commands like any other, applied on the frame thread in FIFO
-    // order), false means the screen below owns it.
-    void setPlayerInput(std::function<bool(ui::RemoteKey, ui::FrameTime)> handler) {
+    // after the route-generation check: NotConsumed means the screen below owns
+    // it, Applied means its command is applied, and Refused means the player
+    // consumed the key but the action did not take effect (the reason is the
+    // command's result, never a silent Applied).
+    void setPlayerInput(std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> handler) {
         playerInput_ = std::move(handler);
     }
     // The player taking or releasing the surface invalidates work admitted for
@@ -178,21 +201,12 @@ public:
     // The production text face. A null or unloaded engine keeps the baked
     // bitmap font, and /state publishes which one painted and why.
     void setTextEngine(const ui::TextEngine* engine) { textEngine_ = engine; }
-    // Source management for the debug API / tests: validates through
-    // SourcesModel and only then changes the visible list, so a mutation is
-    // never reported Applied when its write failed.
-    SourceResult addSource(const std::string& uri);
-    SourceResult removeSource(const std::string& uri);
-    // Recovery retry: re-probes the stored sources (availability comes from the
-    // filesystem), leaving the visible list untouched when the store cannot be
-    // re-read.
-    SourceResult retrySources();
-    // Playback failures/status surface on the screen's own status line.
-    void setSourceStatus(const std::string& text);
-    const std::string& sourceStatus() const;
     // An OpenSelected request from the Sources screen, consumed once by the
     // playback owner (main creates the PlayerSession; the runtime owns UI).
     std::optional<media::MediaSource> takePendingOpen();
+    // Playback failures/status surface on the screens' own status line.
+    void setSourceStatus(const std::string& text);
+    const std::string& sourceStatus() const;
     void setPlayerDiagnostics(PlayerDiagnostics diagnostics);
     void setPipelineStats(const player::PipelineStats& stats);
     debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors);
@@ -257,17 +271,35 @@ private:
     // Visible route change: publishes the new id and invalidates work admitted
     // for the previous screen.
     void enterRoute(std::string route);
-    // Commits `next` only when it is durable; the visible model never diverges
-    // from what was stored. Session-only runtimes commit in memory and say so
-    // on the status line.
-    SourceResult commitSource(media::SourcesModel next, const char* sessionOnlyStatus,
-                             int focusRow = -1);
+    // The store a source mutation waits on: which command its committed answer
+    // finishes, where focus lands after an add, and any follow-up it owes.
+    struct PendingSource {
+        enum class After { None, SettleRecovery };
+        std::uint64_t commandId = 0;
+        int focusRow = -1;
+        After after = After::None;
+    };
+    // Admits one source mutation to the store (or, with no store bound, applies
+    // it in memory as session-only). Frame thread; never writes.
+    void admitSource(CommandOp op, std::string uri, std::uint64_t commandId, int focusRow = -1,
+                     PendingSource::After after = PendingSource::After::None);
+    // Admits a re-read of the stored list (recovery retry).
+    void admitReload(std::uint64_t commandId);
+    // The store's answers for mutations admitted here: the visible list, the
+    // status line and the command result change only here.
+    void adoptSourceCommits(ui::FrameTime now);
+    // Commits `commit` as this runtime's visible state and finishes its command.
+    void adoptSourceCommit(const media::SourceCommit& commit, const PendingSource& pending,
+                           ui::FrameTime now);
+    // Outstanding-source bookkeeping, under commandMutex_ because a poller on
+    // another thread reads it.
+    void markAwaitingStore(std::uint64_t commandId);
+    void clearAwaitingStore(std::uint64_t commandId);
     // After a retry: close the recovery actions when the row is usable again,
     // otherwise keep them (with the reason) reachable.
     void settleRecovery();
-    void finishSourceCommand(std::uint64_t id, const SourceResult& result);
     void finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
-                       std::uint64_t generation, bool durable = true);
+                       std::uint64_t generation);
     // Single admission FIFO: guarded by commandMutex_, drained front-first by
     // step() so commands submitted mid-frame stay behind unapplied ones.
     mutable std::mutex commandMutex_;
@@ -275,9 +307,19 @@ private:
     std::deque<CommandResult> completions_; // bounded, newest last
     std::uint64_t nextCommandId_ = 1;
     std::uint64_t applyingId_ = 0; // admitted, being applied right now
+    // Commands a source mutation is still outstanding for: admitted, but the
+    // store has not answered, so they are pending rather than expired.
+    std::deque<std::uint64_t> awaitingStore_;
+    std::unordered_map<std::uint64_t, PendingSource> pendingSources_;
+    media::StateWorker* sourceStore_ = nullptr;
+    // The last committed source answer /state publishes, so a session-only or
+    // uncertain mutation can never be read there as stored.
+    SourceOutcome lastSourceOutcome_ = SourceOutcome::Rejected;
+    std::string lastSourceError_;
+    bool reportedSourceOutcome_ = false;
     // Read by submitting threads, bumped by the frame thread on route change.
     std::atomic<std::uint64_t> routeGeneration_{1};
-    std::function<bool(ui::RemoteKey, ui::FrameTime)> playerInput_;
+    std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> playerInput_;
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
     const ui::TextEngine* textEngine_ = nullptr;

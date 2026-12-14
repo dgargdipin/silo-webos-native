@@ -26,15 +26,19 @@ class Recorder;
 //
 //   GET  /state       -> JSON {route, focusedElement, elements[], player,
 //                              log[] (last 50), state, width, height,
-//                              frames, presentErrors}
+//                              frames, presentErrors, sources{outcome,
+//                              durable, count, selectedIndex, error}}
 //   GET  /screenshot  -> PNG via the screenshot provider
 //   POST /input       -> {"key":"up|down|left|right|enter|back|longpress"}
 //                        routes to the app key admission handler; the
 //                        response is an admission (200 + queued + id), never
 //                        a claim that the key was applied.
-//   GET  /commands/{id} -> {"id":n,"state":"pending|applied|rejected|
+//   GET  /commands/{id} -> {"id":n,"state":"pending|applied|session-only|
+//                            durability-uncertain|no-effect|rejected|
 //                            cancelled|expired","error":...,
-//                            "routeGeneration":n|null}
+//                            "routeGeneration":n|null,"durable":bool|null}
+//                         `durable` is derived from the state name: only
+//                         "applied" certifies storage.
 //   GET  /diagnostics?seconds=<n> -> {schemaVersion, bootId, build, capture,
 //                                     state, events[], samples[], metrics,
 //                                     recorder, clockAnchors, critical[]}
@@ -121,6 +125,17 @@ struct FontState {
     std::optional<std::string> fallbackReason = "no text engine";
 };
 
+// The last committed source mutation, as the store that performed it reported
+// it. The durable bit travels with it, so /state cannot certify a session-only
+// or uncertain mutation as stored. `outcome` is "none" until one has landed.
+struct SourcesState {
+    std::string outcome = "none"; // sourceOutcomeName(), or "none"
+    bool durable = false;
+    int count = 0;
+    int selectedIndex = -1;
+    std::string error;
+};
+
 // Snapshot the (future) UI fills; M0 fills the hello state. `player` is a
 // raw JSON object string ({} in M0). Backward-compatible Task 5 fields
 // (state/width/height/frames/presentErrors) ride along.
@@ -140,6 +155,7 @@ struct State {
     ResumeState resume;
     UiState ui;
     FontState font;
+    SourcesState sources;
 };
 
 class Server {
@@ -180,10 +196,11 @@ public:
     void setSourceHandler(std::function<CommandAck(const std::string&, bool add)> handler) {
         sourceHandler_ = std::move(handler);
     }
-    // JSON for GET /commands/{id}: {"id":n,"state":"pending|applied|rejected|
-    // cancelled|expired","error":...,"routeGeneration":n}. Empty string when
-    // the provider has no result; the server then answers "pending" for an id
-    // it admitted itself and 404 for an id it never saw.
+    // JSON for GET /commands/{id}: {"id":n,"state":...,"error":...,
+    // "routeGeneration":n}. Empty string when the provider has no result; the
+    // server then answers "pending" for an id it admitted itself and 404 for an
+    // id it never saw. The durable bit is the server's own projection of the
+    // state name, so a provider cannot certify a session-only mutation.
     void setCommandLookup(std::function<std::string(std::uint64_t)> fn) {
         commandLookup_ = std::move(fn);
     }

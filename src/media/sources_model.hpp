@@ -9,6 +9,17 @@
 
 namespace media {
 
+// What one source mutation did, as the store that owns it reports it. Never a
+// bool: the viewer and the debug API must be able to tell "nothing changed"
+// from "in memory only" from "on disk" from "the rename may have landed".
+enum class SourceOutcome {
+    Rejected,            // refused or failed before the destination changed
+    SessionOnly,         // applied in memory; nothing durable was written
+    Applied,             // written and durable
+    DurabilityUncertain, // the rename may have landed; its barrier failed
+};
+const char* sourceOutcomeName(SourceOutcome outcome);
+
 // Registered media sources (local files, HTTP(S) URLs) plus the focus
 // selection used by the Sources screen. Persisted as a small JSON file.
 class SourcesModel {
@@ -20,7 +31,10 @@ public:
     // Missing file = empty list (not an error). An unreadable, corrupt or
     // schema-invalid file is an explicit error and blocks save() until reset().
     bool load(const std::string& path, std::string& error);
-    bool save(const std::string& path, std::string& error);
+    // Replaces the file. Ok only when every step of the atomic write landed;
+    // DurabilityUncertain means the destination may already hold this model,
+    // so the caller re-reads it instead of keeping an older view.
+    StoreWrite save(const std::string& path);
 
     // Outcome of the last load(); Ok and Absent both mean the in-memory list is
     // trustworthy.

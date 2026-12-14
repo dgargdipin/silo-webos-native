@@ -427,7 +427,7 @@ private:
             REQUIRE_MESSAGE(model.add(uri, error), error);
         }
         std::string error;
-        REQUIRE_MESSAGE(model.save(path, error), error);
+        REQUIRE_MESSAGE(model.save(path).status == media::StoreStatus::Ok, error);
         return path;
     }
 
@@ -680,11 +680,16 @@ private:
         while (auto result = worker_.poll()) {
             ++settled_;
             if (result->library) library_ = std::move(result->library);
+            // SessionOnly is an honest outcome, not a failure: it says the
+            // change is in memory with nothing durable behind it.
             if (!result->error.empty() && result->outcome != media::StateOutcome::Applied &&
-                result->outcome != media::StateOutcome::Ignored)
+                result->outcome != media::StateOutcome::Ignored &&
+                result->outcome != media::StateOutcome::SessionOnly)
                 lastStateError_ = result->error;
-            if (result->outcome == media::StateOutcome::Applied)
-                lastStateDurable_ = result->durable;
+            // Only an Applied outcome is both committed and on disk; a
+            // session-only one says so in its own name (Astra H6).
+            if (result->outcome == media::StateOutcome::Applied) lastStateDurable_ = true;
+            if (result->outcome == media::StateOutcome::SessionOnly) lastStateDurable_ = false;
         }
     }
 

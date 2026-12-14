@@ -107,6 +107,11 @@ std::int64_t steadyNsNow() {
         .count();
 }
 
+// What a session-only source mutation says in the command result and on the
+// screen. One spelling: nothing durable exists for it to be written to.
+constexpr const char* kSessionOnlyReason = "session only: nothing durable was written";
+constexpr const char* kSessionOnlyStatus = "This change is for this session only";
+
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
         case SubtitlePath::EmbeddedText: return "embedded-text";
@@ -348,64 +353,129 @@ bool ShellRuntime::playVersion(const std::string& versionId) {
     return false;
 }
 
-SourceResult ShellRuntime::addSource(const std::string& uri) {
-    media::SourcesModel next = sourcesModel_;
-    std::string error;
-    if (!next.add(uri, error))
-        return {SourceOutcome::Rejected, std::move(error)};
-    // The viewer added this link to play it, so focus lands on the new row:
-    // pressing Enter once must open it, not the add screen.
-    return commitSource(std::move(next), "Added for this session only (no durable state directory)",
-                        (int)next.sources().size() - 1);
-}
-
-SourceResult ShellRuntime::removeSource(const std::string& uri) {
-    media::SourcesModel next = sourcesModel_;
-    if (!next.remove(uri)) return {SourceOutcome::Rejected, "source is not registered"};
-    return commitSource(std::move(next),
-                        "Removed for this session only (no durable state directory)");
-}
-
-SourceResult ShellRuntime::commitSource(media::SourcesModel next,
-                                       const char* sessionOnlyStatus, int focusRow) {
+void ShellRuntime::setSourceStore(media::StateWorker* store) {
+    sourceStore_ = store;
+    if (!store) return;
+    // The store owns the list from the moment it is bound: adopt what it holds
+    // instead of the copy this runtime read for its first paint.
+    const std::shared_ptr<const media::SourcesModel> committed = store->sourcesSnapshot();
+    if (!committed) return;
+    sourcesModel_ = *committed;
     const ui::FrameTime now = std::chrono::steady_clock::now();
-    if (sourcesPath_.empty()) {
-        sourcesModel_ = std::move(next);
-        sourcesScreen_->refresh(now);
-        refreshHome(now);
-        if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
-        sourcesScreen_->setStatus(sessionOnlyStatus);
-        SILO_EVENT(EventCode::StateSourcesSessionOnly,
-                   {.a = static_cast<std::int64_t>(sourcesModel_.sources().size())});
-        return {SourceOutcome::SessionOnly, "session only: no durable state directory"};
-    }
-    std::string error;
-    if (!next.save(sourcesPath_, error)) {
-        SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
-        return {SourceOutcome::Rejected, std::move(error)};
-    }
-    sourcesModel_ = std::move(next); // the visible list moves only with the store
     sourcesScreen_->refresh(now);
     refreshHome(now);
-    if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
-    SILO_EVENT(EventCode::StateSourcesApplied,
-               {.a = static_cast<std::int64_t>(sourcesModel_.sources().size())});
-    return {SourceOutcome::Applied, {}};
 }
 
-SourceResult ShellRuntime::retrySources() {
-    if (sourcesPath_.empty())
-        return {SourceOutcome::Rejected, "session only: no stored sources to re-probe"};
-    media::SourcesModel reloaded;
-    std::string error;
-    if (!reloaded.load(sourcesPath_, error)) {
-        SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
-        return {SourceOutcome::Rejected, std::move(error)};
+void ShellRuntime::admitSource(CommandOp op, std::string uri, std::uint64_t commandId,
+                               int focusRow, PendingSource::After after) {
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    if (sourceStore_ == nullptr) {
+        // No store bound: nothing can be written, so the change applies in
+        // memory and every answer says session-only. This is the only path that
+        // mutates the model here, and it touches no filesystem.
+        media::SourcesModel next = sourcesModel_;
+        std::string error;
+        const bool ok = op == CommandOp::AddSource ? next.add(uri, error) : next.remove(uri);
+        if (!ok) {
+            if (error.empty()) error = "source is not registered";
+            sourcesScreen_->setStatus(error);
+            SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
+            finishCommand(commandId, CommandResult::State::Rejected, error, routeGeneration_);
+            return;
+        }
+        adoptSourceCommit(media::SourceCommit{0, SourceOutcome::SessionOnly, kSessionOnlyReason,
+                                             std::make_shared<const media::SourcesModel>(next)},
+                          PendingSource{commandId, focusRow, after}, now);
+        return;
     }
-    sourcesModel_ = std::move(reloaded); // loading re-probes every source
-    sourcesScreen_->refresh(std::chrono::steady_clock::now());
-    refreshHome(std::chrono::steady_clock::now());
-    return {SourceOutcome::Applied, {}};
+    // The worker performs the write; this thread only records which command the
+    // answer belongs to.
+    const std::uint64_t requestId =
+        op == CommandOp::AddSource ? sourceStore_->addSource(std::move(uri))
+                                   : sourceStore_->removeSource(std::move(uri));
+    pendingSources_[requestId] = PendingSource{commandId, focusRow, after};
+    markAwaitingStore(commandId);
+}
+
+void ShellRuntime::markAwaitingStore(std::uint64_t commandId) {
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    awaitingStore_.push_back(commandId);
+}
+
+void ShellRuntime::clearAwaitingStore(std::uint64_t commandId) {
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    awaitingStore_.erase(std::remove(awaitingStore_.begin(), awaitingStore_.end(), commandId),
+                         awaitingStore_.end());
+}
+
+void ShellRuntime::admitReload(std::uint64_t commandId) {
+    if (sourceStore_ == nullptr) {
+        const std::string reason = "session only: no stored sources to re-probe";
+        sourcesScreen_->setStatus(reason);
+        finishCommand(commandId, CommandResult::State::Rejected, reason, routeGeneration_);
+        return;
+    }
+    pendingSources_[sourceStore_->load()] =
+        PendingSource{commandId, -1, PendingSource::After::SettleRecovery};
+    markAwaitingStore(commandId);
+}
+
+void ShellRuntime::adoptSourceCommits(ui::FrameTime now) {
+    if (sourceStore_ == nullptr) return;
+    while (std::optional<media::SourceCommit> commit = sourceStore_->takeSourceCommit()) {
+        const auto it = pendingSources_.find(commit->requestId);
+        if (it == pendingSources_.end()) continue; // another owner's request
+        const PendingSource pending = it->second;
+        pendingSources_.erase(it);
+        clearAwaitingStore(pending.commandId);
+        adoptSourceCommit(*commit, pending, now);
+    }
+}
+
+void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
+                                     const PendingSource& pending, ui::FrameTime now) {
+    lastSourceOutcome_ = commit.outcome;
+    lastSourceError_ = commit.error;
+    reportedSourceOutcome_ = true;
+    if (commit.sources) {
+        // The visible list is the store's state, never a locally guessed one:
+        // an uncertain commit carries the state the store was re-read to hold.
+        sourcesModel_ = *commit.sources;
+        sourcesScreen_->refresh(now);
+        refreshHome(now);
+        if (pending.focusRow >= 0) sourcesScreen_->focusRow(pending.focusRow, now);
+    }
+    const std::int64_t count = static_cast<std::int64_t>(sourcesModel_.sources().size());
+    switch (commit.outcome) {
+        case SourceOutcome::Applied:
+            sourcesScreen_->setStatus("");
+            SILO_EVENT(EventCode::StateSourcesApplied, {.a = count});
+            finishCommand(pending.commandId, CommandResult::State::Applied, {}, routeGeneration_);
+            break;
+        case SourceOutcome::SessionOnly:
+            sourcesScreen_->setStatus(kSessionOnlyStatus);
+            SILO_EVENT(EventCode::StateSourcesSessionOnly, {.a = count});
+            finishCommand(pending.commandId, CommandResult::State::SessionOnly, commit.error,
+                          routeGeneration_);
+            break;
+        case SourceOutcome::DurabilityUncertain:
+            // The change may already be on disk, so the list keeps it and the
+            // store refuses the next mutation until it is reconciled.
+            sourcesScreen_->setStatus(commit.error);
+            SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
+            finishCommand(pending.commandId, CommandResult::State::DurabilityUncertain,
+                          commit.error, routeGeneration_);
+            break;
+        case SourceOutcome::Rejected:
+            sourcesScreen_->setStatus(commit.error);
+            SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
+            finishCommand(pending.commandId, CommandResult::State::Rejected, commit.error,
+                          routeGeneration_);
+            break;
+    }
+    if (pending.after == PendingSource::After::SettleRecovery &&
+        commit.outcome != SourceOutcome::Rejected)
+        settleRecovery();
 }
 
 void ShellRuntime::settleRecovery() {
@@ -518,16 +588,13 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
 }
 
 ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, std::string& error,
-                                                           std::uint64_t& routeGeneration,
-                                                           bool* durable) const {
+                                                           std::uint64_t& routeGeneration) const {
     std::lock_guard<std::mutex> lock(commandMutex_);
     routeGeneration = routeGeneration_;
-    if (durable) *durable = true;
     for (const CommandResult& r : completions_) {
         if (r.id != id) continue;
         error = r.error;
         routeGeneration = r.routeGeneration;
-        if (durable) *durable = r.durable;
         return r.state;
     }
     // Admitted but not finished yet: pending, never a claim of expiry.
@@ -535,6 +602,8 @@ ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, st
     if (id != 0 && id == applyingId_) return CommandResult::State::Pending;
     for (const Command& cmd : commands_)
         if (cmd.id == id) return CommandResult::State::Pending;
+    for (const std::uint64_t awaiting : awaitingStore_)
+        if (awaiting == id) return CommandResult::State::Pending;
     error = "unknown or expired command";
     return CommandResult::State::Expired;
 }
@@ -542,25 +611,27 @@ ShellRuntime::CommandResult::State ShellRuntime::completion(std::uint64_t id, st
 ShellRuntime::CommandResult ShellRuntime::completion(std::uint64_t id) const {
     CommandResult result;
     result.id = id;
-    result.state = completion(id, result.error, result.routeGeneration, &result.durable);
+    result.state = completion(id, result.error, result.routeGeneration);
     return result;
 }
 
 void ShellRuntime::playerInputChanged() { ++routeGeneration_; }
 
 void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
-                                 std::uint64_t generation, bool durable) {
+                                 std::uint64_t generation) {
     { // the completion record is the pollable answer; the event is its trace
         std::lock_guard<std::mutex> lock(commandMutex_);
         constexpr std::size_t kMaxCompletions = 256;
-        completions_.push_back(CommandResult{id, state, error, generation, durable});
+        completions_.push_back(CommandResult{id, state, error, generation});
         while (completions_.size() > kMaxCompletions) completions_.pop_front();
     }
     // The command's outcome, named by the code itself; the numbers are the
-    // apply cost and (in b) whether the outcome is durable.
+    // apply cost and the queue delay it actually spent.
     const std::int64_t applyUs =
         applyStartNs_ != 0 ? (steadyNsNow() - applyStartNs_) / 1000 : 0;
-    if (state == CommandResult::State::Rejected) {
+    if (state == CommandResult::State::Rejected ||
+        state == CommandResult::State::DurabilityUncertain ||
+        state == CommandResult::State::NoEffect) {
         SILO_EVENT(EventCode::CommandRejected,
                    {.level = Level::Warn,
                     .routeAfter = routeIdOf(route_),
@@ -578,25 +649,6 @@ void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, s
                 .commandId = id,
                 .a = applyQueueDelayUs_,
                 .b = applyUs});
-}
-
-void ShellRuntime::finishSourceCommand(std::uint64_t id, const SourceResult& result) {
-    switch (result.outcome) {
-        case SourceOutcome::Applied:
-            finishCommand(id, CommandResult::State::Applied, {}, routeGeneration_);
-            return;
-        case SourceOutcome::SessionOnly:
-            // The model applied and nothing durable was written: durable=false
-            // plus the reason carry that, never a bare "applied".
-            finishCommand(id, CommandResult::State::Applied, result.reason, routeGeneration_,
-                          false);
-            return;
-        case SourceOutcome::Rejected:
-            // The refusal is named on the screen, not only in the completion.
-            sourcesScreen_->setStatus(result.reason);
-            finishCommand(id, CommandResult::State::Rejected, result.reason, routeGeneration_);
-            return;
-    }
 }
 
 void ShellRuntime::enterRoute(std::string route) {
@@ -619,18 +671,32 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     switch (cmd.op) {
         case CommandOp::Key: {
             // The player comes first: while it owns the input, its keys are
-            // applied through it instead of the screen underneath.
-            if (playerInput_ && playerInput_(cmd.key, now)) {
-                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
-                return;
+            // applied through it instead of the screen underneath. A key it
+            // consumed but did not apply reports that with the reason, never a
+            // bare "applied".
+            if (playerInput_) {
+                const KeyResult handled = playerInput_(cmd.key, now);
+                if (handled.kind == KeyResult::Kind::Applied) {
+                    finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                    return;
+                }
+                if (handled.kind == KeyResult::Kind::Refused) {
+                    finishCommand(cmd.id, CommandResult::State::NoEffect,
+                                  handled.reason.empty() ? "the player refused the key"
+                                                         : handled.reason,
+                                  routeGeneration_);
+                    return;
+                }
             }
             if (addScreen_) {
                 const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
-                    const SourceResult outcome = addSource(r.uri);
+                    // Admission only: the store's committed answer finishes the
+                    // command, which may land on a later frame.
+                    const int focusRow = static_cast<int>(sourcesModel_.sources().size());
                     addScreen_.reset();
                     enterRoute(addReturnRoute_);
-                    finishSourceCommand(cmd.id, outcome);
+                    admitSource(CommandOp::AddSource, r.uri, cmd.id, focusRow);
                     return;
                 }
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
@@ -724,9 +790,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     break;
                 }
                 case ui::SourcesScreen::Action::Retry: {
-                    const SourceResult outcome = retrySources();
-                    if (outcome.outcome != SourceOutcome::Rejected) settleRecovery();
-                    finishSourceCommand(cmd.id, outcome);
+                    admitReload(cmd.id);
                     return;
                 }
                 case ui::SourcesScreen::Action::Remove: {
@@ -736,12 +800,11 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                                       "no recovery row", routeGeneration_);
                         return;
                     }
-                    const SourceResult outcome =
-                        removeSource(sourcesModel_.sources()[index].uri);
-                    // The action set acted on a row that is now gone (or on
-                    // one that is still there): close it either way.
+                    // The action set acted on one row: close it either way and
+                    // let the store's answer finish the command.
+                    const std::string uri = sourcesModel_.sources()[index].uri;
                     sourcesScreen_->closeRecovery(now);
-                    finishSourceCommand(cmd.id, outcome);
+                    admitSource(CommandOp::RemoveSource, uri, cmd.id);
                     return;
                 }
                 case ui::SourcesScreen::Action::None:
@@ -752,9 +815,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
         }
         case CommandOp::AddSource:
         case CommandOp::RemoveSource: {
-            const SourceResult outcome = cmd.op == CommandOp::AddSource ? addSource(cmd.uri)
-                                                                       : removeSource(cmd.uri);
-            finishSourceCommand(cmd.id, outcome);
+            const int focusRow = cmd.op == CommandOp::AddSource
+                                     ? static_cast<int>(sourcesModel_.sources().size())
+                                     : -1;
+            admitSource(cmd.op, cmd.uri, cmd.id, focusRow);
             return;
         }
     }
@@ -766,6 +830,9 @@ bool ShellRuntime::enqueue(ui::RemoteKey key) {
 }
 
 void ShellRuntime::step(ui::FrameTime now) {
+    // A source mutation's result is the store's, not this thread's guess: adopt
+    // whatever the worker committed before this frame's commands run.
+    adoptSourceCommits(now);
     // Bounded per-frame work. Each command leaves the queue under the mutex and
     // is applied without it (callbacks may call back into the runtime); work
     // submitted meanwhile lands behind the unapplied remainder, so FIFO holds.
@@ -810,6 +877,14 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.presentErrors = presentErrors;
     debugapi::appendElementTree(root(), s.elements);
     s.player = playerSnapshotJson(stats_, diagnostics_);
+    // The last committed source mutation with its durability bit: a session-only
+    // or uncertain change can never be read here as stored.
+    s.sources.outcome = reportedSourceOutcome_ ? media::sourceOutcomeName(lastSourceOutcome_)
+                                               : "none";
+    s.sources.durable = reportedSourceOutcome_ && lastSourceOutcome_ == SourceOutcome::Applied;
+    s.sources.count = static_cast<int>(sourcesModel_.sources().size());
+    s.sources.selectedIndex = sourcesModel_.selectedIndex();
+    s.sources.error = lastSourceError_;
     if (textEngine_ != nullptr && textEngine_->ready()) {
         s.font = debugapi::FontState{"freetype", std::nullopt};
     } else {

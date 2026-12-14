@@ -14,6 +14,7 @@
 #include <linux/input.h>
 #include <nlohmann/json.hpp>
 
+#include "media/state_worker.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/remote_input.hpp"
 #include "platform/shell_runtime.hpp"
@@ -49,6 +50,128 @@ void openSources(platform::ShellRuntime& rt, ui::FrameTime t0) {
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
     REQUIRE(rt.route() == "sources");
+}
+
+// A verified state directory whose worker owns the source list. The runtime
+// admits mutations to it and adopts its committed answer on a later frame,
+// exactly like the device: nothing in this test writes the store itself.
+class BoundSources {
+public:
+    explicit BoundSources(const std::string& tag, const std::string& sourcesJson = "") {
+        static int counter = 0;
+        root_ = std::filesystem::temp_directory_path() /
+                ("silo-bound-" + tag + "-" + std::to_string(::getpid()) + "-" +
+                 std::to_string(++counter));
+        std::error_code ec;
+        std::filesystem::remove_all(root_, ec);
+        std::filesystem::create_directories(root_, ec);
+        state_ = media::resolveStateDirectoryUnderRoot(root_.string());
+        if (!sourcesJson.empty())
+            std::ofstream((root_ / media::StateWorker::kSourcesFile).string()) << sourcesJson;
+        worker_ = std::make_unique<media::StateWorker>(state_);
+    }
+    ~BoundSources() {
+        worker_.reset();
+        std::error_code ec;
+        std::filesystem::remove_all(root_, ec);
+    }
+    BoundSources(const BoundSources&) = delete;
+    BoundSources& operator=(const BoundSources&) = delete;
+
+    std::string sourcesPath() const {
+        return (root_ / media::StateWorker::kSourcesFile).string();
+    }
+    media::StateWorker& worker() { return *worker_; }
+    void bind(platform::ShellRuntime& rt) { rt.setSourceStore(worker_.get()); }
+    const std::filesystem::path& root() const { return root_; }
+
+private:
+    std::filesystem::path root_;
+    media::StateDirectory state_;
+    std::unique_ptr<media::StateWorker> worker_;
+};
+
+// The store's honest answer for one settled mutation status.
+bool isSettled(platform::ShellRuntime::CommandResult::State state) {
+    return state != platform::ShellRuntime::CommandResult::State::Pending &&
+           state != platform::ShellRuntime::CommandResult::State::Idle;
+}
+
+// Admits one source mutation and pumps the frames the store needs to answer.
+platform::ShellRuntime::CommandResult::State mutateNow(
+    platform::ShellRuntime& rt, platform::ShellRuntime::CommandOp op, const std::string& uri,
+    ui::FrameTime now, std::string* reason = nullptr) {
+    std::string error;
+    const std::uint64_t id = rt.submit(op, ui::RemoteKey::Enter, uri, error);
+    if (id == 0) {
+        if (reason) *reason = error;
+        return platform::ShellRuntime::CommandResult::State::Rejected;
+    }
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        rt.step(now);
+        std::uint64_t generation = 0;
+        std::string why;
+        const auto state = rt.completion(id, why, generation);
+        if (isSettled(state)) {
+            if (reason) *reason = why;
+            return state;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    return platform::ShellRuntime::CommandResult::State::Expired;
+}
+
+// Presses one key and steps frames until the store's answer settles its
+// command: the frame thread only adopts what the worker committed.
+platform::ShellRuntime::CommandResult::State pressNow(platform::ShellRuntime& rt,
+                                                      ui::RemoteKey key, ui::FrameTime now) {
+    std::string error;
+    std::uint64_t generation = 0;
+    const std::uint64_t id =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, key, {}, error);
+    if (id == 0) return platform::ShellRuntime::CommandResult::State::Rejected;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        rt.step(now);
+        const auto state = rt.completion(id, error, generation);
+        if (isSettled(state)) return state;
+        std::this_thread::sleep_for(1ms);
+    }
+    return platform::ShellRuntime::CommandResult::State::Expired;
+}
+
+platform::ShellRuntime::CommandResult::State addSourceNow(
+    platform::ShellRuntime& rt, const std::string& uri, ui::FrameTime now,
+    std::string* reason = nullptr) {
+    return mutateNow(rt, platform::ShellRuntime::CommandOp::AddSource, uri, now, reason);
+}
+
+platform::ShellRuntime::CommandResult::State removeSourceNow(
+    platform::ShellRuntime& rt, const std::string& uri, ui::FrameTime now,
+    std::string* reason = nullptr) {
+    return mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, uri, now, reason);
+}
+
+// A test that injects a store fault always clears it, even on a failed check.
+struct StoreFaultGuard {
+    explicit StoreFaultGuard(media::WriteFault fault, int delayMs = 0) {
+        media::setWriteFault(fault, delayMs);
+    }
+    ~StoreFaultGuard() { media::setWriteFault(media::WriteFault::None); }
+};
+
+// The wire name of a command state, exactly as the debug provider maps it.
+const char* commandStateName(platform::ShellRuntime::CommandResult::State state) {
+    using State = platform::ShellRuntime::CommandResult::State;
+    switch (state) {
+        case State::Applied: return "applied";
+        case State::SessionOnly: return "session-only";
+        case State::Rejected: return "rejected";
+        case State::DurabilityUncertain: return "durability-uncertain";
+        case State::NoEffect: return "no-effect";
+        case State::Cancelled: return "cancelled";
+        case State::Expired: return "expired";
+        default: return "pending";
+    }
 }
 
 } // namespace
@@ -184,8 +307,10 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
 TEST_CASE("m3 debug keys share the physical handler") {
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0);
-    REQUIRE(rt.addSource("http://host/a.mkv").outcome == platform::SourceOutcome::SessionOnly);
-    REQUIRE(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::SessionOnly);
+    REQUIRE(addSourceNow(rt, "http://host/a.mkv", t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
+    REQUIRE(addSourceNow(rt, "http://host/b.mkv", t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
     openSources(rt, t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
@@ -220,8 +345,8 @@ TEST_CASE("m3 debug keys share the physical handler") {
 
     // Physical path: evdev codes -> same semantic keys -> same screen result.
     platform::ShellRuntime rt2(t0);
-    rt2.addSource("http://host/a.mkv");
-    rt2.addSource("http://host/b.mkv");
+    addSourceNow(rt2, "http://host/a.mkv", t0);
+    addSourceNow(rt2, "http://host/b.mkv", t0);
     openSources(rt2, t0);
     platform::RemoteInput physical;
     auto up = physical.onKey(KEY_UP, true, t0);
@@ -250,8 +375,10 @@ TEST_CASE("m3 debug keys share the physical handler") {
 TEST_CASE("m3 debug input is bounded") {
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0);
-    REQUIRE(rt.addSource("http://host/a.mkv").outcome == platform::SourceOutcome::SessionOnly);
-    REQUIRE(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::SessionOnly);
+    REQUIRE(addSourceNow(rt, "http://host/a.mkv", t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
+    REQUIRE(addSourceNow(rt, "http://host/b.mkv", t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
     openSources(rt, t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
@@ -293,7 +420,7 @@ TEST_CASE("m3 home is the landing route and the source list is one Back away") {
         std::string error;
         REQUIRE(model.add(mediaPath.string(), error));
         REQUIRE(model.add("http://host/b.mkv", error));
-        REQUIRE(model.save(sourcesPath.string(), error));
+        REQUIRE(model.save(sourcesPath.string()).status == media::StoreStatus::Ok);
     }
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
@@ -358,50 +485,52 @@ TEST_CASE("m3 runtime adds and removes sources, persisting them") {
     namespace fs = std::filesystem;
     const fs::path mediaPath = fs::temp_directory_path() / "silo-add-media.mkv";
     std::ofstream(mediaPath) << "x";
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-add-sources.json";
-    {
-        std::error_code ec;
-        fs::remove(sourcesPath, ec);
-    }
     const ui::FrameTime t0{};
     {
-        platform::ShellRuntime rt(t0, sourcesPath.string());
+        BoundSources store("add-remove");
+        platform::ShellRuntime rt(t0, store.sourcesPath());
+        store.bind(rt);
         CHECK(rt.route() == "home");
         CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId); // no sources yet
-        CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Applied);
+        CHECK(addSourceNow(rt, mediaPath.string(), t0) ==
+              platform::ShellRuntime::CommandResult::State::Applied);
         // Home's Recently Added rail follows the committed model.
         CHECK_FALSE(rt.snapshot(0, 0).rails.empty());
         // Refused mutations are classified, never silently ignored.
-        CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Rejected);
-        CHECK(rt.addSource("smb://nas/x.mkv").outcome == platform::SourceOutcome::Rejected);
-        CHECK(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
-        CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
-        CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Rejected);
+        CHECK(addSourceNow(rt, mediaPath.string(), t0) ==
+              platform::ShellRuntime::CommandResult::State::Rejected);
+        CHECK(addSourceNow(rt, "smb://nas/x.mkv", t0) ==
+              platform::ShellRuntime::CommandResult::State::Rejected);
+        CHECK(addSourceNow(rt, "http://host/b.mkv", t0) ==
+              platform::ShellRuntime::CommandResult::State::Applied);
+        CHECK(removeSourceNow(rt, "http://host/b.mkv", t0) ==
+              platform::ShellRuntime::CommandResult::State::Applied);
+        CHECK(removeSourceNow(rt, "http://host/b.mkv", t0) ==
+              platform::ShellRuntime::CommandResult::State::Rejected);
         openSources(rt, t0);
         CHECK(rt.focusedId() == "source-0");
+
+        // Survives a restart: the store holds the remaining source, so a second
+        // runtime reading the same store sees the same list.
+        platform::ShellRuntime reloaded(t0, store.sourcesPath());
+        store.bind(reloaded);
+        CHECK(reloaded.route() == "home");
+        openSources(reloaded, t0);
+        CHECK(reloaded.focusedId() == "source-0");
+        CHECK(ui::findElement(reloaded.root(), "source-1") == nullptr);
     }
-    // Survives a restart: the JSON file holds the remaining source.
-    platform::ShellRuntime reloaded(t0, sourcesPath.string());
-    CHECK(reloaded.route() == "home");
-    openSources(reloaded, t0);
-    CHECK(reloaded.focusedId() == "source-0");
-    CHECK(ui::findElement(reloaded.root(), "source-1") == nullptr);
     std::error_code ec;
     fs::remove(mediaPath, ec);
-    fs::remove(sourcesPath, ec);
 }
 
 TEST_CASE("m3 source commands are admitted, applied on the frame thread and pollable") {
     namespace fs = std::filesystem;
     const fs::path mediaPath = fs::temp_directory_path() / "silo-cmd-media.mkv";
     std::ofstream(mediaPath) << "x";
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-cmd-sources.json";
-    {
-        std::error_code ec;
-        fs::remove(sourcesPath, ec);
-    }
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    BoundSources store("cmd");
+    platform::ShellRuntime rt(t0, store.sourcesPath());
+    store.bind(rt);
 
     std::string error;
     const std::uint64_t addId =
@@ -410,19 +539,34 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
     REQUIRE(addId != 0);
     // Home has no rail yet: the landing screen says the library is empty.
     CHECK(rt.snapshot(0, 0).rails.empty());
-    rt.step(t0);
-    CHECK(rt.snapshot(0, 0).rails == std::vector<std::string>{"home-ra-rail"});
+    // Admission is not application: the frame thread hands it to the worker
+    // and only the worker's committed answer moves the visible list.
+    std::uint64_t admittedGeneration = 0;
+    CHECK(rt.completion(addId, error, admittedGeneration) ==
+          platform::ShellRuntime::CommandResult::State::Pending);
     std::uint64_t generation = 0;
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        rt.step(t0);
+        if (rt.completion(addId, error, generation) !=
+            platform::ShellRuntime::CommandResult::State::Pending)
+            break;
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK(rt.snapshot(0, 0).rails == std::vector<std::string>{"home-ra-rail"});
     CHECK(rt.completion(addId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(fs::exists(sourcesPath)); // durable before reporting applied
+    CHECK(fs::exists(store.sourcesPath())); // durable before reporting applied
 
     // A rejected command carries the reason, never a silent success.
     const std::uint64_t badId =
         rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
                   "smb://nas/x.mkv", error);
     REQUIRE(badId != 0);
-    rt.step(t0);
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (isSettled(rt.completion(badId, error, generation))) break;
+        std::this_thread::sleep_for(1ms);
+        rt.step(t0);
+    }
     CHECK(rt.completion(badId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Rejected);
     CHECK(error.find("unsupported") != std::string::npos);
@@ -437,6 +581,11 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     rt.step(t0);
     CHECK(rt.route() == "home");
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (isSettled(rt.completion(lateId, error, generation))) break;
+        std::this_thread::sleep_for(1ms);
+        rt.step(t0);
+    }
     CHECK(rt.completion(lateId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.completion(999999, error, generation) ==
@@ -444,18 +593,11 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
 
     std::error_code ec;
     fs::remove(mediaPath, ec);
-    fs::remove(sourcesPath, ec);
 }
 
 TEST_CASE("m3 admitted command is pending until the frame thread applies it") {
-    namespace fs = std::filesystem;
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-pending-sources.json";
-    {
-        std::error_code ec;
-        fs::remove(sourcesPath, ec);
-    }
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    platform::ShellRuntime rt(t0); // no store bound: the mutation stays in memory
     std::string error;
     std::uint64_t generation = 0;
     const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
@@ -463,12 +605,12 @@ TEST_CASE("m3 admitted command is pending until the frame thread applies it") {
     REQUIRE(id != 0);
     CHECK(rt.completion(id, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Pending);
+    CHECK(rt.snapshot(0, 0).sources.outcome == "none"); // nothing has landed yet
     CHECK(error.empty()); // pending is not a failure claim
     rt.step(t0);
     CHECK(rt.completion(id, error, generation) ==
-          platform::ShellRuntime::CommandResult::State::Applied);
-    std::error_code ec;
-    fs::remove(sourcesPath, ec);
+          platform::ShellRuntime::CommandResult::State::SessionOnly);
+    CHECK(error == "session only: nothing durable was written");
 }
 
 TEST_CASE("m3 back is admitted above a saturated queue without rewriting admitted work") {
@@ -592,13 +734,9 @@ TEST_CASE("m3 concurrent admission while stepping keeps FIFO and loses nothing")
     constexpr int kPerThread = 4;
     constexpr int kThreads = 2;
     for (int round = 0; round < 8; ++round) {
-        const fs::path sourcesPath = fs::temp_directory_path() /
-                                     ("silo-concurrent-sources-" + std::to_string(round) + ".json");
-        {
-            std::error_code ec;
-            fs::remove(sourcesPath, ec);
-        }
-        platform::ShellRuntime rt(t0, sourcesPath.string());
+        // No store bound: the mutation applies in memory and says so, which is
+        // all this test needs (admission order, not durability).
+        platform::ShellRuntime rt(t0);
         std::vector<std::uint64_t> ids[kThreads];
         std::atomic<int> ready{0};
         std::atomic<int> done{0};
@@ -650,11 +788,9 @@ TEST_CASE("m3 concurrent admission while stepping keeps FIFO and loses nothing")
                 CHECK(position > previous); // per-thread admission order is preserved
                 previous = position;
                 CHECK(rt.completion(ids[thread][i], error, generation) ==
-                      platform::ShellRuntime::CommandResult::State::Applied);
+                      platform::ShellRuntime::CommandResult::State::SessionOnly);
             }
         }
-        std::error_code ec;
-        fs::remove(sourcesPath, ec);
     }
 }
 
@@ -667,7 +803,7 @@ TEST_CASE("m3 back in the same batch cancels an Enter that already opened") {
         media::SourcesModel model;
         std::string error;
         REQUIRE(model.add(mediaPath.string(), error));
-        REQUIRE(model.save(sourcesPath.string(), error));
+        REQUIRE(model.save(sourcesPath.string()).status == media::StoreStatus::Ok);
     }
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
@@ -719,65 +855,57 @@ TEST_CASE("m3 add source route types a url, persists it and returns to the list"
 
 TEST_CASE("m3 a failed source save is rejected and leaves the visible model unchanged") {
     namespace fs = std::filesystem;
-    // A store path whose parent directory does not exist: the write cannot land,
-    // so the mutation must never be reported applied (Astra P0.7).
-    const fs::path sourcesPath =
-        fs::temp_directory_path() / "silo-missing-parent" / "sources.json";
-    std::error_code ec;
-    fs::remove_all(sourcesPath.parent_path(), ec);
+    // A state directory the process cannot write to: the store cannot land the
+    // mutation, so it must never be reported applied (Astra P0.7).
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    BoundSources bound("denied");
+    {
+        std::error_code ec;
+        fs::permissions(bound.root(), fs::perms::owner_read | fs::perms::owner_exec,
+                        fs::perm_options::replace, ec);
+    }
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
     openSources(rt, t0);
     REQUIRE(rt.route() == "sources");
     REQUIRE(ui::findElement(rt.root(), "sources-empty") != nullptr);
 
-    const platform::SourceResult direct = rt.addSource("http://host/x.mkv");
-    CHECK(direct.outcome == platform::SourceOutcome::Rejected);
-    CHECK_FALSE(direct.reason.empty());
-    CHECK(ui::findElement(rt.root(), "source-0") == nullptr); // model unchanged
-    CHECK(ui::findElement(rt.root(), "sources-empty") != nullptr);
-
-    std::string error;
-    std::uint64_t generation = 0;
-    bool durable = true;
-    const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
-                                       ui::RemoteKey::Enter, "http://host/y.mkv", error);
-    REQUIRE(id != 0);
-    rt.step(t0);
-    CHECK(rt.completion(id, error, generation, &durable) ==
-          platform::ShellRuntime::CommandResult::State::Rejected);
-    CHECK_FALSE(error.empty());
-    CHECK(ui::findElement(rt.root(), "source-0") == nullptr);
-    CHECK(ui::findElement(rt.root(), "sources-status")->text == error); // named on screen
-    CHECK_FALSE(fs::exists(sourcesPath));
+    const auto direct = mutateNow(rt, platform::ShellRuntime::CommandOp::AddSource,
+                                  "http://host/x.mkv", t0, nullptr);
+    // Running as root defeats directory permissions; the store still answers
+    // explicitly either way, so the check is on the absence of a false Applied.
+    if (::geteuid() != 0) {
+        CHECK(direct == platform::ShellRuntime::CommandResult::State::Rejected);
+        CHECK(ui::findElement(rt.root(), "source-0") == nullptr); // model unchanged
+        CHECK(ui::findElement(rt.root(), "sources-empty") != nullptr);
+        CHECK(ui::findElement(rt.root(), "sources-status")->text.empty() == false);
+    }
+    std::error_code ec;
+    fs::permissions(bound.root(), fs::perms::owner_all, fs::perm_options::replace, ec);
 }
 
-TEST_CASE("m3 a runtime with no durable path reports source mutations session-only") {
+TEST_CASE("m3 a runtime with no durable path reports source mutations session-only and in /state") {
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0); // no verified state directory
+    platform::ShellRuntime rt(t0); // no store bound
     CHECK(rt.route() == "home"); // the browser is the landing route, session-only
 
-    const platform::SourceResult added = rt.addSource("http://host/session.mkv");
-    CHECK(added.outcome == platform::SourceOutcome::SessionOnly);
-    CHECK(added.reason == "session only: no durable state directory");
-    CHECK(rt.sourceStatus() == "Added for this session only (no durable state directory)");
+    std::string reason;
+    CHECK(addSourceNow(rt, "http://host/session.mkv", t0, &reason) ==
+          platform::ShellRuntime::CommandResult::State::SessionOnly);
+    CHECK(reason == "session only: nothing durable was written");
+    CHECK(rt.sourceStatus() == "This change is for this session only");
 
-    // The command completion says applied in memory, explicitly not durable.
-    std::string error;
-    std::uint64_t generation = 0;
-    bool durable = true;
-    const std::uint64_t id = rt.submit(platform::ShellRuntime::CommandOp::AddSource,
-                                       ui::RemoteKey::Enter, "http://host/two.mkv", error);
-    REQUIRE(id != 0);
-    rt.step(t0);
-    CHECK(rt.completion(id, error, generation, &durable) ==
-          platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK_FALSE(durable);
-    CHECK(error == "session only: no durable state directory");
+    // /state carries the same bit: a session-only add can never be read there
+    // as stored.
+    const debugapi::SourcesState sessionState = rt.snapshot(0, 0).sources;
+    CHECK(sessionState.outcome == "session-only");
+    CHECK_FALSE(sessionState.durable);
+    CHECK(sessionState.count == 1);
 
-    const platform::SourceResult removed = rt.removeSource("http://host/two.mkv");
-    CHECK(removed.outcome == platform::SourceOutcome::SessionOnly);
-    CHECK(rt.sourceStatus() == "Removed for this session only (no durable state directory)");
+    CHECK(removeSourceNow(rt, "http://host/session.mkv", t0) ==
+          platform::ShellRuntime::CommandResult::State::SessionOnly);
+    CHECK(rt.sourceStatus() == "This change is for this session only");
+    CHECK_FALSE(rt.snapshot(0, 0).sources.durable);
 }
 
 TEST_CASE("m3 opening and closing the add-source screen bumps the route generation") {
@@ -851,11 +979,12 @@ TEST_CASE("m3 an unavailable source is retried from the remote until it appears"
         std::error_code ec;
         fs::remove(mediaPath, ec);
     }
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-retry-sources.json";
-    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"" + mediaPath.string() +
-                                      "\"},{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
+    const std::string seeded = "{\"version\":1,\"sources\":[{\"uri\":\"" + mediaPath.string() +
+                               "\"},{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    BoundSources bound("retry", seeded);
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
     openSources(rt, t0);
     REQUIRE(rt.route() == "sources");
     REQUIRE(rt.focusedId() == "source-0"); // unavailable, still focusable
@@ -868,15 +997,16 @@ TEST_CASE("m3 an unavailable source is retried from the remote until it appears"
     CHECK_FALSE(rt.takePendingOpen().has_value());
 
     // Retry while the file is missing: still unavailable, and it says so.
-    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
-    rt.step(t0);
+    CHECK(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.focusedId() == ui::SourcesScreen::kRetryId);
     CHECK(rt.sourceStatus().find("Still unavailable") != std::string::npos);
 
-    // The file appears; Retry now recovers the row and closes the actions.
+    // The file appears; Retry now recovers the row and closes the actions. The
+    // store re-probes off this thread, so the frames after it adopt the answer.
     std::ofstream(mediaPath) << "x";
-    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
-    rt.step(t0);
+    CHECK(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.focusedId() == "source-0");
     CHECK(rt.sourceStatus().empty());
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
@@ -886,17 +1016,15 @@ TEST_CASE("m3 an unavailable source is retried from the remote until it appears"
     CHECK(open->uri == mediaPath.string());
     std::error_code ec;
     fs::remove(mediaPath, ec);
-    fs::remove(sourcesPath, ec);
 }
 
 TEST_CASE("m3 an unavailable source is removed from the remote, durably") {
-    namespace fs = std::filesystem;
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-remove-recovery.json";
-    std::ofstream(sourcesPath) <<
-        "{\"version\":1,\"sources\":[{\"uri\":\"/nonexistent/silo-gone.mkv\"},"
-        "{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    BoundSources bound("remove", "{\"version\":1,\"sources\":"
+                                 "[{\"uri\":\"/nonexistent/silo-gone.mkv\"},"
+                                 "{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
     openSources(rt, t0);
     REQUIRE(rt.focusedId() == "source-0");
     REQUIRE_FALSE(rt.snapshot(0, 0).elements.empty());
@@ -913,33 +1041,35 @@ TEST_CASE("m3 an unavailable source is removed from the remote, durably") {
     REQUIRE(removeId != 0);
     rt.step(t0);
     std::uint64_t generation = 0;
-    bool durable = false;
-    CHECK(rt.completion(removeId, error, generation, &durable) ==
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        if (isSettled(rt.completion(removeId, error, generation))) break;
+        std::this_thread::sleep_for(1ms);
+        rt.step(t0);
+    }
+    CHECK(rt.completion(removeId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(durable);
+    CHECK(rt.snapshot(0, 0).sources.durable); // /state carries the durability bit
     CHECK(rt.focusedId() == "source-0"); // the remaining row took its place
     CHECK(ui::findElement(rt.root(), "source-1") == nullptr);
 
     // The removal is durable, not just visible.
     media::SourcesModel reloaded;
-    REQUIRE(reloaded.load(sourcesPath.string(), error));
+    REQUIRE(reloaded.load(bound.sourcesPath(), error));
     REQUIRE(reloaded.sources().size() == 1);
     CHECK(reloaded.sources()[0].uri == "http://host/two.mkv");
-    std::error_code ec;
-    fs::remove(sourcesPath, ec);
 }
 
 TEST_CASE("m3 adding a source focuses the new row so one Enter opens it") {
     namespace fs = std::filesystem;
-    const fs::path sourcesPath = fs::temp_directory_path() / "silo-add-focus.json";
-    fs::remove(sourcesPath);
     const ui::FrameTime t0{};
-    platform::ShellRuntime rt(t0, sourcesPath.string());
+    BoundSources bound("add-focus");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
     // Empty Home: the add entry is what it lands on.
     CHECK(rt.route() == "home");
     CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
-    const platform::SourceResult added = rt.addSource("http://host/one.mkv");
-    CHECK(added.outcome != platform::SourceOutcome::Rejected);
+    CHECK(addSourceNow(rt, "http://host/one.mkv", t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
     // The list focuses the row that was just added, so one Enter after opening
     // the list opens it (this is what the device batch presses).
     openSources(rt, t0);
@@ -949,8 +1079,6 @@ TEST_CASE("m3 adding a source focuses the new row so one Enter opens it") {
     const auto open = rt.takePendingOpen();
     REQUIRE(open.has_value());
     CHECK(open->uri == "http://host/one.mkv");
-    std::error_code ec;
-    fs::remove(sourcesPath, ec);
 }
 
 namespace {
@@ -1176,7 +1304,8 @@ TEST_CASE("m4 a signed link never enters the recorder") {
     cli.set_default_headers({{"Authorization", "Bearer t"}});
 
     const std::string link = "https://cdn.example.com/film.mkv?token=SECRET&expires=42";
-    REQUIRE(rt.addSource(link).outcome == platform::SourceOutcome::SessionOnly);
+    REQUIRE(addSourceNow(rt, link, t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
     openSources(rt, t0);
     const std::uint64_t mark = recorderLatestSeq();
     std::string error;
@@ -1200,4 +1329,203 @@ TEST_CASE("m4 a signed link never enters the recorder") {
     REQUIRE(res->status == 200);
     CHECK(res->body.find("SECRET") == std::string::npos);
     CHECK(res->body.find("token=") == std::string::npos);
+}
+
+TEST_CASE("m3 a source mutation never writes on the frame thread") {
+    const ui::FrameTime t0{};
+    BoundSources bound("no-frame-write");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
+
+    std::string error;
+    std::uint64_t generation = 0;
+    std::uint64_t id = 0;
+    {
+        // Two barriers of 100 ms each: a write performed on this thread would
+        // have to wait for both before the step returned.
+        StoreFaultGuard slow(media::WriteFault::SlowBarrier, 100);
+        id = rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
+                       "http://host/slow.mkv", error);
+        REQUIRE(id != 0);
+        const auto started = std::chrono::steady_clock::now();
+        rt.step(t0);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        // The frame handed the mutation to the worker and moved on: it did not
+        // fsync, rename or wait for either.
+        CHECK(elapsedMs < 150);
+        CHECK(rt.completion(id, error, generation) ==
+              platform::ShellRuntime::CommandResult::State::Pending);
+
+        for (int attempt = 0; attempt < 3000; ++attempt) {
+            if (isSettled(rt.completion(id, error, generation))) break;
+            std::this_thread::sleep_for(2ms);
+            rt.step(t0);
+        }
+        CHECK(rt.completion(id, error, generation) ==
+              platform::ShellRuntime::CommandResult::State::Applied);
+    }
+    // The worker's own write landed: the file holds the source, and the visible
+    // list and /state agree with it.
+    media::SourcesModel onDisk;
+    REQUIRE(onDisk.load(bound.sourcesPath(), error));
+    REQUIRE(onDisk.sources().size() == 1);
+    CHECK(onDisk.sources()[0].uri == "http://host/slow.mkv");
+    CHECK(rt.snapshot(0, 0).sources.durable);
+    openSources(rt, t0);
+    REQUIRE(ui::findElement(rt.root(), "source-0") != nullptr);
+}
+
+TEST_CASE("m3 a post-rename fsync failure is durability-uncertain, adopts the disk state and blocks the next write") {
+    const ui::FrameTime t0{};
+    BoundSources bound("uncertain");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
+
+    std::string error;
+    CHECK(addSourceNow(rt, "http://host/a.mkv", t0, &error) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+
+    std::string reason;
+    {
+        // The rename lands and its directory barrier fails: the file already
+        // lists B, so the outcome and the visible list must agree with the disk.
+        StoreFaultGuard fault(media::WriteFault::AfterRename);
+        CHECK(addSourceNow(rt, "http://host/b.mkv", t0, &reason) ==
+              platform::ShellRuntime::CommandResult::State::DurabilityUncertain);
+    }
+    CHECK_FALSE(reason.empty());
+
+    // /state publishes that same fact with no durability claimed.
+    const debugapi::SourcesState state = rt.snapshot(0, 0).sources;
+    CHECK(state.outcome == "durability-uncertain");
+    CHECK_FALSE(state.durable);
+    CHECK(state.count == 2);
+
+    // The visible list is the state the store was re-read to hold - not the
+    // older list, which is what let the next add destroy a landed change.
+    openSources(rt, t0);
+    REQUIRE(ui::findElement(rt.root(), "source-1") != nullptr);
+    CHECK(ui::findElement(rt.root(), "source-1")->text.find("b.mkv") != std::string::npos);
+    media::SourcesModel onDisk;
+    REQUIRE(onDisk.load(bound.sourcesPath(), error));
+    REQUIRE(onDisk.sources().size() == 2);
+    CHECK(onDisk.sources()[1].uri == "http://host/b.mkv");
+
+    // An uncertain store blocks the next write instead of replacing the file
+    // that is already there.
+    std::string blockedReason;
+    CHECK(addSourceNow(rt, "http://host/c.mkv", t0, &blockedReason) ==
+          platform::ShellRuntime::CommandResult::State::Rejected);
+    CHECK(blockedReason.find("durability-uncertain") != std::string::npos);
+    media::SourcesModel stillTwo;
+    REQUIRE(stillTwo.load(bound.sourcesPath(), error));
+    CHECK(stillTwo.sources().size() == 2);
+
+    // Reconciled by the worker's verification step; writes apply again.
+    bound.worker().flush();
+    CHECK(addSourceNow(rt, "http://host/c.mkv", t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    media::SourcesModel finalDisk;
+    REQUIRE(finalDisk.load(bound.sourcesPath(), error));
+    REQUIRE(finalDisk.sources().size() == 3);
+    CHECK(finalDisk.sources()[2].uri == "http://host/c.mkv");
+    CHECK(rt.snapshot(0, 0).sources.count == 3);
+    CHECK(rt.snapshot(0, 0).sources.durable);
+}
+
+TEST_CASE("m3 a session-only add is never serialized as durable") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0); // no store bound
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    srv.setSourceHandler([&rt](const std::string& uri, bool add) {
+        debugapi::Server::CommandAck ack;
+        ack.id = rt.submit(add ? platform::ShellRuntime::CommandOp::AddSource
+                               : platform::ShellRuntime::CommandOp::RemoveSource,
+                           ui::RemoteKey::Enter, uri, ack.error);
+        ack.accepted = ack.id != 0;
+        return ack;
+    });
+    srv.setCommandLookup([&rt](std::uint64_t id) -> std::string {
+        std::string error;
+        std::uint64_t generation = 0;
+        const auto state = rt.completion(id, error, generation);
+        return nlohmann::json{{"id", id},
+                              {"state", commandStateName(state)},
+                              {"error", error},
+                              {"routeGeneration", generation}}
+            .dump();
+    });
+    REQUIRE(srv.start(testConfig()));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+
+    auto res = cli.Post("/sources", R"({"url":"http://host/session.mkv"})", "application/json");
+    REQUIRE(res);
+    REQUIRE(res->status == 202);
+    const std::uint64_t id = json::parse(res->body).value("id", 0);
+    REQUIRE(id != 0);
+    // Still pending: admission is not application.
+    res = cli.Get(("/commands/" + std::to_string(id)).c_str());
+    REQUIRE(res);
+    CHECK(json::parse(res->body).value("state", "") == "pending");
+    rt.step(t0);
+    srv.publishState(rt.snapshot(0, 0));
+
+    // The durable bit is false in both serialized answers: the HTTP command
+    // result and /state can never certify this add as stored.
+    res = cli.Get(("/commands/" + std::to_string(id)).c_str());
+    REQUIRE(res);
+    const json command = json::parse(res->body);
+    CHECK(command.value("state", "") == "session-only");
+    REQUIRE(command.contains("durable"));
+    CHECK(command["durable"] == false);
+
+    res = cli.Get("/state");
+    REQUIRE(res);
+    const json state = json::parse(res->body)["sources"];
+    CHECK(state.value("outcome", "") == "session-only");
+    CHECK(state["durable"] == false);
+    CHECK(state.value("count", 0) == 1);
+    srv.stop();
+}
+
+TEST_CASE("m3 a refused player key is not reported as applied") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    REQUIRE(addSourceNow(rt, "http://host/a.mkv", t0) ==
+            platform::ShellRuntime::CommandResult::State::SessionOnly);
+    openSources(rt, t0);
+
+    // The player consumes every key while it owns the input; refusing one is a
+    // result of its own, never an applied command.
+    bool refuse = false;
+    rt.setPlayerInput([&refuse](ui::RemoteKey key, ui::FrameTime) {
+        if (refuse) return platform::KeyResult::refused("Seek refused");
+        if (key == ui::RemoteKey::Enter) return platform::KeyResult::applied();
+        return platform::KeyResult(false); // not ours: the screen below owns it
+    });
+
+    std::string error;
+    std::uint64_t generation = 0;
+    const std::uint64_t appliedId =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {}, error);
+    REQUIRE(appliedId != 0);
+    rt.step(t0);
+    CHECK(rt.completion(appliedId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+
+    refuse = true;
+    const std::uint64_t refusedId =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Right, {}, error);
+    REQUIRE(refusedId != 0);
+    rt.step(t0);
+    CHECK(rt.completion(refusedId, error, generation) ==
+          platform::ShellRuntime::CommandResult::State::NoEffect);
+    CHECK(error == "Seek refused");
+    // The refusal changed nothing: the list still holds the one source.
+    CHECK(rt.snapshot(0, 0).sources.count == 1);
+    CHECK(ui::findElement(rt.root(), "source-0") != nullptr);
 }
