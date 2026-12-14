@@ -31,6 +31,16 @@ else:
     print(f"range_server: serving {FILE} ({len(DATA)} bytes) on 0.0.0.0:{PORT}", flush=True)
 
 
+def omit_validator(name):
+    """Test hook: a name starting with `noetag-` is served without a validator.
+
+    Real links exist whose server sends neither ETag nor Last-Modified; the app
+    must still offer resume, explicitly marked as unverified. This lets a device
+    batch exercise that path without a second server or firewall rule.
+    """
+    return os.path.basename(name).startswith("noetag-")
+
+
 def etag_for(data):
     """A strong validator for the bytes we are about to serve.
 
@@ -74,12 +84,14 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
             self.send_header("Accept-Ranges", "bytes")
-            self.send_header("ETag", etag_for(DATA))
+            if not omit_validator(name):
+                self.send_header("ETag", etag_for(DATA))
             self.end_headers(); self.wfile.write(body); return
         self.send_response(200)
         self.send_header("Content-Length", str(len(DATA)))
         self.send_header("Accept-Ranges", "bytes")
-        self.send_header("ETag", etag_for(DATA))
+        if not omit_validator(name):
+            self.send_header("ETag", etag_for(DATA))
         self.end_headers(); self.wfile.write(DATA)
 
 HTTPServer(("0.0.0.0", PORT), H).serve_forever()
