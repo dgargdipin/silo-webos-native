@@ -125,6 +125,10 @@ public:
     uint64_t seatCount() const { return seatCount_.load(); }
     uint64_t keyboardCount() const { return keyboardCount_.load(); }
     uint32_t lastKeySeat() const { return lastKeySeat_.load(); }
+    // The last raw evdev codes the compositor delivered, newest first, and how
+    // many of each. A key the app never acted on can then be identified on the
+    // device without guessing which code the remote actually sends.
+    std::vector<uint32_t> recentRawCodes() const;
     uint32_t keyMaskUsed() const { return keyMaskUsed_; } // 0xFFFFFFFF = protocol default
     bool keyboardPresent() const { return keyboardCount_.load() > 0; }
     // M1 overlay: RGBA bitmap quad at pixel rect (GLES layer above the
@@ -181,6 +185,10 @@ private:
     std::atomic<uint64_t> seatCount_{0};
     std::atomic<uint64_t> keyboardCount_{0};
     std::atomic<uint32_t> lastKeySeat_{0};
+    // Bounded, lock-free ring of recent evdev codes plus a tiny count table.
+    mutable std::mutex codeMutex_;
+    std::vector<uint32_t> recentCodes_;
+    std::vector<std::pair<uint32_t, uint32_t>> codeCounts_;
     std::mutex keyMutex_;
     std::function<void(ui::RemoteKey)> remoteKeyHandler_;
 

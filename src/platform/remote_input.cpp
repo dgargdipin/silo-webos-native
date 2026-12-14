@@ -39,7 +39,9 @@ std::optional<ui::RemoteKey> RemoteInput::onKey(std::uint32_t evdevCode, bool pr
         case KEY_LEFT: return ui::RemoteKey::Left;
         case KEY_RIGHT: return ui::RemoteKey::Right;
         case KEY_BACK:
-        case KEY_ESC: return ui::RemoteKey::Back;
+        case KEY_ESC:
+        case KEY_EXIT: // some remotes send the TV's exit key for Back
+            return ui::RemoteKey::Back;
         default: return std::nullopt;
     }
 }

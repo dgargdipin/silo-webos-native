@@ -58,22 +58,41 @@ std::string_view keyLabel(std::string_view id) {
 }
 
 // Printable, well-formed UTF-8 only: a buffer the painter hands to shaping
-// must never hold a lone continuation byte or a control character.
+// must never hold a lone continuation byte, an overlong/surrogate sequence or
+// a control character.
 bool validUtf8(std::string_view text) {
     std::size_t i = 0;
     while (i < text.size()) {
         const auto c = static_cast<unsigned char>(text[i]);
-        int extra = 0;
-        if (c < 0x20 || c == 0x7F) return false;
-        if (c < 0x80) extra = 0;
-        else if ((c & 0xE0) == 0xC0 && c >= 0xC2) extra = 1;
-        else if ((c & 0xF0) == 0xE0) extra = 2;
-        else if ((c & 0xF8) == 0xF0 && c <= 0xF4) extra = 3;
-        else return false;
-        if (extra > 0 && i + extra >= text.size()) return false;
-        for (int k = 1; k <= extra; ++k)
-            if ((static_cast<unsigned char>(text[i + k]) & 0xC0) != 0x80) return false;
-        i += extra + 1;
+        int len = 0;
+        char32_t cp = 0;
+        if (c < 0x80) {
+            len = 1;
+            cp = c;
+        } else if ((c & 0xE0) == 0xC0 && c >= 0xC2) {
+            len = 2;
+            cp = c & 0x1Fu;
+        } else if ((c & 0xF0) == 0xE0) {
+            len = 3;
+            cp = c & 0x0Fu;
+        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4) {
+            len = 4;
+            cp = c & 0x07u;
+        } else {
+            return false;
+        }
+        if (i + static_cast<std::size_t>(len) > text.size()) return false;
+        for (int k = 1; k < len; ++k) {
+            const auto cc = static_cast<unsigned char>(text[i + static_cast<std::size_t>(k)]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) || (cp >= 0xD800 && cp <= 0xDFFF))
+            return false;
+        // C0, DEL and C1 controls are not printable text.
+        if (cp < 0x20 || (cp >= 0x7F && cp <= 0x9F)) return false;
+        i += static_cast<std::size_t>(len);
     }
     return true;
 }
@@ -160,6 +179,27 @@ bool TextEntry::insertChar(char c) {
     ++cursor_;
     recordEdit();
     rebuild();
+    return true;
+}
+
+bool TextEntry::commitUtf8(std::string_view text, std::string& error) {
+    if (!validUtf8(text)) {
+        error = "Committed text is not valid printable UTF-8";
+        setError(error);
+        return false;
+    }
+    if (text.size() > kMaxLength || value_.size() + text.size() > kMaxLength) {
+        error = "Committed text is too long";
+        setError(error);
+        return false;
+    }
+    if (!text.empty()) {
+        value_.insert(cursor_, text);
+        cursor_ += text.size();
+        recordEdit();
+        rebuild();
+    }
+    error.clear();
     return true;
 }
 

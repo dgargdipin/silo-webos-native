@@ -699,8 +699,26 @@ void Surface::onSeatKeyboard(bool present) {
 
 void Surface::onSeatBound() { seatCount_++; }
 
+std::vector<uint32_t> Surface::recentRawCodes() const {
+    std::lock_guard<std::mutex> lock(codeMutex_);
+    return recentCodes_;
+}
+
 void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId) {
     rawKeyEvents_++;
+    {
+        std::lock_guard<std::mutex> lock(codeMutex_);
+        recentCodes_.insert(recentCodes_.begin(), evdevCode);
+        if (recentCodes_.size() > 8) recentCodes_.resize(8);
+        bool seen = false;
+        for (auto& entry : codeCounts_) {
+            if (entry.first != evdevCode) continue;
+            ++entry.second;
+            seen = true;
+            break;
+        }
+        if (!seen && pressed) codeCounts_.emplace_back(evdevCode, 1);
+    }
     lastKeySeat_ = seatId;
     const auto key = remoteInput_.onKey(evdevCode, pressed, now);
     if (!key) return;

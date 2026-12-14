@@ -1649,3 +1649,172 @@ TEST_CASE("m3 a deleted link leaves history that names the obstruction") {
             named = true;
     CHECK(named);
 }
+
+namespace {
+
+// Walks Home's action cards to the stable Search card and opens the route.
+bool enterSearchFromHome(platform::ShellRuntime& rt, ui::FrameTime now) {
+    if (rt.route() == "search") return true;
+    if (rt.route() != "home") return false;
+    for (int i = 0; i < 6 && rt.focusedId() != ui::HomeScreen::kAddCardId; ++i) {
+        if (rt.focusedId() == ui::HomeScreen::kSourcesCardId)
+            pressNow(rt, ui::RemoteKey::Left, now);
+        else
+            pressNow(rt, ui::RemoteKey::Up, now);
+    }
+    REQUIRE(rt.focusedId() == ui::HomeScreen::kAddCardId);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Left, now) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.focusedId() == "home-search");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, now) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    return rt.route() == "search";
+}
+
+// From the Search screen's landing key ('a' at row 0, column 0) to the
+// permanent Results key: four Downs to Space, three Rights to Results.
+void focusSearchResultsKey(platform::ShellRuntime& rt, ui::FrameTime now) {
+    for (int i = 0; i < 4; ++i) pressNow(rt, ui::RemoteKey::Down, now);
+    for (int i = 0; i < 3; ++i) pressNow(rt, ui::RemoteKey::Right, now);
+    REQUIRE(rt.focusedId() == std::string(ui::SearchScreen::kResultsKeyId));
+}
+
+std::string elementTextIn(const platform::ShellRuntime& rt, const std::string& id) {
+    const ui::Element* e = ui::findElement(rt.root(), id);
+    return e ? e->text : std::string();
+}
+
+} // namespace
+
+TEST_CASE("m3 search is one move from home and back returns to the origin") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    REQUIRE(rt.route() == "home");
+    CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
+    const ui::Element* card = ui::findElement(rt.root(), "home-search");
+    REQUIRE(card != nullptr);
+    CHECK(card->text == "Search");
+    CHECK(card->focusable);
+    CHECK(card->visible);
+
+    // One Left from empty Home's Add card reaches the Search card; Enter opens
+    // the route and Back returns to the card the viewer came from.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Left, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "home-search");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "search");
+    CHECK(rt.snapshot(0, 0).route == "search");
+    CHECK(rt.focusedId().rfind("search-key-", 0) == 0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
+
+    // Opened from Detail, Back returns to Detail rather than a hard-coded Home.
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-search-origin.json";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
+    platform::ShellRuntime detailRt(t0, sourcesPath.string());
+    REQUIRE(detailRt.route() == "home");
+    REQUIRE(detailRt.focusedId() == "home-ra-0");
+    REQUIRE(pressNow(detailRt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(detailRt.route() == "detail");
+    REQUIRE(detailRt.openSearch());
+    CHECK(detailRt.route() == "search");
+    REQUIRE(pressNow(detailRt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(detailRt.route() == "detail");
+    CHECK(ui::findElement(detailRt.root(), "detail-title") != nullptr);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("m3 search selection opens the exact saved source by its uri, never a lookalike") {
+    BoundSources store("search-exact");
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, store.sourcesPath());
+    store.bind(rt);
+    const std::string first = "http://host/movie.mkv?id=111&sig=aaa";
+    const std::string second = "http://host/movie.mkv?id=222&sig=bbb";
+    REQUIRE(addSourceNow(rt, first, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(addSourceNow(rt, second, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(enterSearchFromHome(rt, t0));
+
+    std::string error;
+    REQUIRE(rt.commitSearchText("movie", error));
+    CHECK(error.empty());
+    CHECK(elementTextIn(rt, "search-query").find("movie") != std::string::npos);
+    focusSearchResultsKey(rt, t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // first result focused
+    REQUIRE(rt.focusedId().rfind("search-result-", 0) == 0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    const auto opened = rt.takePendingOpen();
+    REQUIRE(opened.has_value());
+    CHECK(opened->uri == second);
+    CHECK(opened->uri != first);
+    CHECK(opened->sourceId == media::sourceIdFor(second));
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+}
+
+TEST_CASE("m3 search library result opens its Detail and Back twice returns to the search") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("lib-1", "Library Film", "http://host/film.mkv",
+                            media::IdentityStrength::Verified, 600'000'000'000LL,
+                            7200'000'000'000LL, 1000, media::sourceIdFor("http://host/film.mkv"));
+    rt.setLibrary(library);
+    REQUIRE(enterSearchFromHome(rt, t0));
+    std::string error;
+    REQUIRE(rt.commitSearchText("library", error));
+    focusSearchResultsKey(rt, t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "detail");
+    CHECK(elementTextIn(rt, "detail-title") == "Library Film");
+    // Detail -> Search -> Home: both return anchors hold.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "search");
+    CHECK(elementTextIn(rt, "search-query").find("library") != std::string::npos);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+}
+
+TEST_CASE("m3 search commits platform text intact or refuses it visibly") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    REQUIRE(enterSearchFromHome(rt, t0));
+    std::string error = "stale";
+    REQUIRE(rt.commitSearchText("Caf\xC3\xA9", error));
+    CHECK(error.empty());
+    CHECK(elementTextIn(rt, "search-query") ==
+          std::string("Caf\xC3\xA9") + ui::TextEntry::kCaretMark);
+    const std::string bad = std::string("bad\xFF", 4);
+    error.clear();
+    CHECK_FALSE(rt.commitSearchText(bad, error));
+    CHECK_FALSE(error.empty());
+    CHECK(elementTextIn(rt, "search-error") == error);
+    CHECK(elementTextIn(rt, "search-query") ==
+          std::string("Caf\xC3\xA9") + ui::TextEntry::kCaretMark);
+
+    // The adapter is a Search-route input path only.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    error.clear();
+    CHECK_FALSE(rt.commitSearchText("x", error));
+    CHECK(error == "Search is not open");
+}

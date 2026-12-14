@@ -1338,7 +1338,10 @@ int main(int argc, char** argv) {
                                     {"keyboards", surface.keyboardCount()},
                                     {"lastKeySeat", surface.lastKeySeat()},
                                     {"keyMask", surface.keyMaskUsed()},
-                                    {"keyboardPresent", surface.keyboardPresent()}};
+                                    {"keyboardPresent", surface.keyboardPresent()},
+                                    // Raw evdev codes, newest first: a key the app
+                                    // did not act on is identified, not guessed.
+                                    {"recentCodes", surface.recentRawCodes()}};
                     if (!launch.refusal.empty()) pj["qaRefusal"] = launch.refusal;
                     st.player = pj.dump();
                 } catch (...) {

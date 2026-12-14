@@ -47,6 +47,12 @@ public:
     // caller can drive the same state. Rejections return false and change
     // nothing (never a silent truncate or dropped character).
     bool insertChar(char c); // printable ASCII only
+    // Committed text from a platform keyboard (LG IME): well-formed printable
+    // UTF-8 only, inserted intact at the caret. Invalid sequences, control
+    // characters or a value beyond kMaxLength are refused with `error` set and
+    // a visible editor error; on refusal nothing changes (never truncated or
+    // mangled).
+    bool commitUtf8(std::string_view text, std::string& error);
     bool eraseBackward();    // code point before the caret
     bool eraseForward();     // code point at the caret
     bool caretLeft();

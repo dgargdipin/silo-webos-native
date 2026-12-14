@@ -111,6 +111,7 @@ std::int64_t steadyNsNow() {
 // screen. One spelling: nothing durable exists for it to be written to.
 constexpr const char* kSessionOnlyReason = "session only: nothing durable was written";
 constexpr const char* kSessionOnlyStatus = "This change is for this session only";
+const std::string kHomeSearchFocusedId = "home-search";
 
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
@@ -163,19 +164,24 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
     sourcesModel_.load(sourcesPath_, error); // missing file = empty list
     homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
     sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
+    searchScreen_ = std::make_unique<ui::SearchScreen>(searchItems(), now);
+    rebuildHomeRoot();
 }
 
 const ui::Element& ShellRuntime::activeRoot() const {
     if (route_ == "add-source" && addScreen_) return addScreen_->root();
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
+    if (route_ == "search" && searchScreen_) return searchScreen_->root();
     if (route_ == "sources") return sourcesScreen_->root();
-    return homeScreen_->root();
+    return homeRoot_.id.empty() ? homeScreen_->root() : homeRoot_;
 }
 
 const std::string& ShellRuntime::activeFocusedId() const {
     if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
+    if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
     if (route_ == "sources") return sourcesScreen_->focusedId();
+    if (route_ == "home" && homeSearchFocused_) return kHomeSearchFocusedId;
     return homeScreen_->focusedId();
 }
 
@@ -190,11 +196,14 @@ void ShellRuntime::setLibrary(std::shared_ptr<const media::LibraryStore> library
     const ui::FrameTime now = std::chrono::steady_clock::now();
     // The first committed library is the app's landing state: rebuild Home so
     // Continue Watching leads. Later updates keep the card the viewer is on.
-    if (first)
+    if (first) {
         homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
-    else
+        rebuildHomeRoot();
+    } else {
         refreshHome(now);
+    }
     refreshDetail(now);
+    refreshSearch();
 }
 
 void ShellRuntime::setProbeSummary(ProbeSummary summary) {
@@ -240,6 +249,150 @@ ui::HomeModel ShellRuntime::homeModel() const {
 void ShellRuntime::refreshHome(ui::FrameTime now) {
     if (!homeScreen_) return;
     homeScreen_->refresh(homeModel(), now);
+    rebuildHomeRoot();
+}
+
+void ShellRuntime::rebuildHomeRoot() {
+    if (!homeScreen_) return;
+    homeRoot_ = homeScreen_->root();
+    ui::Element* hero = ui::findElement(homeRoot_, "home-hero");
+    if (!hero) return;
+    ui::Element row;
+    row.id = "home-search-row";
+    row.style.flow = ui::Flow::Row;
+    row.style.height = ui::AxisSize{144};
+    ui::Element spacer;
+    spacer.id = "home-search-spacer";
+    spacer.style.height = ui::AxisSize{144};
+    row.children.push_back(std::move(spacer));
+    ui::Element search;
+    search.type = ui::ElementType::Button;
+    search.id = "home-search";
+    search.text = "Search";
+    search.focusable = true;
+    search.style.width = ui::AxisSize{208};
+    search.style.height = ui::AxisSize{144};
+    row.children.push_back(std::move(search));
+    hero->children.push_back(std::move(row));
+    ui::solveLayout(homeRoot_, ui::LayoutConstraints{1920, 1080});
+}
+
+bool ShellRuntime::handleHomeKey(ui::RemoteKey key, ui::FrameTime now,
+                                 ui::HomeScreen::Result& out) {
+    if (homeSearchFocused_) {
+        switch (key) {
+            case ui::RemoteKey::Enter:
+                // HomeScreen keeps the card the viewer came from; leaving the
+                // search card clears the overlay so Back restores that card.
+                homeSearchFocused_ = false;
+                openSearch();
+                out = {};
+                return true;
+            case ui::RemoteKey::Back:
+            case ui::RemoteKey::Right:
+                homeSearchFocused_ = false;
+                out = {};
+                return true;
+            default:
+                return true; // Up/Down/Left clamp on the search card
+        }
+    }
+    const std::string& focus = homeScreen_->focusedId();
+    if (focus == ui::HomeScreen::kAddCardId && key == ui::RemoteKey::Left) {
+        homeSearchFocused_ = true; // one move from empty Home's focused Add card
+        out = {};
+        (void)now;
+        return true;
+    }
+    if (focus == ui::HomeScreen::kSourcesCardId && key == ui::RemoteKey::Down) {
+        homeSearchFocused_ = true;
+        out = {};
+        (void)now;
+        return true;
+    }
+    return false;
+}
+
+std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
+    std::vector<ui::SearchItem> items;
+    for (const media::MediaSource& source : sourcesModel_.sources()) {
+        ui::SearchItem item;
+        const std::string sourceId =
+            source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
+        item.key = "source:" + sourceId;
+        item.title = media::displayTitle(source.uri);
+        item.detail = std::string("saved source - ") +
+                      media::SourceResolver::typeName(source.type);
+        if (!source.versionId.empty()) item.detail += " - " + source.versionId;
+        if (!source.available) {
+            item.detail += " - unavailable";
+        } else {
+            item.detail += " - " + media::redactUri(source.uri);
+        }
+        items.push_back(std::move(item));
+    }
+    if (library_) {
+        for (const media::LibraryEntry& entry : library_->entries()) {
+            ui::SearchItem item;
+            item.key = "library:" + entry.id;
+            item.title = entry.title.empty() ? media::displayTitle(entry.sourceUri) : entry.title;
+            item.detail = "library";
+            if (!entry.sourceUri.empty()) item.detail += " - " + media::redactUri(entry.sourceUri);
+            if (entry.watched) item.detail += " - watched";
+            items.push_back(std::move(item));
+        }
+    }
+    return items;
+}
+
+void ShellRuntime::refreshSearch() {
+    if (!searchScreen_) return;
+    searchScreen_->refresh(searchItems(), std::chrono::steady_clock::now());
+}
+
+bool ShellRuntime::openSearch() {
+    if (!searchScreen_) return false;
+    if (route_ != "home" && route_ != "detail") return false;
+    searchReturnRoute_ = route_;
+    enterRoute("search");
+    return true;
+}
+
+bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
+    if (!searchScreen_ || route_ != "search") {
+        error = "Search is not open";
+        return false;
+    }
+    return searchScreen_->commitText(text, error);
+}
+
+bool ShellRuntime::openSearchResult(const std::string& key, ui::FrameTime now) {
+    if (key.rfind("source:", 0) == 0) {
+        const std::string expectedId = key.substr(7);
+        for (const media::MediaSource& source : sourcesModel_.sources()) {
+            const std::string sourceId =
+                source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
+            if (sourceId != expectedId) continue;
+            if (!openSavedSource(source.uri)) {
+                searchScreen_->setStatus("That source is unavailable");
+                return false;
+            }
+            searchScreen_->setStatus("");
+            return true;
+        }
+        searchScreen_->setStatus("That source is no longer saved");
+        return false;
+    }
+    if (key.rfind("library:", 0) == 0) {
+        const std::string itemId = key.substr(8);
+        if (!openDetail(itemId, now)) {
+            searchScreen_->setStatus("That title is no longer in the library");
+            return false;
+        }
+        searchScreen_->setStatus("");
+        return true;
+    }
+    return false;
 }
 
 std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
@@ -367,6 +520,7 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailItemId_ = built->model.itemId;
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
+    detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
     enterRoute("detail");
     return true;
@@ -418,6 +572,7 @@ void ShellRuntime::setSourceStore(media::StateWorker* store) {
     const ui::FrameTime now = std::chrono::steady_clock::now();
     sourcesScreen_->refresh(now);
     refreshHome(now);
+    refreshSearch();
 }
 
 void ShellRuntime::admitSource(CommandOp op, std::string uri, std::uint64_t commandId,
@@ -497,6 +652,7 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
         sourcesModel_ = *commit.sources;
         sourcesScreen_->refresh(now);
         refreshHome(now);
+        refreshSearch();
         if (pending.focusRow >= 0) sourcesScreen_->focusRow(pending.focusRow, now);
     }
     const std::int64_t count = static_cast<std::int64_t>(sourcesModel_.sources().size());
@@ -562,6 +718,7 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (route_ == "detail")
         return [this, now](std::string_view id) { return detailScreen_->pose(id, now); };
     if (route_ == "add-source") return [](std::string_view) { return ui::FocusPose{}; };
+    if (route_ == "search") return [](std::string_view) { return ui::FocusPose{}; };
     return [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); };
 }
 
@@ -778,7 +935,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
                         pendingOpen_.reset();
-                        enterRoute("home");
+                        enterRoute(detailReturnRoute_);
                         break;
                     case ui::DetailScreen::Result::Kind::None:
                         break;
@@ -787,7 +944,8 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 return;
             }
             if (route_ == "home" && homeScreen_) {
-                const ui::HomeScreen::Result r = homeScreen_->handleKey(cmd.key, now);
+                ui::HomeScreen::Result r;
+                if (!handleHomeKey(cmd.key, now, r)) r = homeScreen_->handleKey(cmd.key, now);
                 switch (r.kind) {
                     case ui::HomeScreen::Result::Kind::Open:
                         if (!openDetail(r.id, now))
@@ -806,6 +964,26 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         // it, so Back leaves the viewer where they are.
                         break;
                     case ui::HomeScreen::Result::Kind::None:
+                        break;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
+            if (route_ == "search" && searchScreen_) {
+                const ui::SearchScreen::Result r = searchScreen_->handleKey(cmd.key, now);
+                switch (r.kind) {
+                    case ui::SearchScreen::Result::Kind::Open:
+                        openSearchResult(r.key, now);
+                        break;
+                    case ui::SearchScreen::Result::Kind::Back:
+                        if (pendingOpen_) {
+                            SILO_EVENT(EventCode::UiOpenCancelled,
+                                       {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
+                        }
+                        pendingOpen_.reset();
+                        enterRoute(searchReturnRoute_);
+                        break;
+                    case ui::SearchScreen::Result::Kind::None:
                         break;
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);

@@ -21,6 +21,7 @@
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
 #include "ui/home_screen.hpp"
+#include "ui/search_screen.hpp"
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/text_engine.hpp"
@@ -181,7 +182,7 @@ public:
     void playerInputChanged();
     void step(ui::FrameTime now);
     // Current route root/focus. The route ids are "home" (the landing route),
-    // "sources" (the managed list), "add-source" and "detail".
+    // "sources" (the managed list), "add-source", "detail" and "search".
     const ui::Element& root() const;
     const std::string& focusedId() const;
     const std::string& route() const { return route_; }
@@ -207,6 +208,13 @@ public:
     // Opens a saved source by its exact URI, the same admission a selected row
     // uses. False when no saved source matches (nothing is opened on a guess).
     bool openSavedSource(const std::string& uri);
+    // Opens the Search route from the current route (Home or Detail). Back
+    // returns to that origin, never a hard-coded Home.
+    bool openSearch();
+    // Committed UTF-8 text from a platform keyboard (LG IME). Only the Search
+    // route accepts it; valid text is inserted intact and invalid or oversized
+    // text is refused with a visible error and nothing changes.
+    bool commitSearchText(std::string_view text, std::string& error);
     // Playback failures/status surface on the screens' own status line.
     void setSourceStatus(const std::string& text);
     const std::string& sourceStatus() const;
@@ -226,10 +234,15 @@ private:
     // Add-source route, pushed from Home or the Sources list's fixed add row.
     std::unique_ptr<ui::AddSourceScreen> addScreen_;
     std::string addReturnRoute_ = "home";
+    // Search route: its edit model, index and recent searches stay alive so
+    // Back from a result's Detail restores the query, result focus and window.
+    std::unique_ptr<ui::SearchScreen> searchScreen_;
+    std::string searchReturnRoute_ = "home";
     // Detail route: the item it describes and the exact sources its version
     // rows name, so a selection starts the version the viewer saw.
     std::unique_ptr<ui::DetailScreen> detailScreen_;
     std::string detailItemId_;
+    std::string detailReturnRoute_ = "home";
     std::vector<ui::DetailVersion> detailVersions_;
     std::vector<media::MediaSource> detailSources_;
     ProbeSummary probeSummary_;
@@ -246,6 +259,15 @@ private:
 
     ui::HomeModel homeModel() const;
     void refreshHome(ui::FrameTime now);
+    // Home's display tree adds the stable Search action card to the screen's
+    // own tree; the screen itself stays the owner of rail focus.
+    void rebuildHomeRoot();
+    bool handleHomeKey(ui::RemoteKey key, ui::FrameTime now, ui::HomeScreen::Result& out);
+    std::vector<ui::SearchItem> searchItems() const;
+    void refreshSearch();
+    bool openSearchResult(const std::string& key, ui::FrameTime now);
+    ui::Element homeRoot_;
+    bool homeSearchFocused_ = false;
     // Detail for a library identity or a saved source URI; false when neither
     // the library nor the saved list knows that item.
     bool openDetail(const std::string& itemId, ui::FrameTime now);
