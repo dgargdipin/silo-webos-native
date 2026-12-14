@@ -148,6 +148,38 @@ Kodi's documented webOS behaviour (docs/kodi-reference.md §7) is to never feed
 P7 raw: it converts profile 7 to profile 8, dropping the EL, and downgrades
 `hdrType` to HDR10 when DV is removed. We feed it raw.
 
+**Second correction, after a 6-minute instrumented run of the same film
+(owner: "it is fast at first and gets slow later - debug that").** The control
+was 12 Mbit/s, so it never tested the thing that actually differs: bitrate. The
+long run shows two regimes and one fatal fault:
+
+| t (s) | video fed | dropped/s | transport | feed lead |
+|---|---|---|---|---|
+| 1 | 123/s burst | 15.0 | 612 Mbit/s burst | 0.25 s |
+| 6-17 | 14-19/s | 7.6-10.9 | 56-75 Mbit/s | 0.29-0.42 s |
+| 23-55 | 17-20/s | 9.5-10.6 | 66-80 Mbit/s | 0.04-0.42 s |
+| 61-77 | 13-21/s | 7.2-11.9 | 50-77 Mbit/s | 0.0-0.25 s |
+| 83 | 7/s | 3.9 | 25 Mbit/s | - |
+| after | 0 | 0 | 0 | attempt **failed** |
+
+1. **Starvation, not DV decode.** The film needs 90.9 Mbit/s average; delivery
+   sits at 50-80 Mbit/s and the feed rate falls to 14-20 packets/s against
+   23.976 fps. The feed lead never exceeds ~0.4 s: there is no cushion at all, so
+   every high-bitrate passage starves the decoder and drops frames. That is also
+   why it is smooth "at first" (whatever the bitrate is early in the film or in
+   the first seconds after a fill) and then never recovers: with no buffer there
+   is nothing to catch up on.
+2. **A delayed range request is fatal.** The attempt ended with
+   `media I/O failed: read failed: av_read_frame failed: HTTP 400 for range
+   11149925558-11152022709` after 359 windows / 11.1 GB. One refused range kills
+   the whole attempt; there is no bounded retry and no distinction between a
+   transient refusal (408/425/429/5xx, truncated body) and a terminal one
+   (400/403/404 on the first window).
+
+So the earlier "it is DV profile 7" reading was not isolated: the control had no
+comparable bitrate. DV P7 may still be a problem, but nothing measured so far
+proves it, and the owner's objection was correct.
+
 Open decision (needs Astra/owner ruling because it is a quality choice, and the
 no-silent-demotion rule forbids doing it quietly):
 (a) convert P7 -> 8.1 on the fed stream (EL dropped, RPU rewritten), with a
