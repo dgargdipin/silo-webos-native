@@ -328,8 +328,8 @@ TEST_CASE("m3 the six HDR observations are independent and unknowns stay null") 
     // The firmware's verdict is its own observation: frames arriving decode
     // nothing about the declaration, and a stale snapshot flag is not evidence.
     media::SessionSnapshot stale;
-    stale.hdr.signallingAccepted = true;
-    stale.hdr.metadataPreserved = true;
+    stale.hdr.declarationAccepted = true;
+    stale.hdr.sourceMetadata = true;
     h = hdr(stale, route, stats);
     CHECK(h["declarationAccepted"].is_null());
     stats.frameReady = 5;

@@ -63,6 +63,19 @@ struct RecordingAdapter : player::PipelineAdapter {
     bool load(const player::LoadSpec& spec, std::string& error) override {
         ++loads;
         lastSpec = spec;
+        // The production contract: the declaration travels WITH the Load, so the
+        // pipeline declares the picture before it can report LOADCOMPLETED.
+        if (!spec.hdrInfoJson.empty()) {
+            hdrPayload = spec.hdrInfoJson;
+            if (!hdrOk) {
+                st.hdrState = player::HdrSignalling::Failed;
+                st.lastError = "setHdrInfo failed";
+                error = "HDR declaration refused";
+                return false;
+            }
+            st.hdrState = hdrDeferred ? player::HdrSignalling::Pending
+                                      : player::HdrSignalling::Accepted;
+        }
         if (!loadOk) { error = "refused"; return false; }
         st.loaded = true;
         st.playAccepted = reportPlayAccepted;
@@ -1291,8 +1304,8 @@ TEST_CASE("m3 core never guesses HDR for a stream with no colour metadata") {
     CHECK(core.start({}, error));
     // Unknown stays unknown: no transfer characteristics means no HDR claim.
     CHECK(adapter.hdrPayload.empty());
-    CHECK_FALSE(core.snapshot().hdr.metadataPreserved);
-    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    CHECK_FALSE(core.snapshot().hdr.sourceMetadata);
+    CHECK_FALSE(core.snapshot().hdr.declarationAccepted.has_value());
     CHECK_FALSE(core.snapshot().hdr.outputModeConfirmed.has_value());
 }
 
@@ -1342,7 +1355,7 @@ TEST_CASE("m3 core fails a deferred HDR refusal before feeding any packet") {
     REQUIRE(core.start({}, error));
     // Stored is not accepted, and nothing may be fed while it is pending.
     CHECK(adapter.st.hdrState == player::HdrSignalling::Pending);
-    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    CHECK_FALSE(core.snapshot().hdr.declarationAccepted.has_value());
     scriptPackets(io, 20);
     for (int i = 0; i < 50; ++i) core.tick(clock.step());
     CHECK(adapter.fedKinds.empty());
@@ -1354,7 +1367,7 @@ TEST_CASE("m3 core fails a deferred HDR refusal before feeding any packet") {
     CHECK(core.snapshot().state == player::CoreState::Failed);
     CHECK(core.snapshot().error.find("HDR signalling failed") != std::string::npos);
     CHECK(adapter.fedKinds.empty());
-    CHECK_FALSE(core.snapshot().hdr.signallingAccepted);
+    CHECK_FALSE(core.snapshot().hdr.declarationAccepted.has_value());
 }
 
 TEST_CASE("m3 core feeds once a deferred HDR declaration is accepted") {
@@ -1382,7 +1395,7 @@ TEST_CASE("m3 core feeds once a deferred HDR declaration is accepted") {
     adapter.st.hdrState = player::HdrSignalling::Accepted;
     runUntil(core, clock, [&] { return core.snapshot().firstFrameSeen; }, 50);
     CHECK(core.snapshot().firstFrameSeen);
-    CHECK(core.snapshot().hdr.signallingAccepted);
+    CHECK(core.snapshot().hdr.declarationAccepted.value_or(false));
     CHECK(core.snapshot().state == player::CoreState::Playing);
 }
 
@@ -1404,8 +1417,8 @@ TEST_CASE("m3 core keeps four independent HDR evidence levels") {
     CAPTURE(error);
     REQUIRE(startedLevels);
     CHECK(adapter.hdrPayload.find("\"HDR10\"") != std::string::npos);
-    CHECK(core.snapshot().hdr.metadataPreserved);    // route carries the metadata
-    CHECK(core.snapshot().hdr.signallingAccepted);   // setHdrInfo accepted it
+    CHECK(core.snapshot().hdr.sourceMetadata);    // route carries the metadata
+    CHECK(core.snapshot().hdr.declarationAccepted.value_or(false));   // setHdrInfo accepted it
     CHECK_FALSE(core.snapshot().hdr.decodingObserved);
     CHECK_FALSE(core.snapshot().hdr.outputModeConfirmed.has_value()); // never inferred
     scriptClip(io, 20);
@@ -1734,4 +1747,37 @@ TEST_CASE("m3 core never changes the active route for an unacknowledged switch")
     CHECK(core.route().audio.streamIndex == 2);
     CHECK(core.route().audio.wireCodec == "AAC");
     CHECK(core.snapshot().state == player::CoreState::Playing);
+}
+
+TEST_CASE("m3 core carries the HDR declaration with the Load, never after it") {
+    // The production race: a declaration submitted after Load can lose to an
+    // inline LOADCOMPLETED, letting the first Play start an undeclared picture.
+    auto inventory = mediaInventory();
+    player::StreamInfo hdr = videoStream(0, "hevc", "hvc1");
+    hdr.colorTransfer = 16; // PQ
+    hdr.hasContentLight = true;
+    hdr.maxCLL = 1000;
+    hdr.maxFALL = 400;
+    inventory->streams[0] = hdr;
+    ScriptedMediaIo io;
+    io.inventory = inventory;
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+
+    // The declaration travelled in the Load spec, and the adapter saw it as
+    // part of that Load rather than as a later call.
+    CHECK(adapter.lastSpec.hdrInfoJson.find("HDR10") != std::string::npos);
+    CHECK(core.snapshot().hdr.declarationSubmitted);
+    CHECK(core.snapshot().hdr.declarationAccepted.value_or(false));
+    CHECK(core.snapshot().hdr.sourceMetadata);
+    // Decoding and the panel mode are separate observations: no frame yet, and
+    // nothing observed the display.
+    CHECK_FALSE(core.snapshot().hdr.decodingObserved);
+    CHECK_FALSE(core.snapshot().hdr.outputModeConfirmed.has_value());
+    // Nothing inspects the fed stream, so retention is honestly unknown, not
+    // true because a payload existed.
+    CHECK_FALSE(core.snapshot().hdr.encodedMetadataRetained);
 }

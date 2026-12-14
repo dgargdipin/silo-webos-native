@@ -156,11 +156,16 @@ enum class CoreState { Idle, Loading, Playing, Paused, Draining, Done, Failed };
 // (panel/receiver) is confirmed. The last one is never inferred: it stays
 // unknown until something observes the display mode itself.
 struct HdrEvidence {
-    bool metadataPreserved = false;  // route carries the stream's metadata
-    // The firmware accepted the signalling call (HdrSignalling::Accepted). A
-    // payload merely stored for a later callback is Pending, not accepted.
-    bool signallingAccepted = false;
-    bool decodingObserved = false;   // a frame was observed on an HDR route
+    // Six independent observations. None is inferred from another: a non-empty
+    // payload proves only that the source carried metadata, never that it
+    // survived, was declared, was accepted or reached the panel. Unknown stays
+    // null.
+    bool sourceMetadata = false;    // the route carries the stream's metadata
+    bool encodedMetadataRetained = false; // set only by something that inspects
+                                          // the fed elementary stream (nobody yet)
+    bool declarationSubmitted = false;    // a declaration travelled with Load
+    std::optional<bool> declarationAccepted; // null = pending/unobserved
+    bool decodingObserved = false;        // a frame arrived
     std::optional<bool> outputModeConfirmed; // null = unobserved
 };
 

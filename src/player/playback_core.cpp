@@ -355,32 +355,33 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     load.audioOptJson = route_.audio.optInfoJson;
     load.dolbyProfile = route_.dolbyProfile;
     load.dolbyDualTrack = route_.dolbyDualTrack;
+    // HDR signalling is a route precondition and travels WITH the Load, so the
+    // pipeline declares the picture before it can report LOADCOMPLETED. A
+    // declaration submitted after Load could lose the race with an inline
+    // completion, letting the first Play start an undeclared picture.
+    const std::string hdrPayload = buildHdrInfoPayload(route_.hdr);
+    snap_.hdr.sourceMetadata = hdrMetadataObserved(route_.hdr);
+    snap_.hdr.declarationSubmitted = !hdrPayload.empty();
+    if (!hdrPayload.empty()) load.hdrInfoJson = hdrPayload;
     std::string loadError;
     if (!pipe_.load(load, loadError)) {
         error = "pipeline load failed: " + loadError;
         fail(error);
         return false;
     }
-    // HDR signalling is a route precondition, not an afterthought: a refused
-    // call means this attempt cannot deliver the picture it declared, so it
-    // fails before a single packet is fed.
-    const std::string hdrPayload = buildHdrInfoPayload(route_.hdr);
-    snap_.hdr.metadataPreserved = !hdrPayload.empty();
-    if (!hdrPayload.empty()) {
-        if (!pipe_.setHdrInfo(hdrPayload)) {
-            error = "HDR signalling refused by the pipeline";
-            fail(error);
-            return false;
-        }
-        // setHdrInfo() returning true only means the payload was taken for a
-        // later callback: only the adapter's explicit state can say accepted.
+    // The declaration travelled with the Load; from here on only the adapter's
+    // explicit state can say it was accepted. A refusal this early means the
+    // attempt cannot deliver the picture it declared, so nothing is fed.
+    if (snap_.hdr.declarationSubmitted) {
         const HdrSignalling signal = pipe_.stats().hdrState;
         if (hdrSignallingFailed(signal)) {
             error = "HDR signalling failed: the pipeline refused the declaration";
+            snap_.hdr.declarationAccepted = false;
             fail(error);
             return false;
         }
-        snap_.hdr.signallingAccepted = signal == HdrSignalling::Accepted;
+        snap_.hdr.declarationAccepted =
+            signal == HdrSignalling::Accepted ? std::optional<bool>(true) : std::nullopt;
     }
     const PipelineStats afterLoad = pipe_.stats();
     snap_.segment = afterLoad.generation;
@@ -653,7 +654,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
              (st.lastError.empty() ? std::string("pipeline refusal") : st.lastError));
         return;
     }
-    if (st.hdrState == HdrSignalling::Accepted) snap_.hdr.signallingAccepted = true;
+    if (st.hdrState == HdrSignalling::Accepted) snap_.hdr.declarationAccepted = true;
 
     // Failure precedence is global: a decoder/pipeline error is terminal in
     // every phase (Loading, Playing, Paused, Draining). Completion can never
@@ -676,9 +677,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         lastProgressNs_ = nowNs;
         if (st.frameReady > 0) {
             snap_.firstFrameSeen = true;
-            // Decoding was observed on a route that declared HDR metadata.
-            // The output mode stays unknown regardless.
-            if (snap_.hdr.metadataPreserved) snap_.hdr.decodingObserved = true;
+            // Decoding is its own observation: a frame arrived. It says
+            // nothing about the metadata having been retained or accepted, and
+            // nothing about the panel's mode.
+            snap_.hdr.decodingObserved = true;
         }
     }
     if (st.hasPresentationPts) {
