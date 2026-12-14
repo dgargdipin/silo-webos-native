@@ -1252,3 +1252,41 @@ verified - Astra's M2 ruling, implemented and observed.
 Cover artwork (M8) is inventory-only now, so an MP4 with `attached_pic` routes
 like the same file without it; a real second timed video stream is still refused
 with a reason.
+
+## 2026-12-14: a 2160p remux stuttered - measured, not guessed
+
+Rocky (1976) 2160p DV/HDR HEVC remux, 81.6 GB, 7181.95 s -> **90.9 Mbit/s average**
+required. Selected the DTS 5.1 track from the new chooser; playback started and
+the HDR declaration was accepted and decoding observed.
+
+Measured on the TV (own counters, 25 s window):
+
+| Measurement | Value |
+|---|---|
+| media advanced | 1.71 s in 24.6 s wall -> **speed ratio 0.069** |
+| frames delivered | 1.6/s (expected 23.976) |
+| bytes fetched | 20.8 MB -> **6.8 Mbit/s** |
+| max callback gap | 2003 ms |
+| pipeline errors / buffer-full | 0 / 0 |
+
+Measured on the desktop, same CDN link:
+
+| Path | Throughput |
+|---|---|
+| one connection, 100 MB sustained | 8.6 MB/s = **68.9 Mbit/s** |
+| eight parallel connections | **~256 Mbit/s** aggregate |
+
+Conclusion: the decoder is starved, not overloaded (no decode errors, no dropped
+frames beyond 8). Two separate causes, and both are measurable:
+
+1. **Our transport loses a factor of ten.** A single connection can do 68.9
+   Mbit/s; the app sustains 6.8. `RangeAvio` creates and destroys its curl easy
+   handle per 256 KiB window, so every window pays a fresh TCP+TLS handshake -
+   3.2 windows/s at the observed rate, which matches the ceiling exactly. Fix:
+   one attempt-owned handle, keep-alive, larger windows, and prefetch that does
+   not serialise behind decode.
+2. **This file needs more than one connection can give.** 90.9 Mbit/s average
+   versus 68.9 Mbit/s measured on one connection, while eight parallel streams
+   reach ~256. After fix 1 the app should play most content; a release this
+   heavy needs two parallel range streams (each validating the same resource
+   identity) or a lighter release.
