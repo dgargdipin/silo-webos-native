@@ -1137,3 +1137,28 @@ scheme case, `d27d5fc` snapshot redaction, `ded70ee` date/object-key identity,
 `8122bc0` normalised-source dedupe + replay reopens Continue Watching + decoded
 Feed keys, `cd32507` locator/identity separation, `bfda3f6` track choosers
 wired to the session, HUD and /state.
+
+## 2026-12-14 afternoon: subtitles proven on the TV
+
+Device evidence (LG OLED48C46LA, installed IPK from `736b950`):
+
+- `subs-dense.mkv` (SRT): cue 18.5-23.0 s rendered, `/state` `visible: true` with
+  matching `cueStartNs`/`cueEndNs`, `renderSerial` advancing; between cues
+  `visible: false`, cue fields null, serial frozen. Screenshot captured.
+- `ass-styled.mkv` (new fixture, real ASS with two styles):
+  - bottom cue 2-9 s: `rect {y: 962, h: 76, w: 787, x: 575}` - bottom centre;
+  - `\an8` top cue 12-19 s: `rect {y: 45, h: 81, w: 773, x: 578}` - top centre,
+    rendered **yellow** with the authored size;
+  - italic cue 22-29 s: bottom centre again.
+  Screenshots captured; the ASS style (colour, alignment, size) is honoured.
+- Root causes fixed today: read-ahead discarded subtitle packets read before a
+  selection (`081e4ad`), then the canvas was the video size instead of the
+  display (`736b950`), which laid cues out for 320x180 and drew them at the
+  origin of a 1920x1080 surface.
+
+Recorder verified on the device: `GET /events` returns typed records
+(`app.boot`, `app.surface.ready`, ...) with mono/wall time, evidence and
+route/attempt; `GET /diagnostics?seconds=180` returns events + samples with
+honest coverage (`complete: false` when the process is younger than the window);
+counters include `capacity 4096`, `producerDrops 0`, `maxReporterLagMs`.
+Records carry no strings at all, so redaction is structural.
