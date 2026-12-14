@@ -1234,3 +1234,21 @@ continue the same open with the chosen index; and a display title from an
 allowlisted `filename=` value with the transport URL kept separate.
 
 Device gate on this build: transport 11/11, chapters 14/14, subtitles 12/12.
+
+## 2026-12-14 late: uncertain resume, proven on the TV
+
+A validator-less link (`noetag-*.mkv` served without ETag or Last-Modified) now
+resumes, and says what it knows:
+
+```
+resume: {decision: "pending", identityKnown: true,
+         identityStrength: "uncertain", offeredPositionNs: 62.4s, watched: false}
+```
+Screen: **"Resume from 1:02 - this link could not be verified"**, with Start over
+and Cancel. Accepting landed at 60.0 s (keyframe) and observed 60.3 s, verified.
+So a plain link keeps its resume across a stop, without ever being called
+verified - Astra's M2 ruling, implemented and observed.
+
+Cover artwork (M8) is inventory-only now, so an MP4 with `attached_pic` routes
+like the same file without it; a real second timed video stream is still refused
+with a reason.
