@@ -1071,3 +1071,28 @@ Process notes for whoever continues:
 - The docker host build mounts the main tree, so lanes must run in the main
   working tree one at a time; `third_party/ffmpeg` is gitignored and absent from
   worktrees.
+
+### Night ledger corrections (the periodic review caught these)
+
+- The F006 and F013 entries above are transposed: F013 (signed-query redaction
+  around parentheses) landed in `7ec6c25`; F006 (checked chapter rescale, one
+  current chapter) landed in `b51b772`. `1d1747d` is the fixture replacement.
+- The night plan is now in the tree at
+  `docs/superpowers/audits/2026-12-14-astra-night-plan.md`, the mid-night review
+  at `...-midnight-review.md`.
+- Commits after `34697cb`: `67ff9ca` (resource identity, chapters in the session,
+  AwaitingStartDecision/continueOpen), `5c5c810` (F009 audio tail), `b2b1ce4`
+  (standalone loop, FreeType in production, resume offer, real IPK font),
+  `adcd308` + `777c9c6` (subtitles: ASS/SRT/bitmap off the frame thread, then
+  one owner / one render identity / the GL overlay reaching the screen),
+  `1b8a213` (resume persistence in the production binding, network identity,
+  evidence fields), `19b95df` (audio/subtitle choosers), `3dda8ce` (audio
+  switching transaction), `c60a540` (packet ledger), `57d6154` (Feed reply is
+  parsed, not scanned), `cb91be0` (a signed locator cannot substitute another
+  movie mid-stream), plus `711b1e7` (this review) and the rehearsal
+  `tests/unit/test_application_e2e.cpp`.
+- Two claims were overstated and are corrected here: the packet ledger balances
+  "at every instant" only per counter update, not as a coherent atomic snapshot
+  (the review measured 29 inconsistent samples in one run); and "audio selection
+  is a proven transaction" was not true under a full old-route queue - that is
+  being fixed as P0.4.
