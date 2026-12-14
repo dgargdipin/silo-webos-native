@@ -667,6 +667,33 @@ int main(int argc, char** argv) {
     // itself stays out of the recorder (privacy: it names an account's storage).
     SILO_EVENT(platform::EventCode::StateDirResolved,
                {.a = stateDir.durable ? 1 : 0, .b = stateDir.error.empty() ? 1 : 0});
+    // Collapse the resolution reason to origin labels + the last phrase, so a
+    // device can answer "why session-only?" without exposing an account path.
+    const auto storeReason = [](const media::StateDirectory& dir) {
+        if (dir.durable) return std::string("durable");
+        std::string out;
+        std::size_t at = 0;
+        while (at < dir.error.size() && out.size() < 180) {
+            const std::size_t next = dir.error.find(';', at);
+            std::string part = dir.error.substr(at, next == std::string::npos
+                                                       ? std::string::npos : next - at);
+            const std::size_t colon = part.find(": ");
+            if (colon != std::string::npos) {
+                const std::string head = part.substr(0, colon);
+                std::string tail = part.substr(colon + 2);
+                std::size_t slash = tail.rfind('/');
+                if (slash != std::string::npos && slash + 1 < tail.size())
+                    tail = tail.substr(slash + 1);
+                if (tail.size() > 40) tail = tail.substr(0, 40);
+                part = head + ": " + tail;
+            }
+            if (!out.empty()) out.append(" | ");
+            out.append(part);
+            if (next == std::string::npos) break;
+            at = next + 1;
+        }
+        return out.empty() ? std::string("unknown") : out;
+    };
     media::StateWorker stateWorker(stateDir);
     const std::string sourcesPath =
         stateDir.durable ? stateDir.path + "/" + media::StateWorker::kSourcesFile : std::string();
@@ -1278,11 +1305,14 @@ int main(int argc, char** argv) {
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
-    auto buildState = [&surface, &spike, &application, &launch]() -> debugapi::State {
+    auto buildState = [&surface, &spike, &application, &launch, &stateDir, &storeReason]()
+        -> debugapi::State {
             if (application) {
                 debugapi::State st = application->snapshot().state;
                 st.frames = surface.frames();
                 st.presentErrors = surface.presentErrors();
+                st.stateStore.durable = stateDir.durable;
+                st.stateStore.reason = storeReason(stateDir);
                 if (application->snapshot().playerOwnsSurface) return st;
                 try {
                     auto pj = nlohmann::json::parse(st.player);

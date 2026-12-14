@@ -160,6 +160,13 @@ struct State {
     UiState ui;
     FontState font;
     SourcesState sources;
+    // Where durable state lives, and why when it does not. A device that cannot
+    // persist anything must be able to say so on one query, without a rebuild.
+    struct StoreState {
+        bool durable = false;
+        // Bounded, path-collapsed reason (never a full account path).
+        std::string reason = "unknown";
+    } stateStore;
 };
 
 class Server {

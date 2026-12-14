@@ -810,6 +810,10 @@ std::string Server::stateJson() {
                   {"count", s.sources.count},
                   {"selectedIndex", s.sources.selectedIndex},
                   {"error", media::redactText(s.sources.error)}}},
+                // Where durable state lives, and why not when it does not.
+                {"stateStore",
+                 {{"durable", s.stateStore.durable},
+                  {"reason", media::redactText(s.stateStore.reason)}}},
                 // Backward-compatible Task 5 fields.
                 {"state", s.state},
                 {"width", s.width},
