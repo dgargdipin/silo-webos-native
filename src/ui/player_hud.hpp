@@ -30,8 +30,10 @@ struct PlayerHudModel {
     // The attempt's chapter list; null when the container has none, so the
     // chapter controls are absent rather than disabled-but-visible.
     std::optional<player::ChapterNavigation> chapters;
-    // Label of the chapter holding the observed position. Empty shows that
-    // chapter's timestamp instead.
+    // Label of the chapter holding the observed position, as the container
+    // named it (the attempt's chapter entry label, timestamp included). Empty
+    // shows that chapter's timestamp instead, so a container that names its
+    // chapters is never shown as a bare clock.
     std::string chapterName;
 };
 
@@ -141,9 +143,17 @@ public:
 
 private:
     bool hasTimeline() const;
+    // A timeline needs an observed duration; once a verified position has drawn
+    // it, it stays for the attempt.
+    bool timelineWanted(const HudPlaybackState& state) const;
     bool hasChapters() const;
     int chapterIndex() const;
     std::string chapterLabel() const;
+    // First chapter starting after the observed position, -1 when there is
+    // none or the time to it is under a second (that would read as 0:00:00).
+    int nextChapterIndex(const HudPlaybackState& state) const;
+    std::string nextChapterLabel() const;
+    void updateChapterLabels();
     int progressWidth() const;
     void openChapterMenu();
     void openTrackMenu(TrackMenuModel::Kind kind);
@@ -175,6 +185,12 @@ private:
     FrameTime frameTime_{};
     std::int64_t elapsedSecond_ = -1;
     int progressPx_ = -1;
+    // A timeline that has been drawn once keeps its geometry and its focus
+    // while a seek is pending, when no position is verified.
+    bool timelineShown_ = false;
+    // Second shown on the next-chapter countdown, so a warm update rewrites it
+    // only when the drawn digits change.
+    std::int64_t drawnRemainingSecond_ = -1;
     bool visible_ = true;
 };
 

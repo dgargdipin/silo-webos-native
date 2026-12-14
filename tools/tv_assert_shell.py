@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Scripted shell QA over the debug API.
+"""Scripted home-route QA over the debug API.
 
 Usage:
   tv_assert_shell.py --binary build-host/silo [--out DIR] [--host HOST]
 
 Starts `silo --headless` with temporary gate files on an ephemeral port, then
-asserts the remote-driven shell flow, tree projection, screenshots, auth and
-error codes. Works against the host binary now and the same assertions can be
-pointed at the TV tunnel later (--base-url).
+asserts the remote-driven home (Sources) flow, tree projection, screenshots,
+auth and error codes. The M2 demonstration shell is a component with a paint
+golden, not a route, so this walk covers what a viewer can actually reach: the
+source list, the add screen, and Back at the top of the app.
 
-Exit 0 only when every assertion passes. The child is always terminated.
+Works against the host binary now and the same assertions can be pointed at the
+TV tunnel later (--base-url). Exit 0 only when every assertion passes. The child
+is always terminated.
 """
 import argparse
 import json
@@ -27,20 +30,22 @@ from pathlib import Path
 
 TOKEN = "qa-token"
 
-# Shell focus walk from the M2 plan: (name, key, expected focus, expected status)
+# What Back on the home route publishes: there is no screen behind it and the
+# app does not close itself.
+HOME_HINT = "Already at home"
+
+# Home route walk: (name, key, expected focus, expected status, expected route)
 STEPS = [
-    ("cold", None, "shell-one", ""),
-    ("right", "right", "shell-two", ""),
-    ("right-clamp", "right", "shell-two", ""),
-    ("enter", "enter", "shell-two", "Enter Two"),
-    ("longpress", "longpress", "shell-two", "Held Two"),
-    ("left", "left", "shell-one", "Held Two"),
-    ("down", "down", "shell-three", "Held Two"),
-    ("up", "up", "shell-one", "Held Two"),
-    # The shell is a destination, not a trap: Back leaves it for the source
-    # list. (The M2 milestone originally asserted that Back only updated the
-    # status line; the app's navigation contract has since changed.)
-    ("back", "back", None, None, "sources"),
+    # An empty session-only list has one focusable row: the add row.
+    ("cold", None, "source-add", ""),
+    ("up-clamp", "up", "source-add", ""),
+    ("down-clamp", "down", "source-add", ""),
+    ("enter", "enter", None, None, "add-source"),
+    # Cancelling the add screen returns to the list it came from.
+    ("back", "back", "source-add", ""),
+    # Back at the top of the app leaves the viewer where they are and says so:
+    # it never enters a demonstration screen.
+    ("back-home", "back", "source-add", HOME_HINT),
 ]
 
 FOCUSED = (0x31, 0x54, 0x71, 255)
@@ -128,7 +133,7 @@ def element(state, element_id):
 
 
 def status_text(state):
-    e = element(state, "shell-status")
+    e = element(state, "sources-status")
     return e["text"] if e else None
 
 
@@ -170,14 +175,16 @@ def main() -> int:
         check(code == 200, "GET /state 200")
         state = json.loads(body)
         (out / "initial.json").write_bytes(body)
-        check(state.get("route") == "shell", "route is shell")
-        check(state.get("focusedElement") == "shell-one", "cold launch focuses shell-one")
+        check(state.get("route") == "sources", "the home route is the source list")
+        check(state.get("focusedElement") == "source-add", "cold launch focuses the add row")
         els = {e["id"]: e for e in state["elements"]}
-        check(els["shell-root"]["parentId"] is None, "root parentId is null")
-        check(els["shell-title"]["parentId"] == "shell-root", "title parent is root")
-        check(els["shell-one"]["parentId"] == "shell-row-a", "button parent is its row")
-        check(els["shell-one"]["rect"] == {"x": 88, "y": 144, "w": 192, "h": 72}, "button logical rect")
-        check(all(e["visible"] for e in state["elements"]), "all shell elements visible")
+        check(els["sources-root"]["parentId"] is None, "root parentId is null")
+        check(els["sources-title"]["parentId"] == "sources-root", "title parent is root")
+        check(els["source-add"]["parentId"] == "sources-list", "add row parent is the list")
+        check(els["sources-empty"]["parentId"] == "sources-list", "empty label parent is the list")
+        check(els["source-add"]["rect"] == {"x": 88, "y": 160, "w": 1744, "h": 72},
+              "add row logical rect")
+        check(all(e["visible"] for e in state["elements"]), "all home elements visible")
         check(state.get("presentErrors") == 0, "zero present errors")
         frames_before = state.get("frames")
         time.sleep(0.2)
@@ -191,11 +198,11 @@ def main() -> int:
         (out / "initial.png").write_bytes(png)
         w, h, _ = decode(png)
         check((w, h) == (1920, 1080), "screenshot is 1920x1080")
-        check(probe(png, decode, 96, 136) == FOCUSED, "initial focus probe is focused color")
-        check(probe(png, decode, 310, 136) == CLEAR, "initial non-focus probe is clear")
+        check(probe(png, decode, 1800, 196) == FOCUSED, "initial focus probe is focused color")
+        check(probe(png, decode, 10, 10) == CLEAR, "initial non-focus probe is clear")
 
         # --- scripted remote walk ---
-        shell_state = None
+        home_state = None
         for step in STEPS:
             name, key, want_focus, want_status = step[:4]
             want_route = step[4] if len(step) > 4 else None
@@ -220,20 +227,18 @@ def main() -> int:
             else:
                 check(st["focusedElement"] == want_focus, f"{name} focus == {want_focus}")
                 check(status_text(st) == want_status, f"{name} status == {want_status!r}")
-            if st.get("route") == "shell":
-                shell_state = st
-            if name == "right":
-                time.sleep(0.15)  # settle the 120ms easing before probes
-                code, png = http(base, "/screenshot")
-                check(code == 200, "right /screenshot 200")
-                (out / "settled-right.png").write_bytes(png)
-                check(probe(png, decode, 310, 136) == FOCUSED, "right: new focus lifted")
-                check(probe(png, decode, 96, 136) == CLEAR, "right: old focus back to clear")
+            if st.get("route") == "sources":
+                home_state = st
 
-        # --- logical rects never change with focus/animation ---
-        check(shell_state is not None, "the walk observed the shell route")
-        check(element(shell_state, "shell-one")["rect"] == element(state, "shell-one")["rect"],
+        # --- the walk ended on the screen it started on, focus painted ---
+        check(home_state is not None, "the walk observed the home route")
+        check(element(home_state, "source-add")["rect"] == element(state, "source-add")["rect"],
               "rects stable across the walk")
+        time.sleep(0.15)  # settle the 120ms easing before the probe
+        code, png = http(base, "/screenshot")
+        check(code == 200, "settled /screenshot 200")
+        (out / "settled-home.png").write_bytes(png)
+        check(probe(png, decode, 1800, 196) == FOCUSED, "home: focus is painted on the add row")
 
         # --- reads have no input side effects ---
         focus_before = json.loads(http(base, "/state")[1])["focusedElement"]
@@ -253,12 +258,12 @@ def main() -> int:
 
         # --- artifacts ---
         (out / "transcript.txt").write_text("\n".join(transcript) + "\n")
-        print(f"m2 shell QA PASS ({len(transcript)} assertions); artifacts in {out}")
+        print(f"home route QA PASS ({len(transcript)} assertions); artifacts in {out}")
         return 0
     except Failure as e:
         transcript.append("FAIL " + str(e))
         (out / "transcript.txt").write_text("\n".join(transcript) + "\n")
-        print(f"m2 shell QA FAILED: {e}", file=sys.stderr)
+        print(f"home route QA FAILED: {e}", file=sys.stderr)
         return 1
     finally:
         if proc is not None:

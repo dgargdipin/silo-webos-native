@@ -40,7 +40,7 @@ namespace {
 // Route vocabulary for the recorder: the runtime's route strings, once, so an
 // event never carries a free-form route name.
 RouteId routeIdOf(const std::string& route) {
-    if (route == "shell") return RouteId::Shell;
+    // "shell" is no longer a route: the M2 component is not navigable.
     if (route == "sources") return RouteId::Sources;
     if (route == "add-source") return RouteId::AddSource;
     if (route == "hello") return RouteId::Hello;
@@ -106,26 +106,22 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
     return player.dump();
 }
 
-ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool enableSources)
-    : shell_(now), sourcesPath_(std::move(sourcesPath)) {
+ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*enableSources*/)
+    : sourcesPath_(std::move(sourcesPath)) {
     // The model and the Sources screen always exist: with no durable path they
-    // are session-only (mutations report SessionOnly), never absent.
-    if (enableSources || !sourcesPath_.empty()) {
-        std::string error;
-        sourcesModel_.load(sourcesPath_, error); // missing file = empty list
-        route_ = "sources";
-    }
+    // are session-only (mutations report SessionOnly), never absent. This is
+    // the home route.
+    std::string error;
+    sourcesModel_.load(sourcesPath_, error); // missing file = empty list
     sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
 }
 
 const ui::Element& ShellRuntime::root() const {
-    if (addScreen_) return addScreen_->root();
-    return route_ == "sources" ? sourcesScreen_->root() : shell_.root();
+    return addScreen_ ? addScreen_->root() : sourcesScreen_->root();
 }
 
 const std::string& ShellRuntime::focusedId() const {
-    if (addScreen_) return addScreen_->focusedId();
-    return route_ == "sources" ? sourcesScreen_->focusedId() : shell_.focusedId();
+    return addScreen_ ? addScreen_->focusedId() : sourcesScreen_->focusedId();
 }
 
 SourceResult ShellRuntime::addSource(const std::string& uri) {
@@ -211,11 +207,9 @@ std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear)
         return ui::buildScreenPaint(addScreen_->root(), addScreen_->focusedId(),
                                     [](std::string_view) { return ui::FocusPose{}; }, clear);
     }
-    if (route_ == "sources")
-        return ui::buildScreenPaint(
-            sourcesScreen_->root(), sourcesScreen_->focusedId(),
-            [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); }, clear);
-    return ui::buildShellPaint(shell_, now, clear);
+    return ui::buildScreenPaint(
+        sourcesScreen_->root(), sourcesScreen_->focusedId(),
+        [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); }, clear);
 }
 
 std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
@@ -239,10 +233,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     const ui::PoseSource sourcePose = [this, now](std::string_view id) {
         return sourcesScreen_->pose(id, now);
     };
-    const ui::PoseSource shellPose = [this, now](std::string_view id) {
-        return shell_.pose(id, now);
-    };
-    const ui::PoseSource& pose = addScreen_ ? addPose : route_ == "sources" ? sourcePose : shellPose;
+    const ui::PoseSource& pose = addScreen_ ? addPose : sourcePose;
     context.pose = &pose;
     painter_.beginFrame();
     painter_.append(root(), context);
@@ -422,68 +413,63 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
-            if (route_ == "sources") {
-                switch (sourcesScreen_->handleKey(cmd.key, now)) {
-                    case ui::SourcesScreen::Action::Back:
-                        if (pendingOpen_) {
-                            SILO_EVENT(EventCode::UiOpenCancelled,
-                                       {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
-                        }
-                        enterRoute("shell");
-                        // Back invalidates any open the same batch produced: a
-                        // pending attempt must never start after the user left.
-                        pendingOpen_.reset();
-                        break;
-                    case ui::SourcesScreen::Action::AddSource:
-                        addScreen_ = std::make_unique<ui::AddSourceScreen>();
-                        enterRoute("add-source");
-                        break;
-                    case ui::SourcesScreen::Action::OpenSelected: {
-                        // Open the focused row, never a stale model selection.
-                        const int focused = sourcesScreen_->focusedIndex();
-                        if (focused >= 0) sourcesModel_.select(focused);
-                        if (const media::MediaSource* selected = sourcesModel_.selected()) {
-                            pendingOpen_ = *selected;
-                            // The source category names the path taken; the link
-                            // itself is a capability and never enters the recorder.
-                            SILO_EVENT(EventCode::UiOpenPending,
-                                       {.routeBefore = routeIdOf(route_),
-                                        .commandId = cmd.id,
-                                        .a = static_cast<std::int64_t>(
-                                            sourceCategoryOf(selected->type))});
-                        }
-                        break;
+            switch (sourcesScreen_->handleKey(cmd.key, now)) {
+                case ui::SourcesScreen::Action::Back:
+                    // The list is the home route: there is nothing behind it
+                    // and the app does not close itself, so Back leaves the
+                    // viewer where they are and says so. It still cancels an
+                    // open the same batch produced: a pending attempt must
+                    // never start after the user pressed Back.
+                    if (pendingOpen_) {
+                        SILO_EVENT(EventCode::UiOpenCancelled,
+                                   {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
                     }
-                    case ui::SourcesScreen::Action::Retry: {
-                        const SourceResult outcome = retrySources();
-                        if (outcome.outcome != SourceOutcome::Rejected) settleRecovery();
-                        finishSourceCommand(cmd.id, outcome);
-                        return;
+                    pendingOpen_.reset();
+                    sourcesScreen_->setStatus(std::string(kHomeHint));
+                    break;
+                case ui::SourcesScreen::Action::AddSource:
+                    addScreen_ = std::make_unique<ui::AddSourceScreen>();
+                    enterRoute("add-source");
+                    break;
+                case ui::SourcesScreen::Action::OpenSelected: {
+                    // Open the focused row, never a stale model selection.
+                    const int focused = sourcesScreen_->focusedIndex();
+                    if (focused >= 0) sourcesModel_.select(focused);
+                    if (const media::MediaSource* selected = sourcesModel_.selected()) {
+                        pendingOpen_ = *selected;
+                        // The source category names the path taken; the link
+                        // itself is a capability and never enters the recorder.
+                        SILO_EVENT(EventCode::UiOpenPending,
+                                   {.routeBefore = routeIdOf(route_),
+                                    .commandId = cmd.id,
+                                    .a = static_cast<std::int64_t>(
+                                        sourceCategoryOf(selected->type))});
                     }
-                    case ui::SourcesScreen::Action::Remove: {
-                        const int index = sourcesScreen_->recoveryIndex();
-                        if (index < 0 || index >= (int)sourcesModel_.sources().size()) {
-                            finishCommand(cmd.id, CommandResult::State::Rejected,
-                                          "no recovery row", routeGeneration_);
-                            return;
-                        }
-                        const SourceResult outcome =
-                            removeSource(sourcesModel_.sources()[index].uri);
-                        // The action set acted on a row that is now gone (or on
-                        // one that is still there): close it either way.
-                        sourcesScreen_->closeRecovery(now);
-                        finishSourceCommand(cmd.id, outcome);
-                        return;
-                    }
-                    case ui::SourcesScreen::Action::None:
-                        break;
+                    break;
                 }
-            } else if (cmd.key == ui::RemoteKey::Back) {
-                // The shell is a destination, not a trap: Back anywhere in the
-                // app returns to the source list.
-                enterRoute("sources");
-            } else {
-                shell_.handleKey(cmd.key, now);
+                case ui::SourcesScreen::Action::Retry: {
+                    const SourceResult outcome = retrySources();
+                    if (outcome.outcome != SourceOutcome::Rejected) settleRecovery();
+                    finishSourceCommand(cmd.id, outcome);
+                    return;
+                }
+                case ui::SourcesScreen::Action::Remove: {
+                    const int index = sourcesScreen_->recoveryIndex();
+                    if (index < 0 || index >= (int)sourcesModel_.sources().size()) {
+                        finishCommand(cmd.id, CommandResult::State::Rejected,
+                                      "no recovery row", routeGeneration_);
+                        return;
+                    }
+                    const SourceResult outcome =
+                        removeSource(sourcesModel_.sources()[index].uri);
+                    // The action set acted on a row that is now gone (or on
+                    // one that is still there): close it either way.
+                    sourcesScreen_->closeRecovery(now);
+                    finishSourceCommand(cmd.id, outcome);
+                    return;
+                }
+                case ui::SourcesScreen::Action::None:
+                    break;
             }
             finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
             return;

@@ -50,6 +50,9 @@ constexpr std::string_view kSubtitlesId = "player-hud-subtitles";
 constexpr std::string_view kElapsedId = "player-hud-elapsed";
 constexpr std::string_view kDurationId = "player-hud-duration";
 constexpr std::string_view kProgressId = "player-hud-progress";
+constexpr std::string_view kChapterId = "player-hud-chapter";
+constexpr std::string_view kNextChapterId = "player-hud-next-chapter";
+constexpr std::int64_t kSecondNs = 1'000'000'000LL;
 
 // A timeline exists only from values the session observed: an unknown
 // position or duration, or a position outside the duration, draws nothing.
@@ -96,7 +99,15 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
     animator_.retarget(focus_.focusedId(), now);
 }
 
-bool PlayerHud::hasTimeline() const { return timelineKnown(state_); }
+bool PlayerHud::hasTimeline() const { return timelineWanted(state_); }
+
+bool PlayerHud::timelineWanted(const HudPlaybackState& state) const {
+    if (!state.durationNs || *state.durationNs <= 0) return false;
+    // Once a verified position has drawn the timeline, a pending seek removes
+    // the position but not the geometry: the timeline keeps focus, so the next
+    // Right seeks again instead of moving focus off it.
+    return timelineShown_ || timelineKnown(state);
+}
 
 bool PlayerHud::hasChapters() const { return chapters_ && !chapters_->empty(); }
 
@@ -116,6 +127,22 @@ std::string PlayerHud::chapterLabel() const {
     return player::chapterTimestampLabel(chapters_->entries()[index].startNs);
 }
 
+int PlayerHud::nextChapterIndex(const HudPlaybackState& state) const {
+    if (!hasChapters() || !state.positionNs) return -1;
+    const int next = chapters_->nextIndex(*state.positionNs);
+    if (next < 0) return -1;
+    // Under a second to go floors to 0:00:00, so there is nothing to draw.
+    return chapters_->entries()[next].startNs - *state.positionNs >= kSecondNs ? next : -1;
+}
+
+std::string PlayerHud::nextChapterLabel() const {
+    const int next = nextChapterIndex(state_);
+    if (next < 0) return {};
+    const player::ChapterEntry& entry = chapters_->entries()[next];
+    return "Next: " + entry.label + " (" +
+           player::chapterTimestampLabel(entry.startNs - *state_.positionNs) + " left)";
+}
+
 int PlayerHud::progressWidth() const {
     const double fraction = double(*state_.positionNs) / double(*state_.durationNs);
     return int(std::lround(std::clamp(fraction, 0.0, 1.0) * kTrackWidth));
@@ -125,6 +152,7 @@ void PlayerHud::build() {
     const bool timeline = hasTimeline();
     const bool chapters = hasChapters();
     const std::string chapter = chapters ? chapterLabel() : std::string();
+    const int next = nextChapterIndex(state_);
 
     root_ = Element{};
     root_.id = std::string(kRootId);
@@ -138,8 +166,17 @@ void PlayerHud::build() {
     panel.style.padding = Insets{kPanelPadding, kPanelPadding, kPanelPadding, kPanelPadding};
     panel.style.background = kPanelColor;
     panel.children.push_back(label("player-hud-title", state_.title, kTitleHeight));
+    // The chapter being watched, then the next one with the time left until it:
+    // both are facts the attempt observed, and each line is absent when its
+    // fact is unknown.
     if (!chapter.empty())
-        panel.children.push_back(label("player-hud-chapter", chapter, kChapterHeight));
+        panel.children.push_back(label(std::string(kChapterId), chapter, kChapterHeight));
+    if (next >= 0) {
+        panel.children.push_back(
+            label(std::string(kNextChapterId), nextChapterLabel(), kChapterHeight));
+        drawnRemainingSecond_ =
+            (chapters_->entries()[next].startNs - *state_.positionNs) / kSecondNs;
+    }
 
     // Controls in Up/Down order; the timeline sits above the transport row.
     std::vector<std::string> transport;
@@ -154,15 +191,20 @@ void PlayerHud::build() {
 
     progressPx_ = 0;
     if (timeline) {
-        progressPx_ = progressWidth();
-        elapsedSecond_ = *state_.positionNs / 1'000'000'000LL;
+        timelineShown_ = true;
+        // A pending seek has no verified position: the geometry stays, the
+        // position-dependent parts claim nothing.
+        progressPx_ = state_.positionNs ? progressWidth() : 0;
+        elapsedSecond_ = state_.positionNs ? *state_.positionNs / kSecondNs : -1;
         Element row;
         row.id = "player-hud-timeline";
         row.style.flow = Flow::Row;
         row.style.gap = kTimelineGap;
         row.style.height = AxisSize{kTimelineHeight};
         row.children.push_back(
-            label(std::string(kElapsedId), player::chapterTimestampLabel(*state_.positionNs),
+            label(std::string(kElapsedId),
+                  state_.positionNs ? player::chapterTimestampLabel(*state_.positionNs)
+                                    : std::string(),
                   kTimelineHeight));
 
         Element track = button(kTrackId, {}, kTrackWidth, kTimelineHeight);
@@ -191,9 +233,9 @@ void PlayerHud::build() {
             bar.children.push_back(button(kPlayId, state_.paused ? "Play" : "Pause", kButtonWidth,
                                           kTransportHeight));
         } else if (id == kPrevId) {
-            bar.children.push_back(button(kPrevId, "< Prev", kButtonWidth, kTransportHeight));
+            bar.children.push_back(button(kPrevId, "Prev ch", kButtonWidth, kTransportHeight));
         } else if (id == kNextId) {
-            bar.children.push_back(button(kNextId, "Next >", kButtonWidth, kTransportHeight));
+            bar.children.push_back(button(kNextId, "Next ch", kButtonWidth, kTransportHeight));
         } else if (id == kChaptersId) {
             bar.children.push_back(
                 button(kChaptersId, "Chapters", kChaptersButtonWidth, kTransportHeight));
@@ -242,8 +284,13 @@ void PlayerHud::rebuild(FrameTime now) {
 
 bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
     if (state.title != state_.title || state.paused != state_.paused) return true;
-    if (timelineKnown(state) != hasTimeline()) return true;
+    if (timelineWanted(state) != hasTimeline()) return true;
     if (state.chapterName != state_.chapterName) return true;
+    // The next chapter line names a chapter or names none: which chapter it
+    // names is structural, its countdown is not.
+    const int next = nextChapterIndex(state);
+    const int drawnNext = nextChapterIndex(state_);
+    if (next != drawnNext) return true;
     if (!state.chapterName.empty()) return false;
     // The fallback chapter label is the current chapter's timestamp, so a
     // boundary crossing changes a drawn label even when nothing else did.
@@ -253,12 +300,17 @@ bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
 }
 
 void PlayerHud::updateClockLabels() {
-    if (!hasTimeline()) return;
-    const std::int64_t second = *state_.positionNs / 1'000'000'000LL;
-    if (second != elapsedSecond_) {
-        elapsedSecond_ = second;
-        if (Element* elapsed = findElement(root_, kElapsedId))
+    if (!hasTimeline() || !state_.durationNs) return;
+    if (Element* elapsed = findElement(root_, kElapsedId)) {
+        if (!state_.positionNs) {
+            // A seek is pending: no position is verified, so the clock shows
+            // none rather than a stale one or 0:00.
+            if (!elapsed->text.empty()) elapsed->text.clear();
+            elapsedSecond_ = -1;
+        } else if (*state_.positionNs / kSecondNs != elapsedSecond_) {
+            elapsedSecond_ = *state_.positionNs / kSecondNs;
             elapsed->text = player::chapterTimestampLabel(*state_.positionNs);
+        }
     }
     // The duration is fixed for one attempt, but a later observation can
     // correct it: the label follows without rebuilding the tree.
@@ -268,9 +320,20 @@ void PlayerHud::updateClockLabels() {
     }
 }
 
+void PlayerHud::updateChapterLabels() {
+    const int next = nextChapterIndex(state_);
+    if (next < 0) return;
+    const std::int64_t remaining = chapters_->entries()[next].startNs - *state_.positionNs;
+    if (remaining / kSecondNs == drawnRemainingSecond_) return;
+    drawnRemainingSecond_ = remaining / kSecondNs;
+    if (Element* e = findElement(root_, kNextChapterId)) e->text = nextChapterLabel();
+}
+
 void PlayerHud::updateProgress() {
-    if (!hasTimeline()) return;
-    const int width = progressWidth();
+    if (!hasTimeline() || !state_.durationNs) return;
+    // No verified position (a seek is pending): the bar keeps its place but
+    // claims no progress.
+    const int width = state_.positionNs ? progressWidth() : 0;
     if (width == progressPx_) return;
     progressPx_ = width;
     if (Element* fill = findElement(root_, kProgressId)) fill->style.width = AxisSize{width};
@@ -326,6 +389,7 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
         state_.positionNs = state.positionNs;
         state_.durationNs = state.durationNs;
         updateClockLabels();
+        updateChapterLabels();
         updateProgress();
     }
     if (menu_) {
@@ -394,7 +458,9 @@ PlayerHud::Result PlayerHud::activate() {
 }
 
 PlayerHud::Result PlayerHud::seekRelative(bool forward) const {
-    if (!hasTimeline()) return {};
+    // No verified position (a seek is pending) means nothing to step from: a
+    // second Right must not seek from a guessed zero.
+    if (!hasTimeline() || !state_.positionNs || !state_.durationNs) return {};
     const std::int64_t position = *state_.positionNs;
     const std::int64_t duration = *state_.durationNs;
     const std::int64_t raw = forward ? position + kSeekStepNs : position - kSeekStepNs;

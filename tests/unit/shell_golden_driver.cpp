@@ -11,13 +11,14 @@
 
 #include "home_layout_fixture.hpp"
 #include "platform/frame_png.hpp"
-#include "platform/shell_runtime.hpp"
 #ifdef SILO_HAVE_MESA
 #include "platform/gles_shell.hpp"
 #include "platform/mesa_context.hpp"
 #endif
 #include "platform/software_frame.hpp"
+#include "ui/input.hpp"
 #include "ui/layout.hpp"
+#include "ui/shell.hpp"
 #include "ui/shell_paint.hpp"
 
 namespace {
@@ -73,8 +74,9 @@ int main(int argc, char** argv) {
     });
     std::ofstream(outDir / "home.rects.json") << rects.dump(2) << "\n";
 
-    // Frame goldens with an explicit clock (no wall time).
-    platform::ShellRuntime runtime{ui::FrameTime{}};
+    // Frame goldens with an explicit clock (no wall time). The shell is a
+    // component, not a route: the golden constructs it directly.
+    ui::Shell shell{ui::FrameTime{}};
     bool ok = true;
     if (mesa) {
 #ifdef SILO_HAVE_MESA
@@ -85,21 +87,19 @@ int main(int argc, char** argv) {
             return 1;
         }
         std::cout << "renderer=" << context.renderer() << "\n";
-        ok = writePngMesa(outDir / "shell-initial.png", runtime.shell(), ui::FrameTime{}, painter);
-        runtime.enqueue(ui::RemoteKey::Right);
-        runtime.step(ui::FrameTime{});
-        ok = writePngMesa(outDir / "shell-right-60ms.png", runtime.shell(), ui::FrameTime{} + 60ms, painter) && ok;
-        ok = writePngMesa(outDir / "shell-right-settled.png", runtime.shell(), ui::FrameTime{} + 120ms, painter) && ok;
+        ok = writePngMesa(outDir / "shell-initial.png", shell, ui::FrameTime{}, painter);
+        shell.handleKey(ui::RemoteKey::Right, ui::FrameTime{});
+        ok = writePngMesa(outDir / "shell-right-60ms.png", shell, ui::FrameTime{} + 60ms, painter) && ok;
+        ok = writePngMesa(outDir / "shell-right-settled.png", shell, ui::FrameTime{} + 120ms, painter) && ok;
 #else
         std::cerr << "mesa backend not compiled (SILO_M2_MESA=OFF)\n";
         return 1;
 #endif
     } else {
-        ok = writePng(outDir / "shell-initial.png", runtime.shell(), ui::FrameTime{});
-        runtime.enqueue(ui::RemoteKey::Right);
-        runtime.step(ui::FrameTime{});
-        ok = writePng(outDir / "shell-right-60ms.png", runtime.shell(), ui::FrameTime{} + 60ms) && ok;
-        ok = writePng(outDir / "shell-right-settled.png", runtime.shell(), ui::FrameTime{} + 120ms) && ok;
+        ok = writePng(outDir / "shell-initial.png", shell, ui::FrameTime{});
+        shell.handleKey(ui::RemoteKey::Right, ui::FrameTime{});
+        ok = writePng(outDir / "shell-right-60ms.png", shell, ui::FrameTime{} + 60ms) && ok;
+        ok = writePng(outDir / "shell-right-settled.png", shell, ui::FrameTime{} + 120ms) && ok;
     }
     if (!ok) {
         std::cerr << "golden driver: frame write failed\n";

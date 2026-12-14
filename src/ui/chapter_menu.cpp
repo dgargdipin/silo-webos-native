@@ -1,6 +1,7 @@
 #include "ui/chapter_menu.hpp"
 
 #include <algorithm>
+#include <cstdio>
 
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
@@ -14,9 +15,18 @@ constexpr int kRowGap = theme::kSpaceXs;
 // overlay past the panel.
 constexpr int kListHeight =
     ChapterMenu::kVisibleRows * kRowHeight + (ChapterMenu::kVisibleRows - 1) * kRowGap;
-constexpr std::string_view kRowPrefix = "chapter-menu-row-";
+constexpr const char kRowPrefix[] = "chapter-menu-row-";
+constexpr std::string_view kListId = "chapter-menu-list";
 
 std::string rowId(int index) { return std::string(kRowPrefix) + std::to_string(index); }
+
+// Row ids are rewritten in place, so the slot keeps its string buffer instead
+// of allocating a new id per key.
+void assignRowId(std::string& target, int index) {
+    char buffer[32];
+    const int written = std::snprintf(buffer, sizeof buffer, "%s%d", kRowPrefix, index);
+    target.assign(buffer, written > 0 ? static_cast<std::size_t>(written) : 0);
+}
 
 Element label(std::string id, std::string text, int height) {
     Element e;
@@ -34,21 +44,33 @@ ChapterMenu::ChapterMenu(const player::ChapterNavigation& chapters, int currentI
     const int count = static_cast<int>(entries_.size());
     // Land on the chapter being watched; a position before the first chapter,
     // or no chapter at all, starts at the top.
-    build(currentIndex_ >= 0 && currentIndex_ < count ? currentIndex_ : 0);
+    const int landing = currentIndex_ >= 0 && currentIndex_ < count ? currentIndex_ : 0;
+    placeWindow(landing);
+    build();
+    focus_.restore(root_, graph_, rowId(landing));
     animator_.reset(focus_.focusedId());
 }
 
 int ChapterMenu::focusedIndex() const {
     const std::string& id = focus_.focusedId();
-    if (id.rfind(kRowPrefix, 0) != 0) return -1;
-    try {
-        return std::stoi(id.substr(kRowPrefix.size()));
-    } catch (const std::exception&) {
-        return -1;
+    const std::size_t prefix = std::string_view(kRowPrefix).size();
+    if (id.rfind(kRowPrefix, 0) != 0 || id.size() <= prefix) return -1;
+    // Parsed digit by digit: a scroll reads this on every key and must not
+    // allocate a substring to answer it.
+    int index = 0;
+    for (std::size_t i = prefix; i < id.size(); ++i) {
+        if (id[i] < '0' || id[i] > '9') return -1;
+        index = index * 10 + (id[i] - '0');
     }
+    return index;
 }
 
-void ChapterMenu::build(int focusRow) {
+std::vector<Element>& ChapterMenu::rowSlots() {
+    // The tree is built once, so its path is fixed: root > panel > list.
+    return root_.children[0].children[1].children;
+}
+
+void ChapterMenu::placeWindow(int focusRow) {
     const int count = static_cast<int>(entries_.size());
     const int rows = std::min(count, kVisibleRows);
     if (focusRow >= 0 && focusRow < count) {
@@ -56,6 +78,30 @@ void ChapterMenu::build(int focusRow) {
         if (focusRow >= windowStart_ + rows) windowStart_ = focusRow - rows + 1;
     }
     windowStart_ = std::clamp(windowStart_, 0, std::max(0, count - rows));
+}
+
+void ChapterMenu::rewriteRow(Element& row, int index) {
+    row.text.clear();
+    if (index == currentIndex_) row.text.append(kCurrentMarker);
+    if (index >= 0 && index < static_cast<int>(entries_.size())) row.text += entries_[index].label;
+}
+
+void ChapterMenu::rewriteRows() {
+    if (entries_.empty()) return;
+    std::vector<Element>& slots = rowSlots();
+    graph_.landingOrder.resize(slots.size());
+    const int rows = static_cast<int>(slots.size());
+    for (int slot = 0; slot < rows; ++slot) {
+        const int index = windowStart_ + slot;
+        assignRowId(slots[slot].id, index);
+        rewriteRow(slots[slot], index);
+        graph_.landingOrder[slot].assign(slots[slot].id);
+    }
+}
+
+void ChapterMenu::build() {
+    const int count = static_cast<int>(entries_.size());
+    const int rows = std::min(count, kVisibleRows);
 
     root_ = Element{};
     root_.id = "chapter-menu-root";
@@ -72,20 +118,21 @@ void ChapterMenu::build(int focusRow) {
     panel.children.push_back(label("chapter-menu-title", "Chapters", 48));
 
     Element list;
-    list.id = "chapter-menu-list";
+    list.id = std::string(kListId);
     list.style.flow = Flow::Column;
     list.style.gap = kRowGap;
     list.style.height = AxisSize{kListHeight};
     list.style.clipChildren = true;
 
     graph_ = FocusGraph{};
+    // One slot per visible row: the count never changes with the window, so a
+    // scroll only rewrites the slots.
     const int end = std::min(count, windowStart_ + rows);
     for (int i = windowStart_; i < end; ++i) {
         Element row;
         row.type = ElementType::Button;
         row.id = rowId(i);
-        row.text = (i == currentIndex_ ? std::string(kCurrentMarker) : std::string()) +
-                   entries_[i].label;
+        rewriteRow(row, i);
         row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
         list.children.push_back(std::move(row));
@@ -95,17 +142,22 @@ void ChapterMenu::build(int focusRow) {
     panel.children.push_back(std::move(list));
     root_.children.push_back(std::move(panel));
     solveLayout(root_, LayoutConstraints{1920, 1080});
-
-    if (focusRow >= 0 && focusRow < count)
-        focus_.restore(root_, graph_, rowId(focusRow));
-    else
-        focus_.reconcile(root_, graph_);
+    ++treeBuilds_;
 }
 
 void ChapterMenu::setCurrentIndex(int index) {
     if (index == currentIndex_) return;
+    const int previous = currentIndex_;
     currentIndex_ = index;
-    build(focusedIndex());
+    if (entries_.empty()) return;
+    // Only the mark moves: the tree, the window and focus stay where the
+    // viewer left them.
+    std::vector<Element>& slots = rowSlots();
+    for (const int changed : {previous, index}) {
+        if (changed < windowStart_ || changed >= windowStart_ + static_cast<int>(slots.size()))
+            continue;
+        rewriteRow(slots[changed - windowStart_], changed);
+    }
 }
 
 ChapterMenu::Action ChapterMenu::handleKey(RemoteKey key, FrameTime now) {
@@ -115,7 +167,12 @@ ChapterMenu::Action ChapterMenu::handleKey(RemoteKey key, FrameTime now) {
             if (entries_.empty()) return Action::None;
             const int next = focusedIndex() + (key == RemoteKey::Up ? -1 : 1);
             if (next < 0 || next >= static_cast<int>(entries_.size())) return Action::None;
-            build(next);
+            const int previousStart = windowStart_;
+            placeWindow(next);
+            if (windowStart_ != previousStart) rewriteRows();
+            // Focus lands on the row the viewer asked for inside the window
+            // that has just followed it.
+            focus_.restore(root_, graph_, rowId(next));
             animator_.retarget(focus_.focusedId(), now);
             return Action::None;
         }

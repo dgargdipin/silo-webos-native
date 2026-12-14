@@ -284,3 +284,84 @@ TEST_CASE("ChapterMenu: chapter list updates its marker without moving focus") {
         if (marked(row(scrolling, i))) ++marks;
     CHECK(marks == 1);
 }
+
+// Scrolling is a window rewrite, not a rebuild: the tree holds one slot per
+// visible row, so a key moves focus and rewrites ids/texts in place (Astra P1.1
+// focus and allocation defects).
+TEST_CASE("ChapterMenu: scrolling rewrites the window in place without rebuilding the tree") {
+    const auto chapters = numberedChapters(20);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    REQUIRE(menu.treeBuilds() == 1);
+    const ui::Element* panel = ui::findElement(menu.root(), "chapter-menu-panel");
+    const ui::Element* list = ui::findElement(menu.root(), "chapter-menu-list");
+    REQUIRE(panel != nullptr);
+    REQUIRE(list != nullptr);
+
+    for (int i = 0; i < ui::ChapterMenu::kVisibleRows; ++i)
+        menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    CHECK(menu.focusedIndex() == ui::ChapterMenu::kVisibleRows);
+    CHECK(menu.windowStart() == 1);
+    CHECK(menu.treeBuilds() == 1); // no key built a tree
+    CHECK(ui::findElement(menu.root(), "chapter-menu-panel") == panel);
+    CHECK(ui::findElement(menu.root(), "chapter-menu-list") == list);
+    // The same slots now show the rows that entered the window.
+    CHECK(ui::findElement(menu.root(), rowId(0)) == nullptr);
+    CHECK(row(menu, 1).text == "0:01:00 - Chapter 2");
+    CHECK(row(menu, ui::ChapterMenu::kVisibleRows).text == "0:08:00 - Chapter 9");
+
+    for (int i = 0; i < ui::ChapterMenu::kVisibleRows; ++i)
+        menu.handleKey(ui::RemoteKey::Up, frameAt(0));
+    CHECK(menu.windowStart() == 0);
+    CHECK(menu.treeBuilds() == 1);
+    CHECK(row(menu, 0).text == std::string(ui::ChapterMenu::kCurrentMarker) + "0:00:00 - Chapter 1");
+}
+
+TEST_CASE("ChapterMenu: focus survives a scroll and stays on the row the viewer moved to") {
+    const auto chapters = numberedChapters(20);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/4);
+    REQUIRE(menu.focusedId() == rowId(4));
+    const ui::FrameTime settled = frameAt(200);
+
+    for (int step = 5; step <= 12; ++step) {
+        CHECK(menu.handleKey(ui::RemoteKey::Down, frameAt(0)) == ui::ChapterMenu::Action::None);
+        CHECK(menu.focusedIndex() == step);
+        CHECK(menu.focusedId() == rowId(step));
+        // The focused row is laid out inside the window, and only it is lifted.
+        CHECK(row(menu, step).visible);
+        CHECK(menu.pose(rowId(step), settled).liftPx > 0.0f);
+    }
+    CHECK(menu.windowStart() == 12 - ui::ChapterMenu::kVisibleRows + 1);
+
+    for (int step = 11; step >= 4; --step) {
+        menu.handleKey(ui::RemoteKey::Up, frameAt(0));
+        CHECK(menu.focusedIndex() == step);
+        CHECK(row(menu, step).visible);
+    }
+    CHECK(menu.windowStart() == 4);
+}
+
+// A playback update closes over the menu while it is open: the mark follows the
+// observed position, and neither focus nor the window moves under the viewer.
+TEST_CASE("ChapterMenu: a marker update moves neither focus nor the window") {
+    const auto chapters = numberedChapters(20);
+    ui::ChapterMenu menu(chapters, /*currentIndex=*/0);
+    for (int i = 0; i < 10; ++i) menu.handleKey(ui::RemoteKey::Down, frameAt(0));
+    const std::string focused = menu.focusedId();
+    const int window = menu.windowStart();
+    const int builds = menu.treeBuilds();
+
+    for (int index : {5, 9, 12, 2}) {
+        menu.setCurrentIndex(index);
+        CHECK(menu.focusedId() == focused);
+        CHECK(menu.focusedIndex() == 10);
+        CHECK(menu.windowStart() == window);
+        CHECK(menu.treeBuilds() == builds);
+    }
+    CHECK_FALSE(marked(row(menu, 5))); // the mark followed the position off row 5
+    menu.setCurrentIndex(9);
+    CHECK(marked(row(menu, 9)));
+    int marks = 0;
+    for (int i = menu.windowStart(); i < menu.windowStart() + ui::ChapterMenu::kVisibleRows; ++i)
+        if (marked(row(menu, i))) ++marks;
+    CHECK(marks == 1);
+}

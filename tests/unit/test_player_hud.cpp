@@ -700,3 +700,103 @@ TEST_CASE("PlayerHud: an open track menu is painted over the chrome") {
     hud.appendTo(painter, context);
     CHECK(painter.finish().rectangles.size() == chrome);
 }
+
+// Astra P1.1: the container's chapter name is what the HUD shows, and the next
+// chapter with the time left until it is drawn only from observed facts.
+TEST_CASE("PlayerHud: the HUD shows the chapter name when the container has one") {
+    PlayerHudModel model = playing("Movie", 65 * kSecond, 300 * kSecond);
+    model.chapters = numberedChapters(3);
+    model.chapterName = "0:01:00 - Chapter 2"; // as the attempt's chapter entry names it
+    PlayerHud hud(model, kStart);
+
+    REQUIRE(element(hud, "player-hud-chapter") != nullptr);
+    CHECK(element(hud, "player-hud-chapter")->text == "0:01:00 - Chapter 2");
+    CHECK(element(hud, "player-hud-chapter")->text.find("Chapter 2") != std::string::npos);
+}
+
+TEST_CASE("PlayerHud: the HUD shows the next chapter and the time remaining to it") {
+    PlayerHudModel model = playing("Movie", 65 * kSecond, 300 * kSecond);
+    model.chapters = numberedChapters(3); // one minute apart, named
+    PlayerHud hud(model, kStart);
+
+    REQUIRE(element(hud, "player-hud-next-chapter") != nullptr);
+    CHECK(element(hud, "player-hud-next-chapter")->text == "Next: 0:02:00 - Chapter 3 (0:00:55 left)");
+
+    // The countdown follows the observed position without a rebuild.
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.durationNs = 300 * kSecond;
+    state.positionNs = 100 * kSecond;
+    hud.updatePlayback(state, frameAt(1000));
+    CHECK(element(hud, "player-hud-next-chapter")->text == "Next: 0:02:00 - Chapter 3 (0:00:20 left)");
+
+    // The last chapter has no next one: the line goes.
+    state.positionNs = 130 * kSecond;
+    hud.updatePlayback(state, frameAt(2000));
+    CHECK(element(hud, "player-hud-next-chapter") == nullptr);
+}
+
+TEST_CASE("PlayerHud: unknown chapter timing shows nothing rather than 00:00") {
+    // No verified position: there is no next chapter to name or time.
+    PlayerHudModel noPosition = playing("Movie", std::nullopt, 300 * kSecond);
+    noPosition.chapters = numberedChapters(3);
+    PlayerHud unknown(noPosition, kStart);
+    CHECK(element(unknown, "player-hud-next-chapter") == nullptr);
+
+    // Under a second to the next chapter floors to 0:00:00, so it is not drawn.
+    PlayerHudModel nearly = playing("Movie", 119 * kSecond + 500'000'000LL, 300 * kSecond);
+    nearly.chapters = numberedChapters(3);
+    PlayerHud subSecond(nearly, kStart);
+    CHECK(element(subSecond, "player-hud-next-chapter") == nullptr);
+    CHECK(element(subSecond, "player-hud-elapsed")->text == "0:01:59"); // a real 0:00 is not shown
+
+    // One second out, the countdown is a fact and is drawn.
+    nearly.positionNs = 119 * kSecond;
+    PlayerHud oneSecond(nearly, kStart);
+    REQUIRE(element(oneSecond, "player-hud-next-chapter") != nullptr);
+    CHECK(element(oneSecond, "player-hud-next-chapter")->text ==
+          "Next: 0:02:00 - Chapter 3 (0:00:01 left)");
+}
+
+TEST_CASE("PlayerHud: the transport names its chapter controls") {
+    PlayerHudModel model = playing("Movie", 65 * kSecond, 300 * kSecond);
+    model.chapters = numberedChapters(3);
+    PlayerHud hud(model, kStart);
+
+    // "Prev"/"Next" alone is a track or a page; these controls step chapters.
+    REQUIRE(element(hud, "player-hud-chapter-prev") != nullptr);
+    REQUIRE(element(hud, "player-hud-chapter-next") != nullptr);
+    CHECK(element(hud, "player-hud-chapter-prev")->text == "Prev ch");
+    CHECK(element(hud, "player-hud-chapter-next")->text == "Next ch");
+    CHECK(element(hud, "player-hud-chapters")->text == "Chapters");
+}
+
+// Astra P1.1 timeline regression: a pending seek removes the position, and the
+// timeline used to go with it - so the next Right moved focus instead of seeking
+// again. The geometry stays; only the numbers stop claiming anything.
+TEST_CASE("PlayerHud: a pending seek keeps timeline focus") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    focusControl(hud, "player-hud-track");
+
+    ui::HudPlaybackState pending; // the seek has not landed: no verified position
+    pending.title = "Movie";
+    pending.durationNs = 600 * kSecond;
+    hud.updatePlayback(pending, frameAt(100));
+
+    REQUIRE(element(hud, "player-hud-track") != nullptr); // the geometry stayed
+    CHECK(element(hud, "player-hud-elapsed")->text.empty()); // and claims no position
+    CHECK(element(hud, "player-hud-progress")->rect.w == 0);
+    CHECK(hud.focusedId() == "player-hud-track");
+    CHECK(press(hud, RemoteKey::Right).kind == Kind::None); // nothing to step from
+    CHECK(hud.focusedId() == "player-hud-track");          // focus did not move
+
+    // The seek lands: the same control seeks again instead of moving focus.
+    pending.positionNs = 200 * kSecond;
+    hud.updatePlayback(pending, frameAt(300));
+    CHECK(element(hud, "player-hud-elapsed")->text == "0:03:20");
+    CHECK(hud.focusedId() == "player-hud-track");
+    const PlayerHud::Result again = press(hud, RemoteKey::Right);
+    CHECK(again.kind == Kind::SeekRelative);
+    CHECK(again.positionNs == PlayerHud::kSeekStepNs);
+    CHECK(hud.focusedId() == "player-hud-track");
+}

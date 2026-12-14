@@ -7,13 +7,13 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "ui/focus.hpp"
 #include "media/sources_model.hpp"
-#include "ui/shell.hpp"
 #include "ui/add_source_screen.hpp"
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
@@ -55,7 +55,9 @@ struct SourceResult {
 };
 
 // Frame-owned shell session. enqueue() is the only cross-thread entry
-// (bounded FIFO); step() drains it on the frame thread.
+// (bounded FIFO); step() drains it on the frame thread. The Sources screen is
+// the home route: the M2 demonstration shell is a component with a golden and
+// is no longer part of navigation.
 class ShellRuntime {
 public:
     static constexpr std::size_t kMaxQueued = 64;
@@ -64,15 +66,15 @@ public:
     static constexpr std::size_t kMaxQueuedBack = 8;
     // Bounded per-frame command application (FIFO, remainder next frame).
     static constexpr int kMaxCommandsPerFrame = 16;
-    // sourcesPath: when set, the Sources screen is the initial route (its
-    // model is loaded from that JSON file and every mutation must be durable
-    // before it is Applied); when empty the M2 shell runs and the source model
-    // is session-only.
-    // enableSources opens the Sources route even without a durable path: the
-    // list is real but session-only, and the runtime says so instead of
-    // falling back to the M2 fixture shell.
+    // Back on the home route has no screen behind it and the app does not close
+    // itself, so it says so on the status line instead of pretending to move.
+    static constexpr std::string_view kHomeHint = "Already at home";
+    // sourcesPath: when set, the Sources screen is loaded from that JSON file
+    // and every mutation must be durable before it is Applied; when empty the
+    // list is session-only and says so. The Sources screen is the home route
+    // either way, so the former enableSources flag is accepted and ignored.
     explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "",
-                          bool enableSources = false);
+                          bool /*enableSources*/ = false);
 
     // Cross-thread command submission (HTTP workers, physical remote). Every
     // externally initiated mutation goes through this one bounded FIFO and is
@@ -127,13 +129,12 @@ public:
     // the previous input owner, exactly like a route change.
     void playerInputChanged();
     void step(ui::FrameTime now);
-    const ui::Shell& shell() const { return shell_; }
-    // Current route root/focus. The route ids are "shell", "sources" and
-    // "add-source" (the add screen is its own route).
+    // Current route root/focus. The route ids are "sources" (the home route)
+    // and "add-source" (the add screen, which is its own route).
     const ui::Element& root() const;
     const std::string& focusedId() const;
     const std::string& route() const { return route_; }
-    // Ordered paint list for the active route (shell fixture or Sources).
+    // Ordered paint list for the active route.
     std::vector<ui::PaintRect> paint(ui::FrameTime now, ui::Rgb clear) const;
     // One frame the production renderer draws: the same route paint plus the
     // glyph quads a textured painter samples from the atlas. The full-canvas
@@ -169,8 +170,7 @@ public:
     debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors);
 
 private:
-    ui::Shell shell_;
-    std::string route_ = "shell";
+    std::string route_ = "sources";
     std::string sourcesPath_;
     media::SourcesModel sourcesModel_;
     std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
