@@ -142,6 +142,28 @@ def wait_for(pred, seconds, gate, what, base=None):
     return None
 
 
+def leave_playback(gate, base=None, seconds=12):
+    """Back through the layers until playback is left.
+
+    Back closes the top-most layer first (track/chapter menu, then the chrome,
+    then playback), so a single press is not evidence of leaving. Each step is
+    observed; the loop stops when the route is no longer the player.
+    """
+    end = time.time() + seconds
+    while time.time() < end:
+        cur = obs(base=base)
+        if cur["route"] != "player":
+            return cur
+        in_menu = (cur["hudMenu"] or "none") != "none"
+        key("back", 0.8, base=base)
+        after = obs(base=base)
+        if after["route"] == "player" and after["hudMenu"] == cur["hudMenu"] and not in_menu \
+                and after["hudVisible"] == cur["hudVisible"]:
+            # Nothing moved: one more press, then give up and let the caller fail.
+            key("back", 0.8, base=base)
+    return obs(base=base)
+
+
 def key(name, wait=0.0, base=None):
     call("/input", "POST", {"key": name}, base=base)
     if wait:
