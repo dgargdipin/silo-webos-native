@@ -7,6 +7,7 @@ Usage: python range_server.py [port] [file]   (default port 8765)
 Deployed to the Windows laptop; run there so the TV can reach it
 over LAN. Delete/quit with Ctrl-C.
 """
+import hashlib
 import os
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -28,6 +29,16 @@ else:
     FILE = os.path.basename(TARGET)
     DATA = open(TARGET, "rb").read()
     print(f"range_server: serving {FILE} ({len(DATA)} bytes) on 0.0.0.0:{PORT}", flush=True)
+
+
+def etag_for(data):
+    """A strong validator for the bytes we are about to serve.
+
+    Real CDNs send one; the fixtures must too, otherwise the client cannot prove
+    representation continuity and (correctly) refuses to treat the link as a
+    durable identity - which silently disables resume.
+    """
+    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
 
 
 def payload_for(name):
@@ -63,9 +74,12 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Content-Range", f"bytes {start}-{end}/{len(DATA)}")
             self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag_for(DATA))
             self.end_headers(); self.wfile.write(body); return
         self.send_response(200)
         self.send_header("Content-Length", str(len(DATA)))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("ETag", etag_for(DATA))
         self.end_headers(); self.wfile.write(DATA)
 
 HTTPServer(("0.0.0.0", PORT), H).serve_forever()
