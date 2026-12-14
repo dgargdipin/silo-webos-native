@@ -163,19 +163,53 @@ def add_source(uri, gate, base=None):
                 break
             time.sleep(0.2)
     gate.note(step="add", status=status, ack=ack, settled=settled)
-    applied = bool(settled) and settled.get("state") == "applied"
-    gate.check("the source command settled as applied", applied, settled)
-    return applied
+    state = (settled or {}).get("state")
+    # A link that is already saved is a precondition, not a failure: re-runs on
+    # the same installation must still be able to qualify playback.
+    already = "already added" in str((settled or {}).get("error", ""))
+    gate.check("the source is registered for this run",
+               state == "applied" or already, settled)
+    return state == "applied" or already
 
 
-def open_focused(gate, base=None):
-    """Enter on a real source row (never the add row) and observe the player."""
-    for _ in range(4):
-        focus = obs(base=base)["focus"] or ""
-        if focus.startswith("source-") and focus != "source-add":
-            break
-        key("up" if focus == "source-add" else "down", 0.3, base=base)
-    key("enter", 0.5, base=base)
+def _card_for(name, base=None):
+    """The id of the Home or Sources card that names this file, or None."""
+    st = state(base)
+    for e in st.get("elements") or []:
+        eid = str(e.get("id", ""))
+        if not (eid.startswith("home-ra-") or eid.startswith("home-cw-") or
+                eid.startswith("source-")):
+            continue
+        if eid == "source-add":
+            continue
+        if name in str(e.get("text", "")):
+            return eid
+    return None
+
+
+def open_focused(gate, base=None, name=None):
+    """Open the card that names `name` and play it.
+
+    Home cards reach the Detail screen, and its Play button starts the attempt;
+    a Sources row opens directly. Every step asserts the focus it needs, so a
+    key that does nothing cannot be mistaken for a successful open.
+    """
+    target = _card_for(name, base) if name else None
+    if target is None:
+        # No matching card: fall back to the focused card, but say so.
+        gate.note(step="open", fallback=True, focus=obs(base=base)["focus"])
+        key("enter", 0.6, base=base)
+    else:
+        for _ in range(16):
+            if obs(base=base)["focus"] == target:
+                break
+            key("down", 0.3, base=base)
+        gate.check("the saved link can be focused on screen",
+                   obs(base=base)["focus"] == target, {"wanted": target,
+                                                       "focus": obs(base=base)["focus"]})
+        key("enter", 0.6, base=base)
+    if obs(base=base)["route"] == "detail":
+        key("enter", 0.6, base=base)  # Detail -> Play
     return wait_for(lambda o: o["route"] == "player" and o["attempt"] is not None, 25, gate,
                     "open", base)
 
@@ -197,8 +231,8 @@ def require_build(gate, base=None, expect_commit=None):
 
 
 def scenario_transport(gate, uri):
-    add_source(uri, gate) or None
-    o = open_focused(gate)
+    add_source(uri, gate)
+    o = open_focused(gate, name=uri.rsplit("/", 1)[-1])
     gate.check("playback starts an attempt", bool(o and o["attempt"] is not None), o)
     playing = wait_for(lambda x: x["phase"] == "playing" and x["firstFrame"] is True, 30, gate,
                        "playing-with-frame")
@@ -214,8 +248,8 @@ def scenario_transport(gate, uri):
 
 
 def scenario_chapters(gate, uri):
-    add_source(uri, gate) or None
-    opened = open_focused(gate)
+    add_source(uri, gate)
+    opened = open_focused(gate, name=uri.rsplit("/", 1)[-1])
     gate.check("the chapter fixture opens", bool(opened and opened["attempt"] is not None), opened)
     wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
     key("up", 0.5)  # chrome starts revealed; Up focuses the timeline
@@ -253,8 +287,8 @@ def scenario_chapters(gate, uri):
 
 
 def scenario_resume(gate, uri):
-    add_source(uri, gate) or None
-    open_focused(gate)
+    add_source(uri, gate)
+    open_focused(gate, name=uri.rsplit("/", 1)[-1])
     playing = wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
     gate.check("playback runs before the stop", bool(playing), playing)
     time.sleep(12)  # a periodic checkpoint interval, so progress is durable
@@ -282,8 +316,8 @@ def scenario_resume(gate, uri):
 
 
 def scenario_subs(gate, uri):
-    add_source(uri, gate) or None
-    open_focused(gate)
+    add_source(uri, gate)
+    open_focused(gate, name=uri.rsplit("/", 1)[-1])
     wait_for(lambda x: x["phase"] == "playing", 30, gate, "playing")
     key("up", 0.5)
     reached = False
