@@ -1032,9 +1032,7 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     // progress whether or not any packet queue ever filled.
     int64_t leadMs = 0;
     const bool leadKnown = firmwareLeadMs(st, leadMs);
-    if (leadKnown) {
-        if (leadMs >= cfg_.healthyLeadMs) cushionEstablished_ = true;
-    }
+    if (leadKnown && leadMs >= cfg_.establishedLeadMs) cushionEstablished_ = true;
 
     if (holdReason_ == HoldReason::Switching) {
         if (!audioSwitch_.active) endHold();

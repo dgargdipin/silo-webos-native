@@ -2431,3 +2431,28 @@ TEST_CASE("hold: a lead that was never healthy does not pause a healthy start") 
     CHECK(h.adapter.pauses == 0);
     CHECK(h.core->snapshot().underruns == 0);
 }
+
+// A source that is slow from the first second never reaches a 1.5 s lead, yet it
+// starves exactly the same way. Measured on a throttled 4K source: lead 0.4 s,
+// frames dropped, and no hold ever fired because the cushion had never been
+// "established". A lead that once reached a modest mark is enough.
+TEST_CASE("hold: a source that is slow from the start still holds when it collapses") {
+    HoldHarness h;
+    scriptPackets(h.io, 400);
+    startPlayingWithCushion(h);
+    h.adapter.publishFrames = false;
+
+    // A modest lead: below the healthy mark (1.5 s), above the starvation mark.
+    h.adapter.st.hasLastFedVideoPts = true;
+    h.adapter.st.lastFedVideoPtsNs = 8'800'000'000LL;
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = 8'000'000'000LL; // 800 ms
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+
+    // Now it collapses: this is starvation even though it was never healthy.
+    h.adapter.st.lastFedVideoPtsNs = 8'200'000'000LL; // 200 ms
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+    CHECK(h.adapter.pauses == 1);
+}

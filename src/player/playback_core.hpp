@@ -164,6 +164,11 @@ struct CoreConfig {
     // starving runs sat at 0.0-0.4 s with 4-12 drops/s.
     int64_t healthyLeadMs = 1500;
     int64_t starvedLeadMs = 500;
+    // A cushion counts as "once healthy" from this mark, not from the healthy
+    // mark: a source that never reaches 1.5 s must still be able to hold when it
+    // collapses, otherwise a slow start drops frames silently and no hold ever
+    // fires (measured on a throttled 4K source: lead 0.4 s, drops, no hold).
+    int64_t establishedLeadMs = 600;
     // Feed pacing/backpressure policy (lead targets, feed-ahead horizon).
     FeedSchedulerConfig feed;
 };
