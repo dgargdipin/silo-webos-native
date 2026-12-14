@@ -1290,3 +1290,51 @@ frames beyond 8). Two separate causes, and both are measurable:
    reach ~256. After fix 1 the app should play most content; a release this
    heavy needs two parallel range streams (each validating the same resource
    identity) or a lighter release.
+
+## 2026-12-14 (later) - the 2160p stutter, settled by measurement
+
+The owner challenged the first explanation twice, and both challenges were
+right. What the measurements finally say, in order:
+
+| Step | Observation |
+|---|---|
+| transport lane landed (one attempt-owned handle, 2 MiB windows, read-ahead) | 6.8 -> **84 Mbit/s**, every window prefetched, media advancing 1.0x |
+| but a chapter seek still went rough | fed 24 packets/s, `DROPPED_FRAME` 4.6/s, `maxCallbackGapMs` 1202 |
+| 4K HDR10 control at 12 Mbit/s | 0 drops - proved nothing about DV, as the owner said |
+| fixture server fixed (streams ranges, hashes once) | the server itself had been capping the TV at 24 Mbit/s |
+| 4K HDR10 control encoded at ~95 Mbit/s over LAN | 127 Mbit/s, fed 26.4/s, **0 drops** |
+| the owner's real DV Profile 7 remux, first 120 s, `-c copy`, served over LAN | fed 21-26/s, **0 drops**, lead 1.58-1.75 s, 89-150 Mbit/s |
+| same CDN link from the owner's desktop, parallel | 1 connection **70 Mbit/s**, 2 connections **194**, 4 connections 162 |
+| attempt death at 985 s | the signed link had expired (HTTP 400 to a plain GET afterwards) |
+
+Settled: **DV Profile 7 decodes correctly on this TV, and the stutter is
+delivery.** One CDN connection cannot sustain a 90.9 Mbit/s release; two can,
+with margin. Astra's ruling stands (two validated range streams, keep the
+honest buffering hold as the fallback) and the two-connection work is
+deliberately parked for later at the owner's instruction - the cause is
+established, the app matters more.
+
+Landed in this stretch, all green on host + ARM:
+
+- durable application state actually bound on the TV (it was never wired: the
+  store existed but nothing used it, so every add was session-only). Device now
+  reports `/state.stateStore{durable:true}` from `/home/prisoner/...`, with every
+  candidate it may not use named. Cold restart keeps the saved links.
+- a saved position belongs to an opaque `sourceId`, never to a redacted display
+  string: Continue Watching can no longer open a different release, and an
+  ambiguous legacy record offers no resume instead of guessing.
+- an impossible saved position (`position > duration`, a replay the old build
+  could write) is repaired on read - bound dropped, position kept - instead of
+  making the whole library unreadable at the next start.
+- bounded retries for transient range refusals; a 400 on a later window now ends
+  with "the link may have expired" instead of a bare range error.
+- a buffering hold with evidence, and the fix that makes it reachable on a real
+  attempt: the cushion that runs out is the firmware's **feed lead**, not a
+  packet queue that feeding never fills, and a source that is slow from the
+  first second counts as established so it can still hold.
+- `POST /open {"url"}` - a saved source opened by exact URI through the same
+  admission a selected row uses, so probes and measurements stop depending on
+  focus walking.
+- the fixture server serves ranges from a file handle, hashes each file once and
+  counts requests/bytes/connections (`/stats`); `slow-<name>` serves a capped
+  rate so a device batch can prove a visible hold instead of silent drops.
