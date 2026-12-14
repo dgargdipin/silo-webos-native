@@ -176,6 +176,9 @@ class Api:
     def add_source(self, uri):
         return self._req("/sources", "POST", {"url": uri})
 
+    def remove_source(self, uri):
+        return self._req("/sources", "POST", {"remove": uri})
+
     def command(self, cid):
         return self._req("/commands/%d" % cid)[1]
 
@@ -302,7 +305,12 @@ def run_flow(api, uri, allow_session_only, require_freetype=False):
         expect(bool(font.get("fallbackReason")), "bitmap fallback names no reason", st)
 
     # 1. Add a source; admission is not success, and session-only is not
-    #    durability unless this run explicitly requested it.
+    #    durability unless this run explicitly requested it. The run owns its
+    #    own row: a durable store survives restarts, so a second run must not
+    #    inherit the first one's link and read "already added" as a failure.
+    removed, ack_rm = api.remove_source(uri)
+    if ack_rm.get("id"):
+        settle_command(api, ack_rm["id"])
     status, ack = api.add_source(uri)
     expect(status == 202 and ack.get("queued"), "source add was not queued", ack)
     final = settle_command(api, ack["id"])
