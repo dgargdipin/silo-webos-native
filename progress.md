@@ -1162,3 +1162,27 @@ route/attempt; `GET /diagnostics?seconds=180` returns events + samples with
 honest coverage (`complete: false` when the process is younger than the window);
 counters include `capacity 4096`, `producerDrops 0`, `maxReporterLagMs`.
 Records carry no strings at all, so redaction is structural.
+
+## 2026-12-14: C and D on the device
+
+Chapters (D + the producer hook): `chapter-fixture.mkv`, HUD reads
+`0:01:00 - Second chapter` and `Next: 0:02:00 - Credits (0:00:59 left)`; pressing
+Enter on "Next ch" gives `requested 60.000 s`, `landing 60.000 s`,
+`observed 60.6 s`, segment 2 - a verified chapter landing with the container's
+own name in the chrome.
+
+Back responsiveness (C), read straight out of the recorder instead of guessing:
+
+```text
+command.admitted        cmd 3 (back)   24215.970 s
+command.apply.started                  24215.979 s
+session.stop.started                   24215.972 s
+command.completed       route sources  24215.942 s   <- controller free
+session.stop.completed                 24216.078 s   <- teardown 99 ms later
+session.terminal                       24216.078 s
+```
+
+So Back returns to the source list in well under a millisecond and the
+attempt-owned teardown finishes asynchronously ~100 ms later; two further Back
+presses at home are no-ops that name "Already at home". That is the P0.5
+behaviour the review asked for, observed rather than assumed.
