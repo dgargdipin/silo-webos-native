@@ -1,0 +1,90 @@
+#pragma once
+
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ui/element.hpp"
+#include "ui/focus.hpp"
+#include "ui/input.hpp"
+#include "ui/version_picker.hpp"
+
+namespace ui {
+
+// One saved version of the item plus the caller's identity for it. The row is
+// what the picker draws; `sourceUri` is never drawn (it may carry credentials).
+struct DetailVersion {
+    VersionRow row;
+    std::string sourceUri;
+};
+
+// What the probe reported for the version it opened. Present only when the
+// probe actually reported; a fact it could not report stays "unknown".
+struct DetailProbe {
+    std::string videoCodec; // empty = the probe named no video codec
+    int width = 0;
+    int height = 0;
+    int audioTracks = 0;
+    int subtitleTracks = 0;
+    bool chaptersKnown = false;
+    int chapterCount = 0;
+};
+
+// Everything the Detail route shows, all of it from data the app already owns:
+// the library (title, resume point) and the saved source model (versions). The
+// probe is absent until an attempt reported it, and its lines are then drawn
+// verbatim: nothing about the file is inferred from the URI.
+struct DetailModel {
+    std::string itemId;
+    std::string title;
+    std::optional<float> progressFraction; // known only when the duration is
+    std::string resumeLabel;               // empty = no resume point was stored
+    std::optional<DetailProbe> probe;
+    std::vector<DetailVersion> versions;
+    std::string preferredVersionId; // the version Play opens; empty = none
+};
+
+// The Detail route: title, resume state, the probe's own summary, and the
+// saved versions. It owns no playback and performs no I/O; Enter returns the
+// exact version id the caller must start.
+class DetailScreen {
+public:
+    static constexpr std::string_view kPlayId = "detail-play";
+
+    DetailScreen(DetailModel model, FrameTime now);
+    // Rebuilds from a newer snapshot while keeping focus when it still names a
+    // usable element (a probe summary or a progress update may arrive while the
+    // screen is behind the player).
+    void refresh(DetailModel model, FrameTime now);
+
+    const Element& root() const { return root_; }
+    const FocusGraph& graph() const { return graph_; }
+    const std::string& focusedId() const { return focus_.focusedId(); }
+    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+
+    struct Result {
+        enum class Kind { None, Play, Back };
+        Kind kind = Kind::None;
+        std::string versionId; // the exact version to start, set only for Play
+    };
+    Result handleKey(RemoteKey key, FrameTime now);
+    // The attempt's status line (open failures, stopping), visible on Detail
+    // exactly like the list's own line.
+    void setStatus(const std::string& text);
+    const std::string& status() const { return status_; }
+
+private:
+    void build(std::string_view focusId);
+    const DetailVersion* versionFor(std::string_view versionId) const;
+
+    DetailModel model_;
+    VersionPicker picker_;
+    std::string status_;
+    Element root_;
+    FocusGraph graph_;
+    FocusController focus_;
+    FocusAnimator animator_;
+};
+
+} // namespace ui

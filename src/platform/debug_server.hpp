@@ -127,6 +127,8 @@ struct FontState {
 struct State {
     std::string route = "hello";
     std::string focusedElement;
+    // Rails drawn by the active screen (Home only), in screen order.
+    std::vector<std::string> rails;
     std::vector<Element> elements;
     std::string player = "{}";
     std::vector<std::string> log;

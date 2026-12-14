@@ -1,0 +1,179 @@
+#include <doctest.h>
+
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "ui/detail_screen.hpp"
+
+namespace {
+
+using ui::DetailModel;
+using ui::DetailProbe;
+using ui::DetailScreen;
+using ui::DetailVersion;
+using ui::FrameTime;
+using ui::RemoteKey;
+using ui::VersionRow;
+
+const FrameTime kNow{};
+
+DetailVersion version(std::string id, std::string label, bool available = true,
+                      std::string reason = {}, std::string uri = {}) {
+    return DetailVersion{VersionRow{std::move(id), std::move(label), available, std::move(reason)},
+                         std::move(uri)};
+}
+
+DetailScreen::Result press(DetailScreen& screen, RemoteKey key) {
+    return screen.handleKey(key, kNow);
+}
+
+const ui::Element* element(const DetailScreen& screen, const std::string& id) {
+    return ui::findElement(screen.root(), id);
+}
+
+} // namespace
+
+TEST_CASE("m5 detail shows the library's title, resume state and saved versions") {
+    DetailModel model;
+    model.itemId = "file:/media/film.mkv:1:2";
+    model.title = "Film";
+    model.progressFraction = 0.41f;
+    model.resumeLabel = "Resume from 41:12";
+    model.versions = {version("file:/media/film.mkv:1:2", "/media/film.mkv (local)", true, {},
+                              "/media/film.mkv")};
+    model.preferredVersionId = "file:/media/film.mkv:1:2";
+
+    DetailScreen screen(model, kNow);
+    REQUIRE(element(screen, "detail-title") != nullptr);
+    CHECK(element(screen, "detail-title")->text == "Film");
+    CHECK(element(screen, "detail-resume")->text == "Resume from 41:12");
+    REQUIRE(element(screen, "detail-progress") != nullptr);
+    REQUIRE(element(screen, "detail-play") != nullptr);
+    CHECK(element(screen, "detail-play")->text == "Resume");
+    CHECK(element(screen, "version-row-0")->text == "/media/film.mkv (local)");
+    CHECK(screen.focusedId() == "detail-play");
+
+    // Enter on the action starts the preferred version, by exact id.
+    const DetailScreen::Result play = press(screen, RemoteKey::Enter);
+    CHECK(play.kind == DetailScreen::Result::Kind::Play);
+    CHECK(play.versionId == "file:/media/film.mkv:1:2");
+    CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::Back);
+}
+
+TEST_CASE("m5 detail without a stored resume point says so and offers Play") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("v1", "/media/film.mkv (local)")};
+    model.preferredVersionId = "v1";
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-resume")->text == "No resume point");
+    CHECK(element(screen, "detail-progress") == nullptr);
+    CHECK(element(screen, "detail-play")->text == "Play");
+}
+
+TEST_CASE("m5 detail shows only what the probe reported") {
+    DetailModel unprobed;
+    unprobed.title = "Film";
+    unprobed.versions = {version("v1", "/media/film.mkv (local)")};
+    unprobed.preferredVersionId = "v1";
+    DetailScreen without(unprobed, kNow);
+    // No probe answered: no summary section and no chapter line, never a zero.
+    CHECK(element(without, "detail-probe") == nullptr);
+    CHECK(element(without, "detail-probe-video") == nullptr);
+    CHECK(element(without, "detail-probe-chapters") == nullptr);
+
+    DetailModel model = unprobed;
+    DetailProbe probe;
+    probe.videoCodec = "h264";
+    probe.width = 1920;
+    probe.height = 1080;
+    probe.audioTracks = 2;
+    probe.subtitleTracks = 1;
+    probe.chaptersKnown = true;
+    probe.chapterCount = 3;
+    model.probe = probe;
+    DetailScreen screen(model, kNow);
+    REQUIRE(element(screen, "detail-probe") != nullptr);
+    CHECK(element(screen, "detail-probe-video")->text == "h264 · 1920x1080");
+    CHECK(element(screen, "detail-probe-audio")->text == "2 audio tracks");
+    CHECK(element(screen, "detail-probe-subtitles")->text == "1 subtitle track");
+    CHECK(element(screen, "detail-probe-chapters")->text == "3 chapters");
+}
+
+TEST_CASE("m5 detail names an unprobed codec and resolution unknown instead of inventing them") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("v1", "/media/film.mkv (local)")};
+    model.preferredVersionId = "v1";
+    DetailProbe probe; // the probe reported, but named neither a codec nor a size
+    probe.chaptersKnown = true;
+    probe.chapterCount = 0;
+    model.probe = probe;
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-probe-video")->text == "codec unknown · resolution unknown");
+    CHECK(element(screen, "detail-probe-audio")->text == "no audio tracks");
+    CHECK(element(screen, "detail-probe-subtitles")->text == "no subtitle tracks");
+    CHECK(element(screen, "detail-probe-chapters")->text == "no chapters");
+}
+
+TEST_CASE("m5 an unavailable version is shown with its reason and cannot play") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {
+        version("gone", "/media/gone.mkv (local)", false, "source is unavailable"),
+        version("here", "http://host/film.mkv (http)"),
+    };
+    model.preferredVersionId = "here";
+    DetailScreen screen(model, kNow);
+    // The unavailable row is visible with its reason, and not focusable.
+    REQUIRE(element(screen, "version-row-0") != nullptr);
+    CHECK(element(screen, "version-row-0")->text ==
+          "/media/gone.mkv (local) - source is unavailable");
+    CHECK_FALSE(element(screen, "version-row-0")->focusable);
+    // Down skips it: focus lands on the version that can start.
+    CHECK(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "version-row-1");
+    const DetailScreen::Result play = press(screen, RemoteKey::Enter);
+    CHECK(play.kind == DetailScreen::Result::Kind::Play);
+    CHECK(play.versionId == "here"); // the exact id, not the preferred one
+}
+
+TEST_CASE("m5 detail with no playable version offers no play action") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("gone", "/media/gone.mkv (local)", false, "source is unavailable")};
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-play") == nullptr);
+    CHECK(element(screen, "detail-no-version") == nullptr); // the row itself is the truth
+    CHECK(screen.focusedId().empty()); // nothing to activate; Back still works
+    CHECK(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::None);
+    CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::Back);
+}
+
+TEST_CASE("m5 detail with no saved version says so") {
+    DetailModel model;
+    model.title = "Film";
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-no-version")->text == "No saved version for this item");
+    CHECK(element(screen, "detail-play") == nullptr);
+}
+
+TEST_CASE("m5 detail keeps focus when the probe summary arrives behind the player") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("v1", "/media/film.mkv (local)")};
+    model.preferredVersionId = "v1";
+    DetailScreen screen(model, kNow);
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    REQUIRE(screen.focusedId() == "version-row-0");
+
+    DetailProbe probe;
+    probe.videoCodec = "h264";
+    probe.width = 1280;
+    probe.height = 720;
+    model.probe = probe;
+    screen.refresh(model, kNow);
+    CHECK(screen.focusedId() == "version-row-0");
+    CHECK(element(screen, "detail-probe-video")->text == "h264 · 1280x720");
+}

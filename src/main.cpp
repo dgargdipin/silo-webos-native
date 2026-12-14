@@ -1634,6 +1634,9 @@ int main(int argc, char** argv) {
             // result committed, so this frame's open decision reads the mirror
             // the worker actually committed.
             pumpState();
+            // The browser reads only the committed library: Continue Watching
+            // and the Detail resume facts follow what the worker persisted.
+            application->setLibrary(library);
             // Frame-owned input and open lifecycle: every physical and debug
             // key is applied here in one bounded FIFO order, and an attempt
             // starts only once the exported video plane exists.

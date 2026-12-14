@@ -23,7 +23,8 @@ struct HomeCard {
 };
 
 // Immutable Home snapshot. The caller orders Continue Watching and removes
-// already-watched items before building it.
+// already-watched items before building it. A rail with no data is empty and
+// is not drawn: Home never invents a title to fill a rail.
 struct HomeModel {
     std::vector<HomeCard> continueWatching;
     std::vector<HomeCard> recentlyAdded;
@@ -34,18 +35,25 @@ struct HomeModel {
 // performs whatever the returned action names.
 class HomeScreen {
 public:
-    // Always-present action card that opens the add-source route.
+    // Always-present action cards: the add-source route and the source list
+    // (where links are managed). Neither is a rail.
     static constexpr std::string_view kAddCardId = "home-add";
+    static constexpr std::string_view kSourcesCardId = "home-sources";
     // Cards per rail laid out at once; a longer rail scrolls with focus.
     static constexpr int kVisibleCards = 7;
 
     struct Result {
-        enum class Kind { None, Open, AddSource, Back };
+        enum class Kind { None, Open, AddSource, Sources, Back };
         Kind kind = Kind::None;
         std::string id; // the card id, set only for Open
     };
 
     HomeScreen(HomeModel model, FrameTime now);
+    // Rebuilds the rails from a newer snapshot while keeping the focused card
+    // when it still exists. Returning from a route must not move the viewer.
+    void refresh(HomeModel model, FrameTime now);
+    // The rails actually drawn, in screen order (empty when their data is).
+    std::vector<std::string> visibleRailIds() const;
 
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
@@ -55,9 +63,12 @@ public:
     Result handleKey(RemoteKey key, FrameTime now);
 
 private:
-    // rail: -1 is the Add card, 0 Continue Watching, 1 Recently Added.
+    // rail: -1 is the Add card, -2 the Sources card, 0 Continue Watching,
+    // 1 Recently Added.
+    static constexpr int kActionRail = -1;
+    static constexpr int kSourcesRail = -2;
     struct Position {
-        int rail = -1;
+        int rail = kActionRail;
         int index = 0;
         bool operator==(const Position&) const = default;
     };

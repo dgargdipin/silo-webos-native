@@ -767,8 +767,11 @@ std::string Server::stateJson() {
                        {"requestedIndex", s.ui.chapter->requestedIndex
                                               ? json(*s.ui.chapter->requestedIndex)
                                               : json(nullptr)}};
+    json railIds = json::array();
+    for (const std::string& rail : s.rails) railIds.push_back(rail);
     json out = {{"route", s.route},
                 {"focusedElement", s.focusedElement},
+                {"rails", railIds},
                 {"elements", elements},
                 {"player", player},
                 {"log", lines},

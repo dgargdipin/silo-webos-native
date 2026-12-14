@@ -5,10 +5,10 @@ Usage:
   tv_assert_shell.py --binary build-host/silo [--out DIR] [--host HOST]
 
 Starts `silo --headless` with temporary gate files on an ephemeral port, then
-asserts the remote-driven home (Sources) flow, tree projection, screenshots,
-auth and error codes. The M2 demonstration shell is a component with a paint
-golden, not a route, so this walk covers what a viewer can actually reach: the
-source list, the add screen, and Back at the top of the app.
+asserts the remote-driven browsing flow, tree projection, screenshots, auth and
+error codes. The M2 demonstration shell is a component with a paint golden, not
+a route, so this walk covers what a viewer can actually reach: Home (the landing
+route), the source list behind it, the add screen, and Back at the top.
 
 Works against the host binary now and the same assertions can be pointed at the
 TV tunnel later (--base-url). Exit 0 only when every assertion passes. The child
@@ -30,22 +30,23 @@ from pathlib import Path
 
 TOKEN = "qa-token"
 
-# What Back on the home route publishes: there is no screen behind it and the
-# app does not close itself.
-HOME_HINT = "Already at home"
-
 # Home route walk: (name, key, expected focus, expected status, expected route)
 STEPS = [
-    # An empty session-only list has one focusable row: the add row.
-    ("cold", None, "source-add", ""),
-    ("up-clamp", "up", "source-add", ""),
-    ("down-clamp", "down", "source-add", ""),
+    # Empty Home has two focusable action cards and no rail.
+    ("cold", None, "home-add", None),
+    ("up-clamp", "up", "home-add", None),
+    ("down-clamp", "down", "home-add", None),
+    ("to-sources", "right", "home-sources", None),
+    ("open-sources", "enter", None, None, "sources"),
+    # The list has one focusable row: the add row.
+    ("list-cold", None, "source-add", ""),
     ("enter", "enter", None, None, "add-source"),
     # Cancelling the add screen returns to the list it came from.
     ("back", "back", "source-add", ""),
-    # Back at the top of the app leaves the viewer where they are and says so:
-    # it never enters a demonstration screen.
-    ("back-home", "back", "source-add", HOME_HINT),
+    # Back from the list returns Home, where the viewer left it.
+    ("back-home", "back", None, None, "home"),
+    # Back at the top of the app leaves the viewer where they are.
+    ("home-back", "back", "home-sources", None),
 ]
 
 FOCUSED = (0x31, 0x54, 0x71, 255)
@@ -175,15 +176,19 @@ def main() -> int:
         check(code == 200, "GET /state 200")
         state = json.loads(body)
         (out / "initial.json").write_bytes(body)
-        check(state.get("route") == "sources", "the home route is the source list")
-        check(state.get("focusedElement") == "source-add", "cold launch focuses the add row")
+        check(state.get("route") == "home", "home is the landing route")
+        check(state.get("focusedElement") == "home-add", "cold launch focuses the add card")
         els = {e["id"]: e for e in state["elements"]}
-        check(els["sources-root"]["parentId"] is None, "root parentId is null")
-        check(els["sources-title"]["parentId"] == "sources-root", "title parent is root")
-        check(els["source-add"]["parentId"] == "sources-list", "add row parent is the list")
-        check(els["sources-empty"]["parentId"] == "sources-list", "empty label parent is the list")
-        check(els["source-add"]["rect"] == {"x": 88, "y": 160, "w": 1744, "h": 72},
-              "add row logical rect")
+        check(els["home-root"]["parentId"] is None, "root parentId is null")
+        check(els["home-hero-title"]["parentId"] == "home-hero", "hero title parent is the hero")
+        check(els["home-add"]["parentId"] == "home-hero-row", "add card parent is the hero row")
+        check(els["home-sources"]["parentId"] == "home-hero-row",
+              "sources card parent is the hero row")
+        check(els["home-hero-subtitle"]["text"] ==
+              "No titles yet. Add a source to get started.", "honest empty state")
+        check(state.get("rails") == [], "no rail is drawn without data")
+        check(els["home-add"]["rect"] == {"x": 1392, "y": 32, "w": 208, "h": 300},
+              "add card logical rect")
         check(all(e["visible"] for e in state["elements"]), "all home elements visible")
         check(state.get("presentErrors") == 0, "zero present errors")
         frames_before = state.get("frames")
@@ -198,11 +203,11 @@ def main() -> int:
         (out / "initial.png").write_bytes(png)
         w, h, _ = decode(png)
         check((w, h) == (1920, 1080), "screenshot is 1920x1080")
-        check(probe(png, decode, 1800, 196) == FOCUSED, "initial focus probe is focused color")
+        check(probe(png, decode, 1450, 180) == FOCUSED, "initial focus probe is focused color")
         check(probe(png, decode, 10, 10) == CLEAR, "initial non-focus probe is clear")
 
         # --- scripted remote walk ---
-        home_state = None
+        list_rects = []
         for step in STEPS:
             name, key, want_focus, want_status = step[:4]
             want_route = step[4] if len(step) > 4 else None
@@ -228,17 +233,17 @@ def main() -> int:
                 check(st["focusedElement"] == want_focus, f"{name} focus == {want_focus}")
                 check(status_text(st) == want_status, f"{name} status == {want_status!r}")
             if st.get("route") == "sources":
-                home_state = st
+                list_rects.append(element(st, "source-add")["rect"])
 
-        # --- the walk ended on the screen it started on, focus painted ---
-        check(home_state is not None, "the walk observed the home route")
-        check(element(home_state, "source-add")["rect"] == element(state, "source-add")["rect"],
-              "rects stable across the walk")
+        # --- the walk ended on Home, and the list's rows never moved ---
+        check(len(list_rects) >= 2, "the walk visited the source list twice")
+        check(all(r == list_rects[0] for r in list_rects), "rects stable across the walk")
         time.sleep(0.15)  # settle the 120ms easing before the probe
         code, png = http(base, "/screenshot")
         check(code == 200, "settled /screenshot 200")
         (out / "settled-home.png").write_bytes(png)
-        check(probe(png, decode, 1800, 196) == FOCUSED, "home: focus is painted on the add row")
+        check(probe(png, decode, 1800, 196) == FOCUSED,
+              "home: focus is painted on the sources card")
 
         # --- reads have no input side effects ---
         focus_before = json.loads(http(base, "/state")[1])["focusedElement"]

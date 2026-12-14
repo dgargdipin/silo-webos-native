@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -13,8 +14,11 @@
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "ui/focus.hpp"
+#include "media/library_store.hpp"
 #include "media/sources_model.hpp"
 #include "ui/add_source_screen.hpp"
+#include "ui/detail_screen.hpp"
+#include "ui/home_screen.hpp"
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/text_engine.hpp"
@@ -54,10 +58,26 @@ struct SourceResult {
     std::string reason; // refusal/failure reason, or why nothing was stored
 };
 
+// What the last probe reported about the version it opened. `reported` is
+// false until an attempt's probe answered; a fact it could not report stays at
+// its zero/empty value and the Detail screen names it "unknown" instead of
+// inventing it from the URI.
+struct ProbeSummary {
+    bool reported = false;
+    std::string uri; // the delivery path this summary belongs to
+    std::string videoCodec;
+    int width = 0;
+    int height = 0;
+    int audioTracks = 0;
+    int subtitleTracks = 0;
+    bool chaptersKnown = false;
+    int chapterCount = 0;
+};
+
 // Frame-owned shell session. enqueue() is the only cross-thread entry
-// (bounded FIFO); step() drains it on the frame thread. The Sources screen is
-// the home route: the M2 demonstration shell is a component with a golden and
-// is no longer part of navigation.
+// (bounded FIFO); step() drains it on the frame thread. The Home route is the
+// landing screen; the Sources screen (where links are managed) is reached from
+// it and is no longer the route the app opens on.
 class ShellRuntime {
 public:
     static constexpr std::size_t kMaxQueued = 64;
@@ -66,15 +86,23 @@ public:
     static constexpr std::size_t kMaxQueuedBack = 8;
     // Bounded per-frame command application (FIFO, remainder next frame).
     static constexpr int kMaxCommandsPerFrame = 16;
-    // Back on the home route has no screen behind it and the app does not close
-    // itself, so it says so on the status line instead of pretending to move.
-    static constexpr std::string_view kHomeHint = "Already at home";
-    // sourcesPath: when set, the Sources screen is loaded from that JSON file
+    // Continue Watching is bounded like the source list: the rail scrolls, the
+    // model does not grow with the library.
+    static constexpr std::size_t kMaxContinueWatching = 20;
+    // `sourcesPath`: when set, the source list is loaded from that JSON file
     // and every mutation must be durable before it is Applied; when empty the
-    // list is session-only and says so. The Sources screen is the home route
-    // either way, so the former enableSources flag is accepted and ignored.
+    // list is session-only and says so. Home is the landing route either way.
     explicit ShellRuntime(ui::FrameTime now, std::string sourcesPath = "",
                           bool /*enableSources*/ = false);
+
+    // The committed library snapshot Home's Continue Watching and the Detail
+    // resume facts read. Owned by the caller (the state worker's committed
+    // value); a change rebuilds the two screens that read it.
+    void setLibrary(std::shared_ptr<const media::LibraryStore> library);
+    // What the last probe reported. Published by the playback owner once its
+    // probe answers; the Detail route shows it only for the version whose
+    // delivery path was probed.
+    void setProbeSummary(ProbeSummary summary);
 
     // Cross-thread command submission (HTTP workers, physical remote). Every
     // externally initiated mutation goes through this one bounded FIFO and is
@@ -129,8 +157,8 @@ public:
     // the previous input owner, exactly like a route change.
     void playerInputChanged();
     void step(ui::FrameTime now);
-    // Current route root/focus. The route ids are "sources" (the home route)
-    // and "add-source" (the add screen, which is its own route).
+    // Current route root/focus. The route ids are "home" (the landing route),
+    // "sources" (the managed list), "add-source" and "detail".
     const ui::Element& root() const;
     const std::string& focusedId() const;
     const std::string& route() const { return route_; }
@@ -170,13 +198,45 @@ public:
     debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors);
 
 private:
-    std::string route_ = "sources";
+    std::string route_ = "home";
     std::string sourcesPath_;
     media::SourcesModel sourcesModel_;
+    std::shared_ptr<const media::LibraryStore> library_;
+    // The landing screen and the managed list both stay alive while another
+    // route is on top, which is what keeps their focus where the viewer left it.
+    std::unique_ptr<ui::HomeScreen> homeScreen_;
     std::unique_ptr<ui::SourcesScreen> sourcesScreen_;
-    // Add-source route, pushed from the Sources screen's fixed add row.
+    // Add-source route, pushed from Home or the Sources list's fixed add row.
     std::unique_ptr<ui::AddSourceScreen> addScreen_;
+    std::string addReturnRoute_ = "home";
+    // Detail route: the item it describes and the exact sources its version
+    // rows name, so a selection starts the version the viewer saw.
+    std::unique_ptr<ui::DetailScreen> detailScreen_;
+    std::string detailItemId_;
+    std::vector<ui::DetailVersion> detailVersions_;
+    std::vector<media::MediaSource> detailSources_;
+    ProbeSummary probeSummary_;
     std::optional<media::MediaSource> pendingOpen_;
+
+    // One Detail model plus the exact saved source of every version row, in
+    // the same order, so a selection starts the version the viewer saw.
+    struct DetailBuild {
+        ui::DetailModel model;
+        std::vector<media::MediaSource> sources;
+    };
+    std::optional<DetailBuild> buildDetail(const std::string& itemId) const;
+    ui::PoseSource poseFor(ui::FrameTime now) const;
+
+    ui::HomeModel homeModel() const;
+    void refreshHome(ui::FrameTime now);
+    // Detail for a library identity or a saved source URI; false when neither
+    // the library nor the saved list knows that item.
+    bool openDetail(const std::string& itemId, ui::FrameTime now);
+    void refreshDetail(ui::FrameTime now);
+    // Starts the exact version the Detail row names; false when it cannot play.
+    bool playVersion(const std::string& versionId);
+    const ui::Element& activeRoot() const;
+    const std::string& activeFocusedId() const;
 
     struct Command {
         std::uint64_t id = 0;

@@ -38,6 +38,19 @@ const json& byId(const json& elements, const std::string& id) {
     return missing;
 }
 
+// Home is the landing route; the managed source list is behind its Sources
+// card. Every test that acts on the list walks this exact path.
+void openSources(platform::ShellRuntime& rt, ui::FrameTime t0) {
+    if (rt.route() == "sources") return;
+    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    rt.step(t0); // rail card -> action cards
+    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
+    rt.step(t0); // Add -> Sources
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "sources");
+}
+
 } // namespace
 
 TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
@@ -51,11 +64,36 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
 
     auto res = cli.Get("/state");
     REQUIRE(res);
-    const json j = json::parse(res->body);
+    json j = json::parse(res->body);
+    // Home is the landing route: whichever screen is active describes itself.
+    CHECK(j["route"] == "home");
+    CHECK(j["focusedElement"] == "home-add");
+    CHECK(j["rails"].empty()); // no library and no saved source: no rails
+    {
+        const json& els = j["elements"];
+        REQUIRE(!els.empty());
+        CHECK(els[0]["id"] == "home-root");
+        CHECK(els[0]["parentId"].is_null());
+        CHECK(byId(els, "home-hero-title")["parentId"] == "home-hero");
+        CHECK(byId(els, "home-add")["type"] == "button");
+        CHECK(byId(els, "home-sources")["type"] == "button");
+        CHECK(byId(els, "home-hero-subtitle")["text"] ==
+              "No titles yet. Add a source to get started.");
+    }
+    // The managed list is one route away, and the gate describes that too.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
+    rt.step(t0);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    srv.publishState(rt.snapshot(0, 0));
+    res = cli.Get("/state");
+    REQUIRE(res);
+    j = json::parse(res->body);
     CHECK(j["route"] == "sources"); // the M2 shell is not a route
     CHECK(j["focusedElement"] == "source-add");
+    CHECK(j["rails"].empty()); // rails belong to Home, not to the list
     // Preorder with reconstructible parent references.
-    const json& els = j["elements"];
+    const json els = j["elements"];
     REQUIRE(!els.empty());
     CHECK(els[0]["id"] == "sources-root");
     CHECK(els[0]["parentId"].is_null());
@@ -67,8 +105,10 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
     CHECK(byId(els, "sources-status")["parentId"] == "sources-root");
     CHECK(byId(els, "source-add")["type"] == "button");
     CHECK(byId(els, "sources-title")["type"] == "label");
-    CHECK(byId(els, "source-add")["rect"] ==
-          json{{"x", 88}, {"y", 160}, {"w", 1744}, {"h", 72}});
+    CHECK(byId(els, "source-add")["rect"]["x"] == 88);
+    CHECK(byId(els, "source-add")["rect"]["y"] == 160);
+    CHECK(byId(els, "source-add")["rect"]["w"] == 1744);
+    CHECK(byId(els, "source-add")["rect"]["h"] == 72);
     CHECK(byId(els, "source-add")["visible"] == true);
 
     // Idle player snapshot: zero counters, null path/track selections.
@@ -146,6 +186,7 @@ TEST_CASE("m3 debug keys share the physical handler") {
     platform::ShellRuntime rt(t0);
     REQUIRE(rt.addSource("http://host/a.mkv").outcome == platform::SourceOutcome::SessionOnly);
     REQUIRE(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::SessionOnly);
+    openSources(rt, t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
     srv.setKeySubmitHandler([&rt](ui::RemoteKey k) {
@@ -181,6 +222,7 @@ TEST_CASE("m3 debug keys share the physical handler") {
     platform::ShellRuntime rt2(t0);
     rt2.addSource("http://host/a.mkv");
     rt2.addSource("http://host/b.mkv");
+    openSources(rt2, t0);
     platform::RemoteInput physical;
     auto up = physical.onKey(KEY_UP, true, t0);
     REQUIRE(up.has_value());
@@ -210,6 +252,7 @@ TEST_CASE("m3 debug input is bounded") {
     platform::ShellRuntime rt(t0);
     REQUIRE(rt.addSource("http://host/a.mkv").outcome == platform::SourceOutcome::SessionOnly);
     REQUIRE(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::SessionOnly);
+    openSources(rt, t0);
     debugapi::Server srv;
     srv.publishState(rt.snapshot(0, 0));
     srv.setKeySubmitHandler([&rt](ui::RemoteKey k) {
@@ -240,7 +283,7 @@ TEST_CASE("m3 debug input is bounded") {
     srv.stop();
 }
 
-TEST_CASE("m3 sources is the home route and Back never enters a demo screen") {
+TEST_CASE("m3 home is the landing route and the source list is one Back away") {
     namespace fs = std::filesystem;
     const fs::path mediaPath = fs::temp_directory_path() / "silo-route-media.mkv";
     std::ofstream(mediaPath) << "x";
@@ -254,14 +297,25 @@ TEST_CASE("m3 sources is the home route and Back never enters a demo screen") {
     }
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
-    CHECK(rt.route() == "sources");
-    CHECK(rt.focusedId() == "source-0");
-    CHECK(ui::findElement(rt.root(), "sources-title") != nullptr);
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "home-ra-0"); // newest saved source first
+    CHECK(ui::findElement(rt.root(), "home-hero-title") != nullptr);
     {
         const auto st = rt.snapshot(0, 0);
-        CHECK(st.route == "sources");
-        CHECK(st.focusedElement == "source-0");
+        CHECK(st.route == "home");
+        CHECK(st.focusedElement == "home-ra-0");
+        CHECK(st.rails == std::vector<std::string>{"home-ra-rail"});
     }
+    // The list is managed behind the Sources card; Back returns to the rail
+    // that opened it, with the card still focused.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    rt.step(t0);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
+    rt.step(t0);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "sources");
+    CHECK(rt.focusedId() == "source-0");
     REQUIRE(rt.enqueue(ui::RemoteKey::Down));
     rt.step(t0);
     CHECK(rt.focusedId() == "source-1");
@@ -271,28 +325,27 @@ TEST_CASE("m3 sources is the home route and Back never enters a demo screen") {
     REQUIRE(open.has_value());
     CHECK(open->uri == "http://host/b.mkv");
     CHECK_FALSE(rt.takePendingOpen().has_value()); // consumed once
-    // Sources is the home route: Back has no demo screen and no cycle behind
-    // it. It leaves the viewer on the list and says so on the status line.
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     rt.step(t0);
-    CHECK(rt.route() == "sources");
-    CHECK(rt.focusedId() == "source-1"); // focus stayed on the row
-    CHECK(ui::findElement(rt.root(), "sources-title") != nullptr);
-    CHECK(rt.sourceStatus() == std::string(platform::ShellRuntime::kHomeHint));
-    // Back again is the same defined answer, never a route the app invented.
-    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
-    rt.step(t0);
-    CHECK(rt.route() == "sources");
-    CHECK(rt.sourceStatus() == std::string(platform::ShellRuntime::kHomeHint));
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "home-sources"); // where the viewer left it
+    CHECK(ui::findElement(rt.root(), "home-hero-title") != nullptr);
 
-    // Empty sources list: honest empty state, Enter opens nothing.
+    // Empty home: the honest empty state and the add entry, nothing invented.
     const fs::path emptyPath = fs::temp_directory_path() / "silo-route-empty.json";
     std::ofstream(emptyPath) << "{\"version\":1,\"sources\":[],\"selected\":-1}";
     platform::ShellRuntime emptyRt(t0, emptyPath.string());
-    CHECK(emptyRt.route() == "sources");
-    CHECK(emptyRt.focusedId() == ui::SourcesScreen::kAddRowId);
+    CHECK(emptyRt.route() == "home");
+    CHECK(emptyRt.focusedId() == ui::HomeScreen::kAddCardId);
+    CHECK(emptyRt.snapshot(0, 0).rails.empty());
+    CHECK(ui::findElement(emptyRt.root(), "home-hero-subtitle")->text.find("Add a source") !=
+          std::string::npos);
     REQUIRE(emptyRt.enqueue(ui::RemoteKey::Enter));
     emptyRt.step(t0);
+    CHECK(emptyRt.route() == "add-source"); // the add entry is reachable from Home
+    REQUIRE(emptyRt.enqueue(ui::RemoteKey::Back));
+    emptyRt.step(t0);
+    CHECK(emptyRt.route() == "home");
     CHECK_FALSE(emptyRt.takePendingOpen().has_value());
 
     std::error_code ec;
@@ -313,18 +366,24 @@ TEST_CASE("m3 runtime adds and removes sources, persisting them") {
     const ui::FrameTime t0{};
     {
         platform::ShellRuntime rt(t0, sourcesPath.string());
-        CHECK(rt.focusedId() == ui::SourcesScreen::kAddRowId); // no sources yet
+        CHECK(rt.route() == "home");
+        CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId); // no sources yet
         CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Applied);
-        CHECK(rt.focusedId() == "source-0");
+        // Home's Recently Added rail follows the committed model.
+        CHECK_FALSE(rt.snapshot(0, 0).rails.empty());
         // Refused mutations are classified, never silently ignored.
         CHECK(rt.addSource(mediaPath.string()).outcome == platform::SourceOutcome::Rejected);
         CHECK(rt.addSource("smb://nas/x.mkv").outcome == platform::SourceOutcome::Rejected);
         CHECK(rt.addSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
         CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Applied);
         CHECK(rt.removeSource("http://host/b.mkv").outcome == platform::SourceOutcome::Rejected);
+        openSources(rt, t0);
+        CHECK(rt.focusedId() == "source-0");
     }
     // Survives a restart: the JSON file holds the remaining source.
     platform::ShellRuntime reloaded(t0, sourcesPath.string());
+    CHECK(reloaded.route() == "home");
+    openSources(reloaded, t0);
     CHECK(reloaded.focusedId() == "source-0");
     CHECK(ui::findElement(reloaded.root(), "source-1") == nullptr);
     std::error_code ec;
@@ -349,9 +408,10 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
         rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
                   mediaPath.string(), error);
     REQUIRE(addId != 0);
-    CHECK(ui::findElement(rt.root(), "sources-empty") != nullptr); // not applied yet
+    // Home has no rail yet: the landing screen says the library is empty.
+    CHECK(rt.snapshot(0, 0).rails.empty());
     rt.step(t0);
-    CHECK(ui::findElement(rt.root(), "source-0") != nullptr);
+    CHECK(rt.snapshot(0, 0).rails == std::vector<std::string>{"home-ra-rail"});
     std::uint64_t generation = 0;
     CHECK(rt.completion(addId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
@@ -367,19 +427,18 @@ TEST_CASE("m3 source commands are admitted, applied on the frame thread and poll
           platform::ShellRuntime::CommandResult::State::Rejected);
     CHECK(error.find("unsupported") != std::string::npos);
 
-    // Back at home keeps the viewer on the list, so it no longer invalidates
-    // queued work: an add admitted behind it is applied as itself.
+    // A source mutation is not a route key: an add admitted behind Back still
+    // runs on the frame it was admitted for, and Back on the landing route
+    // invents no screen.
     const std::uint64_t lateId =
         rt.submit(platform::ShellRuntime::CommandOp::AddSource, ui::RemoteKey::Enter,
                   "http://host/late.mkv", error);
     REQUIRE(lateId != 0);
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     rt.step(t0);
-    CHECK(rt.route() == "sources");
+    CHECK(rt.route() == "home");
     CHECK(rt.completion(lateId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(ui::findElement(rt.root(), "sources-status")->text ==
-          std::string(platform::ShellRuntime::kHomeHint));
     CHECK(rt.completion(999999, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Expired);
 
@@ -418,7 +477,7 @@ TEST_CASE("m3 back is admitted above a saturated queue without rewriting admitte
     std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
-    CHECK(rt.route() == "sources");
+    openSources(rt, t0);
 
     std::string error;
     std::uint64_t generation = 0;
@@ -460,8 +519,8 @@ TEST_CASE("m3 back is admitted above a saturated queue without rewriting admitte
         CHECK(rt.completion(id, error, generation) ==
               platform::ShellRuntime::CommandResult::State::Applied);
     rt.step(t0); // the reserved Back applies last, in admission order
-    CHECK(rt.route() == "sources"); // home: Back never invents a screen
-    CHECK(rt.sourceStatus() == std::string(platform::ShellRuntime::kHomeHint));
+    CHECK(rt.route() == "home"); // Back returns to the landing route
+    CHECK_FALSE(rt.takePendingOpen().has_value());
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }
@@ -566,6 +625,7 @@ TEST_CASE("m3 concurrent admission while stepping keeps FIFO and loses nothing")
         a.join();
         b.join();
         for (int drain = 0; drain < 8; ++drain) rt.step(t0);
+        openSources(rt, t0);
 
         // Application order is the model order, so row order is FIFO evidence.
         std::vector<std::string> rows;
@@ -611,14 +671,18 @@ TEST_CASE("m3 back in the same batch cancels an Enter that already opened") {
     }
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
-    REQUIRE(rt.route() == "sources");
+    REQUIRE(rt.route() == "home");
+    // The rail card opens Detail; the play request is admitted there.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "detail");
     // Enter then Back before the frame thread applies either of them.
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     for (int i = 0; i < 4; ++i) rt.step(t0);
-    CHECK(rt.route() == "sources"); // home: Back stays here, it moves nowhere
+    CHECK(rt.route() == "home"); // Back leaves Detail for the rail behind it
     CHECK_FALSE(rt.takePendingOpen().has_value()); // nothing to start after Back
-    CHECK(rt.sourceStatus() == std::string(platform::ShellRuntime::kHomeHint));
+    CHECK(rt.snapshot(0, 0).focusedElement == "home-ra-0");
     std::error_code ec;
     fs::remove(mediaPath, ec);
     fs::remove(sourcesPath, ec);
@@ -633,7 +697,7 @@ TEST_CASE("m3 add source route types a url, persists it and returns to the list"
     }
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
-    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    REQUIRE(rt.focusedId() == ui::HomeScreen::kAddCardId);
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
     // The add route is now the visible screen and owns focus.
@@ -643,10 +707,11 @@ TEST_CASE("m3 add source route types a url, persists it and returns to the list"
     // itself is covered by the add-source and text-entry unit suites.
     CHECK(ui::findElement(rt.root(), "text-entry-key-h") != nullptr);
     CHECK(ui::findElement(rt.root(), "text-entry-key-symbols") != nullptr);
-    // Cancelling returns to the sources list without adding anything.
+    // Cancelling returns Home (the route that opened it) without adding anything.
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     rt.step(t0);
     CHECK(ui::findElement(rt.root(), "text-entry-value") == nullptr);
+    CHECK(rt.route() == "home");
     CHECK_FALSE(fs::exists(sourcesPath));
     std::error_code ec;
     fs::remove(sourcesPath, ec);
@@ -662,6 +727,7 @@ TEST_CASE("m3 a failed source save is rejected and leaves the visible model unch
     fs::remove_all(sourcesPath.parent_path(), ec);
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
     REQUIRE(rt.route() == "sources");
     REQUIRE(ui::findElement(rt.root(), "sources-empty") != nullptr);
 
@@ -689,7 +755,7 @@ TEST_CASE("m3 a failed source save is rejected and leaves the visible model unch
 TEST_CASE("m3 a runtime with no durable path reports source mutations session-only") {
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0); // no verified state directory
-    CHECK(rt.route() == "sources"); // the list is the home route, session-only
+    CHECK(rt.route() == "home"); // the browser is the landing route, session-only
 
     const platform::SourceResult added = rt.addSource("http://host/session.mkv");
     CHECK(added.outcome == platform::SourceOutcome::SessionOnly);
@@ -720,6 +786,7 @@ TEST_CASE("m3 opening and closing the add-source screen bumps the route generati
     std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
     std::string error;
     // An unknown id publishes the current generation without claiming progress.
     auto generation = [&rt, &error] {
@@ -756,6 +823,7 @@ TEST_CASE("m3 a command queued for the source list never acts on the add screen"
     std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
     // Fill one frame's budget on the list, then queue the activation that opens
     // the add screen, then a key that was meant for the list.
     for (int i = 0; i < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
@@ -788,6 +856,7 @@ TEST_CASE("m3 an unavailable source is retried from the remote until it appears"
                                       "\"},{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
     REQUIRE(rt.route() == "sources");
     REQUIRE(rt.focusedId() == "source-0"); // unavailable, still focusable
     REQUIRE_FALSE(rt.snapshot(0, 0).elements.empty());
@@ -828,6 +897,7 @@ TEST_CASE("m3 an unavailable source is removed from the remote, durably") {
         "{\"uri\":\"http://host/two.mkv\"}],\"selected\":0}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
     REQUIRE(rt.focusedId() == "source-0");
     REQUIRE_FALSE(rt.snapshot(0, 0).elements.empty());
 
@@ -865,12 +935,14 @@ TEST_CASE("m3 adding a source focuses the new row so one Enter opens it") {
     fs::remove(sourcesPath);
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
-    // Empty list: focus starts on the add row.
-    CHECK(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    // Empty Home: the add entry is what it lands on.
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
     const platform::SourceResult added = rt.addSource("http://host/one.mkv");
     CHECK(added.outcome != platform::SourceOutcome::Rejected);
-    // After the add, the new row is focused and Enter opens it rather than the
-    // add screen (this is what the device batch presses).
+    // The list focuses the row that was just added, so one Enter after opening
+    // the list opens it (this is what the device batch presses).
+    openSources(rt, t0);
     CHECK(rt.focusedId() == "source-0");
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
@@ -950,7 +1022,7 @@ TEST_CASE("m4 diagnostics is served behind the debug token with the state body")
     CHECK(body["capture"]["complete"].is_boolean());
     CHECK(body["capture"]["monoNs"].is_string()); // nanoseconds are decimal strings
     // The /state body rides along, unchanged.
-    CHECK(body["state"]["route"] == "sources");
+    CHECK(body["state"]["route"] == "home");
     CHECK(body["events"].is_array());
     REQUIRE(!body["events"].empty());
     CHECK(body["samples"].is_array());
@@ -1086,7 +1158,7 @@ TEST_CASE("m4 the command lifecycle is recorded with queue and apply costs") {
             CHECK(event["commandId"] == id);
             CHECK(event.contains("a")); // queue delay, in microseconds
             CHECK(event.contains("b")); // apply duration, in microseconds
-            CHECK(event["routeAfter"] == "sources");
+            CHECK(event["routeAfter"] == "home");
         }
         if (!body["hasMore"].get<bool>()) break;
         cursor = body["nextSince"].get<std::uint64_t>();
@@ -1105,6 +1177,7 @@ TEST_CASE("m4 a signed link never enters the recorder") {
 
     const std::string link = "https://cdn.example.com/film.mkv?token=SECRET&expires=42";
     REQUIRE(rt.addSource(link).outcome == platform::SourceOutcome::SessionOnly);
+    openSources(rt, t0);
     const std::uint64_t mark = recorderLatestSeq();
     std::string error;
     const std::uint64_t id =

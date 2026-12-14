@@ -81,6 +81,8 @@ TEST_CASE("m3 home screen rails navigate with clamped edges") {
     // 1920x1080 safe area: hero row, then one 2:3 poster rail per row.
     CHECK(ui::findElement(screen.root(), "home-hero-row")->rect == ui::Rect{88, 32, 1744, 300});
     CHECK(ui::findElement(screen.root(), ui::HomeScreen::kAddCardId)->rect ==
+          ui::Rect{1392, 32, 208, 300});
+    CHECK(ui::findElement(screen.root(), ui::HomeScreen::kSourcesCardId)->rect ==
           ui::Rect{1624, 32, 208, 300});
     CHECK(ui::findElement(screen.root(), "home-cw-0")->rect == ui::Rect{88, 396, 200, 300});
     CHECK(ui::findElement(screen.root(), "home-ra-0")->rect == ui::Rect{88, 760, 200, 300});
@@ -131,8 +133,8 @@ TEST_CASE("m3 home screen cold launch focuses Add Source and hides empty rails")
     CHECK(ui::findElement(screen.root(), "home-hero-subtitle")->text.find("Add a source") !=
           std::string::npos);
 
-    // Every direction clamps on the action card; Enter and Back act.
-    for (RemoteKey key : {RemoteKey::Up, RemoteKey::Down, RemoteKey::Left, RemoteKey::Right}) {
+    // Up/Down/Left clamp on the add card; Right reaches the Sources card.
+    for (RemoteKey key : {RemoteKey::Up, RemoteKey::Down, RemoteKey::Left}) {
         CHECK(press(screen, key).kind == Kind::None);
         CHECK(screen.focusedId() == ui::HomeScreen::kAddCardId);
         checkFocus(screen);
@@ -140,6 +142,15 @@ TEST_CASE("m3 home screen cold launch focuses Add Source and hides empty rails")
     const HomeScreen::Result add = press(screen, RemoteKey::Enter);
     CHECK(add.kind == Kind::AddSource);
     CHECK(add.id.empty());
+    CHECK(press(screen, RemoteKey::Right).kind == Kind::None);
+    CHECK(screen.focusedId() == ui::HomeScreen::kSourcesCardId);
+    CHECK(press(screen, RemoteKey::Right).kind == Kind::None); // right edge clamps
+    CHECK(screen.focusedId() == ui::HomeScreen::kSourcesCardId);
+    const HomeScreen::Result sources = press(screen, RemoteKey::Enter);
+    CHECK(sources.kind == Kind::Sources);
+    CHECK(sources.id.empty());
+    CHECK(press(screen, RemoteKey::Left).kind == Kind::None);
+    CHECK(screen.focusedId() == ui::HomeScreen::kAddCardId);
     CHECK(press(screen, RemoteKey::Back).kind == Kind::Back);
 }
 
@@ -249,4 +260,49 @@ TEST_CASE("m3 home screen opens exactly the activated card") {
     const HomeScreen::Result none = press(unnamed, RemoteKey::Enter);
     CHECK(none.kind == Kind::None);
     CHECK(none.id.empty());
+}
+
+TEST_CASE("m3 home screen rebuilds around the focused card instead of resetting it") {
+    HomeModel model;
+    model.continueWatching = cards("cw-", 3);
+    model.recentlyAdded = cards("ra-", 2);
+    HomeScreen screen(model, kNow);
+    REQUIRE(press(screen, RemoteKey::Right).kind == Kind::None);
+    REQUIRE(screen.focusedId() == "home-cw-1");
+
+    // The library changed while the viewer was away: the same rail and the
+    // same card keep focus, and the window does not jump back to the start.
+    model.continueWatching = cards("cw-", 4);
+    screen.refresh(model, kNow);
+    CHECK(screen.focusedId() == "home-cw-1");
+    checkFocus(screen);
+
+    // A card that disappeared falls back to a real element, never a stale id.
+    model.continueWatching = cards("cw-", 1);
+    screen.refresh(model, kNow);
+    CHECK(screen.focusedId() == ui::HomeScreen::kAddCardId);
+    checkFocus(screen);
+}
+
+TEST_CASE("m3 home screen publishes only the rails it draws") {
+    HomeModel model;
+    model.continueWatching = cards("cw-", 2);
+    model.recentlyAdded = cards("ra-", 2);
+    HomeScreen screen(model, kNow);
+    // Two data-backed rails only: no ranking source exists, so no "Top 10"
+    // rail is synthesised from the insertion order.
+    CHECK(screen.visibleRailIds() ==
+          std::vector<std::string>{"home-cw-rail", "home-ra-rail"});
+    CHECK_FALSE(inTree(screen, "home-ranked-rail"));
+    CHECK_FALSE(inTree(screen, "home-ranked-0"));
+
+    HomeModel empty;
+    HomeScreen cold(empty, kNow);
+    CHECK(cold.visibleRailIds().empty());
+    CHECK_FALSE(inTree(cold, "home-cw-rail"));
+    CHECK_FALSE(inTree(cold, "home-ra-rail"));
+    // The honest empty state and the add entry are both on screen.
+    CHECK(ui::findElement(cold.root(), "home-hero-subtitle")->text.find("Add a source") !=
+          std::string::npos);
+    CHECK(inTree(cold, std::string(ui::HomeScreen::kAddCardId)));
 }

@@ -130,8 +130,16 @@ TEST_CASE("no full-screen opaque clear during playback") {
         (std::filesystem::temp_directory_path() / "silo-capture-playback.mkv").string());
     REQUIRE(added.outcome == platform::SourceOutcome::SessionOnly);
     platform::Application app(std::move(shell), playbackBinding());
-    REQUIRE(app.submit({platform::AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
-    app.step(ui::FrameTime{}, platform::WindowState{true, "win-1"});
+    // Home is the landing route: Up to the action cards, Right to the Sources
+    // card, Enter to the list, then Enter on the focused row opens it.
+    const auto key = [&app](ui::RemoteKey k) {
+        REQUIRE(app.submit({platform::AppCommand::Kind::Key, k, {}}).accepted);
+        app.step(ui::FrameTime{}, platform::WindowState{true, "win-1"});
+    };
+    key(ui::RemoteKey::Up);
+    key(ui::RemoteKey::Right);
+    key(ui::RemoteKey::Enter);
+    key(ui::RemoteKey::Enter);
     REQUIRE(app.snapshot().playerOwnsSurface);
     // The screen route paints its clear first: the checker below is not vacuous.
     const platform::ShellRuntime::RouteFrame screen =

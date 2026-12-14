@@ -60,12 +60,28 @@ HomeScreen::HomeScreen(HomeModel model, FrameTime now) : model_(std::move(model)
     animator_.reset(focus_.focusedId());
 }
 
+void HomeScreen::refresh(HomeModel model, FrameTime now) {
+    (void)now;
+    model_ = std::move(model);
+    build(position()); // restore() falls back to the Add card when the card is gone
+    animator_.reset(focus_.focusedId());
+}
+
+std::vector<std::string> HomeScreen::visibleRailIds() const {
+    std::vector<std::string> rails;
+    if (!model_.continueWatching.empty()) rails.push_back("home-cw-rail");
+    if (!model_.recentlyAdded.empty()) rails.push_back("home-ra-rail");
+    return rails;
+}
+
 std::string HomeScreen::elementId(int railIndex, int index) {
     return std::string(railIndex == 0 ? kCwPrefix : kRaPrefix) + std::to_string(index);
 }
 
 std::string HomeScreen::elementIdFor(Position position) {
-    return position.rail < 0 ? std::string(kAddCardId) : elementId(position.rail, position.index);
+    if (position.rail == kActionRail) return std::string(kAddCardId);
+    if (position.rail == kSourcesRail) return std::string(kSourcesCardId);
+    return elementId(position.rail, position.index);
 }
 
 const std::vector<HomeCard>& HomeScreen::rail(int railIndex) const {
@@ -74,6 +90,8 @@ const std::vector<HomeCard>& HomeScreen::rail(int railIndex) const {
 
 HomeScreen::Position HomeScreen::position() const {
     const std::string& id = focus_.focusedId();
+    if (id == kAddCardId) return {};
+    if (id == kSourcesCardId) return {kSourcesRail, 0};
     struct Prefix {
         std::string_view text;
         int rail;
@@ -94,7 +112,10 @@ HomeScreen::Position HomeScreen::step(Position from, RemoteKey key) const {
     const auto& cw = model_.continueWatching;
     const auto& ra = model_.recentlyAdded;
     if (from.rail < 0) {
-        // The action card is the top of the screen; Down enters the rails.
+        // The action cards sit above the rails; Left/Right walk between them.
+        if (key == RemoteKey::Right && from.rail == kActionRail) return {kSourcesRail, 0};
+        if (key == RemoteKey::Left && from.rail == kSourcesRail) return {kActionRail, 0};
+        // Down enters the first rail that has data.
         if (key == RemoteKey::Down) {
             if (!cw.empty()) return {0, 0};
             if (!ra.empty()) return {1, 0};
@@ -108,7 +129,7 @@ HomeScreen::Position HomeScreen::step(Position from, RemoteKey key) const {
         case RemoteKey::Right:
             return from.index + 1 < count ? Position{from.rail, from.index + 1} : from;
         case RemoteKey::Up:
-            if (from.rail == 0) return {}; // Continue Watching sits under the action card
+            if (from.rail == 0) return {}; // Continue Watching sits under the action cards
             return cw.empty() ? Position{} : Position{0, std::min(from.index, (int)cw.size() - 1)};
         case RemoteKey::Down:
             if (from.rail == 1 || ra.empty()) return from; // the bottom rail clamps
@@ -121,7 +142,7 @@ HomeScreen::Position HomeScreen::step(Position from, RemoteKey key) const {
 std::string HomeScreen::neighborId(Position from, RemoteKey key) const {
     const Position to = step(from, key);
     if (to == from) return {};
-    if (to.rail < 0) return std::string(kAddCardId);
+    if (to.rail < 0) return elementIdFor(to);
     const int shown = std::min((int)rail(to.rail).size(), windowStart_[to.rail] + kVisibleCards);
     return to.index >= windowStart_[to.rail] && to.index < shown ? elementId(to.rail, to.index)
                                                                  : std::string();
@@ -233,14 +254,30 @@ void HomeScreen::build(Position target) {
     add.style.width = AxisSize{kAddCardWidth};
     add.style.height = AxisSize{kHeroHeight};
     heroRow.children.push_back(std::move(add));
+
+    Element sources;
+    sources.type = ElementType::Button;
+    sources.id = std::string(kSourcesCardId);
+    sources.text = "Sources";
+    sources.focusable = true;
+    sources.style.width = AxisSize{kAddCardWidth};
+    sources.style.height = AxisSize{kHeroHeight};
+    heroRow.children.push_back(std::move(sources));
     root_.children.push_back(std::move(heroRow));
 
     graph_ = FocusGraph{};
     graph_.landingOrder.push_back(std::string(kAddCardId));
+    graph_.landingOrder.push_back(std::string(kSourcesCardId));
     const Position addPosition;
     graph_.neighbors[std::string(kAddCardId)] =
         Neighbors{neighborId(addPosition, RemoteKey::Up), neighborId(addPosition, RemoteKey::Down),
-                  {}, {}};
+                  neighborId(addPosition, RemoteKey::Left), neighborId(addPosition, RemoteKey::Right)};
+    const Position sourcesPosition{kSourcesRail, 0};
+    graph_.neighbors[std::string(kSourcesCardId)] =
+        Neighbors{neighborId(sourcesPosition, RemoteKey::Up),
+                  neighborId(sourcesPosition, RemoteKey::Down),
+                  neighborId(sourcesPosition, RemoteKey::Left),
+                  {}};
     if (counts[0] > 0) appendRail(0, "Continue Watching");
     if (counts[1] > 0) appendRail(1, "Recently Added");
 
@@ -252,7 +289,8 @@ HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Enter: {
             const Position at = position();
-            if (at.rail < 0) return {Result::Kind::AddSource, {}};
+            if (at.rail == kActionRail) return {Result::Kind::AddSource, {}};
+            if (at.rail == kSourcesRail) return {Result::Kind::Sources, {}};
             const HomeCard& card = rail(at.rail)[at.index];
             // An entry without an identity cannot be opened, so nothing is claimed.
             if (card.id.empty()) return {};

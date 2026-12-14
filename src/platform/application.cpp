@@ -66,6 +66,38 @@ void Application::setTextEngine(const ui::TextEngine* engine) {
     shell_->setTextEngine(engine);
 }
 
+void Application::setLibrary(std::shared_ptr<const media::LibraryStore> library) {
+    shell_->setLibrary(std::move(library));
+    refreshSnapshot(); // the browser changed, not the playback attempt
+}
+
+void Application::publishProbeSummary() {
+    ProbeSummary summary;
+    summary.reported = true;
+    summary.uri = pendingUri_;
+    for (const player::StreamInfo& stream : probe_.streams) {
+        switch (stream.kind) {
+            case player::StreamKind::Video:
+                if (!summary.videoCodec.empty()) break; // the first video track
+                summary.videoCodec = stream.codecName;
+                summary.width = stream.width;
+                summary.height = stream.height;
+                break;
+            case player::StreamKind::Audio:
+                ++summary.audioTracks;
+                break;
+            case player::StreamKind::Subtitle:
+                ++summary.subtitleTracks;
+                break;
+            default:
+                break;
+        }
+    }
+    summary.chaptersKnown = probe_.chapters != nullptr;
+    summary.chapterCount = probe_.chapters ? probe_.chapters->count() : 0;
+    shell_->setProbeSummary(std::move(summary));
+}
+
 ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clear) {
     return shell_->paintFrame(now, clear);
 }
@@ -248,6 +280,9 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     hud_.reset();
     resumePrompt_.reset();
     probe_ = ProbeFacts{};
+    // A new attempt has proved nothing yet: the previous attempt's summary
+    // must not describe it while the probe is still running.
+    shell_->setProbeSummary(ProbeSummary{});
     chapters_.reset();
     requestedChapter_ = -1;
     resume_ = debugapi::ResumeState{};
@@ -281,6 +316,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
 void Application::openDecision(ui::FrameTime now) {
     hud_.reset(); // the decision replaces playback chrome with the offer
     probe_ = player_.probe ? player_.probe() : ProbeFacts{};
+    publishProbeSummary();
     const ResumeFacts stored =
         player_.resumeFacts ? player_.resumeFacts(pendingUri_) : ResumeFacts{};
     resume_ = debugapi::ResumeState{};

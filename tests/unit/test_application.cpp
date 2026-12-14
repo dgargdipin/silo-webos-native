@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include "media/library_store.hpp"
+#include "media/redact.hpp"
 #include "media/sources_model.hpp"
 #include "platform/application.hpp"
 
@@ -231,8 +232,22 @@ void awaitStartDecision(StubPlayer& player) {
     player.pollState = PlayerBinding::OpenState::AwaitingStartDecision;
 }
 
+// Home is the landing route: the source list is reached from its Sources
+// card. A test that opens a source first walks this exact path.
+void openSources(Application& app) {
+    if (app.snapshot().state.route == "sources") return;
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+    app.step(kStart, kReady); // rail card -> action cards
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart, kReady); // Add -> Sources
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    REQUIRE(app.snapshot().state.route == "sources");
+}
+
 // Opens the selected source and drives it to the start decision.
 void probeAttempt(Application& app, StubPlayer& player) {
+    openSources(app);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart, kReady);              // open() admits the probe
     app.step(kStart + 16ms, kReady);       // poll() reports the inventory
@@ -241,6 +256,7 @@ void probeAttempt(Application& app, StubPlayer& player) {
 
 // Opens the selected source and asserts the attempt owns the plane.
 void openAttempt(Application& app, StubPlayer& player) {
+    openSources(app);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart, kReady);
     REQUIRE(player.opens == 1);
@@ -261,13 +277,13 @@ TEST_CASE("physical and debug keys share one command order") {
     REQUIRE(app.enqueue(ui::RemoteKey::Enter)); // physical: pause
     const platform::CommandAck debug = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
     REQUIRE(debug.accepted); // debug: resume
-    CHECK(debug.id == 3);
+    CHECK(debug.id == 6); // three navigation keys, the open, then these two
     // Admitted, not executed: both are pending until the frame thread runs.
-    CHECK(app.completion(2).state == ShellRuntime::CommandResult::State::Pending);
-    CHECK(app.completion(3).state == ShellRuntime::CommandResult::State::Pending);
+    CHECK(app.completion(5).state == ShellRuntime::CommandResult::State::Pending);
+    CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Pending);
     app.step(kStart, kReady);
-    CHECK(app.completion(2).state == ShellRuntime::CommandResult::State::Applied);
-    CHECK(app.completion(3).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(5).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Applied);
     // Application order is admission order: Enter then Enter is pause, resume.
     REQUIRE(player.calls.size() == 3);
     CHECK(player.calls[0] == "open");
@@ -280,6 +296,7 @@ TEST_CASE("Back cancels an open awaiting the exported window") {
     const auto list = sourcesWithOneMedia("await");
     StubPlayer player;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openSources(app);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart, WindowState{false, ""}); // no plane yet: the open waits
     CHECK(player.opens == 0);
@@ -403,6 +420,7 @@ TEST_CASE("Back restores source focus after playback") {
     Application app(std::move(shell), player.binding());
     // Move off the first row, then play the second: focus travels with the
     // viewer, not with the route.
+    openSources(app);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
     app.step(kStart, kReady);
     REQUIRE(app.snapshot().state.focusedElement == "source-1");
@@ -856,5 +874,287 @@ TEST_CASE("back leaves playback while the teardown is still running") {
     const std::string* status = elementText(app.snapshot(), "sources-status");
     REQUIRE(status != nullptr);
     CHECK(*status == Application::kStoppingStatus);
+    removeSources(list);
+}
+
+// ---- the browsing surface (milestone E1) ----
+
+namespace {
+
+const debugapi::Element* element(const platform::AppSnapshot& snapshot, const std::string& id) {
+    for (const debugapi::Element& e : snapshot.state.elements)
+        if (e.id == id) return &e;
+    return nullptr;
+}
+
+// Two registered, available local sources: a and b, in addition order.
+std::filesystem::path sourcesWithTwoMedia(const std::string& name) {
+    namespace fs = std::filesystem;
+    const fs::path first = fs::temp_directory_path() / ("silo-e1-" + name + "-a.mkv");
+    const fs::path second = fs::temp_directory_path() / ("silo-e1-" + name + "-b.mkv");
+    std::ofstream(first) << "x";
+    std::ofstream(second) << "x";
+    const fs::path list = fs::temp_directory_path() / ("silo-e1-" + name + ".json");
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add(first.string(), error));
+    REQUIRE(model.add(second.string(), error));
+    REQUIRE(model.save(list.string(), error));
+    return list;
+}
+
+void removeTwoMedia(const std::filesystem::path& list) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path name = list;
+    fs::remove(fs::path(name).replace_extension("-a.mkv"), ec);
+    fs::remove(fs::path(name).replace_extension("-b.mkv"), ec);
+    fs::remove(list, ec);
+}
+
+void press(Application& app, ui::RemoteKey key, std::chrono::milliseconds at) {
+    REQUIRE(app.submit({AppCommand::Kind::Key, key, {}}).accepted);
+    app.step(kStart + at, kReady);
+}
+
+} // namespace
+
+TEST_CASE("home lands on Continue Watching and Recently Added") {
+    const auto list = sourcesWithOneMedia("e1-rails");
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("file:/media/film.mkv:1:2", "Film", "/media/film.mkv",
+                            41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000,
+                            100LL * 60 * 1'000'000'000, 5000);
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+
+    const platform::AppSnapshot& snap = app.snapshot();
+    CHECK(snap.state.route == "home");
+    CHECK(snap.state.rails == std::vector<std::string>{"home-cw-rail", "home-ra-rail"});
+    CHECK(snap.state.focusedElement == "home-cw-0"); // Continue Watching leads
+    CHECK(element(snap, "home-cw-0")->text == "Film");
+    CHECK(element(snap, "home-cw-title")->text == "Continue Watching");
+    CHECK(element(snap, "home-ra-title")->text == "Recently Added");
+    CHECK(element(snap, "home-ra-0") != nullptr);
+    REQUIRE(element(snap, "home-add") != nullptr); // the add entry is on Home
+    CHECK(element(snap, "home-add")->text == "+ Add source");
+    // Both action cards are reachable, the source list included.
+    CHECK(element(snap, "home-sources") != nullptr);
+    removeSources(list);
+}
+
+TEST_CASE("continue watching shows the resume position and progress") {
+    const auto list = sourcesWithOneMedia("e1-cw");
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("file:/media/newest.mkv:1:1", "Newest", "/media/newest.mkv",
+                            41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000,
+                            100LL * 60 * 1'000'000'000, 5000);
+    library->recordProgress("file:/media/older.mkv:1:1", "Older", "/media/older.mkv",
+                            10LL * 60 * 1'000'000'000, 50LL * 60 * 1'000'000'000, 1000);
+    library->recordProgress("file:/media/zero.mkv:1:1", "Zero", "/media/zero.mkv", 0, 0, 7000);
+    library->recordCompletion("file:/media/done.mkv:1:1", "Done", "/media/done.mkv",
+                              10LL * 60 * 1'000'000'000, 9000);
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    const platform::AppSnapshot& snap = app.snapshot();
+
+    // Most recent unfinished entry first, and a watched one is not there.
+    CHECK(element(snap, "home-cw-0")->text == "Newest");
+    CHECK(element(snap, "home-cw-1")->text == "Older");
+    CHECK(element(snap, "home-cw-2") == nullptr); // zero position and watched both absent
+    // The resume position is a timestamp, the progress a real fraction bar.
+    CHECK(element(snap, "home-cw-0-subtitle")->text == "41:12");
+    CHECK(element(snap, "home-cw-1-subtitle")->text == "10:00");
+    REQUIRE(element(snap, "home-cw-0-progress") != nullptr);
+    CHECK(element(snap, "home-cw-0-progress")->w == 82); // 41.2% of the 200 px card
+    removeSources(list);
+}
+
+TEST_CASE("an empty library shows an honest empty state and an add entry") {
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart), player.binding());
+    CHECK(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.rails.empty()); // no rail built from nothing
+    CHECK(app.snapshot().state.focusedElement == "home-add");
+    const std::string* empty = elementText(app.snapshot(), "home-hero-subtitle");
+    REQUIRE(empty != nullptr);
+    CHECK(empty->find("No titles yet. Add a source to get started.") != std::string::npos);
+    REQUIRE(element(app.snapshot(), "home-add") != nullptr);
+    // The add entry works from Home, and Back returns to the empty home.
+    app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
+    app.step(kStart, kReady);
+    CHECK(app.snapshot().state.route == "add-source");
+    app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}});
+    app.step(kStart + 16ms, kReady);
+    CHECK(app.snapshot().state.route == "home");
+}
+
+TEST_CASE("a rail without ranking data is absent, not synthesised") {
+    const auto list = sourcesWithOneMedia("e1-rank");
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("file:/media/a.mkv:1:1", "A", "/media/a.mkv",
+                            1LL * 60 * 1'000'000'000, 10LL * 60 * 1'000'000'000, 5000);
+    library->recordProgress("file:/media/b.mkv:1:1", "B", "/media/b.mkv",
+                            2LL * 60 * 1'000'000'000, 10LL * 60 * 1'000'000'000, 6000);
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    // Two data-backed rails; the saved model and the library carry no ranking,
+    // so there is no ranked rail (and no "Top 10" title) to see in the state.
+    CHECK(app.snapshot().state.rails ==
+          std::vector<std::string>{"home-cw-rail", "home-ra-rail"});
+    for (const debugapi::Element& e : app.snapshot().state.elements) {
+        CHECK(e.id.rfind("home-ranked", 0) != 0);
+        CHECK(e.text != "Top 10");
+    }
+    removeSources(list);
+}
+
+TEST_CASE("detail shows only probed facts") {
+    const auto list = sourcesWithOneMedia("e1-probe");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {
+        stream(0, player::StreamKind::Video, "h264"),
+        stream(1, player::StreamKind::Audio, "aac", "eng", 6),
+        stream(2, player::StreamKind::Audio, "ac3", "fra", 2),
+        stream(3, player::StreamKind::Subtitle, "ass", "eng")};
+    player.probeFacts.streams[0].width = 1920;
+    player.probeFacts.streams[0].height = 1080;
+    player.probeFacts.chapters = std::make_shared<const player::ChapterNavigation>(
+        std::vector<player::Chapter>{{0, 0, "One"},
+                                     {60'000'000'000LL, 120'000'000'000LL, "Two"},
+                                     {120'000'000'000LL, 0, "Three"}},
+        600'000'000'000LL);
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+
+    // The rail card opens Detail; nothing has been probed for it yet.
+    press(app, ui::RemoteKey::Enter, 0ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "detail-play");
+    CHECK(element(app.snapshot(), "detail-probe") == nullptr);
+    CHECK(element(app.snapshot(), "detail-probe-chapters") == nullptr);
+
+    // Play probes the version, then Back returns to Detail with the facts the
+    // probe actually reported.
+    press(app, ui::RemoteKey::Enter, 16ms); // Play: the probe is admitted
+    app.step(kStart + 32ms, kReady);        // poll reports the inventory and it starts
+    CHECK(player.startCalls == 1);
+    press(app, ui::RemoteKey::Back, 48ms);   // hide the chrome
+    press(app, ui::RemoteKey::Back, 64ms);   // leave playback -> Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(element(app.snapshot(), "detail-probe-video")->text == "h264 · 1920x1080");
+    CHECK(element(app.snapshot(), "detail-probe-audio")->text == "2 audio tracks");
+    CHECK(element(app.snapshot(), "detail-probe-subtitles")->text == "1 subtitle track");
+    CHECK(element(app.snapshot(), "detail-probe-chapters")->text == "3 chapters");
+    removeSources(list);
+}
+
+TEST_CASE("an unavailable version cannot play") {
+    namespace fs = std::filesystem;
+    const fs::path media = fs::temp_directory_path() / "silo-e1-gone.mkv";
+    std::ofstream(media) << "x";
+    const fs::path list = fs::temp_directory_path() / "silo-e1-gone.json";
+    {
+        media::SourcesModel model;
+        std::string error;
+        REQUIRE(model.add(media.string(), error));
+        REQUIRE(model.save(list.string(), error));
+    }
+    fs::remove(media); // the saved source no longer resolves
+    const ui::FrameTime t0{};
+    ShellRuntime rt(t0, list.string());
+    CHECK(rt.route() == "home");
+    const debugapi::State before = rt.snapshot(0, 0);
+    bool sawUnavailable = false;
+    for (const debugapi::Element& e : before.elements)
+        if (e.id == "home-ra-0-subtitle") sawUnavailable = e.text == "unavailable";
+    CHECK(sawUnavailable); // the saved model's fact, not hidden
+
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "detail");
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    const ui::Element* row = ui::findElement(rt.root(), "version-row-0");
+    REQUIRE(row != nullptr);
+    CHECK(row->text.find("source is unavailable") != std::string::npos);
+    CHECK_FALSE(row->focusable);
+    // Enter cannot start the version that cannot play.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    std::error_code ec;
+    fs::remove(list, ec);
+}
+
+TEST_CASE("back returns to the rail that opened the detail") {
+    const auto list = sourcesWithTwoMedia("e1-back");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    // Recently Added is newest first: the second saved source is card 0.
+    REQUIRE(app.snapshot().state.focusedElement == "home-ra-0");
+    press(app, ui::RemoteKey::Right, 0ms);
+    REQUIRE(app.snapshot().state.focusedElement == "home-ra-1");
+    press(app, ui::RemoteKey::Enter, 16ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    press(app, ui::RemoteKey::Back, 32ms);
+    CHECK(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.focusedElement == "home-ra-1"); // the card that opened it
+    removeTwoMedia(list);
+}
+
+TEST_CASE("rail focus survives the round trip through the player") {
+    const auto list = sourcesWithTwoMedia("e1-roundtrip");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    press(app, ui::RemoteKey::Right, 0ms);
+    REQUIRE(app.snapshot().state.focusedElement == "home-ra-1");
+    press(app, ui::RemoteKey::Enter, 16ms); // Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    press(app, ui::RemoteKey::Enter, 32ms); // Play the version
+    REQUIRE(app.snapshot().playerOwnsSurface);
+    press(app, ui::RemoteKey::Back, 48ms); // hide the chrome
+    press(app, ui::RemoteKey::Back, 64ms); // leave playback -> Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    press(app, ui::RemoteKey::Back, 80ms); // Detail -> Home
+    CHECK(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.focusedElement == "home-ra-1");
+    CHECK(app.snapshot().state.rails == std::vector<std::string>{"home-ra-rail"});
+    removeTwoMedia(list);
+}
+
+TEST_CASE("continue watching resumes through the existing offer") {
+    const auto list = sourcesWithOneMedia("e1-resume");
+    std::filesystem::path mediaFile = list;
+    const std::string mediaPath = mediaFile.replace_extension(".mkv").string();
+    const std::string identity = media::mediaIdentity(mediaPath);
+    REQUIRE_FALSE(identity.empty());
+    constexpr std::int64_t kStoredNs = 41LL * 60 * 1'000'000'000 + 12LL * 1'000'000'000;
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress(identity, "Film", media::redactUri(mediaPath), kStoredNs,
+                            100LL * 60 * 1'000'000'000, 5000);
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.resumeData.identity = identity;
+    player.resumeData.positionNs = kStoredNs;
+    player.probeFacts.resourceIdentity = identity;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    // The rail card opens the item's Detail; Detail offers Resume.
+    press(app, ui::RemoteKey::Enter, 0ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(element(app.snapshot(), "detail-resume")->text == "Resume from 41:12");
+    REQUIRE(element(app.snapshot(), "detail-play") != nullptr);
+    CHECK(element(app.snapshot(), "detail-play")->text == "Resume");
+    press(app, ui::RemoteKey::Enter, 16ms); // Resume
+    app.step(kStart + 32ms, kReady);        // the probe reports; the offer is decided
+    REQUIRE(app.resumePrompt() != nullptr);
+    CHECK(app.resumePrompt()->positionNs() == kStoredNs);
+    CHECK(player.startCalls == 0); // nothing starts before the viewer answers
+    press(app, ui::RemoteKey::Enter, 48ms); // Resume on the offer
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kStoredNs);
     removeSources(list);
 }

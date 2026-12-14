@@ -16,8 +16,9 @@ constexpr const char* kSubsystemNames[] = {"app",    "session", "core",    "io",
 constexpr const char* kEvidenceNames[] = {"observed", "derived", "inferred", "unknown"};
 constexpr const char* kProducerNames[] = {"frame", "http", "io",
                                           "pipeline", "subtitle", "session", "recorder"};
-constexpr const char* kRouteNames[] = {"none",   "hello", "shell", "sources",
-                                       "add-source", "player", "spike"};
+constexpr const char* kRouteNames[] = {"none",   "hello",       "shell",  "sources",
+                                       "add-source", "player",  "spike",  "home",
+                                       "detail"};
 constexpr const char* kFramePhaseNames[] = {"none",     "input",    "sessionTick",
                                             "commandApply", "subtitleStop", "mediaClose",
                                             "pipelineUnload", "pipelineReload", "render",

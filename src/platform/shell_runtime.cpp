@@ -1,7 +1,11 @@
 #include "platform/shell_runtime.hpp"
 
+#include <algorithm>
+#include <cstdio>
+
 #include <nlohmann/json.hpp>
 
+#include "media/media_source.hpp"
 #include "media/redact.hpp"
 #include "platform/diagnostics.hpp"
 #include "ui/element.hpp"
@@ -41,11 +45,50 @@ namespace {
 // event never carries a free-form route name.
 RouteId routeIdOf(const std::string& route) {
     // "shell" is no longer a route: the M2 component is not navigable.
+    if (route == "home") return RouteId::Home;
     if (route == "sources") return RouteId::Sources;
     if (route == "add-source") return RouteId::AddSource;
+    if (route == "detail") return RouteId::Detail;
     if (route == "hello") return RouteId::Hello;
     if (route == "spike") return RouteId::Spike;
     return RouteId::None;
+}
+
+// A resume point as a remote-readable timestamp: "41:12", "1:02:33".
+std::string timestampLabel(std::int64_t positionNs) {
+    const std::int64_t seconds = positionNs > 0 ? positionNs / 1'000'000'000LL : 0;
+    char text[16];
+    if (seconds >= 3600)
+        std::snprintf(text, sizeof text, "%lld:%02lld:%02lld",
+                      static_cast<long long>(seconds / 3600),
+                      static_cast<long long>((seconds % 3600) / 60),
+                      static_cast<long long>(seconds % 60));
+    else
+        std::snprintf(text, sizeof text, "%lld:%02lld",
+                      static_cast<long long>(seconds / 60),
+                      static_cast<long long>(seconds % 60));
+    return text;
+}
+
+// The saved model's exact identity for one version: its own version id when it
+// carries one, otherwise the identity observed for its bytes, otherwise the
+// delivery path it was saved as.
+std::string versionIdentity(const media::MediaSource& source) {
+    if (!source.versionId.empty()) return source.versionId;
+    if (!source.resourceIdentity.empty()) return source.resourceIdentity;
+    return source.uri;
+}
+
+// What distinguishes one saved version from another: the version id when the
+// model has one, the redacted delivery path, and the source type.
+std::string versionLabel(const media::MediaSource& source) {
+    std::string label;
+    if (!source.versionId.empty()) label = source.versionId + " - ";
+    label += media::redactUri(source.uri);
+    label += " (";
+    label += media::SourceResolver::typeName(source.type);
+    label += ")";
+    return label;
 }
 
 // The recorder keeps a category, never a link: what kind of source this is.
@@ -108,20 +151,201 @@ std::string playerSnapshotJson(const player::PipelineStats& stats,
 
 ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*enableSources*/)
     : sourcesPath_(std::move(sourcesPath)) {
-    // The model and the Sources screen always exist: with no durable path they
-    // are session-only (mutations report SessionOnly), never absent. This is
-    // the home route.
+    // The model and both screens always exist: with no durable path they are
+    // session-only (mutations report SessionOnly), never absent. Home is the
+    // landing route and the source list is reached from it.
     std::string error;
     sourcesModel_.load(sourcesPath_, error); // missing file = empty list
+    homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
     sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
 }
 
-const ui::Element& ShellRuntime::root() const {
-    return addScreen_ ? addScreen_->root() : sourcesScreen_->root();
+const ui::Element& ShellRuntime::activeRoot() const {
+    if (route_ == "add-source" && addScreen_) return addScreen_->root();
+    if (route_ == "detail" && detailScreen_) return detailScreen_->root();
+    if (route_ == "sources") return sourcesScreen_->root();
+    return homeScreen_->root();
 }
 
-const std::string& ShellRuntime::focusedId() const {
-    return addScreen_ ? addScreen_->focusedId() : sourcesScreen_->focusedId();
+const std::string& ShellRuntime::activeFocusedId() const {
+    if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
+    if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
+    if (route_ == "sources") return sourcesScreen_->focusedId();
+    return homeScreen_->focusedId();
+}
+
+const ui::Element& ShellRuntime::root() const { return activeRoot(); }
+
+const std::string& ShellRuntime::focusedId() const { return activeFocusedId(); }
+
+void ShellRuntime::setLibrary(std::shared_ptr<const media::LibraryStore> library) {
+    if (library_ == library) return;
+    const bool first = !library_;
+    library_ = std::move(library);
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    // The first committed library is the app's landing state: rebuild Home so
+    // Continue Watching leads. Later updates keep the card the viewer is on.
+    if (first)
+        homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
+    else
+        refreshHome(now);
+    refreshDetail(now);
+}
+
+void ShellRuntime::setProbeSummary(ProbeSummary summary) {
+    probeSummary_ = std::move(summary);
+    refreshDetail(std::chrono::steady_clock::now());
+}
+
+ui::HomeModel ShellRuntime::homeModel() const {
+    ui::HomeModel model;
+    // Continue Watching: unfinished entries with an observed position, most
+    // recent first (the library already orders by its last update). A watched
+    // entry is retired from the rail, not merely drawn at 100%.
+    if (library_) {
+        for (const media::LibraryEntry& entry : library_->recent(kMaxContinueWatching)) {
+            if (entry.watched || entry.positionNs <= 0) continue;
+            ui::HomeCard card;
+            card.id = entry.id;
+            card.title = entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
+            card.subtitle = timestampLabel(entry.positionNs);
+            if (entry.durationNs > 0)
+                card.progressFraction =
+                    static_cast<float>(entry.positionNs) / static_cast<float>(entry.durationNs);
+            model.continueWatching.push_back(std::move(card));
+        }
+    }
+    // Recently Added: the saved sources, newest first. The store keeps insertion
+    // order, so the last saved link is the newest one. Availability is the saved
+    // model's own fact and is never upgraded here.
+    for (auto it = sourcesModel_.sources().rbegin(); it != sourcesModel_.sources().rend(); ++it) {
+        ui::HomeCard card;
+        card.id = it->uri;
+        card.title = media::redactUri(it->uri);
+        if (!it->available) card.subtitle = "unavailable";
+        model.recentlyAdded.push_back(std::move(card));
+    }
+    // No rail is built from rank: the saved model carries no ranking and the
+    // catalogue is not connected, so a "Top 10" would be a made-up order.
+    return model;
+}
+
+void ShellRuntime::refreshHome(ui::FrameTime now) {
+    if (!homeScreen_) return;
+    homeScreen_->refresh(homeModel(), now);
+}
+
+std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
+    const std::string& itemId) const {
+    DetailBuild out;
+    const media::LibraryEntry* entry = library_ ? library_->find(itemId) : nullptr;
+    const media::MediaSource* saved = nullptr;
+    if (entry) {
+        out.model.itemId = entry->id;
+        out.model.title =
+            entry->title.empty() ? media::redactUri(entry->sourceUri) : entry->title;
+        if (entry->positionNs > 0 && entry->durationNs > 0)
+            out.model.progressFraction = static_cast<float>(entry->positionNs) /
+                                         static_cast<float>(entry->durationNs);
+        if (!entry->watched && entry->positionNs > 0)
+            out.model.resumeLabel = "Resume from " + timestampLabel(entry->positionNs);
+    } else {
+        for (const media::MediaSource& source : sourcesModel_.sources())
+            if (source.uri == itemId) saved = &source;
+        if (!saved) return std::nullopt; // neither store knows this item
+        out.model.itemId = saved->uri;
+        out.model.title = media::redactUri(saved->uri);
+        // A saved source may already have progress recorded for its bytes.
+        if (library_) {
+            const std::string path = media::redactUri(saved->uri);
+            for (const media::LibraryEntry& e : library_->entries()) {
+                if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
+                if (e.positionNs <= 0 || e.watched) break;
+                if (e.durationNs > 0)
+                    out.model.progressFraction =
+                        static_cast<float>(e.positionNs) / static_cast<float>(e.durationNs);
+                out.model.resumeLabel = "Resume from " + timestampLabel(e.positionNs);
+                break;
+            }
+        }
+    }
+
+    // The versions are exactly the saved sources for this item. Nothing about
+    // one is invented: an unavailable source keeps its row and its reason.
+    const auto addVersion = [&out](const media::MediaSource& source) {
+        ui::DetailVersion version;
+        version.row.id = versionIdentity(source);
+        version.row.label = versionLabel(source);
+        version.row.available = source.available;
+        if (!source.available) version.row.reason = "source is unavailable";
+        version.sourceUri = source.uri;
+        if (version.row.available && out.model.preferredVersionId.empty())
+            out.model.preferredVersionId = version.row.id;
+        out.model.versions.push_back(std::move(version));
+        out.sources.push_back(source);
+    };
+    if (entry) {
+        for (const media::MediaSource& source : sourcesModel_.sources()) {
+            if (source.uri == entry->sourceUri ||
+                media::redactUri(source.uri) == entry->sourceUri) {
+                addVersion(source);
+            }
+        }
+    } else {
+        addVersion(*saved);
+    }
+
+    // The probe's summary is shown only for the delivery path it actually
+    // opened; other versions of the item have proved nothing yet.
+    if (probeSummary_.reported) {
+        for (std::size_t i = 0; i < out.model.versions.size(); ++i) {
+            if (out.sources[i].uri != probeSummary_.uri) continue;
+            ui::DetailProbe probe;
+            probe.videoCodec = probeSummary_.videoCodec;
+            probe.width = probeSummary_.width;
+            probe.height = probeSummary_.height;
+            probe.audioTracks = probeSummary_.audioTracks;
+            probe.subtitleTracks = probeSummary_.subtitleTracks;
+            probe.chaptersKnown = probeSummary_.chaptersKnown;
+            probe.chapterCount = probeSummary_.chapterCount;
+            out.model.probe = std::move(probe);
+            break;
+        }
+    }
+    return out;
+}
+
+bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
+    std::optional<DetailBuild> built = buildDetail(itemId);
+    if (!built) return false;
+    detailItemId_ = built->model.itemId;
+    detailVersions_ = built->model.versions;
+    detailSources_ = std::move(built->sources);
+    detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
+    enterRoute("detail");
+    return true;
+}
+
+void ShellRuntime::refreshDetail(ui::FrameTime now) {
+    if (!detailScreen_ || detailItemId_.empty()) return;
+    std::optional<DetailBuild> built = buildDetail(detailItemId_);
+    if (!built) return; // the item vanished from both stores: keep what is shown
+    detailVersions_ = built->model.versions;
+    detailSources_ = std::move(built->sources);
+    detailScreen_->refresh(std::move(built->model), now);
+}
+
+bool ShellRuntime::playVersion(const std::string& versionId) {
+    for (std::size_t i = 0; i < detailVersions_.size() && i < detailSources_.size(); ++i) {
+        if (detailVersions_[i].row.id != versionId) continue;
+        if (!detailVersions_[i].row.available) return false;
+        pendingOpen_ = detailSources_[i];
+        SILO_EVENT(EventCode::UiOpenPending,
+                   {.routeBefore = routeIdOf(route_),
+                    .a = static_cast<std::int64_t>(sourceCategoryOf(detailSources_[i].type))});
+        return true;
+    }
+    return false;
 }
 
 SourceResult ShellRuntime::addSource(const std::string& uri) {
@@ -148,6 +372,7 @@ SourceResult ShellRuntime::commitSource(media::SourcesModel next,
     if (sourcesPath_.empty()) {
         sourcesModel_ = std::move(next);
         sourcesScreen_->refresh(now);
+        refreshHome(now);
         if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
         sourcesScreen_->setStatus(sessionOnlyStatus);
         SILO_EVENT(EventCode::StateSourcesSessionOnly,
@@ -161,6 +386,7 @@ SourceResult ShellRuntime::commitSource(media::SourcesModel next,
     }
     sourcesModel_ = std::move(next); // the visible list moves only with the store
     sourcesScreen_->refresh(now);
+    refreshHome(now);
     if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
     SILO_EVENT(EventCode::StateSourcesApplied,
                {.a = static_cast<std::int64_t>(sourcesModel_.sources().size())});
@@ -178,6 +404,7 @@ SourceResult ShellRuntime::retrySources() {
     }
     sourcesModel_ = std::move(reloaded); // loading re-probes every source
     sourcesScreen_->refresh(std::chrono::steady_clock::now());
+    refreshHome(std::chrono::steady_clock::now());
     return {SourceOutcome::Applied, {}};
 }
 
@@ -196,20 +423,26 @@ void ShellRuntime::settleRecovery() {
     sourcesScreen_->setStatus("Still unavailable: retry again or remove it");
 }
 
-void ShellRuntime::setSourceStatus(const std::string& text) { sourcesScreen_->setStatus(text); }
+void ShellRuntime::setSourceStatus(const std::string& text) {
+    sourcesScreen_->setStatus(text);
+    if (detailScreen_) detailScreen_->setStatus(text);
+}
 
 const std::string& ShellRuntime::sourceStatus() const { return sourcesScreen_->status(); }
 
+// The focus pose of the route that owns the screen. The add screen paints its
+// own focus visuals (its TextEntry already marks the caret), so it has none.
+ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
+    if (route_ == "home")
+        return [this, now](std::string_view id) { return homeScreen_->pose(id, now); };
+    if (route_ == "detail")
+        return [this, now](std::string_view id) { return detailScreen_->pose(id, now); };
+    if (route_ == "add-source") return [](std::string_view) { return ui::FocusPose{}; };
+    return [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); };
+}
+
 std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear) const {
-    if (addScreen_) {
-        // The add screen owns its own focus visuals: paint the shared tree with
-        // no focus pose (its TextEntry already marks the caret).
-        return ui::buildScreenPaint(addScreen_->root(), addScreen_->focusedId(),
-                                    [](std::string_view) { return ui::FocusPose{}; }, clear);
-    }
-    return ui::buildScreenPaint(
-        sourcesScreen_->root(), sourcesScreen_->focusedId(),
-        [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); }, clear);
+    return ui::buildScreenPaint(activeRoot(), activeFocusedId(), poseFor(now), clear);
 }
 
 std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
@@ -227,13 +460,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     ui::PaintContext context;
     context.focusedId = focusedId();
     context.engine = textEngine_;
-    // The add screen owns its own focus visuals: it paints with no focus pose
-    // (its TextEntry already marks the caret).
-    const ui::PoseSource addPose = [](std::string_view) { return ui::FocusPose{}; };
-    const ui::PoseSource sourcePose = [this, now](std::string_view id) {
-        return sourcesScreen_->pose(id, now);
-    };
-    const ui::PoseSource& pose = addScreen_ ? addPose : sourcePose;
+    const ui::PoseSource pose = poseFor(now);
     context.pose = &pose;
     painter_.beginFrame();
     painter_.append(root(), context);
@@ -402,32 +629,81 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
                     const SourceResult outcome = addSource(r.uri);
                     addScreen_.reset();
-                    enterRoute("sources");
+                    enterRoute(addReturnRoute_);
                     finishSourceCommand(cmd.id, outcome);
                     return;
                 }
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
                     addScreen_.reset();
-                    enterRoute("sources");
+                    enterRoute(addReturnRoute_);
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
+            if (route_ == "detail" && detailScreen_) {
+                const ui::DetailScreen::Result r = detailScreen_->handleKey(cmd.key, now);
+                switch (r.kind) {
+                    case ui::DetailScreen::Result::Kind::Play:
+                        // The row names the exact version: play that one or
+                        // report the refusal, never a substitute.
+                        if (!playVersion(r.versionId)) {
+                            if (pendingOpen_) {
+                                SILO_EVENT(EventCode::UiOpenCancelled,
+                                           {.routeBefore = routeIdOf(route_),
+                                            .commandId = cmd.id});
+                            }
+                            pendingOpen_.reset();
+                            detailScreen_->setStatus("That version cannot play");
+                        }
+                        break;
+                    case ui::DetailScreen::Result::Kind::Back:
+                        pendingOpen_.reset();
+                        enterRoute("home");
+                        break;
+                    case ui::DetailScreen::Result::Kind::None:
+                        break;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
+            if (route_ == "home" && homeScreen_) {
+                const ui::HomeScreen::Result r = homeScreen_->handleKey(cmd.key, now);
+                switch (r.kind) {
+                    case ui::HomeScreen::Result::Kind::Open:
+                        if (!openDetail(r.id, now))
+                            sourcesScreen_->setStatus("That title is no longer saved");
+                        break;
+                    case ui::HomeScreen::Result::Kind::AddSource:
+                        addReturnRoute_ = "home";
+                        addScreen_ = std::make_unique<ui::AddSourceScreen>();
+                        enterRoute("add-source");
+                        break;
+                    case ui::HomeScreen::Result::Kind::Sources:
+                        enterRoute("sources");
+                        break;
+                    case ui::HomeScreen::Result::Kind::Back:
+                        // Home is the landing route: there is nothing behind
+                        // it, so Back leaves the viewer where they are.
+                        break;
+                    case ui::HomeScreen::Result::Kind::None:
+                        break;
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
             switch (sourcesScreen_->handleKey(cmd.key, now)) {
                 case ui::SourcesScreen::Action::Back:
-                    // The list is the home route: there is nothing behind it
-                    // and the app does not close itself, so Back leaves the
-                    // viewer where they are and says so. It still cancels an
-                    // open the same batch produced: a pending attempt must
-                    // never start after the user pressed Back.
+                    // Back returns to Home, which is the route that opened the
+                    // list. A pending open must never start after Back.
                     if (pendingOpen_) {
                         SILO_EVENT(EventCode::UiOpenCancelled,
                                    {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
                     }
                     pendingOpen_.reset();
-                    sourcesScreen_->setStatus(std::string(kHomeHint));
+                    enterRoute("home");
                     break;
                 case ui::SourcesScreen::Action::AddSource:
+                    addReturnRoute_ = "sources";
                     addScreen_ = std::make_unique<ui::AddSourceScreen>();
                     enterRoute("add-source");
                     break;
@@ -525,6 +801,9 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.route = route_;
     s.state = route_;
     s.focusedElement = focusedId();
+    // The rails actually drawn on Home, in screen order; no other route has
+    // rails, so it publishes none rather than a stale list.
+    if (route_ == "home" && homeScreen_) s.rails = homeScreen_->visibleRailIds();
     s.width = 1920;
     s.height = 1080;
     s.frames = frames;

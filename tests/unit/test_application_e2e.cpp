@@ -181,6 +181,15 @@ public:
         worker_.load();
         app_ = std::make_unique<Application>(
             std::make_unique<ShellRuntime>(ui::FrameTime{}, writeSources(uris)), binding());
+        // Home is the landing route; this rehearsal drives the source list, so
+        // walk to it once here and every scenario starts where it used to.
+        key(ui::RemoteKey::Up);
+        frame();
+        key(ui::RemoteKey::Right);
+        frame();
+        key(ui::RemoteKey::Enter);
+        frame();
+        REQUIRE(route() == "sources");
     }
 
     Application& app() { return *app_; }

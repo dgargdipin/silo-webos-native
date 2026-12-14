@@ -45,7 +45,7 @@ enum class Subsystem : std::uint8_t {
 enum class Evidence : std::uint8_t { Observed, Derived, Inferred, Unknown };
 // Logical execution context, not an OS thread id.
 enum class ProducerSlot : std::uint8_t { Frame, Http, Io, Pipeline, Subtitle, Session, Recorder };
-enum class RouteId : std::uint8_t { None, Hello, Shell, Sources, AddSource, Player, Spike };
+enum class RouteId : std::uint8_t { None, Hello, Shell, Sources, AddSource, Player, Spike, Home, Detail };
 // Progress markers a frame can be stuck in (the ones this app actually has).
 enum class FramePhase : std::uint8_t {
     None,

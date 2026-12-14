@@ -19,6 +19,10 @@ namespace ui {
 class TextEngine;
 }
 
+namespace media {
+class LibraryStore;
+}
+
 namespace platform {
 
 // Platform facts the frame-owned controller cannot observe itself. The
@@ -180,6 +184,9 @@ public:
     // unloaded engine keeps the baked bitmap font, and /state says why.
     void setTextEngine(const ui::TextEngine* engine);
     const ui::TextEngine* textEngine() const { return textEngine_; }
+    // The committed library the browser reads (Continue Watching, resume
+    // facts). Owned by the caller; a change rebuilds the reading screens.
+    void setLibrary(std::shared_ptr<const media::LibraryStore> library);
     // The list's status line: the player binding reports terminal outcomes
     // through it (playback failures, stop failures, finished, a refused track).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
@@ -218,6 +225,9 @@ private:
     std::string hudMenuName() const;
     void cancelPending(const std::string& status);
     void finishAttempt();
+    // Publishes what the probe proved for the attempt it is deciding. Only a
+    // probe that answered publishes; the Detail route names the rest unknown.
+    void publishProbeSummary();
     void refreshSnapshot();
 
     std::unique_ptr<ShellRuntime> shell_;
