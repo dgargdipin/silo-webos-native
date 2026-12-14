@@ -5,7 +5,10 @@
 #include <chrono>
 #include <utility>
 
+#include <nlohmann/json.hpp>
+
 #include "media/redact.hpp"
+#include "media/sources_model.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/playback_evidence.hpp"
 #include "ui/layout.hpp"
@@ -44,6 +47,7 @@ const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept {
         case PlaybackNoticeReason::LinkExpired: return "link_expired";
         case PlaybackNoticeReason::BufferingTimeout: return "buffering_timeout";
         case PlaybackNoticeReason::OperationRefused: return "operation_refused";
+        case PlaybackNoticeReason::PreferenceRestored: return "preference_restored";
     }
     return "none";
 }
@@ -111,6 +115,214 @@ PlaybackNoticeReason classifyAudioRefusal(const std::string& error) {
 std::string choiceRefused(const char* what, const std::string& reason) {
     return reason.empty() ? std::string(what) + " refused"
                           : std::string(what) + " refused: " + reason;
+}
+
+constexpr std::string_view kPreferenceOperation = "track.preference";
+
+std::string normalizedTrackToken(std::string_view value) {
+    std::size_t begin = 0;
+    std::size_t end = value.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) ++begin;
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) --end;
+    std::string out;
+    out.reserve(end - begin);
+    for (std::size_t i = begin; i < end; ++i)
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(value[i]))));
+    return out;
+}
+
+struct CandidateTrack {
+    const player::StreamInfo* stream = nullptr;
+    std::size_t position = 0;
+    std::string stableId;
+    std::string layout;
+};
+
+std::string alignedProbeValue(const std::vector<std::string>& values, std::size_t position) {
+    return position < values.size() ? values[position] : std::string();
+}
+
+std::vector<CandidateTrack> candidatesFor(const ProbeFacts& probe, player::StreamKind kind) {
+    std::vector<CandidateTrack> out;
+    for (std::size_t i = 0; i < probe.streams.size(); ++i) {
+        const player::StreamInfo& stream = probe.streams[i];
+        if (stream.kind != kind) continue;
+        CandidateTrack candidate;
+        candidate.stream = &stream;
+        candidate.position = i;
+        candidate.stableId = alignedProbeValue(probe.stableTrackIds, i);
+        candidate.layout = alignedProbeValue(probe.channelLayouts, i);
+        out.push_back(std::move(candidate));
+    }
+    return out;
+}
+
+bool fingerprintCompatible(const media::TrackPreference& saved, const CandidateTrack& candidate) {
+    const auto sameWhenKnown = [](const std::string& savedValue, const std::string& currentValue) {
+        if (savedValue.empty()) return true; // unknown when saved: not part of the fingerprint
+        return normalizedTrackToken(savedValue) == normalizedTrackToken(currentValue);
+    };
+    return sameWhenKnown(saved.language, candidate.stream->language) &&
+           sameWhenKnown(saved.codec, candidate.stream->codecName) &&
+           sameWhenKnown(saved.channelLayout, candidate.layout);
+}
+
+struct PreferenceMatch {
+    enum class Outcome { Unique, Missing, Ambiguous };
+    Outcome outcome = Outcome::Missing;
+    const player::StreamInfo* stream = nullptr;
+    std::string reason;
+};
+
+PreferenceMatch matchSavedPreference(const ProbeFacts& probe, const media::TrackPreference& saved,
+                                     player::StreamKind kind) {
+    PreferenceMatch out;
+    // Explicit subtitle Off is one saved choice for this edition, not a stream.
+    if (saved.explicitOff) {
+        out.outcome = PreferenceMatch::Outcome::Unique;
+        out.reason = "explicit-off";
+        return out;
+    }
+    const std::vector<CandidateTrack> candidates = candidatesFor(probe, kind);
+    if (!saved.stableTrackId.empty()) {
+        bool probeHasStableIds = false;
+        for (const CandidateTrack& candidate : candidates)
+            if (!candidate.stableId.empty()) probeHasStableIds = true;
+        if (probeHasStableIds) {
+            std::vector<const CandidateTrack*> matches;
+            for (const CandidateTrack& candidate : candidates)
+                if (!candidate.stableId.empty() && candidate.stableId == saved.stableTrackId)
+                    matches.push_back(&candidate);
+            if (matches.size() == 1) {
+                out.outcome = PreferenceMatch::Outcome::Unique;
+                out.stream = matches.front()->stream;
+                out.reason = "unique-stable-id";
+                return out;
+            }
+            if (matches.size() > 1) {
+                out.outcome = PreferenceMatch::Outcome::Ambiguous;
+                out.reason = "ambiguous-stable-id";
+                return out;
+            }
+            out.reason = "track-missing";
+            return out;
+        }
+    }
+    // Without a stable id (or a probe that supplies none), only a unique
+    // compatible fingerprint is allowed; ambiguity is never broken by a guess.
+    if (saved.language.empty() && saved.codec.empty() && saved.channelLayout.empty()) {
+        out.reason = "track-missing";
+        return out;
+    }
+    std::vector<const CandidateTrack*> matches;
+    for (const CandidateTrack& candidate : candidates)
+        if (fingerprintCompatible(saved, candidate)) matches.push_back(&candidate);
+    if (matches.size() == 1) {
+        out.outcome = PreferenceMatch::Outcome::Unique;
+        out.stream = matches.front()->stream;
+        out.reason = "unique-fingerprint";
+        return out;
+    }
+    if (matches.size() > 1) {
+        out.outcome = PreferenceMatch::Outcome::Ambiguous;
+        out.reason = "ambiguous-fingerprint";
+        return out;
+    }
+    out.reason = "track-missing";
+    return out;
+}
+
+bool candidateForStreamIndex(const ProbeFacts& probe, player::StreamKind kind, int streamIndex,
+                             CandidateTrack& out) {
+    for (const CandidateTrack& candidate : candidatesFor(probe, kind)) {
+        if (candidate.stream->index != streamIndex) continue;
+        out = candidate;
+        return true;
+    }
+    return false;
+}
+
+media::TrackPreference makeStreamPreference(const ProbeFacts& probe,
+                                            const std::string& profileScope,
+                                            const std::string& sourceId,
+                                            const std::string& mediaId,
+                                            media::IdentityStrength strength,
+                                            media::TrackKind kind, const CandidateTrack& candidate,
+                                            uint64_t selectionRevision) {
+    media::TrackPreference preference;
+    preference.profileScope =
+        profileScope.empty() ? std::string(media::kLocalProfileScope) : profileScope;
+    preference.mediaId = mediaId;
+    preference.sourceId = sourceId;
+    preference.identityStrength = strength;
+    preference.kind = kind;
+    preference.stableTrackId = candidate.stableId;
+    preference.language = normalizedTrackToken(candidate.stream->language);
+    preference.codec = normalizedTrackToken(candidate.stream->codecName);
+    preference.channelLayout = normalizedTrackToken(candidate.layout);
+    preference.titleHint = candidate.stream->title;
+    preference.explicitOff = false;
+    preference.selectionRevision = selectionRevision;
+    return preference;
+}
+
+media::TrackPreference makeSubtitleOffPreference(const std::string& profileScope,
+                                                 const std::string& sourceId,
+                                                 const std::string& mediaId,
+                                                 media::IdentityStrength strength,
+                                                 uint64_t selectionRevision) {
+    media::TrackPreference preference;
+    preference.profileScope =
+        profileScope.empty() ? std::string(media::kLocalProfileScope) : profileScope;
+    preference.mediaId = mediaId;
+    preference.sourceId = sourceId;
+    preference.identityStrength = strength;
+    preference.kind = media::TrackKind::Subtitle;
+    preference.explicitOff = true;
+    preference.selectionRevision = selectionRevision;
+    return preference;
+}
+
+nlohmann::json preferenceNode(const PreferenceEvidence& e) {
+    return {{"restored", e.restored ? nlohmann::json(*e.restored) : nlohmann::json(nullptr)},
+            {"reason", e.reason ? nlohmann::json(*e.reason) : nlohmann::json(nullptr)},
+            {"sourceId", e.sourceId ? nlohmann::json(*e.sourceId) : nlohmann::json(nullptr)},
+            {"kind", e.kind ? nlohmann::json(*e.kind) : nlohmann::json(nullptr)},
+            {"stableTrackId",
+             e.stableTrackId ? nlohmann::json(*e.stableTrackId) : nlohmann::json(nullptr)},
+            {"explicitOff",
+             e.explicitOff ? nlohmann::json(*e.explicitOff) : nlohmann::json(nullptr)},
+            {"applied", e.applied ? nlohmann::json(*e.applied) : nlohmann::json(nullptr)}};
+}
+
+nlohmann::json preferenceEvidenceNode(const PreferenceEvidence& audio,
+                                      const PreferenceEvidence& subtitle) {
+    // Top-level fields follow the preference that was actually restored, then
+    // the one with a concrete unresolved reason, and finally audio so a run
+    // that has evaluated nothing still publishes explicit nulls.
+    const PreferenceEvidence* primary = &audio;
+    if (audio.restored != std::optional<bool>(true) &&
+        subtitle.restored == std::optional<bool>(true))
+        primary = &subtitle;
+    else if (audio.restored != std::optional<bool>(true) &&
+             subtitle.restored != std::optional<bool>(true) && subtitle.reason &&
+             (!audio.reason || *audio.reason == "no-preference"))
+        primary = &subtitle;
+    nlohmann::json node = preferenceNode(*primary);
+    node["audio"] = preferenceNode(audio);
+    node["subtitle"] = preferenceNode(subtitle);
+    return node;
+}
+
+std::string withPreferenceEvidence(const std::string& playerJson,
+                                   const PreferenceEvidence& audio,
+                                   const PreferenceEvidence& subtitle) {
+    nlohmann::json parsed = nlohmann::json::parse(playerJson, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) parsed = nlohmann::json::object();
+    if (!parsed.contains("tracks") || !parsed["tracks"].is_object())
+        parsed["tracks"] = nlohmann::json::object();
+    parsed["tracks"]["preference"] = preferenceEvidenceNode(audio, subtitle);
+    return parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 } // namespace
@@ -188,8 +400,198 @@ void Application::setTextEngine(const ui::TextEngine* engine) {
 }
 
 void Application::setLibrary(std::shared_ptr<const media::LibraryStore> library) {
+    library_ = library;
     shell_->setLibrary(std::move(library));
     refreshSnapshot(); // the browser changed, not the playback attempt
+}
+
+void Application::setPreferenceSink(
+    std::function<void(const media::TrackPreference&)> sink) {
+    preferenceSink_ = std::move(sink);
+}
+
+void Application::setProfileScope(std::string profileScope) {
+    profileScope_ = profileScope.empty() ? std::string(media::kLocalProfileScope)
+                                         : std::move(profileScope);
+}
+
+void Application::resetPreferenceTracking() {
+    audioChoiceOwed_ = false;
+    audioChoiceReason_.clear();
+    audioChoiceReasonText_.clear();
+    audioPreferenceRestored_ = false;
+    restoredAudioIndex_ = -1;
+    restoredSubtitleTarget_.reset();
+    subtitleRestorePending_ = false;
+    audioPreferenceNoticeShown_ = false;
+    subtitlePreferenceNoticeShown_ = false;
+    preferenceAudio_ = PreferenceEvidence{};
+    preferenceSubtitle_ = PreferenceEvidence{};
+}
+
+void Application::evaluateTrackPreferences() {
+    preferenceAudio_ = PreferenceEvidence{};
+    preferenceSubtitle_ = PreferenceEvidence{};
+    audioChoiceOwed_ = probe_.audioChoiceRequired;
+    audioChoiceReason_.clear();
+    audioChoiceReasonText_.clear();
+    audioPreferenceRestored_ = false;
+    restoredAudioIndex_ = -1;
+    restoredSubtitleTarget_.reset();
+    subtitleRestorePending_ = false;
+
+    const auto lookup = [&](media::TrackKind kind, const char* kindName,
+                            PreferenceEvidence& evidence) -> const media::TrackPreference* {
+        evidence.kind = kindName;
+        if (!pendingSourceId_.empty()) evidence.sourceId = pendingSourceId_;
+        if (pendingSourceId_.empty()) {
+            evidence.restored = false;
+            evidence.reason = "source-unknown";
+            return nullptr;
+        }
+        if (probe_.resourceIdentity.empty() ||
+            probe_.identityStrength == media::IdentityStrength::Unknown) {
+            evidence.restored = false;
+            evidence.reason = "identity-unknown";
+            return nullptr;
+        }
+        if (!library_) {
+            evidence.restored = false;
+            evidence.reason = "no-preference";
+            return nullptr;
+        }
+        const media::TrackPreference* saved =
+            library_->findPreference(probe_.resourceIdentity, pendingSourceId_, kind, profileScope_);
+        if (!saved) {
+            bool profileMismatch = false;
+            bool editionMismatch = false;
+            bool sourceMismatch = false;
+            for (const media::TrackPreference& record : library_->preferences()) {
+                if (record.kind != kind) continue;
+                if (record.sourceId == pendingSourceId_ &&
+                    record.mediaId == probe_.resourceIdentity &&
+                    record.profileScope != profileScope_)
+                    profileMismatch = true;
+                else if (record.profileScope == profileScope_ &&
+                         record.sourceId == pendingSourceId_ &&
+                         record.mediaId != probe_.resourceIdentity)
+                    editionMismatch = true;
+                else if (record.profileScope == profileScope_ &&
+                         record.mediaId == probe_.resourceIdentity &&
+                         record.sourceId != pendingSourceId_)
+                    sourceMismatch = true;
+            }
+            evidence.restored = false;
+            evidence.reason = profileMismatch   ? "profile-mismatch"
+                              : editionMismatch ? "edition-mismatch"
+                              : sourceMismatch  ? "source-mismatch"
+                                                : "no-preference";
+            return nullptr;
+        }
+        if (saved->identityStrength != probe_.identityStrength) {
+            evidence.restored = false;
+            evidence.reason = "edition-mismatch";
+            return nullptr;
+        }
+        if (!saved->stableTrackId.empty()) evidence.stableTrackId = saved->stableTrackId;
+        evidence.explicitOff = saved->explicitOff;
+        return saved;
+    };
+
+    const media::TrackPreference* savedAudio =
+        lookup(media::TrackKind::Audio, "audio", preferenceAudio_);
+    if (savedAudio) {
+        const PreferenceMatch match =
+            matchSavedPreference(probe_, *savedAudio, player::StreamKind::Audio);
+        if (match.outcome == PreferenceMatch::Outcome::Unique && match.stream) {
+            const player::AudioRouteResult route = player::buildNativeAudioRoute(*match.stream);
+            if (!route.supported) {
+                preferenceAudio_.restored = false;
+                preferenceAudio_.reason = "preferred-unsupported";
+                audioChoiceOwed_ = true;
+                audioChoiceReason_ = "preferred-unsupported";
+                audioChoiceReasonText_ =
+                    "Saved audio track is not supported by this route; choose audio";
+            } else {
+                decisionAudioIndex_ = match.stream->index;
+                audioPreferenceRestored_ = true;
+                restoredAudioIndex_ = match.stream->index;
+                preferenceAudio_.restored = true;
+                preferenceAudio_.reason = match.reason;
+                audioChoiceOwed_ = false;
+            }
+        } else {
+            const bool ambiguous = match.outcome == PreferenceMatch::Outcome::Ambiguous;
+            const std::string reason = match.outcome == PreferenceMatch::Outcome::Unique
+                                           ? std::string("track-missing")
+                                           : match.reason;
+            preferenceAudio_.restored = false;
+            preferenceAudio_.reason = reason;
+            audioChoiceOwed_ = true;
+            audioChoiceReason_ = reason;
+            audioChoiceReasonText_ = ambiguous
+                                         ? "Saved audio choice matches more than one track; choose audio"
+                                         : "Saved audio track is missing from this edition; choose audio";
+        }
+    }
+
+    const media::TrackPreference* savedSubtitle =
+        lookup(media::TrackKind::Subtitle, "subtitle", preferenceSubtitle_);
+    if (savedSubtitle) {
+        const PreferenceMatch match =
+            matchSavedPreference(probe_, *savedSubtitle, player::StreamKind::Subtitle);
+        if (match.outcome == PreferenceMatch::Outcome::Unique &&
+            (savedSubtitle->explicitOff || match.stream)) {
+            restoredSubtitleTarget_ = savedSubtitle->explicitOff ? -1 : match.stream->index;
+            subtitleRestorePending_ = true;
+            preferenceSubtitle_.restored = true;
+            preferenceSubtitle_.reason = match.reason;
+            preferenceSubtitle_.explicitOff = savedSubtitle->explicitOff;
+        } else {
+            preferenceSubtitle_.restored = false;
+            preferenceSubtitle_.reason =
+                match.outcome == PreferenceMatch::Outcome::Unique ? std::string("track-missing")
+                                                                  : match.reason;
+        }
+    }
+}
+
+void Application::saveTrackPreference(media::TrackPreference preference) {
+    if (!preferenceSink_) return;
+    if (preference.profileScope.empty()) preference.profileScope = profileScope_;
+    preferenceSink_(preference);
+}
+
+void Application::notePreferenceRestored(bool audio, ui::FrameTime now) {
+    if (audio) {
+        if (audioPreferenceNoticeShown_) return;
+        audioPreferenceNoticeShown_ = true;
+        publishNotice(PlaybackNoticeKind::Success, PlaybackNoticeReason::PreferenceRestored,
+                      std::string(kPreferenceOperation), "Restored saved audio choice", now);
+        return;
+    }
+    if (subtitlePreferenceNoticeShown_) return;
+    subtitlePreferenceNoticeShown_ = true;
+    const bool off = preferenceSubtitle_.explicitOff.value_or(false);
+    publishNotice(PlaybackNoticeKind::Success, PlaybackNoticeReason::PreferenceRestored,
+                  std::string(kPreferenceOperation),
+                  off ? "Restored saved subtitles off" : "Restored saved subtitle choice", now);
+}
+
+void Application::applyRestoredSubtitle() {
+    if (!restoredSubtitleTarget_ || !subtitleRestorePending_) return;
+    std::string error;
+    bool ok = false;
+    if (*restoredSubtitleTarget_ < 0) {
+        ok = !player_.disableSubtitles || player_.disableSubtitles(error);
+    } else {
+        ok = player_.selectSubtitle && player_.selectSubtitle(*restoredSubtitleTarget_, error);
+    }
+    if (!ok) {
+        subtitleRestorePending_ = false;
+        preferenceSubtitle_.restored = false;
+        preferenceSubtitle_.reason = "restore-refused";
+    }
 }
 
 void Application::publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason reason,
@@ -556,6 +958,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     ++attempt_;
     dismissNotice();
     resetNoticeTracking();
+    resetPreferenceTracking();
     const PlayerBinding::OpenState state = player_.open(pendingUri_, window.windowId, error);
     hud_.reset();
     resumePrompt_.reset();
@@ -606,6 +1009,7 @@ void Application::openDecision(ui::FrameTime now) {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    evaluateTrackPreferences();
     // A remembered position is only meaningful for the resource this attempt
     // observed: an empty probe identity means nothing was identified (a source
     // that proved no identity), so no stored checkpoint is read or re-keyed
@@ -636,7 +1040,7 @@ void Application::openDecision(ui::FrameTime now) {
 }
 
 std::string Application::audioDecisionLabel() const {
-    if (!probe_.audioChoiceRequired) return {};
+    if (!probe_.audioChoiceRequired && !audioChoiceOwed_) return {};
     if (decisionAudioIndex_) {
         for (const ui::TrackRow& row : trackMenuModel(ui::TrackMenuModel::Kind::Audio).rows) {
             if (row.streamIndex != *decisionAudioIndex_) continue;
@@ -669,8 +1073,11 @@ void Application::showStartDecision(ui::FrameTime now) {
                                                audioDecisionLabel());
         return;
     }
-    if (probe_.audioChoiceRequired && !decisionAudioIndex_) {
+    if (audioChoiceOwed_ && !decisionAudioIndex_) {
         showAudioChooser(now);
+        // Name why the chooser is owed without an overlay notice: an inactive
+        // track is never announced as if it had been applied.
+        if (!audioChoiceReasonText_.empty()) shell_->setSourceStatus(audioChoiceReasonText_);
         return;
     }
     beginPlayback(decisionStartNs_.value_or(0), decisionAudioIndex_.value_or(-1), now);
@@ -738,7 +1145,13 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
         // The session keeps the resource open when it refuses a chosen track:
         // the chooser stays up with the refusal named, and no other track is
         // started in its place.
-        if (probe_.audioChoiceRequired && player_.awaitingStart && player_.awaitingStart()) {
+        if (audioPreferenceRestored_) {
+            preferenceAudio_.restored = false;
+            preferenceAudio_.reason = "start-refused";
+            audioPreferenceRestored_ = false;
+        }
+        if ((probe_.audioChoiceRequired || audioChoiceOwed_) && player_.awaitingStart &&
+            player_.awaitingStart()) {
             const std::string text = choiceRefused("Audio", error);
             shell_->setSourceStatus(text);
             publishNotice(PlaybackNoticeKind::Refusal, classifyAudioRefusal(error), "audio.start",
@@ -756,9 +1169,36 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
     requestedChapter_ = -1;
     positionNs_.reset();
     hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
-    // The chapter list is one shared immutable snapshot: a per-frame update
-    // never copies it.
+    // The chapter list was published by the probe; the choosers still read
+    // `probe_.streams`, which is where the restore matched the saved track.
     hud_->setChapters(chapters_);
+    if (audioPreferenceRestored_ && audioIndex == restoredAudioIndex_) {
+        preferenceAudio_.applied = true;
+        notePreferenceRestored(true, now);
+    } else if (audioIndex >= 0) {
+        audioPreferenceRestored_ = false;
+        CandidateTrack candidate;
+        if (candidateForStreamIndex(probe_, player::StreamKind::Audio, audioIndex, candidate) &&
+            !pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
+            probe_.identityStrength != media::IdentityStrength::Unknown) {
+            uint64_t revision = 0;
+            if (player_.audioSelection) revision = player_.audioSelection().revision;
+            media::TrackPreference preference = makeStreamPreference(
+                probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
+                probe_.identityStrength, media::TrackKind::Audio, candidate, revision);
+            preferenceAudio_.kind = "audio";
+            preferenceAudio_.sourceId = pendingSourceId_;
+            preferenceAudio_.restored = false;
+            preferenceAudio_.reason = "selection-applied";
+            preferenceAudio_.stableTrackId = preference.stableTrackId.empty()
+                                                 ? std::optional<std::string>{}
+                                                 : std::optional<std::string>{preference.stableTrackId};
+            preferenceAudio_.explicitOff = false;
+            preferenceAudio_.applied = true;
+            saveTrackPreference(std::move(preference));
+        }
+    }
+    applyRestoredSubtitle();
 }
 int Application::chapterIndexForTarget(std::int64_t targetNs) const {
     if (!chapters_) return -1;
@@ -773,7 +1213,8 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
         subtitles ? player::StreamKind::Subtitle : player::StreamKind::Audio;
     ui::TrackMenuModel model;
     model.kind = kind;
-    for (const player::StreamInfo& stream : probe_.streams) {
+    for (std::size_t position = 0; position < probe_.streams.size(); ++position) {
+        const player::StreamInfo& stream = probe_.streams[position];
         if (stream.kind != wanted) continue;
         ui::TrackRow row;
         row.streamIndex = stream.index;
@@ -799,7 +1240,8 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
             // line says "6 channels" instead of claiming a layout.
             const std::string& codec =
                 route.route.wireCodec.empty() ? stream.codecName : route.route.wireCodec;
-            row.detail = ui::audioTrackDetail(codec, {}, stream.channels);
+            row.detail = ui::audioTrackDetail(
+                codec, alignedProbeValue(probe_.channelLayouts, position), stream.channels);
             row.supported = route.supported;
             row.refusalReason = route.reason;
         }
@@ -836,13 +1278,58 @@ void Application::syncTrackModels(ui::FrameTime now) {
     if (subtitleNoticeTarget_ != -2 && player_.subtitleSelection) {
         const player::SelectionResult selection = player_.subtitleSelection();
         if (selection.appliedKnown && selection.applied == subtitleNoticeTarget_) {
-            const bool off = subtitleNoticeTarget_ < 0;
+            const int target = subtitleNoticeTarget_;
+            const bool off = target < 0;
             publishNotice(PlaybackNoticeKind::Success,
                           off ? PlaybackNoticeReason::SubtitlesOff
                               : PlaybackNoticeReason::SubtitlesApplied,
                           off ? "subtitles.off" : "subtitle.select",
                           off ? "Subtitles off" : "Subtitles selected", now);
             subtitleNoticeTarget_ = -2;
+            // Proven applied: only now may this selection be remembered.
+            if (!pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
+                probe_.identityStrength != media::IdentityStrength::Unknown) {
+                preferenceSubtitle_.kind = "subtitle";
+                preferenceSubtitle_.sourceId = pendingSourceId_;
+                preferenceSubtitle_.restored = false;
+                preferenceSubtitle_.reason = "selection-applied";
+                preferenceSubtitle_.applied = true;
+                preferenceSubtitle_.explicitOff = off;
+                if (off) {
+                    preferenceSubtitle_.stableTrackId.reset();
+                    saveTrackPreference(makeSubtitleOffPreference(
+                        profileScope_, pendingSourceId_, probe_.resourceIdentity,
+                        probe_.identityStrength, selection.revision));
+                } else {
+                    CandidateTrack candidate;
+                    if (candidateForStreamIndex(probe_, player::StreamKind::Subtitle, target,
+                                                candidate)) {
+                        media::TrackPreference preference = makeStreamPreference(
+                            probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
+                            probe_.identityStrength, media::TrackKind::Subtitle, candidate,
+                            selection.revision);
+                        preferenceSubtitle_.stableTrackId =
+                            preference.stableTrackId.empty()
+                                ? std::optional<std::string>{}
+                                : std::optional<std::string>{preference.stableTrackId};
+                        saveTrackPreference(std::move(preference));
+                    }
+                }
+            }
+        }
+    }
+    // A restored subtitle choice is announced only once the session proves it
+    // active, never when it was merely decided.
+    if (subtitleRestorePending_ && restoredSubtitleTarget_ && player_.subtitleSelection) {
+        const player::SelectionResult selection = player_.subtitleSelection();
+        if (selection.appliedKnown && selection.applied == *restoredSubtitleTarget_) {
+            subtitleRestorePending_ = false;
+            preferenceSubtitle_.applied = true;
+            notePreferenceRestored(false, now);
+        } else if (selection.appliedKnown) {
+            subtitleRestorePending_ = false;
+            preferenceSubtitle_.restored = false;
+            preferenceSubtitle_.reason = "restore-refused";
         }
     }
     if (!player_.audioSelection) return;
@@ -882,6 +1369,33 @@ void Application::syncTrackModels(ui::FrameTime now) {
             audioAnnouncedRevision_ = audio.revision;
             publishNotice(PlaybackNoticeKind::Success, PlaybackNoticeReason::AudioSwitched,
                           "audio.switch", "Audio switched", now);
+            // Proven applied: only now may this selection be remembered.
+            CandidateTrack candidate;
+            if (candidateForStreamIndex(probe_, player::StreamKind::Audio, audio.activeIndex,
+                                        candidate) &&
+                !pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
+                probe_.identityStrength != media::IdentityStrength::Unknown) {
+                const bool alreadyRestored = audioPreferenceRestored_ &&
+                                             audio.activeIndex == restoredAudioIndex_ &&
+                                             preferenceAudio_.applied.value_or(false);
+                if (!alreadyRestored) {
+                    media::TrackPreference preference = makeStreamPreference(
+                        probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
+                        probe_.identityStrength, media::TrackKind::Audio, candidate,
+                        audio.revision);
+                    preferenceAudio_.kind = "audio";
+                    preferenceAudio_.sourceId = pendingSourceId_;
+                    preferenceAudio_.restored = false;
+                    preferenceAudio_.reason = "selection-applied";
+                    preferenceAudio_.explicitOff = false;
+                    preferenceAudio_.applied = true;
+                    preferenceAudio_.stableTrackId =
+                        preference.stableTrackId.empty()
+                            ? std::optional<std::string>{}
+                            : std::optional<std::string>{preference.stableTrackId};
+                    saveTrackPreference(std::move(preference));
+                }
+            }
         }
         audioRestorePending_ = false;
         audioRefusalReported_ = false;
@@ -942,6 +1456,7 @@ void Application::cancelPending(const std::string& status) {
         shell_->playerInputChanged();
     }
     pendingUri_.clear();
+    pendingSourceId_.clear();
     hud_.reset();
     resumePrompt_.reset();
     chapters_.reset();
@@ -973,6 +1488,7 @@ void Application::finishAttempt() {
     resume_ = debugapi::ResumeState{};
     phase_ = Phase::Idle;
     pendingUri_.clear();
+    pendingSourceId_.clear();
     shell_->playerInputChanged();
 }
 
@@ -992,6 +1508,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             const auto open = shell_->takePendingOpen();
             if (!open) break;
             pendingUri_ = open->uri;
+            pendingSourceId_ =
+                open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
             pendingAt_ = now;
             phase_ = Phase::AwaitingWindow;
             // A signed link's path can carry credentials: status text is
@@ -1005,6 +1523,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             // attempt after this one (a stale request would reopen on return).
             if (const auto open = shell_->takePendingOpen()) {
                 pendingUri_ = open->uri;
+                pendingSourceId_ =
+                    open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
                 pendingAt_ = now;
                 shell_->setSourceStatus(kOpening + media::redactUri(pendingUri_));
             }
@@ -1019,6 +1539,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                             .evidence = Evidence::Observed,
                             .a = kWindowReadyTimeoutMs});
                 pendingUri_.clear();
+                pendingSourceId_.clear();
                 phase_ = Phase::Idle;
                 break;
             }
@@ -1092,7 +1613,9 @@ void Application::refreshSnapshot() {
                 projected.ageMs = std::max<std::int64_t>(0, frameNowMs_ - noticeShownAtMs_);
                 noticeEvidence = std::move(projected);
             }
-            snapshot_.state.player = playbackEvidenceWithNotice(evidence, noticeEvidence);
+            snapshot_.state.player = withPreferenceEvidence(
+                playbackEvidenceWithNotice(evidence, noticeEvidence), preferenceAudio_,
+                preferenceSubtitle_);
         }
     }
     // Resume facts belong to the attempt that is being decided, never to the

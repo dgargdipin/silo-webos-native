@@ -54,7 +54,8 @@ SaveFailure<LibraryStore> classifyLibrarySaveFailure(const std::string& path,
         return out;
     }
     out.committed = probe;
-    if (probe.entries() == previous.entries()) {
+    if (probe.entries() == previous.entries() &&
+        probe.preferences() == previous.preferences()) {
         out.status = StoreStatus::WriteFailed; // nothing landed
         return out;
     }
@@ -144,6 +145,13 @@ StateRequestId StateWorker::complete(CompletionUpdate update) {
     Request request;
     request.kind = Kind::Complete;
     request.completion = std::move(update);
+    return submit(std::move(request));
+}
+
+StateRequestId StateWorker::savePreference(TrackPreference preference) {
+    Request request;
+    request.kind = Kind::Preference;
+    request.preference = std::move(preference);
     return submit(std::move(request));
 }
 
@@ -262,6 +270,9 @@ StateResult StateWorker::execute(const Request& request) {
         case Kind::Complete:
             out.revision = request.completion.revision;
             executeCompletion(request.completion, out);
+            break;
+        case Kind::Preference:
+            executePreference(request.preference, out);
             break;
         case Kind::Flush:
             executeFlush(out);
@@ -425,6 +436,45 @@ void StateWorker::executeCompletion(const CompletionUpdate& update, StateResult&
     if (out.outcome == StateOutcome::Applied ||
         out.outcome == StateOutcome::DurabilityUncertain)
         lastRevision_[update.id] = update.revision;
+}
+
+void StateWorker::executePreference(const TrackPreference& preference, StateResult& out) {
+    if (const std::string invalid = validateIdentity(preference.mediaId, "preference");
+        !invalid.empty()) {
+        reject(out, StoreStatus::Ok, invalid);
+        return;
+    }
+    if (preference.profileScope.empty()) {
+        reject(out, StoreStatus::Ok, "preference rejected: empty profile scope");
+        return;
+    }
+    if (preference.sourceId.empty()) {
+        reject(out, StoreStatus::Ok, "preference rejected: empty source id");
+        return;
+    }
+    if (preference.identityStrength == IdentityStrength::Unknown) {
+        reject(out, StoreStatus::Ok,
+               "preference rejected: identity strength was not observed");
+        return;
+    }
+    if (preference.explicitOff && preference.kind != TrackKind::Subtitle) {
+        reject(out, StoreStatus::Ok, "preference rejected: explicit Off is only for subtitles");
+        return;
+    }
+    if (!preference.explicitOff && preference.stableTrackId.empty() &&
+        preference.language.empty() && preference.codec.empty()) {
+        reject(out, StoreStatus::Ok,
+               "preference rejected: no track identity or fingerprint");
+        return;
+    }
+    if (libraryUnavailable(out)) return;
+    auto candidate = std::make_shared<LibraryStore>(*library_);
+    std::string why;
+    if (!candidate->recordPreference(preference)) {
+        reject(out, StoreStatus::Ok, "preference rejected");
+        return;
+    }
+    persistLibrary(std::move(candidate), out);
 }
 
 void StateWorker::executeFlush(StateResult& out) {

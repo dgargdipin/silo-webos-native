@@ -121,6 +121,9 @@ enum class EventCode : std::uint16_t {
     PipelineUnloadCompleted, // a = durationUs, b = ok
     PipelineReloadStarted,
     PipelineReloadCompleted, // a = durationUs, b = ok
+    // Frame-budget whole-window summary published (frame_metrics):
+    // a = samples in the run window, b = frames over the 16.6 ms budget.
+    FrameBudgetSummary,
 };
 
 const char* eventCodeName(EventCode code) noexcept;

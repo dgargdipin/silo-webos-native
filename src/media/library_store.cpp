@@ -7,6 +7,21 @@
 #include <nlohmann/json.hpp>
 
 namespace media {
+
+const char* trackKindName(TrackKind kind) {
+    switch (kind) {
+        case TrackKind::Audio: return "audio";
+        case TrackKind::Subtitle: return "subtitle";
+    }
+    return "audio";
+}
+
+std::optional<TrackKind> parseTrackKind(std::string_view name) {
+    if (name == "audio") return TrackKind::Audio;
+    if (name == "subtitle") return TrackKind::Subtitle;
+    return std::nullopt;
+}
+
 namespace {
 
 constexpr int64_t kSchemaVersion = 1;
@@ -50,6 +65,78 @@ bool readInt(const nlohmann::json& j, const char* key, int64_t& out, std::string
         return false;
     }
     return true;
+}
+
+bool preferenceKeyValid(const TrackPreference& preference, std::string& why) {
+    if (preference.profileScope.empty()) {
+        why = "empty \"profileScope\"";
+        return false;
+    }
+    if (preference.mediaId.empty()) {
+        why = "empty \"mediaId\"";
+        return false;
+    }
+    if (preference.sourceId.empty()) {
+        why = "empty \"sourceId\"";
+        return false;
+    }
+    if (preference.identityStrength == IdentityStrength::Unknown) {
+        why = "\"identityStrength\" is unknown";
+        return false;
+    }
+    if (preference.explicitOff && preference.kind != TrackKind::Subtitle) {
+        why = "\"explicitOff\" is only valid for subtitles";
+        return false;
+    }
+    if (!preference.explicitOff && preference.stableTrackId.empty() &&
+        preference.language.empty() && preference.codec.empty()) {
+        why = "preference names no track identity or fingerprint";
+        return false;
+    }
+    return true;
+}
+
+bool readPreference(const nlohmann::json& j, TrackPreference& out, std::string& why) {
+    if (!j.is_object()) {
+        why = "preference is not an object";
+        return false;
+    }
+    if (!readString(j, "profileScope", false, out.profileScope, why)) return false;
+    if (!readString(j, "mediaId", true, out.mediaId, why)) return false;
+    if (!readString(j, "sourceId", true, out.sourceId, why)) return false;
+    std::string strength;
+    if (!readString(j, "identityStrength", true, strength, why)) return false;
+    const std::optional<IdentityStrength> parsed = parseIdentityStrength(strength);
+    if (!parsed || *parsed == IdentityStrength::Unknown) {
+        why = "\"identityStrength\" is not a known strength";
+        return false;
+    }
+    out.identityStrength = *parsed;
+    std::string kind;
+    if (!readString(j, "kind", true, kind, why)) return false;
+    const std::optional<TrackKind> parsedKind = parseTrackKind(kind);
+    if (!parsedKind) {
+        why = "\"kind\" is not audio or subtitle";
+        return false;
+    }
+    out.kind = *parsedKind;
+    if (!readString(j, "stableTrackId", false, out.stableTrackId, why)) return false;
+    if (!readString(j, "language", false, out.language, why)) return false;
+    if (!readString(j, "codec", false, out.codec, why)) return false;
+    if (!readString(j, "channelLayout", false, out.channelLayout, why)) return false;
+    if (!readString(j, "titleHint", false, out.titleHint, why)) return false;
+    const auto explicitOff = j.find("explicitOff");
+    if (explicitOff != j.end() && !explicitOff->is_null()) {
+        if (!explicitOff->is_boolean()) {
+            why = "\"explicitOff\" is not a boolean";
+            return false;
+        }
+        out.explicitOff = explicitOff->get<bool>();
+    }
+    int64_t revision = 0;
+    if (!readInt(j, "selectionRevision", revision, why)) return false;
+    out.selectionRevision = static_cast<uint64_t>(revision);
+    return preferenceKeyValid(out, why);
 }
 
 bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
@@ -97,9 +184,20 @@ bool readEntry(const nlohmann::json& j, LibraryEntry& out, std::string& why) {
     return true;
 }
 
+bool findPreferenceIn(const std::vector<TrackPreference>& preferences,
+                      const std::string& profileScope, const std::string& mediaId,
+                      const std::string& sourceId, TrackKind kind) {
+    for (const TrackPreference& preference : preferences)
+        if (preference.profileScope == profileScope && preference.mediaId == mediaId &&
+            preference.sourceId == sourceId && preference.kind == kind)
+            return true;
+    return false;
+}
+
 // Strict on purpose: a structurally invalid document is reported, never
 // loaded as partial state.
-bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out, std::string& why) {
+bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out,
+                 std::vector<TrackPreference>& preferences, std::string& why) {
     if (!doc.is_object()) {
         why = "document is not an object";
         return false;
@@ -124,6 +222,24 @@ bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out, std:
             return false;
         }
         out.push_back(std::move(entry));
+    }
+    // Preferences are optional so a file written before they existed still
+    // loads; when present every record is validated like an entry.
+    const auto storedPreferences = doc.find("preferences");
+    if (storedPreferences == doc.end() || storedPreferences->is_null()) return true;
+    if (!storedPreferences->is_array()) {
+        why = "\"preferences\" is not an array";
+        return false;
+    }
+    for (const auto& j : *storedPreferences) {
+        TrackPreference preference;
+        if (!readPreference(j, preference, why)) return false;
+        if (findPreferenceIn(preferences, preference.profileScope, preference.mediaId,
+                             preference.sourceId, preference.kind)) {
+            why = "duplicate preference for one profile, edition and kind";
+            return false;
+        }
+        preferences.push_back(std::move(preference));
     }
     return true;
 }
@@ -151,6 +267,7 @@ std::string mediaIdentity(const std::string& sourceUri, const std::string& netwo
 
 bool LibraryStore::load(const std::string& path, std::string& error) {
     entries_.clear();
+    preferences_.clear();
     needsReset_ = false;
     error.clear();
     const StoreRead read = readJsonStore(path);
@@ -162,8 +279,9 @@ bool LibraryStore::load(const std::string& path, std::string& error) {
         return false;
     }
     std::string why;
-    if (!readEntries(read.document, entries_, why)) {
+    if (!readEntries(read.document, entries_, preferences_, why)) {
         entries_.clear();
+        preferences_.clear();
         needsReset_ = true;
         status_ = StoreStatus::UnsupportedSchema;
         error = path + ": invalid library document: " + why;
@@ -197,6 +315,22 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
                                   {"watched", e.watched},
                                   {"updatedAtMs", e.updatedAtMs}});
     }
+    doc["preferences"] = json::array();
+    for (const TrackPreference& p : preferences_) {
+        doc["preferences"].push_back(
+            {{"profileScope", p.profileScope},
+             {"mediaId", p.mediaId},
+             {"sourceId", p.sourceId},
+             {"identityStrength", identityStrengthName(p.identityStrength)},
+             {"kind", trackKindName(p.kind)},
+             {"stableTrackId", p.stableTrackId},
+             {"language", p.language},
+             {"codec", p.codec},
+             {"channelLayout", p.channelLayout},
+             {"titleHint", p.titleHint},
+             {"explicitOff", p.explicitOff},
+             {"selectionRevision", p.selectionRevision}});
+    }
     const StoreWrite write = writeJsonStoreAtomic(path, doc);
     if (write.status != StoreStatus::Ok) {
         error = write.error;
@@ -208,8 +342,35 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
 
 void LibraryStore::reset() {
     entries_.clear();
+    preferences_.clear();
     status_ = StoreStatus::Absent;
     needsReset_ = false;
+}
+
+bool LibraryStore::recordPreference(const TrackPreference& preference) {
+    std::string why;
+    if (!preferenceKeyValid(preference, why)) return false;
+    for (TrackPreference& existing : preferences_) {
+        if (existing.profileScope == preference.profileScope &&
+            existing.mediaId == preference.mediaId && existing.sourceId == preference.sourceId &&
+            existing.kind == preference.kind) {
+            existing = preference;
+            return true;
+        }
+    }
+    preferences_.push_back(preference);
+    return true;
+}
+
+const TrackPreference* LibraryStore::findPreference(const std::string& mediaId,
+                                                    const std::string& sourceId,
+                                                    TrackKind kind,
+                                                    const std::string& profileScope) const {
+    for (const TrackPreference& preference : preferences_)
+        if (preference.profileScope == profileScope && preference.mediaId == mediaId &&
+            preference.sourceId == sourceId && preference.kind == kind)
+            return &preference;
+    return nullptr;
 }
 
 void LibraryStore::recordProgress(const std::string& id, const std::string& title,

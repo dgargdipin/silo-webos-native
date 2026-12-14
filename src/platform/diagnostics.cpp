@@ -76,6 +76,7 @@ constexpr CodeEntry kCodes[] = {
     {EventCode::PipelineUnloadCompleted, "pipeline.unload.completed", Subsystem::Pipeline},
     {EventCode::PipelineReloadStarted, "pipeline.reload.started", Subsystem::Pipeline},
     {EventCode::PipelineReloadCompleted, "pipeline.reload.completed", Subsystem::Pipeline},
+    {EventCode::FrameBudgetSummary, "frame.budget.summary", Subsystem::Core},
 };
 
 const CodeEntry* findCode(EventCode code) noexcept {

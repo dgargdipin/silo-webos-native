@@ -46,6 +46,10 @@ class Recorder;
 //   GET  /events?since=<seq>&limit=<n>&bootId=<id> -> {schemaVersion, bootId,
 //                         oldestSeq, latestSeq, nextSince, hasMore, gap,
 //                         producerDrops, events[]}; 409 on a boot change
+//   GET  /frame-budget?run=<id>&seconds=<n> -> the immutable frame-budget
+//                         snapshot published for that run; 404 when unknown
+//                         or expired. The same object rides in /state's
+//                         player.frameBudget.
 //
 // Gating: the server starts only when enabled AND a token is set
 // (flag file + token file; LAN bind additionally needs the second flag

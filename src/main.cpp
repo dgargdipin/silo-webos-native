@@ -47,6 +47,7 @@ extern "C" {
 
 #include "platform/application.hpp"
 #include "platform/debug_server.hpp"
+#include "platform/frame_metrics.hpp"
 #include "platform/playback_evidence.hpp"
 #include "platform/shell_runtime.hpp"
 #include "platform/surface.hpp"
@@ -421,6 +422,10 @@ int main(int argc, char** argv) {
                                         ? staged.fixtureStagedSha256
                                         : launchIdentity("SILO_FIXTURE_SHA256");
     }
+    // Frame-budget run identity: the staged run id when present, otherwise the
+    // per-boot id, so GET /frame-budget?run=<id> can address this launch.
+    platform::frameMetrics().startRun(
+        !spike.runId.empty() ? spike.runId.c_str() : platform::recorder().bootId());
 #ifdef SILO_HAVE_FFMPEG
     {
         // Staged scenario: decided only behind the trusted gate (a production
@@ -1028,6 +1033,13 @@ int main(int argc, char** argv) {
     // The device binding of the platform-neutral application: the media attempt
     // (demux, pipeline, evidence, persistence) stays here; the application owns
     // admission, the exported-window wait, cancellation and player input.
+    // Per-frame frame-budget sample (fixed struct; reset at frame start).
+    platform::FrameSample frameSample;
+    bool subtitleOverlayVisible = false;
+    int subtitleOverlayArea = 0;
+    bool hasLastSubtitle = false;
+    player::SubtitleKey lastSubtitleKey;
+    uint64_t lastSubtitleSerial = 0;
     platform::PlayerBinding playbackBinding;
     if (shellRuntime) {
         playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
@@ -1056,8 +1068,34 @@ int main(int argc, char** argv) {
             // subtitle frame (one per render serial), and Surface draws it above
             // the video plane and below the HUD. An invisible frame clears the
             // overlay, so a seek or "off" never leaves the old cue on screen.
-            session->setSubtitleOverlaySink([&surface](const player::SubtitleFrame& frame) {
+            session->setSubtitleOverlaySink([&surface, &frameSample, &subtitleOverlayVisible,
+                                            &subtitleOverlayArea, &hasLastSubtitle,
+                                            &lastSubtitleKey, &lastSubtitleSerial](
+                                               const player::SubtitleFrame& frame) {
+                const auto uploadStart = std::chrono::steady_clock::now();
                 surface.setSubtitleFrame(frame);
+                const auto uploadNs =
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - uploadStart)
+                        .count();
+                platform::frameSampleAddPhase(frameSample,
+                                              platform::FramePhaseMetric::SubtitleUpload,
+                                              uploadNs > 0 ? static_cast<std::uint64_t>(uploadNs)
+                                                           : 0);
+                subtitleOverlayVisible = frame.visible && frame.width > 0 && frame.height > 0;
+                subtitleOverlayArea = subtitleOverlayVisible ? frame.width * frame.height : 0;
+                // The surface uploads only on a new identity/serial; count the
+                // bytes that upload will carry, not a repeat of unchanged pixels.
+                if (subtitleOverlayVisible && frame.renderSerial != 0 &&
+                    (!hasLastSubtitle || frame.renderSerial != lastSubtitleSerial ||
+                     !(frame.key == lastSubtitleKey))) {
+                    lastSubtitleSerial = frame.renderSerial;
+                    lastSubtitleKey = frame.key;
+                    hasLastSubtitle = true;
+                    frameSample.uploadOps += 1;
+                    frameSample.uploadBytes += frame.rgba.size();
+                    frameSample.hasUploads = true;
+                }
             });
             media::PlaybackRequest req;
             // A pasted link may spell its scheme in any case; the transport is
@@ -1688,25 +1726,54 @@ int main(int argc, char** argv) {
     // The frame phase marker the reporter reads: one atomic store per step, so a
     // stalled frame says WHERE it stopped instead of only that it did.
     std::uint64_t frameIndex = 0;
+    const auto elapsedNs = [](std::chrono::steady_clock::time_point start) -> std::uint64_t {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - start)
+                            .count();
+        return ns > 0 ? static_cast<std::uint64_t>(ns) : 0;
+    };
+    std::chrono::steady_clock::time_point previousFrameStart{};
+    bool hasPreviousFrameStart = false;
+    constexpr std::uint64_t kFrameBudgetPublishFrames = 60;
     for (;;) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
         // and state publication below.
         const auto frameStart = std::chrono::steady_clock::now();
         ++frameIndex;
+        frameSample = platform::FrameSample{};
+        frameSample.frame = frameIndex;
+        if (hasPreviousFrameStart) {
+            const auto intervalNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        frameStart - previousFrameStart)
+                                        .count();
+            if (intervalNs > 0)
+                platform::frameSampleAddPhase(frameSample,
+                                              platform::FramePhaseMetric::FrameInterval,
+                                              static_cast<std::uint64_t>(intervalNs));
+        }
+        previousFrameStart = frameStart;
+        hasPreviousFrameStart = true;
         platform::recorder().frameHeartbeat(platform::FramePhase::Input, frameIndex);
+        const auto dispatchStart = std::chrono::steady_clock::now();
         surface.dispatchEvents(spike.nextWaitMs);
+        platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
+                                      elapsedNs(dispatchStart));
         if (application) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
             const int64_t monoNs =
                 std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
             // Adopt every attempt whose teardown completed on its own thread:
             // this frame never waited for it, it only observed that it finished.
+            const auto adoptionStart = std::chrono::steady_clock::now();
             pollEndSession(monoNs);
+            platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::StateAdoption,
+                                          elapsedNs(adoptionStart));
             // The live attempt advances first: its observed facts are this
             // frame's evidence, and a terminal outcome retires the attempt.
             if (session) {
                 platform::recorder().frameHeartbeat(platform::FramePhase::SessionTick, frameIndex);
+                const auto sessionTickStart = std::chrono::steady_clock::now();
                 session->tick(monoNs);
                 // Periodic checkpoint: 15 s of verified advancing playback.
                 persistProgress(/*force=*/false);
@@ -1748,9 +1815,12 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::SessionTick,
+                                              elapsedNs(sessionTickStart));
             }
             // Publish the session's immutable evidence once per frame through
             // the shared schema (nullable unknowns, no inferred facts).
+            const auto evidenceAdoptStart = std::chrono::steady_clock::now();
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 const player::PipelineStats stats = session->pipelineStats();
@@ -1768,6 +1838,8 @@ int main(int argc, char** argv) {
             // The browser reads only the committed library: Continue Watching
             // and the Detail resume facts follow what the worker persisted.
             application->setLibrary(library);
+            platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::StateAdoption,
+                                          elapsedNs(evidenceAdoptStart));
             // Frame-owned input and open lifecycle: every physical and debug
             // key is applied here in one bounded FIFO order, and an attempt
             // starts only once the exported video plane exists.
@@ -1775,25 +1847,67 @@ int main(int argc, char** argv) {
                 surface.exportedReady() && !surface.exportedWindowId().empty(),
                 surface.exportedWindowId()};
             platform::recorder().frameHeartbeat(platform::FramePhase::CommandApply, frameIndex);
+            const auto commandApplyStart = std::chrono::steady_clock::now();
             application->step(now, window);
+            platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::CommandApply,
+                                          elapsedNs(commandApplyStart));
             // While the player owns the video plane the shell must not paint
             // over it: playback presents overlay-only.
             const auto renderStart = std::chrono::steady_clock::now();
             platform::recorder().frameHeartbeat(platform::FramePhase::Render, frameIndex);
+            const unsigned atlasRevisionBefore =
+                fontLoaded ? textEngine.atlas().revision() : 0;
+            std::uint64_t drawRects = 0;
+            std::uint64_t drawGlyphs = 0;
             if (application->snapshot().playerOwnsSurface) {
                 // Playback clears fully transparent and paints only the chrome:
                 // the exported video plane below this surface stays visible.
+                const auto layoutStart = std::chrono::steady_clock::now();
                 const platform::ShellRuntime::RouteFrame overlay = application->overlayFrame(now);
+                platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::HudLayout,
+                                              elapsedNs(layoutStart));
+                drawRects += overlay.rectangles.size();
+                drawGlyphs += overlay.glyphs.size();
+                const auto drawStart = std::chrono::steady_clock::now();
                 surface.renderFramePlayback(overlay.rectangles, overlay.glyphs);
+                platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Render,
+                                              elapsedNs(drawStart));
             } else {
+                const auto layoutStart = std::chrono::steady_clock::now();
                 const platform::ShellRuntime::RouteFrame frame =
                     application->paintFrame(now, ui::Rgb{0x12, 0x34, 0x56});
+                platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::HudLayout,
+                                              elapsedNs(layoutStart));
+                drawRects += frame.rectangles.size();
+                drawGlyphs += frame.glyphs.size();
+                const auto drawStart = std::chrono::steady_clock::now();
                 surface.renderFrame(frame.rectangles, frame.glyphs);
+                platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Render,
+                                              elapsedNs(drawStart));
             }
+            if (subtitleOverlayVisible) drawRects += 1; // one subtitle quad
+            if (fontLoaded && drawGlyphs > 0 &&
+                textEngine.atlas().revision() != atlasRevisionBefore) {
+                // Surfaces upload the whole sheet on a revision change; count
+                // the bytes/ops this frame's render carried (duration is inside
+                // render because Surface owns the GL call).
+                const auto& sheet = textEngine.atlas().sheet();
+                frameSample.uploadOps += 1;
+                frameSample.uploadBytes +=
+                    static_cast<std::uint64_t>(sheet.stride) * static_cast<std::uint64_t>(sheet.height);
+                frameSample.hasUploads = true;
+            }
+            frameSample.drawRects = drawRects;
+            frameSample.drawGlyphs = drawGlyphs;
+            frameSample.hasDraw = true;
             evidenceDiag.renderMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now() - renderStart)
                                           .count());
+            const auto publishStart = std::chrono::steady_clock::now();
             server.publishState(buildState());
+            platform::frameSampleAddPhase(frameSample,
+                                          platform::FramePhaseMetric::DiagnosticsPublish,
+                                          elapsedNs(publishStart));
             evidenceDiag.loopMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         std::chrono::steady_clock::now() - frameStart)
                                         .count());
@@ -1801,9 +1915,15 @@ int main(int argc, char** argv) {
             surface.renderFrame();
         }
         platform::recorder().frameHeartbeat(platform::FramePhase::Capture, frameIndex);
+        const auto captureStart = std::chrono::steady_clock::now();
         server.serviceScreenshot(); // EGL-affine capture before swap
+        platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Capture,
+                                      elapsedNs(captureStart));
         platform::recorder().frameHeartbeat(platform::FramePhase::Swap, frameIndex);
+        const auto swapStart = std::chrono::steady_clock::now();
         surface.presentFrame();
+        platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Swap,
+                                      elapsedNs(swapStart));
 #ifdef SILO_HAVE_FFMPEG
         if (spike.active) {
             spike.nextWaitMs = 16;
@@ -2681,7 +2801,48 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        const auto bottomPublishStart = std::chrono::steady_clock::now();
         server.publishState(buildState());
+        platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DiagnosticsPublish,
+                                      elapsedNs(bottomPublishStart));
+        // Scene id is an enum from the already-published frame snapshot; no
+        // strings are built on the frame thread.
+        platform::FrameScene scene = platform::FrameScene::Unknown;
+        if (spike.active) {
+            scene = platform::FrameScene::Spike;
+        } else if (application) {
+            const debugapi::State& st = application->snapshot().state;
+            if (st.route == "home") {
+                scene = st.rails.empty() ? platform::FrameScene::EmptyHome
+                                         : platform::FrameScene::Rail;
+            } else if (st.route == "sources") {
+                scene = platform::FrameScene::Sources;
+            } else if (st.route == "detail") {
+                scene = platform::FrameScene::Detail;
+            } else if (st.route == "search") {
+                scene = platform::FrameScene::Search;
+            } else if (st.route == "add-source") {
+                scene = platform::FrameScene::AddSource;
+            } else if (st.route == "player" || application->snapshot().playerOwnsSurface) {
+                if (st.ui.hudMenu == "chapters") {
+                    scene = platform::FrameScene::Chapters;
+                } else if (st.ui.hudMenu == "audio" || st.ui.hudMenu == "subtitles") {
+                    scene = platform::FrameScene::TrackList;
+                } else if (st.ui.hudVisible) {
+                    scene = platform::FrameScene::Hud;
+                } else if (subtitleOverlayVisible && subtitleOverlayArea > 0 &&
+                           static_cast<std::int64_t>(subtitleOverlayArea) * 8 >=
+                               static_cast<std::int64_t>(surface.width()) * surface.height()) {
+                    scene = platform::FrameScene::DenseAss;
+                } else {
+                    scene = platform::FrameScene::FilmHudHidden;
+                }
+            }
+        }
+        frameSample.scene = scene;
+        platform::frameMetrics().record(frameSample);
+        if (frameIndex % kFrameBudgetPublishFrames == 0)
+            platform::frameMetrics().publish(true);
     }
 #endif
     return 0;

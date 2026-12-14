@@ -14,6 +14,7 @@
 
 #include "media/redact.hpp"
 #include "platform/diagnostics.hpp"
+#include "platform/frame_metrics.hpp"
 #include "platform/remote_input.hpp"
 
 namespace debugapi {
@@ -466,6 +467,36 @@ bool Server::start(const Config& cfg) {
         res.set_content(diagnosticsJson(seconds), "application/json");
     });
 
+    svr.Get("/frame-budget", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        res.set_header("Cache-Control", "no-store");
+        const std::string run = req.has_param("run") ? req.get_param_value("run") : std::string();
+        if (run.empty()) {
+            res.status = 400;
+            res.set_content("{\"error\":\"missing run\"}", "application/json");
+            return;
+        }
+        int seconds = kDefaultDiagnosticsSeconds;
+        if (req.has_param("seconds")) {
+            std::uint64_t raw = 0;
+            if (!parseCommandId(req.get_param_value("seconds"), raw) || raw == 0) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad seconds\"}", "application/json");
+                return;
+            }
+            seconds = static_cast<int>(std::min<std::uint64_t>(raw, kMaxDiagnosticsSeconds));
+        }
+        // Copy the immutable snapshot the frame thread published, then format on
+        // this HTTP worker: the handler never traverses live frame state.
+        auto snapshot = std::make_unique<platform::FrameBudgetSnapshot>();
+        if (!platform::lookupFrameBudget(run.c_str(), *snapshot)) {
+            res.status = 404;
+            res.set_content("{\"error\":\"unknown_run\"}", "application/json");
+            return;
+        }
+        res.set_content(platform::frameBudgetJson(*snapshot, seconds), "application/json");
+    });
+
     svr.Get("/events", [this](const httplib::Request& req, httplib::Response& res) {
         InflightGuard guard(this);
         bool haveSince = false;
@@ -803,6 +834,21 @@ std::string Server::stateJson() {
     json player = json::object();
     if (!s.player.empty()) {
         try { player = json::parse(s.player); } catch (const std::exception&) {}
+    }
+    // frameBudget is the immutable snapshot the frame thread published, never a
+    // traversal of live frame state from this HTTP worker. No snapshot yet =
+    // null, not a zero-filled measurement.
+    {
+        auto snapshot = std::make_unique<platform::FrameBudgetSnapshot>();
+        if (platform::latestFrameBudget(*snapshot)) {
+            try {
+                player["frameBudget"] = json::parse(platform::frameBudgetPlayerJson(*snapshot));
+            } catch (const std::exception&) {
+                player["frameBudget"] = nullptr;
+            }
+        } else {
+            player["frameBudget"] = nullptr;
+        }
     }
     json lines = json::array();
     for (const std::string& l : s.log) lines.push_back(l);

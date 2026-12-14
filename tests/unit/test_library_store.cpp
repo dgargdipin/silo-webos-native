@@ -2,11 +2,16 @@
 
 #include <unistd.h>
 
+#include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
+#include <thread>
 
 #include "media/library_store.hpp"
+#include "media/state_directory.hpp"
+#include "media/state_worker.hpp"
 
 namespace {
 
@@ -45,6 +50,28 @@ std::size_t fileCount(const std::filesystem::path& dir) {
         ++count;
     }
     return count;
+}
+
+media::TrackPreference preference(media::TrackKind kind, media::TrackPreference base = {}) {
+    media::TrackPreference out = std::move(base);
+    out.kind = kind;
+    out.mediaId = "ether:item-1:rel-1";
+    out.sourceId = "src-link-a";
+    out.identityStrength = media::IdentityStrength::Verified;
+    out.language = "eng";
+    out.codec = "ac3";
+    out.channelLayout = "5.1";
+    out.titleHint = "English 5.1";
+    out.selectionRevision = 7;
+    return out;
+}
+
+std::optional<media::StateResult> waitResult(media::StateWorker& worker) {
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        if (auto result = worker.poll()) return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return std::nullopt;
 }
 
 } // namespace
@@ -360,4 +387,265 @@ TEST_CASE("m3 media identity is not the uri") {
     CHECK(media::mediaIdentity(signedUrl).empty());
     CHECK(media::mediaIdentity(signedUrl, "item-42") == "item-42");
     CHECK(media::mediaIdentity(tmp.file("missing.mkv")).empty()); // unobserved
+}
+
+TEST_CASE("m3 library store round-trips proven track preferences per profile and edition") {
+    TempDir tmp;
+    media::LibraryStore store;
+    std::string error;
+
+    media::TrackPreference audioPref = preference(media::TrackKind::Audio);
+    audioPref.profileScope = "profile-7";
+    audioPref.stableTrackId = "track-42";
+    REQUIRE(store.recordPreference(audioPref));
+
+    media::TrackPreference subtitlePref = preference(media::TrackKind::Subtitle);
+    subtitlePref.profileScope = "profile-7";
+    subtitlePref.stableTrackId = "sub-9";
+    subtitlePref.language = "fra";
+    subtitlePref.codec = "ass";
+    subtitlePref.channelLayout.clear();
+    subtitlePref.titleHint.clear();
+    subtitlePref.selectionRevision = 8;
+    REQUIRE(store.recordPreference(subtitlePref));
+
+    // Explicit Off is its own saved choice for an edition, not a missing row.
+    media::TrackPreference offPref = audioPref;
+    offPref.kind = media::TrackKind::Subtitle;
+    offPref.mediaId = "ether:item-2:rel-1";
+    offPref.stableTrackId.clear();
+    offPref.language.clear();
+    offPref.codec.clear();
+    offPref.channelLayout.clear();
+    offPref.titleHint.clear();
+    offPref.explicitOff = true;
+    offPref.selectionRevision = 2;
+    REQUIRE(store.recordPreference(offPref));
+
+    // A new proven choice for the same key replaces, never duplicates.
+    media::TrackPreference updated = audioPref;
+    updated.language = "deu";
+    updated.selectionRevision = 9;
+    REQUIRE(store.recordPreference(updated));
+    REQUIRE(store.preferences().size() == 3);
+
+    REQUIRE(store.save(tmp.file(), error));
+    const std::string bytes = readFile(tmp.file());
+    CHECK(bytes.find("\"profileScope\": \"profile-7\"") != std::string::npos);
+    CHECK(bytes.find("\"explicitOff\": true") != std::string::npos);
+
+    media::LibraryStore loaded;
+    REQUIRE(loaded.load(tmp.file(), error));
+    REQUIRE(loaded.preferences().size() == 3);
+    const media::TrackPreference* audio = loaded.findPreference(
+        audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
+    REQUIRE(audio != nullptr);
+    CHECK(audio->identityStrength == media::IdentityStrength::Verified);
+    CHECK(audio->stableTrackId == "track-42");
+    CHECK(audio->language == "deu");
+    CHECK(audio->codec == "ac3");
+    CHECK(audio->channelLayout == "5.1");
+    CHECK(audio->titleHint == "English 5.1");
+    CHECK_FALSE(audio->explicitOff);
+    CHECK(audio->selectionRevision == 9);
+
+    // The key includes the profile scope, source id, edition and kind.
+    CHECK(loaded.findPreference(audioPref.mediaId, audioPref.sourceId,
+                                media::TrackKind::Audio, "other-profile") == nullptr);
+    CHECK(loaded.findPreference(audioPref.mediaId, "src-other", media::TrackKind::Audio,
+                                "profile-7") == nullptr);
+    CHECK(loaded.findPreference("ether:item-9:rel-1", audioPref.sourceId,
+                                media::TrackKind::Audio, "profile-7") == nullptr);
+    CHECK(loaded.findPreference(audioPref.mediaId, audioPref.sourceId,
+                                media::TrackKind::Subtitle, "profile-7") != nullptr);
+
+    const media::TrackPreference* off = loaded.findPreference(
+        offPref.mediaId, offPref.sourceId, media::TrackKind::Subtitle, "profile-7");
+    REQUIRE(off != nullptr);
+    CHECK(off->explicitOff);
+    CHECK(off->stableTrackId.empty());
+    CHECK(off->codec.empty());
+    // Explicit Off belongs to one edition: another edition has no preference.
+    CHECK(loaded.findPreference(offPref.mediaId, offPref.sourceId, media::TrackKind::Audio,
+                                "profile-7") == nullptr);
+
+    // Records that do not identify an edition or a track are refused.
+    media::TrackPreference bad = audioPref;
+    bad.profileScope.clear();
+    CHECK_FALSE(loaded.recordPreference(bad));
+    bad = audioPref;
+    bad.identityStrength = media::IdentityStrength::Unknown;
+    CHECK_FALSE(loaded.recordPreference(bad));
+    bad = audioPref;
+    bad.sourceId.clear();
+    CHECK_FALSE(loaded.recordPreference(bad));
+    bad = audioPref;
+    bad.explicitOff = true; // Off is only a subtitle choice
+    CHECK_FALSE(loaded.recordPreference(bad));
+    bad = audioPref;
+    bad.stableTrackId.clear();
+    bad.language.clear();
+    bad.codec.clear();
+    CHECK_FALSE(loaded.recordPreference(bad));
+    CHECK(loaded.preferences().size() == 3);
+}
+
+TEST_CASE("m3 library store rejects schema-invalid preference documents") {
+    TempDir tmp;
+    const std::string badDocs[] = {
+        R"({"version": 1, "entries": [], "preferences": {}})",
+        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "video", "codec": "aac"}]})",
+        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "unknown", "kind": "audio", "codec": "aac"}]})",
+        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "identityStrength": "verified", "kind": "audio", "codec": "aac"}]})",
+        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "aac", "explicitOff": true}]})",
+        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio"}]})",
+        R"({"version": 1, "entries": [], "preferences": [)"
+        R"({"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "aac"},)"
+        R"({"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "ac3"}]})",
+    };
+    for (const std::string& doc : badDocs) {
+        writeFile(tmp.file(), doc);
+        media::LibraryStore store;
+        std::string error;
+        CHECK_FALSE(store.load(tmp.file(), error));
+        CHECK(store.status() == media::StoreStatus::UnsupportedSchema);
+        CHECK(store.needsReset());
+        CHECK(store.preferences().empty());
+        CHECK(error.find("invalid library document") != std::string::npos);
+    }
+}
+
+TEST_CASE("m3 state worker persists track preferences through the library write path") {
+    TempDir tmp;
+    const media::StateDirectory dir =
+        media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
+    REQUIRE(dir.durable);
+    const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+
+    media::TrackPreference audioPref = preference(media::TrackKind::Audio);
+    audioPref.profileScope = "profile-7";
+    audioPref.stableTrackId = "track-42";
+    {
+        media::StateWorker worker(dir);
+        worker.savePreference(audioPref);
+        const auto saved = waitResult(worker);
+        REQUIRE(saved.has_value());
+        CHECK(saved->outcome == media::StateOutcome::Applied);
+        REQUIRE(saved->library != nullptr);
+        const media::TrackPreference* stored = saved->library->findPreference(
+            audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
+        REQUIRE(stored != nullptr);
+        CHECK(*stored == audioPref);
+    }
+    {
+        // A fresh worker loads the committed preference before any mutation.
+        media::StateWorker worker(dir);
+        worker.load();
+        const auto loaded = waitResult(worker);
+        REQUIRE(loaded.has_value());
+        CHECK(loaded->outcome == media::StateOutcome::Applied);
+        REQUIRE(loaded->library != nullptr);
+        const media::TrackPreference* stored = loaded->library->findPreference(
+            audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
+        REQUIRE(stored != nullptr);
+        CHECK(*stored == audioPref);
+        CHECK(readFile(libraryPath).find("\"profileScope\": \"profile-7\"") !=
+              std::string::npos);
+
+        media::TrackPreference invalid = audioPref;
+        invalid.identityStrength = media::IdentityStrength::Unknown;
+        worker.savePreference(invalid);
+        const auto rejected = waitResult(worker);
+        REQUIRE(rejected.has_value());
+        CHECK(rejected->outcome == media::StateOutcome::Rejected);
+        CHECK(rejected->error.find("strength") != std::string::npos);
+    }
+    if (::geteuid() != 0) {
+        media::StateWorker worker(dir);
+        const std::string before = readFile(libraryPath);
+        std::error_code ec;
+        std::filesystem::permissions(dir.path,
+                                     std::filesystem::perms::owner_read |
+                                         std::filesystem::perms::owner_exec,
+                                     std::filesystem::perm_options::replace, ec);
+        media::TrackPreference next = audioPref;
+        next.language = "fra";
+        next.selectionRevision = 8;
+        worker.savePreference(next);
+        const auto failed = waitResult(worker);
+        REQUIRE(failed.has_value());
+        CHECK(failed->outcome == media::StateOutcome::Failed);
+        CHECK(failed->status == media::StoreStatus::WriteFailed);
+        CHECK(readFile(libraryPath) == before);
+        std::filesystem::permissions(dir.path, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace, ec);
+    }
+}
+
+TEST_CASE("m3 state worker treats a preference-only uncertain write as uncertain") {
+    if (::geteuid() == 0) {
+        MESSAGE("running as root: directory permissions cannot be enforced, io failure path skipped");
+        return;
+    }
+    TempDir tmp;
+    const media::StateDirectory dir =
+        media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
+    REQUIRE(dir.durable);
+    const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    media::TrackPreference first = preference(media::TrackKind::Audio);
+    media::TrackPreference foreignPref = first;
+    foreignPref.language = "spa";
+    foreignPref.selectionRevision = 2;
+
+    media::StateWorker worker(dir);
+    worker.savePreference(first);
+    const auto committed = waitResult(worker);
+    REQUIRE(committed.has_value());
+    REQUIRE(committed->outcome == media::StateOutcome::Applied);
+
+    // A document written outside the worker: entries are unchanged, only the
+    // preference differs. A failed save that adopted this file must still be
+    // classified as uncertain rather than "nothing landed".
+    media::LibraryStore foreign;
+    REQUIRE(foreign.recordPreference(foreignPref));
+    std::string error;
+    REQUIRE(foreign.save(libraryPath, error));
+    const std::string foreignBytes = readFile(libraryPath);
+
+    std::error_code ec;
+    std::filesystem::permissions(dir.path,
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_exec,
+                                 std::filesystem::perm_options::replace, ec);
+    media::TrackPreference attempted = first;
+    attempted.language = "deu";
+    attempted.selectionRevision = 3;
+    worker.savePreference(attempted);
+    const auto uncertain = waitResult(worker);
+    REQUIRE(uncertain.has_value());
+    CHECK(uncertain->outcome == media::StateOutcome::DurabilityUncertain);
+    CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
+    CHECK(readFile(libraryPath) == foreignBytes);
+    REQUIRE(uncertain->library != nullptr);
+    const media::TrackPreference* adopted = uncertain->library->findPreference(
+        first.mediaId, first.sourceId, media::TrackKind::Audio, first.profileScope);
+    REQUIRE(adopted != nullptr);
+    CHECK(adopted->language == "spa");
+
+    // The uncertain store refuses further preference writes until flushed.
+    worker.savePreference(attempted);
+    const auto blocked = waitResult(worker);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->outcome == media::StateOutcome::Rejected);
+    CHECK(blocked->status == media::StoreStatus::DurabilityUncertain);
+    std::filesystem::permissions(dir.path, std::filesystem::perms::owner_all,
+                                 std::filesystem::perm_options::replace, ec);
+    worker.flush();
+    const auto flushed = waitResult(worker);
+    REQUIRE(flushed.has_value());
+    REQUIRE(flushed->outcome == media::StateOutcome::Applied);
+    worker.savePreference(attempted);
+    const auto recovered = waitResult(worker);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->outcome == media::StateOutcome::Applied);
 }

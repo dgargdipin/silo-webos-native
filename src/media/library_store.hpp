@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "media/json_store.hpp"
@@ -58,6 +59,38 @@ struct Checkpoint {
     bool operator==(const Checkpoint&) const = default;
 };
 
+// Which track chooser a saved preference belongs to.
+enum class TrackKind { Audio, Subtitle };
+const char* trackKindName(TrackKind kind);
+std::optional<TrackKind> parseTrackKind(std::string_view name);
+
+// One local-only profile scope: a combined server/account/profile id would be
+// supplied by the profile owner, and no-profile never wildcard-matches one.
+inline constexpr const char* kLocalProfileScope = "local-only";
+
+// One proven audio/subtitle choice, remembered for one edition: the saved
+// link's opaque sourceId plus the media identity the probe proved. A numeric
+// stream index is never stored or used as a key, so reordered streams in the
+// same edition still resolve, and a different release never inherits a choice.
+// `explicitOff` is a subtitle choice in its own right, distinct from no
+// preference at all. `stableTrackId`, `channelLayout` and `titleHint` stay
+// empty when the probe did not supply them.
+struct TrackPreference {
+    std::string profileScope = kLocalProfileScope;
+    std::string mediaId;
+    std::string sourceId;
+    IdentityStrength identityStrength = IdentityStrength::Unknown;
+    TrackKind kind = TrackKind::Audio;
+    std::string stableTrackId;
+    std::string language;
+    std::string codec;
+    std::string channelLayout;
+    std::string titleHint;
+    bool explicitOff = false;
+    uint64_t selectionRevision = 0;
+    bool operator==(const TrackPreference&) const = default;
+};
+
 // Minimal persistent library: sources, resume positions and recent playback.
 // JSON-backed until the first open/play/stop flow justifies SQLite.
 class LibraryStore {
@@ -92,6 +125,15 @@ public:
                           const std::string& sourceUri, int64_t durationNs, int64_t nowMs,
                           const std::string& sourceId = {});
     const LibraryEntry* find(const std::string& id) const;
+    // Upserts one proven selection for (profileScope, mediaId, sourceId, kind).
+    // Returns false without changing anything when the record cannot identify
+    // a track or its edition. An empty explicitOff is only meaningful for
+    // subtitles.
+    bool recordPreference(const TrackPreference& preference);
+    const TrackPreference* findPreference(
+        const std::string& mediaId, const std::string& sourceId, TrackKind kind,
+        const std::string& profileScope = kLocalProfileScope) const;
+    const std::vector<TrackPreference>& preferences() const { return preferences_; }
     // Resume checkpoint for `id`; absent when unknown, retired or at zero.
     std::optional<Checkpoint> checkpoint(const std::string& id) const;
     // Most recent unfinished items, newest first (Continue Watching).
@@ -101,6 +143,7 @@ public:
 
 private:
     std::vector<LibraryEntry> entries_;
+    std::vector<TrackPreference> preferences_;
     StoreStatus status_ = StoreStatus::Absent;
     bool needsReset_ = false;
 };

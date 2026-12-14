@@ -1,11 +1,16 @@
 #include <doctest.h>
 
+#include <unistd.h>
+
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -13,6 +18,8 @@
 #include "media/library_store.hpp"
 #include "media/redact.hpp"
 #include "media/sources_model.hpp"
+#include "media/state_directory.hpp"
+#include "media/state_worker.hpp"
 #include "platform/application.hpp"
 
 // The frame-owned application service: one command FIFO for physical and debug
@@ -117,6 +124,8 @@ struct StubPlayer {
     std::vector<int> audioPicks;
     std::vector<int> subtitlePicks;
     int subtitlesOffPicks = 0;
+    // An admitted subtitle request the session has not proved applied.
+    bool admitUnprovenSubtitle = false;
 
     PlayerBinding binding() {
         PlayerBinding b;
@@ -214,13 +223,19 @@ struct StubPlayer {
         b.selectSubtitle = [this](int streamIndex, std::string& error) {
             calls.push_back("selectSubtitle");
             subtitlePicks.push_back(streamIndex);
-            if (!refusalReason.empty())
+            if (!refusalReason.empty()) {
                 error = refusalReason;
+                return false;
+            }
             subtitleSelection.requested = streamIndex;
+            subtitleSelection.revision += 1;
+            if (admitUnprovenSubtitle) {
+                subtitleSelection.appliedKnown = false;
+                return true;
+            }
             subtitleSelection.applied = streamIndex;
             subtitleSelection.appliedKnown = true;
-            subtitleSelection.revision += 1;
-            return refusalReason.empty();
+            return true;
         };
         b.disableSubtitles = [this](std::string&) {
             calls.push_back("subtitlesOff");
@@ -308,6 +323,70 @@ void openAttempt(Application& app, StubPlayer& player) {
     REQUIRE(app.hud() != nullptr);
     REQUIRE(app.snapshot().playerOwnsSurface);
     CHECK(app.snapshot().state.route == "player");
+}
+
+struct TempStateDir {
+    std::filesystem::path path;
+    explicit TempStateDir(const std::string& name) {
+        static int counter = 0;
+        path = std::filesystem::temp_directory_path() /
+               ("silo-app-pref-" + name + "-" + std::to_string(::getpid()) + "-" +
+                std::to_string(++counter));
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+        std::filesystem::create_directories(path, ec);
+    }
+    ~TempStateDir() {
+        std::error_code ec;
+        std::filesystem::permissions(path, std::filesystem::perms::owner_all,
+                                     std::filesystem::perm_options::replace, ec);
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::optional<media::StateResult> waitStateResult(media::StateWorker& worker) {
+    for (int attempt = 0; attempt < 5000; ++attempt) {
+        if (auto result = worker.poll()) return result;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return std::nullopt;
+}
+
+std::string sourceIdForList(const std::filesystem::path& list) {
+    std::filesystem::path media = list;
+    media.replace_extension(".mkv");
+    return media::sourceIdFor(media.string());
+}
+
+json playerJson(const Application& app) { return json::parse(app.snapshot().state.player); }
+
+media::TrackPreference audioPreference(const std::string& sourceId, const std::string& mediaId,
+                                       std::string language, std::string codec,
+                                       std::string stableTrackId = {},
+                                       std::string channelLayout = {}) {
+    media::TrackPreference preference;
+    preference.mediaId = mediaId;
+    preference.sourceId = sourceId;
+    preference.identityStrength = media::IdentityStrength::Verified;
+    preference.kind = media::TrackKind::Audio;
+    preference.language = std::move(language);
+    preference.codec = std::move(codec);
+    preference.stableTrackId = std::move(stableTrackId);
+    preference.channelLayout = std::move(channelLayout);
+    preference.selectionRevision = 1;
+    return preference;
+}
+
+media::TrackPreference subtitleOffPreference(const std::string& sourceId,
+                                             const std::string& mediaId) {
+    media::TrackPreference preference;
+    preference.mediaId = mediaId;
+    preference.sourceId = sourceId;
+    preference.identityStrength = media::IdentityStrength::Verified;
+    preference.kind = media::TrackKind::Subtitle;
+    preference.explicitOff = true;
+    preference.selectionRevision = 1;
+    return preference;
 }
 
 } // namespace
@@ -1485,5 +1564,483 @@ TEST_CASE("continue watching resumes through the existing offer") {
     press(app, ui::RemoteKey::Enter, 48ms); // Resume on the offer
     CHECK(player.startCalls == 1);
     CHECK(player.startPositionNs == kStoredNs);
+    removeSources(list);
+}
+
+// ---- remembered tracks (per profile and proven edition) ----
+
+TEST_CASE("a proven track choice persists through the state worker and restores on reopen") {
+    const auto list = sourcesWithOneMedia("pref-persist");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    TempStateDir state("persist");
+    const media::StateDirectory dir = media::resolveStateDirectoryUnderRoot(state.path.string());
+    REQUIRE(dir.durable);
+    media::StateWorker worker(dir);
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.resourceIdentity = mediaId;
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setPreferenceSink([&](const media::TrackPreference& preference) {
+        worker.savePreference(preference);
+    });
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    openChooser(app, player, "player-hud-audio");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(player.audioPicks == std::vector<int>{2});
+    CHECK(player.audioSelection.state == player::AudioSelectionState::Applied);
+
+    // Only after the session proved it applied does the worker persist it.
+    const std::optional<media::StateResult> savedResult = waitStateResult(worker);
+    REQUIRE(savedResult.has_value());
+    CHECK(savedResult->outcome == media::StateOutcome::Applied);
+    REQUIRE(savedResult->library != nullptr);
+    const media::TrackPreference* saved = savedResult->library->findPreference(
+        mediaId, sourceId, media::TrackKind::Audio);
+    REQUIRE(saved != nullptr);
+    CHECK(saved->profileScope == media::kLocalProfileScope);
+    CHECK(saved->identityStrength == media::IdentityStrength::Verified);
+    CHECK(saved->stableTrackId == "id-fra");
+    CHECK(saved->language == "fra");
+    CHECK(saved->codec == "ac3");
+    CHECK_FALSE(saved->explicitOff);
+    CHECK(saved->selectionRevision > 0);
+
+    // Reopen the same edition: the saved choice is restored on start.
+    StubPlayer reopened;
+    awaitStartDecision(reopened);
+    reopened.probeFacts.streams = trackedStreams();
+    reopened.probeFacts.resourceIdentity = mediaId;
+    reopened.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    Application reopenedApp(std::make_unique<ShellRuntime>(kStart, list.string()),
+                            reopened.binding());
+    reopenedApp.setLibrary(savedResult->library);
+    probeAttempt(reopenedApp, reopened);
+    CHECK(reopened.startCalls == 1);
+    CHECK(reopened.startAudioIndex == 2);
+    CHECK(reopened.startedAudio == std::vector<int>{2});
+    const json evidence = playerJson(reopenedApp);
+    CHECK(evidence["tracks"]["preference"]["restored"] == true);
+    CHECK(evidence["tracks"]["preference"]["reason"] == "unique-stable-id");
+    CHECK(evidence["tracks"]["preference"]["sourceId"] == sourceId);
+    CHECK(evidence["tracks"]["preference"]["kind"] == "audio");
+    CHECK(evidence["tracks"]["preference"]["stableTrackId"] == "id-fra");
+    CHECK(evidence["tracks"]["preference"]["applied"] == true);
+    // One brief non-blocking notice after the track is active; focus is not
+    // stolen by it.
+    REQUIRE(reopenedApp.playbackNotice() != nullptr);
+    CHECK(reopenedApp.playbackNotice()->kind == platform::PlaybackNoticeKind::Success);
+    CHECK(reopenedApp.playbackNotice()->reasonCode == "preference_restored");
+    CHECK(reopenedApp.playbackNotice()->text == "Restored saved audio choice");
+    CHECK(reopenedApp.snapshot().state.focusedElement == "player-hud-play");
+    removeSources(list);
+}
+
+TEST_CASE("reordered probe streams still restore by stable track id") {
+    const auto list = sourcesWithOneMedia("pref-reorder");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(
+        audioPreference(sourceId, mediaId, "eng", "aac", "id-b")));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    // Two tracks with the same fingerprint, reordered and renumbered: only the
+    // stable id can pick the saved one.
+    player.probeFacts.streams = {stream(7, player::StreamKind::Audio, "aac", "eng", 6),
+                                 stream(9, player::StreamKind::Audio, "aac", "eng", 6)};
+    player.probeFacts.stableTrackIds = {"id-a", "id-b"};
+    player.probeFacts.resourceIdentity = mediaId;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    probeAttempt(app, player);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startAudioIndex == 9);
+    CHECK(player.startedAudio == std::vector<int>{9});
+    const json evidence = playerJson(app);
+    CHECK(evidence["tracks"]["preference"]["restored"] == true);
+    CHECK(evidence["tracks"]["preference"]["reason"] == "unique-stable-id");
+    CHECK(evidence["tracks"]["preference"]["stableTrackId"] == "id-b");
+    removeSources(list);
+}
+
+TEST_CASE("a missing saved audio track keeps the viewer in the chooser with a named reason") {
+    const auto list = sourcesWithOneMedia("pref-missing");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(
+        audioPreference(sourceId, mediaId, "fra", "ac3", "id-gone")));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    std::vector<media::TrackPreference> saved;
+    app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+    probeAttempt(app, player);
+    // No silent fallback to another track: the chooser is the decision point.
+    CHECK(player.startCalls == 0);
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(app.snapshot().state.state == "audio");
+    CHECK(app.sourceStatus().find("missing") != std::string::npos);
+    const json evidence = playerJson(app);
+    CHECK(evidence["tracks"]["preference"]["restored"] == false);
+    CHECK(evidence["tracks"]["preference"]["reason"] == "track-missing");
+    CHECK(saved.empty()); // the failed restore never overwrites the preference
+    CHECK(app.playbackNotice() == nullptr); // never announced before a track is active
+    removeSources(list);
+}
+
+TEST_CASE("an ambiguous fingerprint does not auto-select and does not overwrite") {
+    const auto list = sourcesWithOneMedia("pref-ambiguous");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(audioPreference(sourceId, mediaId, "eng", "aac")));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {stream(1, player::StreamKind::Audio, "aac", "eng", 6),
+                                 stream(2, player::StreamKind::Audio, "aac", "eng", 2)};
+    player.probeFacts.resourceIdentity = mediaId;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    std::vector<media::TrackPreference> saved;
+    app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+    probeAttempt(app, player);
+    CHECK(player.startCalls == 0);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
+    CHECK(app.sourceStatus().find("more than one") != std::string::npos);
+    const json evidence = playerJson(app);
+    CHECK(evidence["tracks"]["preference"]["restored"] == false);
+    CHECK(evidence["tracks"]["preference"]["reason"] == "ambiguous-fingerprint");
+    CHECK(saved.empty());
+    CHECK(app.playbackNotice() == nullptr);
+    removeSources(list);
+}
+
+TEST_CASE("a different edition, sourceId, profile or strength never inherits a track choice") {
+    const auto list = sourcesWithOneMedia("pref-isolation");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:new";
+
+    const auto openWith = [&](const media::TrackPreference& preference,
+                              const std::string& profileScope,
+                              const std::string& expectedReason) {
+        auto library = std::make_shared<media::LibraryStore>();
+        REQUIRE(library->recordPreference(preference));
+        StubPlayer player;
+        awaitStartDecision(player);
+        player.probeFacts.streams = trackedStreams();
+        player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+        player.probeFacts.resourceIdentity = mediaId;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()),
+                        player.binding());
+        app.setLibrary(library);
+        if (!profileScope.empty()) app.setProfileScope(profileScope);
+        probeAttempt(app, player);
+        CHECK(player.startCalls == 1);
+        CHECK(player.startAudioIndex == -1); // the planned route, never the saved one
+        const json evidence = playerJson(app);
+        CHECK(evidence["tracks"]["preference"]["restored"] == false);
+        CHECK(evidence["tracks"]["preference"]["reason"] == expectedReason);
+    };
+
+    // Another edition (different media identity) under the same link.
+    openWith(audioPreference(sourceId, "file:/media/film.mkv:old", "fra", "ac3", "id-fra"),
+             "", "edition-mismatch");
+    // The same bytes under a different saved link.
+    openWith(audioPreference("src-other", mediaId, "fra", "ac3", "id-fra"), "", "source-mismatch");
+    // The same edition under another profile scope.
+    media::TrackPreference otherProfile =
+        audioPreference(sourceId, mediaId, "fra", "ac3", "id-fra");
+    otherProfile.profileScope = "profile-other";
+    openWith(otherProfile, "", "profile-mismatch");
+    // The same locator saved under weak evidence is not the verified edition.
+    media::TrackPreference weak = audioPreference(sourceId, mediaId, "fra", "ac3", "id-fra");
+    weak.identityStrength = media::IdentityStrength::Uncertain;
+    openWith(weak, "", "edition-mismatch");
+    removeSources(list);
+}
+
+TEST_CASE("a saved track restores under its own profile scope and not under another") {
+    const auto list = sourcesWithOneMedia("pref-profile");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    media::TrackPreference preference =
+        audioPreference(sourceId, mediaId, "fra", "ac3", "id-fra");
+    preference.profileScope = "profile-7";
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(preference));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    app.setProfileScope("profile-7");
+    probeAttempt(app, player);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startAudioIndex == 2);
+    const json evidence = playerJson(app);
+    CHECK(evidence["tracks"]["preference"]["restored"] == true);
+    // The evidence names source attributes, never receiver confirmation.
+    CHECK(evidence["tracks"]["preference"]["stableTrackId"] == "id-fra");
+    removeSources(list);
+}
+
+TEST_CASE("a remembered audio choice never answers the resume question") {
+    constexpr std::int64_t kStoredNs = 41 * 60'000'000'000LL + 12'000'000'000LL;
+    const auto list = sourcesWithOneMedia("pref-resume");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(
+        audioPreference(sourceId, mediaId, "fra", "ac3", "id-fra")));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    player.resumeData.identity = mediaId;
+    player.resumeData.positionNs = kStoredNs;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    probeAttempt(app, player);
+    // The resume offer still decides the start; the saved track only fills the
+    // audio answer, and no notice appears while nothing is active.
+    REQUIRE(app.resumePrompt() != nullptr);
+    CHECK(player.startCalls == 0);
+    CHECK(app.playbackNotice() == nullptr);
+    const json offered = playerJson(app);
+    CHECK(offered["tracks"]["preference"]["restored"] == true);
+    CHECK(offered["tracks"]["preference"]["applied"].is_null());
+    CHECK(player.startAudioIndex == -2); // start never called
+
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kStoredNs); // the viewer's resume answer
+    CHECK(player.startAudioIndex == 2);         // and the saved audio choice
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->reasonCode == "preference_restored");
+    removeSources(list);
+}
+
+TEST_CASE("explicit subtitle Off is stored and restored distinctly from no preference") {
+    const auto list = sourcesWithOneMedia("pref-suboff");
+    const std::string sourceId = sourceIdForList(list);
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    player.subtitleSelection = player::SelectionResult{3, 3, 1, true, {}};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    std::vector<media::TrackPreference> saved;
+    app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(player.subtitlesOffPicks == 1);
+    REQUIRE(saved.size() == 1);
+    CHECK(saved[0].kind == media::TrackKind::Subtitle);
+    CHECK(saved[0].explicitOff);
+    CHECK(saved[0].sourceId == sourceId);
+    CHECK(saved[0].mediaId == mediaId);
+    CHECK(saved[0].stableTrackId.empty());
+    CHECK(saved[0].codec.empty());
+    CHECK(saved[0].selectionRevision > 0);
+
+    auto library = std::make_shared<media::LibraryStore>();
+    REQUIRE(library->recordPreference(saved[0]));
+
+    StubPlayer reopened;
+    awaitStartDecision(reopened);
+    reopened.probeFacts.streams = trackedStreams();
+    reopened.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    reopened.probeFacts.resourceIdentity = mediaId;
+    Application reopenedApp(std::make_unique<ShellRuntime>(kStart, list.string()),
+                            reopened.binding());
+    reopenedApp.setLibrary(library);
+    probeAttempt(reopenedApp, reopened);
+    CHECK(reopened.subtitlesOffPicks == 1);
+    CHECK(reopened.subtitlePicks.empty());
+    const json offEvidence = playerJson(reopenedApp);
+    CHECK(offEvidence["tracks"]["preference"]["restored"] == true);
+    CHECK(offEvidence["tracks"]["preference"]["reason"] == "explicit-off");
+    CHECK(offEvidence["tracks"]["preference"]["kind"] == "subtitle");
+    CHECK(offEvidence["tracks"]["preference"]["explicitOff"] == true);
+    CHECK(offEvidence["tracks"]["preference"]["applied"] == true);
+    REQUIRE(reopenedApp.playbackNotice() != nullptr);
+    CHECK(reopenedApp.playbackNotice()->text == "Restored saved subtitles off");
+
+    // No preference at all: nothing is turned off and the evidence stays
+    // distinct from an explicit Off.
+    StubPlayer plain;
+    awaitStartDecision(plain);
+    plain.probeFacts.streams = trackedStreams();
+    plain.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    plain.probeFacts.resourceIdentity = mediaId;
+    Application plainApp(std::make_unique<ShellRuntime>(kStart, list.string()), plain.binding());
+    probeAttempt(plainApp, plain);
+    CHECK(plain.subtitlesOffPicks == 0);
+    CHECK(plain.subtitlePicks.empty());
+    const json none = playerJson(plainApp);
+    CHECK(none["tracks"]["preference"]["subtitle"]["restored"] == false);
+    CHECK(none["tracks"]["preference"]["subtitle"]["reason"] == "no-preference");
+    CHECK(none["tracks"]["preference"]["subtitle"]["explicitOff"].is_null());
+    removeSources(list);
+}
+
+TEST_CASE("refused, pending or failed audio choices are never stored") {
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    {
+        const auto list = sourcesWithOneMedia("pref-refused-audio");
+        StubPlayer player;
+        awaitStartDecision(player);
+        player.probeFacts.streams = trackedStreams();
+        player.probeFacts.resourceIdentity = mediaId;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        std::vector<media::TrackPreference> saved;
+        app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+        probeAttempt(app, player);
+        openChooser(app, player, "player-hud-audio");
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+        app.step(kStart + 48ms, kReady);
+        player.refusalReason = "audio track 2 is not the routed one";
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+        app.step(kStart + 64ms, kReady);
+        REQUIRE(player.audioPicks == std::vector<int>{2});
+        CHECK(player.audioSelection.state == player::AudioSelectionState::Refused);
+        CHECK(saved.empty());
+        removeSources(list);
+    }
+    {
+        // Pending, restoring and failed transactions never persist either.
+        const auto list = sourcesWithOneMedia("pref-unproven-audio");
+        StubPlayer player;
+        awaitStartDecision(player);
+        player.probeFacts.streams = trackedStreams();
+        player.probeFacts.resourceIdentity = mediaId;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        std::vector<media::TrackPreference> saved;
+        app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+        probeAttempt(app, player);
+        player.audioSelection =
+            player::AudioSelectionResult{7, 2, 1, player::AudioSelectionState::Pending, {}};
+        app.step(kStart + 32ms, kReady);
+        CHECK(saved.empty());
+        player.audioSelection =
+            player::AudioSelectionResult{7, 2, 1, player::AudioSelectionState::Restoring, {}};
+        app.step(kStart + 48ms, kReady);
+        CHECK(saved.empty());
+        player.audioSelection =
+            player::AudioSelectionResult{7, 2, 1, player::AudioSelectionState::Failed,
+                                         "rollback failed"};
+        app.step(kStart + 64ms, kReady);
+        CHECK(saved.empty());
+        removeSources(list);
+    }
+    {
+        // A refused pre-play audio start is not a proven choice either.
+        const auto list = sourcesWithOneMedia("pref-refused-start");
+        StubPlayer player;
+        awaitStartDecision(player);
+        player.probeFacts.streams = flacPlusAlternateStreams();
+        player.probeFacts.resourceIdentity = mediaId;
+        player.probeFacts.audioChoiceRequired = true;
+        player.startRefusalReason = "chosen audio track 2 has no route";
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        std::vector<media::TrackPreference> saved;
+        app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+        probeAttempt(app, player);
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+        app.step(kStart + 32ms, kReady);
+        CHECK(player.startCalls == 1);
+        CHECK(player.startedAudio.empty());
+        CHECK(saved.empty());
+        removeSources(list);
+    }
+}
+
+TEST_CASE("refused or unproven subtitle choices are never stored") {
+    const auto list = sourcesWithOneMedia("pref-subtitle-unproven");
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.resourceIdentity = mediaId;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    std::vector<media::TrackPreference> saved;
+    app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    // Open the subtitle chooser: Off is row 0, the ASS stream row 1.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    player.refusalReason = "subtitle codec is not supported";
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(player.subtitlePicks == std::vector<int>{3});
+    CHECK(saved.empty());
+
+    // Admitted but not proven applied: still nothing is stored.
+    player.refusalReason.clear();
+    player.admitUnprovenSubtitle = true;
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 112ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 128ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 144ms, kReady);
+    REQUIRE(player.subtitlePicks == std::vector<int>{3, 3});
+    CHECK(saved.empty());
+    CHECK(player.subtitleSelection.appliedKnown == false);
+
+    // Once the session proves that same selection applied, it is stored.
+    player.subtitleSelection.applied = 3;
+    player.subtitleSelection.appliedKnown = true;
+    app.step(kStart + 160ms, kReady);
+    REQUIRE(saved.size() == 1);
+    CHECK(saved[0].kind == media::TrackKind::Subtitle);
+    CHECK_FALSE(saved[0].explicitOff);
+    CHECK(saved[0].codec == "ass");
     removeSources(list);
 }

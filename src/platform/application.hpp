@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "media/library_store.hpp"
 #include "media/media_source.hpp" // media::IdentityStrength
 #include "platform/debug_server.hpp"
 #include "platform/shell_runtime.hpp"
@@ -80,6 +81,12 @@ struct ProbeFacts {
     // The rows (with their refusals) come from `streams`; this only says the
     // decision point owes an audio answer.
     bool audioChoiceRequired = false;
+    // Optional probe-supplied evidence, aligned with `streams`: a stable track
+    // id the container/runtime gave (empty = none) and the channel layout name
+    // only when the probe actually knows it (empty = only a channel count is
+    // known). A stream index is never a stable identity.
+    std::vector<std::string> stableTrackIds;
+    std::vector<std::string> channelLayouts;
 };
 
 // What durable storage remembers about one source, keyed by its stable
@@ -186,6 +193,7 @@ enum class PlaybackNoticeReason : std::uint8_t {
     LinkExpired,
     BufferingTimeout,
     OperationRefused,
+    PreferenceRestored,
 };
 
 const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept;
@@ -202,6 +210,19 @@ struct PlaybackNotice {
     // Frame-clock millisecond deadline; 0 means the notice has no expiry.
     std::int64_t expiresAtMs = 0;
     std::vector<std::string> recoveryActions;
+};
+
+// What this attempt observed about a remembered audio/subtitle choice. Every
+// field is optional and publishes null until observed; these are source/probe
+// facts, never a claim about what the receiver or panel confirmed.
+struct PreferenceEvidence {
+    std::optional<bool> restored;
+    std::optional<std::string> reason;
+    std::optional<std::string> sourceId;
+    std::optional<std::string> kind;
+    std::optional<std::string> stableTrackId;
+    std::optional<bool> explicitOff;
+    std::optional<bool> applied;
 };
 
 // Frame-owned application service: the one bounded command FIFO for physical
@@ -271,8 +292,17 @@ public:
     void setTextEngine(const ui::TextEngine* engine);
     const ui::TextEngine* textEngine() const { return textEngine_; }
     // The committed library the browser reads (Continue Watching, resume
-    // facts). Owned by the caller; a change rebuilds the reading screens.
+    // facts) and the committed track preferences this attempt restores. Owned
+    // by the caller; a change rebuilds the reading screens.
     void setLibrary(std::shared_ptr<const media::LibraryStore> library);
+    // Persists one proven track selection through the durable state worker.
+    // Called only after the session proved the choice active; absent means
+    // nothing durable is written. The callback must not block the frame.
+    void setPreferenceSink(std::function<void(const media::TrackPreference&)> sink);
+    // Stable profile scope for remembered tracks. Empty keeps the local-only
+    // scope; a signed-in profile supplies its own stable id so one profile's
+    // choice is never inherited by another (or by the local-only scope).
+    void setProfileScope(std::string profileScope);
     // The list's status line: the player binding reports terminal outcomes
     // through it (playback failures, stop failures, finished, a refused track).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
@@ -335,12 +365,21 @@ private:
     // probe that answered publishes; the Detail route names the rest unknown.
     void publishProbeSummary();
     void refreshSnapshot();
+    void resetPreferenceTracking();
+    void evaluateTrackPreferences();
+    void applyRestoredSubtitle();
+    void saveTrackPreference(media::TrackPreference preference);
+    void notePreferenceRestored(bool audio, ui::FrameTime now);
 
     std::unique_ptr<ShellRuntime> shell_;
     PlayerBinding player_;
+    std::shared_ptr<const media::LibraryStore> library_;
+    std::function<void(const media::TrackPreference&)> preferenceSink_;
+    std::string profileScope_ = media::kLocalProfileScope;
     const ui::TextEngine* textEngine_ = nullptr;
     Phase phase_ = Phase::Idle;
     std::string pendingUri_;
+    std::string pendingSourceId_;
     ui::FrameTime pendingAt_{};
     std::unique_ptr<ui::PlayerHud> hud_;
     std::unique_ptr<ui::ResumePrompt> resumePrompt_;
@@ -369,6 +408,19 @@ private:
     std::uint64_t audioAnnouncedRevision_ = 0;
     // The subtitle selection (or -1 for off) waiting for observed confirmation.
     int subtitleNoticeTarget_ = -2;
+    // Remembered-track restore for this attempt: what the saved preference
+    // still owes the viewer, and the proof that it became active.
+    bool audioChoiceOwed_ = false;
+    std::string audioChoiceReason_;
+    std::string audioChoiceReasonText_;
+    bool audioPreferenceRestored_ = false;
+    int restoredAudioIndex_ = -1;
+    std::optional<int> restoredSubtitleTarget_;
+    bool subtitleRestorePending_ = false;
+    bool audioPreferenceNoticeShown_ = false;
+    bool subtitlePreferenceNoticeShown_ = false;
+    PreferenceEvidence preferenceAudio_;
+    PreferenceEvidence preferenceSubtitle_;
     // The application's own attempt sequence, one per beginAttempt(); a notice
     // carries it and a new attempt clears the old notice.
     std::uint64_t attempt_ = 0;

@@ -125,6 +125,10 @@ public:
     StateRequestId removeSource(std::string sourceIdOrUri);
     StateRequestId checkpoint(ProgressUpdate update);
     StateRequestId complete(CompletionUpdate update);
+    // One proven track selection (or explicit subtitle Off), persisted on the
+    // same bounded, atomic library path as progress, with the same durability
+    // outcomes. Never submitted for a pending, refused or rolled-back choice.
+    StateRequestId savePreference(TrackPreference preference);
     // Re-writes both stores from the committed state. This is the verification
     // step that clears a store left uncertain by a failed save; a store that
     // could not be loaded stays blocked until reset().
@@ -148,7 +152,16 @@ public:
     void requestShutdown();
 
 private:
-    enum class Kind { Load, AddSource, RemoveSource, Checkpoint, Complete, Flush, Reset };
+    enum class Kind {
+        Load,
+        AddSource,
+        RemoveSource,
+        Checkpoint,
+        Complete,
+        Preference,
+        Flush,
+        Reset
+    };
 
     struct Request {
         StateRequestId id = 0;
@@ -156,6 +169,7 @@ private:
         std::string text;
         ProgressUpdate progress;
         CompletionUpdate completion;
+        TrackPreference preference;
     };
 
     struct StoredResult {
@@ -172,6 +186,7 @@ private:
     void executeRemoveSource(const std::string& key, StateResult& out);
     void executeCheckpoint(const ProgressUpdate& update, StateResult& out);
     void executeCompletion(const CompletionUpdate& update, StateResult& out);
+    void executePreference(const TrackPreference& preference, StateResult& out);
     void executeFlush(StateResult& out);
     void executeReset(StateResult& out);
 
