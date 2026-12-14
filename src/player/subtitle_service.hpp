@@ -89,15 +89,25 @@ public:
     struct State {
         int selected = -1;
         std::string backend = "none"; // "ass" | "bitmap" | "none"
+        // The stream an install is in flight for (-1 = none). `selected` is the
+        // committed track only, so a selection is never published as applied
+        // before its decoder, face and renderer are ready.
+        int installing = -1;
         uint64_t revision = 0;
         SubtitleKey key;
         SubtitleClockSample clock;
         int64_t cueStartNs = 0;
         int64_t cueEndNs = 0;
+        // Pixels are on the display path: the frame was composed AND the display
+        // owner accepted it for drawing (presentedSerial).
         bool visible = false;
         // Placement of the visible overlay inside the video frame.
         int x = 0, y = 0, width = 0, height = 0;
         uint64_t renderSerial = 0;
+        // The render serial the display path accepted. Behind renderSerial means
+        // a composed overlay no display has taken yet: not visible, and the
+        // reason is those two numbers, not a claim.
+        uint64_t presentedSerial = 0;
         uint64_t staleRejected = 0;
         size_t cues = 0;  // cue history the compositor holds
         size_t fonts = 0; // faces registered with the renderer
@@ -135,8 +145,10 @@ public:
     // Frame-thread commands. `key` names the A/V attempt as it is: a
     // subtitle-only selection never invalidates video/audio in flight. Only the
     // codec's existence is checked here; the decoder, the face and the renderer
-    // are opened and owned by the worker. A selection that cannot be
-    // initialized leaves the previous one applied.
+    // are opened by the worker on a candidate of its own. The selection is
+    // committed (and `selected` moves) only once that candidate is ready; a
+    // selection that cannot be installed leaves the previous one applied, says
+    // why, and asks the producer for the previous track again.
     bool select(AttemptKey key, const StreamInfo& stream, SelectionResult& result);
     bool disable(AttemptKey key, SelectionResult& result);
     // Container font attachment. Refused (classified) beyond the bounds.
@@ -144,6 +156,16 @@ public:
 
     // Frame-thread clock publication; the worker composes off this sample.
     void setClock(const SubtitleClockSample& sample);
+
+    // Take the pixels off the display now: a seek or an "off" hands an explicit
+    // cleared frame to the caller of this call, and a render already in flight is
+    // dropped instead of republishing the cue afterwards.
+    void withdraw();
+
+    // The display path accepted the frame with this render serial for drawing.
+    // `visible` is only published for a picture it took: a composed overlay no
+    // display received stays invisible with its serial named.
+    void present(uint64_t renderSerial);
 
     // The newest composed frame, revalidated against the identity that is
     // current now: a frame composed for a superseded identity is handed out as

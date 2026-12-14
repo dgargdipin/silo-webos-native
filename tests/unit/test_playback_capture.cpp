@@ -153,12 +153,24 @@ TEST_CASE("no full-screen opaque clear during playback") {
     std::filesystem::remove(list, ec);
 }
 
-TEST_CASE("v1 subtitle overlay is uploaded only when its render serial changes") {
+TEST_CASE("v1 subtitle overlay is uploaded only when its identity or serial changes") {
     // One composed overlay is one upload: the pixels of a serial already in the
     // texture are what the quad draws, so a frozen (paused) overlay is not
     // re-uploaded frame after frame.
-    CHECK(platform::subtitleUploadNeeded(0, 7));
-    CHECK_FALSE(platform::subtitleUploadNeeded(7, 7));
+    const player::SubtitleKey none;
+    const player::SubtitleKey first{1, 1, 3};
+    CHECK(platform::subtitleUploadNeeded(none, 0, first, 7));
+    CHECK_FALSE(platform::subtitleUploadNeeded(first, 7, first, 7));
     // Serial 0 is "nothing composed": there is no frame to upload.
-    CHECK_FALSE(platform::subtitleUploadNeeded(0, 0));
+    CHECK_FALSE(platform::subtitleUploadNeeded(none, 0, first, 0));
+
+    // A new attempt numbers its pictures from its own first one: the same serial
+    // under another identity is another picture, never the one already uploaded
+    // (otherwise the first frame of a new attempt would draw the previous
+    // texture).
+    const player::SubtitleKey other{2, 1, 1};
+    CHECK(platform::subtitleUploadNeeded(first, 7, other, 7));
+    // A new revision of the same attempt likewise.
+    const player::SubtitleKey revised{1, 1, 4};
+    CHECK(platform::subtitleUploadNeeded(first, 7, revised, 7));
 }

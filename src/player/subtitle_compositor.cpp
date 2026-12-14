@@ -36,7 +36,8 @@ void blendPixel(uint8_t* dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
 
 struct Layer {
     int x = 0, y = 0, w = 0, h = 0;
-    const uint8_t* rgba = nullptr; // w*h*4, straight alpha
+    const uint8_t* rgba = nullptr; // srcW*srcH*4, straight alpha
+    int srcW = 0, srcH = 0;        // pixels the layer carries
 };
 
 #ifdef SILO_HAVE_LIBASS
@@ -84,6 +85,31 @@ struct SubtitleCompositor::Impl {
 SubtitleCompositor::SubtitleCompositor() : impl_(std::make_unique<Impl>()) {}
 
 SubtitleCompositor::~SubtitleCompositor() { close(); }
+
+SubtitleCompositor::SubtitleCompositor(SubtitleCompositor&& other) noexcept
+    : impl_(std::move(other.impl_)), cfg_(std::move(other.cfg_)),
+      bitmapCues_(std::move(other.bitmapCues_)), textSpans_(std::move(other.textSpans_)),
+      owned_(std::move(other.owned_)), renderSerial_(other.renderSerial_), open_(other.open_) {
+    other.impl_ = std::make_unique<Impl>();
+    other.open_ = false;
+    other.renderSerial_ = 0;
+}
+
+SubtitleCompositor& SubtitleCompositor::operator=(SubtitleCompositor&& other) noexcept {
+    if (this == &other) return *this;
+    close();
+    impl_ = std::move(other.impl_);
+    cfg_ = std::move(other.cfg_);
+    bitmapCues_ = std::move(other.bitmapCues_);
+    textSpans_ = std::move(other.textSpans_);
+    owned_ = std::move(other.owned_);
+    renderSerial_ = other.renderSerial_;
+    open_ = other.open_;
+    other.impl_ = std::make_unique<Impl>();
+    other.open_ = false;
+    other.renderSerial_ = 0;
+    return *this;
+}
 
 void SubtitleCompositor::close() {
 #ifdef SILO_HAVE_LIBASS
@@ -351,6 +377,8 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
             layer.y = image->dst_y;
             layer.w = image->w;
             layer.h = image->h;
+            layer.srcW = image->w;
+            layer.srcH = image->h;
             // libass packs the colour as R,G,B in the high bytes and the
             // *inverted* alpha in the low byte (0 = opaque).
             const uint8_t r = (uint8_t)(image->color >> 24);
@@ -384,10 +412,15 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     for (const SubtitleBitmapRect& cue : bitmapCues_) {
         if (nowMs < cue.startMs || nowMs >= cue.startMs + cue.durationMs) continue;
         Layer layer;
+        // Position, extent and pixels are scaled together: a bitmap authored on
+        // a smaller canvas than the video would otherwise draw unscaled pixels
+        // in a scaled rect, losing its last word off the frame edge.
         layer.x = (int)((int64_t)cue.x * cfg_.width / cfg_.sourceWidth);
         layer.y = (int)((int64_t)cue.y * cfg_.height / cfg_.sourceHeight);
-        layer.w = cue.w;
-        layer.h = cue.h;
+        layer.w = std::max(1, (int)((int64_t)cue.w * cfg_.width / cfg_.sourceWidth));
+        layer.h = std::max(1, (int)((int64_t)cue.h * cfg_.height / cfg_.sourceHeight));
+        layer.srcW = cue.w;
+        layer.srcH = cue.h;
         layer.rgba = cue.rgba.data();
         layers.push_back(layer);
         noteSpan(cue.startMs, cue.startMs + cue.durationMs);
@@ -419,10 +452,12 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
         for (int y = 0; y < layer.h; ++y) {
             const int dy = layer.y + y - y0;
             if (dy < 0 || dy >= frame.height) continue;
+            const int sy = (int)((int64_t)y * layer.srcH / layer.h);
             for (int x = 0; x < layer.w; ++x) {
                 const int dx = layer.x + x - x0;
                 if (dx < 0 || dx >= frame.width) continue;
-                const uint8_t* src = layer.rgba + ((size_t)y * layer.w + x) * 4u;
+                const int sx = (int)((int64_t)x * layer.srcW / layer.w);
+                const uint8_t* src = layer.rgba + ((size_t)sy * layer.srcW + sx) * 4u;
                 blendPixel(frame.rgba.data() + ((size_t)dy * frame.width + dx) * 4u, src[0],
                            src[1], src[2], src[3]);
             }

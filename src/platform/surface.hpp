@@ -69,11 +69,15 @@ inline ClipRect clipRect(int x, int y, int w, int h, int frameW, int frameH) {
             -1.0f + 2.0f * (x + w) / frameW, 1.0f - 2.0f * y / frameH};
 }
 
-// A composed subtitle overlay is uploaded once per render serial: the pixels of
-// the serial already in the texture are what the quad draws, so a paused overlay
-// (a frozen clock) costs no upload. Serial 0 means nothing was composed.
-inline bool subtitleUploadNeeded(uint64_t uploadedSerial, uint64_t renderSerial) {
-    return renderSerial != 0 && renderSerial != uploadedSerial;
+// A composed subtitle overlay is uploaded once per identity and render serial:
+// the pixels a serial already put in the texture are what the quad draws, so a
+// paused overlay (a frozen clock) costs no upload. Serial 0 means nothing was
+// composed, and a serial that repeats under another identity (a new attempt
+// numbers its pictures from its own first one) is never the same picture.
+inline bool subtitleUploadNeeded(const player::SubtitleKey& uploadedKey, uint64_t uploadedSerial,
+                                 const player::SubtitleKey& key, uint64_t renderSerial) {
+    if (renderSerial == 0) return false;
+    return renderSerial != uploadedSerial || !(key == uploadedKey);
 }
 
 // Wayland surface + EGL/GLES2 context (hello frame, M0 Task 5).
@@ -209,7 +213,12 @@ private:
     std::vector<uint8_t> subtitlePixels_;
     int subtitleW_ = 0, subtitleH_ = 0, subtitleX_ = 0, subtitleY_ = 0;
     bool subtitlePresent_ = false;
+    // The identity and serial of the frame the overlay state describes, and the
+    // pair the texture below holds: a picture is drawn only from the texture its
+    // own identity uploaded.
+    player::SubtitleKey subtitleKey_;
     uint64_t subtitleSerial_ = 0;
+    player::SubtitleKey subtitleUploadedKey_;
     uint64_t subtitleUploadedSerial_ = 0;
     unsigned int subtitleTexture_ = 0;
     unsigned int program_ = 0;

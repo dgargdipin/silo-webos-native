@@ -4,6 +4,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "../support/scripted_media_io.hpp"
 #include "../support/scripted_pipeline.hpp"
@@ -17,6 +18,7 @@
 namespace {
 
 using testsupport::ScriptedMediaIo;
+using namespace std::chrono_literals;
 
 // Records exactly what the session submitted; owns no behavior the session
 // is allowed to assume (no invented presentation, no auto-success).
@@ -151,6 +153,18 @@ std::shared_ptr<player::OpenedMedia> mediaInventory() {
     auto inventory = std::make_shared<player::OpenedMedia>();
     inventory->streams = {videoStream(0, "h264"), audioStream(1, "aac"), audioStream(2, "aac")};
     inventory->durationNs = 40000000000LL;
+    return inventory;
+}
+
+// The same inventory plus one subtitle track: a bitmap codec, so the lane needs
+// no face to be installed and the test is about the overlay, not about fonts.
+std::shared_ptr<player::OpenedMedia> mediaInventoryWithSubtitle() {
+    auto inventory = mediaInventory();
+    player::StreamInfo subtitle;
+    subtitle.index = 3;
+    subtitle.kind = player::StreamKind::Subtitle;
+    subtitle.codecName = "pgssub";
+    inventory->streams.push_back(subtitle);
     return inventory;
 }
 
@@ -866,4 +880,42 @@ TEST_CASE("m3 session unknown duration does not invent a timeline") {
     REQUIRE(f.session->seekChapter(2));
     CHECK(f.session->snapshot().requestedPositionNs == 20000000000LL);
     CHECK(f.session->snapshot().durationNs == 0);
+}
+
+TEST_CASE("a seek and an off withdraw the subtitle overlay on the same call") {
+    SessionFixture f;
+    f.io.inventory = mediaInventoryWithSubtitle();
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+
+    std::vector<player::SubtitleFrame> handed;
+    f.session->setSubtitleOverlaySink(
+        [&](const player::SubtitleFrame& frame) { handed.push_back(frame); });
+    REQUIRE(f.session->selectSubtitle(3));
+    // The selection's install publishes its cleared overlay; the session hands
+    // every composed frame to the display owner on a tick.
+    for (int i = 0; i < 200 && handed.empty(); ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+        std::this_thread::sleep_for(2ms);
+    }
+    REQUIRE_FALSE(handed.empty());
+
+    // A seek withdraws the pixels in the seeking call itself: no tick, no
+    // composed frame, the display was handed the clear before seekToNs returned.
+    const size_t beforeSeek = handed.size();
+    REQUIRE(f.session->seekToNs(5000000000LL));
+    REQUIRE(handed.size() > beforeSeek);
+    CHECK_FALSE(handed.back().visible);
+    CHECK_FALSE(f.session->subtitleState().visible);
+
+    // Off does the same on its own call.
+    const size_t beforeOff = handed.size();
+    REQUIRE(f.session->disableSubtitles());
+    REQUIRE(handed.size() > beforeOff);
+    CHECK_FALSE(handed.back().visible);
+    CHECK_FALSE(f.session->subtitleState().visible);
+    CHECK(f.session->subtitleState().selected == -1);
+
+    REQUIRE(f.session->stop(f.error));
 }

@@ -222,7 +222,8 @@ public:
     // Where the composed overlay goes: the frame loop that owns GL binds this to
     // Surface::setSubtitleFrame. It is called from tick() at most once per new
     // render serial — so one upload per composed overlay, never a stale one —
-    // and it is how a seek or "off" reaches the screen as a cleared overlay.
+    // and it is how a seek or "off" reaches the screen as a cleared overlay. Only
+    // an overlay this sink took is published as visible (see subtitleState()).
     void setSubtitleOverlaySink(std::function<void(const player::SubtitleFrame&)> sink);
 
 private:
@@ -237,8 +238,12 @@ private:
     // Publish the verified clock to the subtitle worker; nothing is composed on
     // the frame thread.
     void syncSubtitles();
-    // Hand the newest composed overlay to the GL owner, when the serial changed.
+    // Hand the newest composed overlay to the GL owner, when the serial changed,
+    // and publish it as visible only once that owner took it.
     void pumpSubtitleOverlay();
+    // Take the displayed cue away on this call (seek, off, teardown): the GL
+    // owner is handed an explicit cleared frame here, never on a later tick.
+    void withdrawSubtitleOverlay();
 
     player::MediaIo& io_;
     player::AttemptKey key_;

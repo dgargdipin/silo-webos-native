@@ -591,6 +591,7 @@ void Surface::clearOverlay() {
 
 void Surface::setSubtitleFrame(const player::SubtitleFrame& frame) {
     std::lock_guard<std::mutex> lock(subtitleMutex_);
+    subtitleKey_ = frame.key;
     subtitleSerial_ = frame.renderSerial;
     subtitlePresent_ = frame.visible && frame.width > 0 && frame.height > 0 &&
                        frame.rgba.size() == (size_t)frame.width * frame.height * 4u;
@@ -611,17 +612,20 @@ void Surface::drawSubtitleQuad() {
     bool present = false;
     bool upload = false;
     uint64_t serial = 0;
+    player::SubtitleKey key;
     {
         std::lock_guard<std::mutex> lock(subtitleMutex_);
         present = subtitlePresent_;
         serial = subtitleSerial_;
+        key = subtitleKey_;
         ow = subtitleW_;
         oh = subtitleH_;
         ox = subtitleX_;
         oy = subtitleY_;
         // One composed overlay reaches the texture per frame at most, and only
-        // when its serial changed: the same texture is drawn again otherwise.
-        upload = subtitleUploadNeeded(subtitleUploadedSerial_, serial);
+        // when its identity or its serial changed: the same texture is drawn
+        // again otherwise.
+        upload = subtitleUploadNeeded(subtitleUploadedKey_, subtitleUploadedSerial_, key, serial);
         if (upload) px = subtitlePixels_;
     }
     if (!present || ow <= 0 || oh <= 0 || !program_) return;
@@ -633,6 +637,14 @@ void Surface::drawSubtitleQuad() {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    // The upload precedes the draw: the first frame of a new identity must
+    // never be drawn from the texture the previous one left behind.
+    if (upload) {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        std::lock_guard<std::mutex> lock(subtitleMutex_);
+        subtitleUploadedKey_ = key;
+        subtitleUploadedSerial_ = serial;
+    }
     const ClipRect q = clipRect(ox, oy, ow, oh, width_, height_);
     const float verts[] = {q.x0, q.y0, q.x1, q.y0, q.x0, q.y1, q.x1, q.y1};
     const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0};
@@ -646,11 +658,6 @@ void Surface::drawSubtitleQuad() {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
-    if (upload) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
-        std::lock_guard<std::mutex> lock(subtitleMutex_);
-        subtitleUploadedSerial_ = serial;
-    }
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {

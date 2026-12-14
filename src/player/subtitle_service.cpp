@@ -1,6 +1,7 @@
 #include "player/subtitle_service.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -98,6 +99,25 @@ struct SubtitleService::Impl {
         });
     }
 
+    // One admitted selection, as the worker installs it.
+    struct Pending {
+        bool has = false;
+        AttemptKey attempt;
+        StreamInfo stream;
+        bool off = false;
+        // The selection committed before this one: still the applied track until
+        // this install is ready, and put back on the producer when it is not.
+        bool hasPrevious = false;
+        int previousIndex = -1;
+        StreamInfo previousStream;
+        // This entry puts a previous selection back after a refused one: it gets
+        // exactly one attempt, so a failing track cannot loop.
+        bool restoring = false;
+        // The admission this install belongs to: a newer one supersedes it and
+        // nothing of the older one is published.
+        uint64_t admission = 0;
+    };
+
     // ---- frame thread ----
 
     bool admitSelection(AttemptKey attemptKey, const StreamInfo& stream, SelectionResult& result) {
@@ -149,15 +169,22 @@ struct SubtitleService::Impl {
         {
             const SubtitleIoState ios = io.subtitleState();
             std::lock_guard<std::mutex> lock(mutex);
+            // Admitted, not applied: the worker installs this on a candidate of
+            // its own and commits it only when the decoder, the face and the
+            // renderer are ready. Until then `selected` stays the track that is
+            // actually running.
+            ++admissionSerial;
+            pending = Pending{};
             pending.has = true;
+            pending.attempt = attemptKey;
             pending.stream = stream;
-            pending.decoder = std::make_unique<SubtitleDecoder>();
-            pending.off = false;
-            selected = stream.index;
-            backend = "none"; // nothing is open until the worker opened it
-            degradation.clear();
-            // The producer advanced the identity at admission, so the revision
-            // a result reports is the observed one, not one this layer guessed.
+            pending.hasPrevious = selected >= 0;
+            pending.previousIndex = selected;
+            pending.previousStream = committedStream;
+            pending.admission = admissionSerial;
+            installing = stream.index;
+            // The producer advanced the lane's identity at admission, so a cue
+            // of the previous identity is stale from this instant on.
             key = ios.key;
         }
         cv.notify_all();
@@ -184,11 +211,16 @@ struct SubtitleService::Impl {
         {
             const SubtitleIoState ios = io.subtitleState();
             std::lock_guard<std::mutex> lock(mutex);
+            // Off supersedes any install in flight, and it withdraws the pixels
+            // here rather than on the worker's next wake.
+            ++admissionSerial;
+            pending = Pending{};
             pending.has = true;
-            pending.stream = StreamInfo{};
-            pending.decoder.reset();
             pending.off = true;
+            pending.attempt = attemptKey;
+            pending.admission = admissionSerial;
             selected = -1;
+            installing = -1;
             backend = "none";
             degradation.clear();
             // Off is a state, not a failure: the previous track's error is not
@@ -196,13 +228,11 @@ struct SubtitleService::Impl {
             error = SubtitleError::None;
             errorDetail.clear();
             key = ios.key;
-            // "Off" is admitted here, so the picture goes away here: the clear
-            // does not wait for the worker's next wake.
-            ready = SubtitleFrame{};
-            ready.key = key;
-            ready.renderSerial = renderSerial;
-            ++readySerial;
-            hasReady = true;
+            committedStream = StreamInfo{};
+            // A render already in flight must not put the cue back after this
+            // call withdrew it.
+            ++withdrawals;
+            publishClearedLocked();
         }
         cv.notify_all();
         result.applied = -1;
@@ -272,6 +302,20 @@ struct SubtitleService::Impl {
         return true;
     }
 
+    // Seek / off: the pixels go away on this call. The withdrawal epoch makes a
+    // render that is already in flight drop its frame instead of publishing the
+    // cue again a moment later.
+    void withdraw() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++withdrawals;
+        publishClearedLocked();
+    }
+
+    void present(uint64_t renderSerial) {
+        std::lock_guard<std::mutex> lock(mutex);
+        presentedSerial = renderSerial;
+    }
+
     SubtitleFrame currentFrame() {
         std::lock_guard<std::mutex> lock(mutex);
         return ready;
@@ -282,19 +326,23 @@ struct SubtitleService::Impl {
         State out;
         out.selected = selected;
         out.backend = backend;
+        out.installing = installing;
         out.revision = key.revision;
         out.key = key;
         out.clock = clock;
-        out.visible = ready.visible;
+        // Visible is the display's fact, not the worker's: a composed picture is
+        // only on screen once the display owner took that very serial.
+        out.visible = ready.visible && ready.renderSerial == presentedSerial;
         out.renderSerial = ready.renderSerial;
+        out.presentedSerial = presentedSerial;
         out.x = ready.x;
         out.y = ready.y;
         out.width = ready.width;
         out.height = ready.height;
-        out.cueStartNs = ready.visible ? ready.cueStartMs * 1000000 : 0;
-        out.cueEndNs = ready.visible ? ready.cueEndMs * 1000000 : 0;
+        out.cueStartNs = out.visible ? ready.cueStartMs * 1000000 : 0;
+        out.cueEndNs = out.visible ? ready.cueEndMs * 1000000 : 0;
         out.staleRejected = staleRejected;
-        out.cues = cueCount;
+        out.cues = cueCount.load(std::memory_order_relaxed);
         out.fonts = fonts.size();
         out.degradation = degradation;
         out.error = error;
@@ -350,129 +398,193 @@ struct SubtitleService::Impl {
 
     // A command admitted by the frame thread becomes the worker's track: the
     // decoder is opened, the face read, the compositor configured and the track
-    // created here, so no codec, font layout or libass call happens on the frame
-    // thread.
+    // created ON A CANDIDATE here, so no codec, font layout or libass call
+    // happens on the frame thread and a selection that is not ready yet cannot
+    // take the running one down with it.
     void syncSelection() {
         Pending taken;
-        SubtitleKey installed;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!pending.has) return;
-            taken.stream = pending.stream;
-            taken.decoder = std::move(pending.decoder);
-            taken.off = pending.off;
-            pending.has = false;
-            pending.stream = StreamInfo{};
-            pending.off = false;
-            installed = key;
+            taken = pending;
+            pending = Pending{};
         }
-        compositor.flush();
-        cueCount = 0;
-        fontFailureReported = false;
-        hasStream = !taken.off;
-        stream = taken.stream;
-        {
-            // A fresh selection owns the outcome: the previous selection's error
-            // is not this track's.
-            std::lock_guard<std::mutex> lock(mutex);
-            error = SubtitleError::None;
-            errorDetail.clear();
-            backend = "none";
-            cuesActive = 0;
-            degradation.clear();
-        }
-        decoder = std::move(taken.decoder);
         if (taken.off) {
-            publishCleared();
+            installOff();
+            return;
+        }
+        auto decoderCandidate = std::make_unique<SubtitleDecoder>();
+        std::string detail;
+        if (!decoderCandidate->open(taken.stream, detail)) {
+            failedInstall(taken, SubtitleError::NoDecoder,
+                          "subtitle decoder unavailable: " + detail);
             return;
         }
         ensureDefaultFont();
-        if (decoder) {
-            std::string detail;
-            if (!decoder->open(stream, detail)) {
-                decoder.reset();
-                publishErrorFor(installed, SubtitleError::NoDecoder,
-                                "subtitle decoder unavailable: " + detail);
-                publishCleared();
-                return;
-            }
-            const bool bitmap = decoder->isBitmapCodec();
-            // Only this selection's own facts: a disable or a newer selection
-            // admitted while the decoder was opening must not be overwritten by
-            // the install it replaced.
-            if (isCurrent(installed)) {
-                std::lock_guard<std::mutex> lock(mutex);
-                backend = bitmap ? "bitmap" : "ass";
-            }
-        }
+        const bool bitmap = decoderCandidate->isBitmapCodec();
+        SubtitleCompositor candidate;
         SubtitleError error = SubtitleError::None;
-        std::string detail;
         SubtitleCompositor::Config cc;
         cc.width = cfg.canvasWidth;
         cc.height = cfg.canvasHeight;
-        cc.sourceWidth = stream.width > 0 ? stream.width : cfg.canvasWidth;
-        cc.sourceHeight = stream.height > 0 ? stream.height : cfg.canvasHeight;
-        if (!compositor.open(cc, error, detail)) {
-            publishErrorFor(installed, error, detail);
-            publishCleared();
+        cc.sourceWidth = taken.stream.width > 0 ? taken.stream.width : cfg.canvasWidth;
+        cc.sourceHeight = taken.stream.height > 0 ? taken.stream.height : cfg.canvasHeight;
+        if (!candidate.open(cc, error, detail)) {
+            failedInstall(taken, error, detail);
             return;
         }
+        // A header this layer could not parse is published with the selection it
+        // belongs to, never dropped: the track is drawn with the built-in style
+        // and says why.
+        SubtitleError headerError = SubtitleError::None;
+        std::string headerDetail;
         std::vector<std::pair<std::string, std::string>> attachments;
         {
             std::lock_guard<std::mutex> lock(mutex);
             attachments = fonts;
         }
-        for (const auto& font : attachments) compositor.addFont(font.first, font.second);
-        // A text cue with no face at all draws nothing; that is reported as a
-        // visible error instead of an overlay that silently never appears.
-        if (!(decoder && decoder->isBitmapCodec())) {
-            bool haveFace = hasEmbeddedFonts(stream.extradata, cfg.maxCodecPrivateBytes);
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                haveFace = haveFace || !fonts.empty();
-            }
-            if (!haveFace)
-                publishErrorFor(installed, SubtitleError::NoFont,
-                                fontFailure.empty() ? std::string("no subtitle font available")
-                                                    : fontFailure);
-        }
-        // Styled text comes from the stream's own header: fonts, sizes, colours,
-        // outlines, positioning and karaoke timings are libass's, not ours.
+        for (const auto& font : attachments) candidate.addFont(font.first, font.second);
+        // A text cue with no face at all draws nothing: that is a track that is
+        // not ready, not a selection to claim and leave silent.
         bool styled = false;
-        if (!(decoder && decoder->isBitmapCodec()) && !stream.extradata.empty()) {
-            if (stream.extradata.size() > cfg.maxCodecPrivateBytes) {
-                publishErrorFor(installed, SubtitleError::Oversized,
-                                "subtitle header is " + std::to_string(stream.extradata.size()) +
-                                    " bytes");
-            } else if (!compositor.processCodecPrivate(stream.extradata, error, detail)) {
-                publishErrorFor(installed, error, detail);
-            } else {
-                styled = true;
+        if (!bitmap) {
+            const bool haveFace =
+                hasEmbeddedFonts(taken.stream.extradata, cfg.maxCodecPrivateBytes) ||
+                !attachments.empty();
+            if (!haveFace) {
+                failedInstall(taken, SubtitleError::NoFont,
+                              fontFailure.empty() ? std::string("no subtitle font available")
+                                                  : fontFailure);
+                return;
+            }
+            // Styled text comes from the stream's own header: fonts, sizes,
+            // colours, outlines, positioning and karaoke timings are libass's,
+            // not ours. A header beyond the bound is not a track this layer can
+            // read at all, so it is refused; one it merely cannot parse is drawn
+            // with the built-in style and the reason is published.
+            if (!taken.stream.extradata.empty()) {
+                if (taken.stream.extradata.size() > cfg.maxCodecPrivateBytes) {
+                    failedInstall(taken, SubtitleError::Oversized,
+                                  "subtitle header is " +
+                                      std::to_string(taken.stream.extradata.size()) + " bytes");
+                    return;
+                }
+                if (!candidate.processCodecPrivate(taken.stream.extradata, error, detail)) {
+                    headerError = error;
+                    headerDetail = detail;
+                } else {
+                    styled = true;
+                }
             }
         }
-        // A text track that carries no script of its own (an external SRT or
-        // WebVTT) has no styling to honour: it is drawn with the built-in style,
-        // and that substitution is published instead of looking authored.
-        if (decoder && !decoder->isBitmapCodec() && !styled && isCurrent(installed)) {
+        // The lane's identity is read once, here, and the whole commit is one
+        // locked check-and-publish: a replacement selection admitted while the
+        // candidate was opening supersedes this install instead of having the
+        // older one publish its backend under the newer identity.
+        const SubtitleIoState ios = io.subtitleState();
+        {
             std::lock_guard<std::mutex> lock(mutex);
-            if (degradation.empty()) degradation = "built_in_style";
+            if (taken.admission != admissionSerial) return;
+            key = ios.key;
+            selected = taken.stream.index;
+            installing = -1;
+            backend = bitmap ? "bitmap" : "ass";
+            // A text track that carries no script of its own (an external SRT or
+            // WebVTT) has no styling to honour: it is drawn with the built-in
+            // style, and that substitution is published instead of looking
+            // authored.
+            degradation = (!bitmap && !styled) ? std::string("built_in_style") : std::string();
+            // A restored previous selection keeps the reason the refused one
+            // published: putting the old track back does not retract it.
+            if (!taken.restoring) {
+                error = headerError;
+                errorDetail = headerDetail;
+            }
+            cuesActive = 0;
+            committedStream = taken.stream;
         }
+        decoder = std::move(decoderCandidate);
+        compositor = std::move(candidate);
+        cueCount.store(0, std::memory_order_relaxed);
+        stream = taken.stream;
+        hasStream = true;
+        fontFailureReported = false;
+        // The producer replayed its cue window for this selection: compose it at
+        // once instead of waiting for the clock to move.
+        cuesDirty = true;
         publishCleared();
     }
 
-    // A selection the worker installed publishes its facts only while it is
-    // still the current identity: the frame thread may have admitted a newer
-    // selection or a disable while the older one was being opened.
-    bool isCurrent(const SubtitleKey& candidate) {
-        std::lock_guard<std::mutex> lock(mutex);
-        return candidate == key;
+    // Off: the worker-owned track is dropped, and the pixels were already
+    // withdrawn by admitDisable on the caller's thread.
+    void installOff() {
+        dropTrack();
+        publishCleared();
     }
 
-    void publishErrorFor(const SubtitleKey& installed, SubtitleError kind,
-                         const std::string& detail) {
+    // Worker-owned teardown of the installed track: the compositor, the decoder
+    // and the cue history belong to this thread alone.
+    void dropTrack() {
+        compositor.flush();
+        decoder.reset();
+        hasStream = false;
+        stream = StreamInfo{};
+        cueCount.store(0, std::memory_order_relaxed);
+        cuesDirty = false;
         std::lock_guard<std::mutex> lock(mutex);
-        if (!(installed == key)) return;
-        publishErrorLocked(kind, detail);
+        cuesActive = 0;
+    }
+
+    // A candidate that is not ready: the committed selection keeps running and
+    // the producer is asked for the previous track again, because the lane moved
+    // to the refused stream at admission. One restore per refused selection,
+    // never a loop: a restore that fails ends in an honest "off".
+    void failedInstall(const Pending& taken, SubtitleError kind, const std::string& detail) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (taken.admission != admissionSerial) return; // superseded: say nothing
+            installing = -1;
+            error = kind;
+            errorDetail = detail;
+        }
+        if (taken.restoring || !taken.hasPrevious) {
+            commitOff(kind, detail);
+            return;
+        }
+        if (!io.selectSubtitle(taken.attempt, taken.previousIndex)) {
+            commitOff(kind,
+                      detail + "; the previous subtitle track could not be restored");
+            return;
+        }
+        const SubtitleIoState ios = io.subtitleState();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (taken.admission != admissionSerial) return;
+        pending = Pending{};
+        pending.has = true;
+        pending.attempt = taken.attempt;
+        pending.stream = taken.previousStream;
+        pending.restoring = true;
+        pending.admission = taken.admission;
+        installing = taken.previousIndex;
+        key = ios.key;
+    }
+
+    // Nothing is installed and nothing is applied: the honest state after a
+    // selection failed and the track it replaced cannot be put back.
+    void commitOff(SubtitleError kind, const std::string& detail) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            selected = -1;
+            installing = -1;
+            backend = "none";
+            degradation.clear();
+            error = kind;
+            errorDetail = detail;
+            committedStream = StreamInfo{};
+            ++withdrawals;
+            publishClearedLocked();
+        }
+        dropTrack();
     }
 
     // A new subtitle identity (seek segment, selection revision, or the
@@ -490,8 +602,12 @@ struct SubtitleService::Impl {
         }
         if (!changed) return;
         compositor.flush();
-        cueCount = 0;
-        cuesActive = 0;
+        cueCount.store(0, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            cuesActive = 0;
+        }
+        cuesDirty = false;
         if (decoder) decoder->close();
         if (decoder && hasStream) {
             std::string detail;
@@ -543,7 +659,7 @@ struct SubtitleService::Impl {
                     publishError(error, detail);
                     continue;
                 }
-                ++cueCount;
+                cueCount.fetch_add(1, std::memory_order_relaxed);
                 cuesDirty = true;
             }
             for (const SubtitleBitmapRect& rect : decoded.bitmaps) {
@@ -553,14 +669,14 @@ struct SubtitleService::Impl {
                     publishError(error, detail);
                     continue;
                 }
-                ++cueCount;
+                cueCount.fetch_add(1, std::memory_order_relaxed);
                 cuesDirty = true;
             }
-            if (cueCount > cfg.maxCues) {
+            if (cueCount.load(std::memory_order_relaxed) > cfg.maxCues) {
                 // Bounded history: a stream that never signals a clear must not
                 // grow the cue set without limit.
                 compositor.flush();
-                cueCount = 0;
+                cueCount.store(0, std::memory_order_relaxed);
             }
         }
     }
@@ -570,6 +686,7 @@ struct SubtitleService::Impl {
     void compose() {
         SubtitleClockSample sample;
         SubtitleKey captured;
+        uint64_t withdrawal = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             sample = clock;
@@ -577,6 +694,9 @@ struct SubtitleService::Impl {
             // a render that started before a seek can never be published under
             // the identity that seek installed.
             captured = key;
+            // A withdrawal (seek, off) during the render drops it: the caller has
+            // already taken the pixels away and must not see them come back.
+            withdrawal = withdrawals;
             if (selected < 0 || !decoder) return;
         }
         if (!sample.hasPresentation) return;
@@ -613,11 +733,13 @@ struct SubtitleService::Impl {
         } else {
             ++composeEmpty;
         }
-        if (!(captured == key)) {
-            // The identity moved while this frame was being composed: it shows a
-            // picture that is already gone, so it is dropped rather than
-            // published (the identity change published its own cleared frame).
+        if (!(captured == key) || withdrawal != withdrawals) {
+            // The identity moved (or the pixels were withdrawn) while this frame
+            // was being composed: it shows a picture that is already gone, so it
+            // is dropped rather than published (the identity change and the
+            // withdrawal each published their own cleared frame).
             ++staleRejected;
+            cuesDirty = true;
             return;
         }
         composedClock = sample;
@@ -648,6 +770,10 @@ struct SubtitleService::Impl {
         // re-evaluated.
         composedClock.hasPresentation = false;
         std::lock_guard<std::mutex> lock(mutex);
+        publishClearedLocked();
+    }
+
+    void publishClearedLocked() {
         SubtitleFrame frame;
         frame.key = key;
         // A clear is not a render: the serial stays where the last picture left
@@ -662,13 +788,6 @@ struct SubtitleService::Impl {
         error = kind;
         errorDetail = detail;
     }
-
-    struct Pending {
-        bool has = false;
-        StreamInfo stream;
-        std::unique_ptr<SubtitleDecoder> decoder;
-        bool off = false;
-    };
 
     MediaIo& io;
     const Config cfg;
@@ -686,16 +805,34 @@ struct SubtitleService::Impl {
     SubtitleCompositor compositor;
     StreamInfo stream;
     bool hasStream = false;
-    uint64_t cueCount = 0;
+    // The cue history the compositor holds. ONE owner: the worker is the only
+    // writer (it owns the compositor this counts); the frame thread only loads
+    // it. Atomic so a reader can never see a torn or reordered value; relaxed
+    // because the count is published evidence, never a synchronization point.
+    std::atomic<uint64_t> cueCount{0};
     bool cuesDirty = false;
     bool fontFailureReported = false;
-    std::string fontFailure; // why the packaged face is unusable, if it is
+    // Why the packaged face is unusable: written by the worker on the install
+    // path and read by it on the same path, never by the frame thread.
+    std::string fontFailure;
     SubtitleClockSample composedClock;
 
     // Published state (guarded by mutex).
     Pending pending;
+    // Bumped by every admission and every disable: the install that belongs to
+    // an older one never publishes.
+    uint64_t admissionSerial = 0;
+    // Bumped whenever the pixels are withdrawn (seek, off, failure): a render in
+    // flight compares it and drops its frame.
+    uint64_t withdrawals = 0;
     SubtitleClockSample clock;
     int selected = -1;
+    // The stream an install in flight is for (-1 = none): `selected` never moves
+    // before the install is ready, this says what is being installed.
+    int installing = -1;
+    // The committed selection's stream, kept so a refused selection can put the
+    // producer back on the track that is still applied.
+    StreamInfo committedStream;
     std::string backend = "none";
     std::string degradation;
     SubtitleKey key;
@@ -705,6 +842,9 @@ struct SubtitleService::Impl {
     bool hasReady = false;
     // Composed pictures only: the plain /state serial, monotonic across clears.
     uint64_t renderSerial = 0;
+    // The serial the display path accepted for drawing: `visible` is only
+    // published for a picture it took.
+    uint64_t presentedSerial = 0;
     uint64_t staleRejected = 0;
     // The chain counters published under /state (see State::Diagnostics).
     SubtitleIoState ioState;
@@ -748,6 +888,10 @@ bool SubtitleService::addFont(const std::string& name, const std::string& data,
 
 void SubtitleService::setClock(const SubtitleClockSample& sample) { impl_->setClock(sample); }
 
+void SubtitleService::withdraw() { impl_->withdraw(); }
+
+void SubtitleService::present(uint64_t renderSerial) { impl_->present(renderSerial); }
+
 bool SubtitleService::takeFrame(SubtitleFrame& out) { return impl_->takeFrame(out); }
 
 SubtitleFrame SubtitleService::frame() const { return impl_->currentFrame(); }
@@ -760,6 +904,8 @@ std::string subtitleStateJson(const SubtitleService::State& state) {
     nlohmann::json out;
     out["selected"] = state.selected >= 0 ? nlohmann::json(state.selected) : nlohmann::json(nullptr);
     out["backend"] = state.backend;
+    out["installing"] = state.installing >= 0 ? nlohmann::json(state.installing)
+                                              : nlohmann::json(nullptr);
     out["revision"] = state.revision;
     out["clockNs"] = state.clock.hasPresentation ? nlohmann::json(state.clock.presentationNs)
                                                  : nlohmann::json(nullptr);
@@ -772,6 +918,9 @@ std::string subtitleStateJson(const SubtitleService::State& state) {
                                        {"h", state.height}}
                       : nlohmann::json(nullptr);
     out["renderSerial"] = state.renderSerial;
+    // The serial the display path took: equal to renderSerial while a picture is
+    // really on screen, behind it when nothing has drawn it yet.
+    out["presentedSerial"] = state.presentedSerial;
     out["staleRejected"] = state.staleRejected;
     // The chain, counted separately: a zero here is a fact (nothing was read,
     // decoded or composed), never a missing field.

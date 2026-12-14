@@ -332,4 +332,62 @@ TEST_CASE("subtitle compositor: the render serial advances only for an active cu
     CHECK(fixture.compositor.activeCues(2000000000) == 0); // end is exclusive
 }
 
+
+TEST_CASE("subtitle compositor: a downscaled bitmap cue keeps its last word") {
+    // The bitmap is authored on a canvas twice the video's: position, extent and
+    // pixels all have to be scaled, or the cue is placed short and its right half
+    // (its final word) is cut off by the frame edge.
+    player::SubtitleCompositor compositor;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    player::SubtitleCompositor::Config config;
+    config.width = 320;
+    config.height = 180;
+    config.sourceWidth = 640;
+    config.sourceHeight = 360;
+    REQUIRE(compositor.open(config, error, detail));
+
+    // 200x60 at (400, 300) on the 640x360 canvas: the fixture's "two words", the
+    // first 180 columns green and the last 20 red.
+    player::SubtitleBitmapRect cue;
+    cue.x = 400;
+    cue.y = 300;
+    cue.w = 200;
+    cue.h = 60;
+    cue.startMs = 0;
+    cue.durationMs = 2000;
+    cue.rgba.assign((size_t)cue.w * cue.h * 4u, 0);
+    for (int y = 0; y < cue.h; ++y) {
+        for (int x = 0; x < cue.w; ++x) {
+            uint8_t* px = cue.rgba.data() + ((size_t)y * cue.w + x) * 4u;
+            px[0] = x < cue.w - 20 ? 0 : 255;
+            px[1] = x < cue.w - 20 ? 255 : 0;
+            px[2] = 0;
+            px[3] = 255;
+        }
+    }
+    REQUIRE(compositor.addBitmapCue(cue, error, detail));
+
+    const player::SubtitleFrame frame = compositor.render(500000000);
+    REQUIRE(frame.visible);
+    // Position and extent are the source rect scaled by the canvas ratio.
+    CHECK(frame.x == 200);
+    CHECK(frame.y == 150);
+    CHECK(frame.width == 100);
+    CHECK(frame.height == 30);
+    CHECK(frame.x + frame.width <= config.width);
+    CHECK(frame.y + frame.height <= config.height);
+    // The final word (the red tail) is inside the composed frame, at its right
+    // edge, instead of being cut off past the canvas.
+    const uint8_t* tail = pixelAt(frame, frame.x + frame.width - 1, frame.y + frame.height / 2);
+    REQUIRE(tail != nullptr);
+    CHECK(tail[3] == 255);
+    CHECK(tail[0] > 200);  // red
+    CHECK(tail[1] < 60);
+    const uint8_t* head = pixelAt(frame, frame.x + 5, frame.y + frame.height / 2);
+    REQUIRE(head != nullptr);
+    CHECK(head[1] > 200); // green
+    CHECK(head[0] < 60);
+}
+
 #endif // SILO_HAVE_LIBASS

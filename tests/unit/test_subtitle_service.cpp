@@ -3,7 +3,9 @@
 #if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_LIBASS)
 
 #include <chrono>
+#include <condition_variable>
 #include <deque>
+#include <mutex>
 #include <filesystem>
 #include <functional>
 #include <optional>
@@ -127,12 +129,41 @@ bool waitUntil(const std::function<bool()>& done, std::chrono::milliseconds time
     return done();
 }
 
+// The frame thread's two steps for one overlay: take the composed frame, hand it
+// to the display owner, and tell the service which serial that owner took. Only
+// the second step makes a picture visible, so every test that asserts a cue is
+// on screen performs both.
+bool takePresented(player::SubtitleService& service, player::SubtitleFrame& out) {
+    if (!service.takeFrame(out)) return false;
+    service.present(out.renderSerial);
+    return true;
+}
+
+// A track that carries its own pixels: admissible and installable with no face,
+// which is what a lane test that is not about fonts needs.
+player::StreamInfo bitmapTrack(int index) {
+    player::StreamInfo track;
+    track.kind = player::StreamKind::Subtitle;
+    track.index = index;
+    track.codecName = "pgssub";
+    return track;
+}
+
 // A producer whose subtitle lane the test scripts: it decides which identity a
 // cue carries, so a packet of a superseded identity can be handed to the
-// service (the real worker clears its lane at the same instant).
+// service (the real worker clears its lane at the same instant). It can also
+// park the worker inside a lane read, which is the only way to order a second
+// admission between an install and the publish that would claim it.
 struct ScriptedSubtitleIo final : public player::MediaIo {
-    player::SubtitleIoState state;
-    std::deque<player::IoSubtitlePacket> lane;
+    mutable std::mutex mutex;
+    mutable std::condition_variable cv;
+    // The thread that admitted the selection; the worker is any other thread.
+    mutable std::thread::id owner;
+    mutable bool parked = false;
+    mutable bool releaseRequested = false;
+    mutable int parksLeft = 0;
+    player::SubtitleIoState state;             // guarded by mutex
+    std::deque<player::IoSubtitlePacket> lane; // guarded by mutex
 
     bool open(player::AttemptKey, std::string) override { return true; }
     bool prepare(player::AttemptKey, player::IoSelection) override { return true; }
@@ -143,19 +174,65 @@ struct ScriptedSubtitleIo final : public player::MediaIo {
         return std::nullopt;
     }
     bool selectSubtitle(player::AttemptKey key, int streamIndex) override {
+        std::lock_guard<std::mutex> lock(mutex);
+        owner = std::this_thread::get_id();
         state.key = player::SubtitleKey{key.session, key.segment, state.key.revision + 1};
         state.streamIndex = streamIndex;
         return true;
     }
     std::optional<player::IoSubtitlePacket> pollSubtitlePacket() override {
+        std::lock_guard<std::mutex> lock(mutex);
         if (lane.empty()) return std::nullopt;
         player::IoSubtitlePacket out = std::move(lane.front());
         lane.pop_front();
         return out;
     }
-    player::SubtitleIoState subtitleState() const override { return state; }
+    player::SubtitleIoState subtitleState() const override {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (parksLeft > 0 && std::this_thread::get_id() != owner) {
+            if (--parksLeft == 0) parked = true;
+            cv.wait(lock, [&] { return releaseRequested; });
+        }
+        return state;
+    }
     void cancel(player::AttemptKey) noexcept override {}
     void close(player::AttemptKey) noexcept override {}
+
+    // Park the worker in its next lane read. The admitting thread is never
+    // parked, so a test scripts both sides of the install deterministically.
+    void parkWorker() {
+        std::lock_guard<std::mutex> lock(mutex);
+        parksLeft = 1;
+        parked = false;
+        releaseRequested = false;
+    }
+    bool workerParked() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return parked;
+    }
+    void releaseWorker() {
+        std::lock_guard<std::mutex> lock(mutex);
+        releaseRequested = true;
+        cv.notify_all();
+    }
+    // The lane's own script: identity, counters and queued cues.
+    player::SubtitleKey laneKey() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return state.key;
+    }
+    void advanceLaneIdentity() {
+        std::lock_guard<std::mutex> lock(mutex);
+        state.key.revision += 1;
+    }
+    void publishLaneCounts(uint64_t produced, uint64_t lastSequence) {
+        std::lock_guard<std::mutex> lock(mutex);
+        state.produced = produced;
+        state.lastSequence = lastSequence;
+    }
+    void pushLaneCue(player::IoSubtitlePacket packet) {
+        std::lock_guard<std::mutex> lock(mutex);
+        lane.push_back(std::move(packet));
+    }
 };
 
 } // namespace
@@ -172,14 +249,15 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     player::SelectionResult result;
     REQUIRE(service.select(harness.key, streamInfo, result));
     REQUIRE(harness.prepare());
-    CHECK(result.applied == harness.subtitle);
-    CHECK(result.appliedKnown);
     CHECK(result.error.empty());
+    // Admission is not application: the track becomes the selected one when the
+    // worker has installed it (decoder, face and renderer ready).
+    REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
 
     // Presentation inside the bottom cue (spike-subs.mkv: 0.5-2.5 s).
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
-    const bool composed = harness.pump([&] { return service.takeFrame(frame) && frame.visible; });
+    const bool composed = harness.pump([&] { return takePresented(service, frame) && frame.visible; });
 
     REQUIRE_MESSAGE(composed, "no visible subtitle frame was composed");
     CHECK(frame.key == service.state().key);
@@ -241,16 +319,27 @@ TEST_CASE("a subtitle selected mid-playback still receives the next cue") {
 
     player::SelectionResult result;
     REQUIRE(service.select(harness.key, *track, result));
-    CHECK(result.applied == harness.subtitle);
     CHECK(result.error.empty());
+    REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
 
     // The next cue due after the selection begins at 6.5 s. It is already behind
     // the read position, which must not matter: the selection is served the cues
-    // the producer retained instead of being silent until the next read.
+    // the producer retained instead of being silent until the next read. A frame
+    // composed for the clock the selection was installed at (3 s) is skipped: the
+    // case is about the cue due at the clock that moved.
     service.setClock(clockAt(7000000000));
     player::SubtitleFrame frame;
-    const bool composed =
-        harness.pump([&] { return service.takeFrame(frame) && frame.visible; }, 5000ms);
+    const bool composed = harness.pump(
+        [&] {
+            player::SubtitleFrame seen;
+            while (takePresented(service, seen))
+                if (seen.visible && seen.cueStartMs == 6500) {
+                    frame = seen;
+                    return true;
+                }
+            return false;
+        },
+        5000ms);
     REQUIRE_MESSAGE(composed, "no cue was composed after a mid-playback selection");
     CHECK(frame.cueStartMs == 6500);
     CHECK(frame.cueEndMs == 11000);
@@ -294,8 +383,13 @@ TEST_CASE("the diagnostics count packets, decodes and compositions separately") 
     player::SelectionResult result;
     REQUIRE(service.select(harness.key, *track, result));
     service.setClock(clockAt(7000000000));
+    // The span being counted is the one the last compose produced at the clock
+    // that moved, not a frame the worker composed for the clock it was installed
+    // at.
+    REQUIRE(harness.pump(
+        [&] { return service.state().diagnostics.lastCueEndNs == 11000000000LL; }, 5000ms));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }, 5000ms));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }, 5000ms));
 
     const player::SubtitleService::State::Diagnostics d = service.state().diagnostics;
     // The demuxer read every cue of the file; the selection handed a window of
@@ -339,13 +433,13 @@ TEST_CASE("a stale-key subtitle packet is dropped and counted") {
     track.codecName = "subrip";
     player::SelectionResult result;
     REQUIRE(service.select(player::AttemptKey{7, 1, 0}, track, result));
+    CHECK(result.error.empty());
 
     // The identity the packet was produced for is superseded before the service
     // reads it (a seek's new segment, on the real producer).
-    const player::SubtitleKey stale = io.state.key;
-    io.state.key.revision += 1;
-    REQUIRE(waitUntil(
-        [&] { return service.state().revision == io.state.key.revision; }, 5000ms));
+    const player::SubtitleKey stale = io.laneKey();
+    io.advanceLaneIdentity();
+    REQUIRE(waitUntil([&] { return service.state().revision == io.laneKey().revision; }, 5000ms));
     player::IoSubtitlePacket packet;
     packet.key = stale;
     packet.packet.kind = player::StreamKind::Subtitle;
@@ -355,9 +449,8 @@ TEST_CASE("a stale-key subtitle packet is dropped and counted") {
     packet.packet.durationNs = 2000000000;
     packet.packet.data =
         std::make_shared<const std::string>("1\n00:00:01,000 --> 00:00:03,000\nSTALE\n");
-    io.state.produced = 1;
-    io.state.lastSequence = 1;
-    io.lane.push_back(std::move(packet));
+    io.publishLaneCounts(1, 1);
+    io.pushLaneCue(std::move(packet));
 
     REQUIRE(waitUntil([&] { return service.state().diagnostics.packetsDroppedStale > 0; }, 5000ms));
     const player::SubtitleService::State state = service.state();
@@ -389,7 +482,7 @@ TEST_CASE("subtitle service: a paused clock freezes the overlay") {
 
     service.setClock(clockAt(900000000, /*playing=*/true));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
     const uint64_t whilePlaying = service.state().renderSerial;
     CHECK(whilePlaying > 0);
 
@@ -400,7 +493,7 @@ TEST_CASE("subtitle service: a paused clock freezes the overlay") {
     const auto deadline = std::chrono::steady_clock::now() + 200ms;
     player::SubtitleFrame paused;
     while (std::chrono::steady_clock::now() < deadline) {
-        if (service.takeFrame(paused) && paused.renderSerial > whilePlaying) recomposed = true;
+        if (takePresented(service, paused) && paused.renderSerial > whilePlaying) recomposed = true;
         std::this_thread::sleep_for(2ms);
     }
     CHECK_FALSE(recomposed);
@@ -410,7 +503,7 @@ TEST_CASE("subtitle service: a paused clock freezes the overlay") {
     service.setClock(clockAt(1200000000, /*playing=*/true));
     player::SubtitleFrame resumed;
     REQUIRE(harness.pump([&] {
-        return service.takeFrame(resumed) && resumed.renderSerial > whilePlaying;
+        return takePresented(service, resumed) && resumed.renderSerial > whilePlaying;
     }, 5000ms));
     CHECK(resumed.visible);
 
@@ -433,7 +526,7 @@ TEST_CASE("subtitle service: seek removes the old cue before a new image can app
 
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
     const player::SubtitleKey before = frame.key;
 
     // Seek: the A/V segment advances. The producer also advances the subtitle
@@ -443,7 +536,7 @@ TEST_CASE("subtitle service: seek removes the old cue before a new image can app
     CHECK(harness.pump([&] { return service.state().key.segment == next.segment; }));
 
     player::SubtitleFrame afterSeek;
-    CHECK(service.takeFrame(afterSeek));
+    CHECK(takePresented(service, afterSeek));
     CHECK_FALSE(afterSeek.visible);         // cleared, not the old cue
     CHECK(afterSeek.key.segment == next.segment);
     CHECK(afterSeek.key != before);
@@ -451,7 +544,7 @@ TEST_CASE("subtitle service: seek removes the old cue before a new image can app
     // No frame composed afterwards ever carries the superseded identity.
     bool staleFrame = false;
     player::SubtitleFrame seen;
-    while (service.takeFrame(seen))
+    while (takePresented(service, seen))
         if (seen.key == before) staleFrame = true;
     CHECK_FALSE(staleFrame);
 
@@ -473,12 +566,12 @@ TEST_CASE("subtitle service: subtitle off clears the overlay") {
     REQUIRE(harness.prepare());
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
 
     REQUIRE(service.disable(harness.key, result));
     CHECK(result.applied == -1);
     player::SubtitleFrame cleared;
-    REQUIRE(harness.pump([&] { return service.takeFrame(cleared) && !cleared.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, cleared) && !cleared.visible; }));
     CHECK(service.state().selected == -1);
     CHECK(service.state().backend == "none");
     CHECK_FALSE(service.state().visible);
@@ -506,7 +599,7 @@ TEST_CASE("subtitle service: failed initialization retains the previous selectio
     // install), so a later refused request is the only thing that can set an
     // error state and the check below is not racing the install.
     player::SubtitleFrame installed;
-    REQUIRE(harness.pump([&] { return service.takeFrame(installed); }));
+    REQUIRE(harness.pump([&] { return takePresented(service, installed); }));
 
     // A video track is not a subtitle: refused, previous selection untouched.
     player::SelectionResult refused;
@@ -647,7 +740,7 @@ TEST_CASE("subtitle service: teardown joins the worker with a selection live") {
         REQUIRE(harness.prepare());
         service.setClock(clockAt(1000000000));
         player::SubtitleFrame frame;
-        REQUIRE(harness.pump([&] { return service.takeFrame(frame); }));
+        REQUIRE(harness.pump([&] { return takePresented(service, frame); }));
         // Destroyed with work outstanding: the thread is joined, no state is
         // read after it exits (the sanitizer build runs this same case).
     }
@@ -690,7 +783,7 @@ TEST_CASE("subtitle service: stop joins the worker before the producer closes") 
     REQUIRE(harness.prepare());
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
 
     // stop() returns only once the worker is joined: the producer it reads from
     // is closed afterwards, so no subtitle thread can touch a torn-down lane.
@@ -705,12 +798,12 @@ TEST_CASE("subtitle service: stop joins the worker before the producer closes") 
     // A joined worker composes nothing more: the overlay stays where it was and
     // no new frame can appear after the join.
     player::SubtitleFrame after;
-    while (service.takeFrame(after)) {
+    while (takePresented(service, after)) {
     }
     const uint64_t serial = service.state().renderSerial;
     std::this_thread::sleep_for(60ms);
     CHECK(service.state().renderSerial == serial);
-    CHECK_FALSE(service.takeFrame(after));
+    CHECK_FALSE(takePresented(service, after));
 }
 
 TEST_CASE("subtitle service: a render is published only under the identity it was composed for") {
@@ -726,7 +819,7 @@ TEST_CASE("subtitle service: a render is published only under the identity it wa
     REQUIRE(harness.prepare());
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
     // The picture and the identity it is published under are the same one.
     CHECK(frame.key == service.state().key);
 
@@ -739,7 +832,7 @@ TEST_CASE("subtitle service: a render is published only under the identity it wa
     player::SubtitleFrame cleared;
     REQUIRE(harness.pump([&] {
         player::SubtitleFrame seen;
-        while (service.takeFrame(seen))
+        while (takePresented(service, seen))
             if (!seen.visible && seen.key.segment == next.segment) {
                 cleared = seen;
                 return true;
@@ -750,7 +843,7 @@ TEST_CASE("subtitle service: a render is published only under the identity it wa
 
     for (int i = 0; i < 40; ++i) {
         player::SubtitleFrame seen;
-        while (service.takeFrame(seen)) {
+        while (takePresented(service, seen)) {
             CHECK(seen.key.segment == next.segment);
             CHECK_FALSE(seen.visible);
         }
@@ -777,7 +870,7 @@ TEST_CASE("subtitle service: an inactive cue publishes null cue fields without a
 
     service.setClock(clockAt(1000000000)); // inside the fixture's first cue
     player::SubtitleFrame frame;
-    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }));
     const uint64_t composed = service.state().renderSerial;
     REQUIRE(composed > 0);
     const player::SubtitleService::State::Diagnostics shown = service.state().diagnostics;
@@ -789,7 +882,7 @@ TEST_CASE("subtitle service: an inactive cue publishes null cue fields without a
     player::SubtitleFrame cleared;
     REQUIRE(harness.pump(
         [&] {
-            return service.takeFrame(cleared) && !cleared.visible &&
+            return takePresented(service, cleared) && !cleared.visible &&
                    cleared.renderSerial == composed;
         },
         5000ms));
@@ -877,6 +970,247 @@ TEST_CASE("subtitle evidence is published with nulls where unknown") {
     const nlohmann::json player = nlohmann::json::parse(playerJson);
     REQUIRE(player.contains("subtitles"));
     CHECK(player["subtitles"] == published);
+}
+
+
+TEST_CASE("subtitle service: a selection is applied only after its decoder and face are ready") {
+    ScriptedSubtitleIo io;
+    player::SubtitleService service(io, serviceConfig());
+    const player::AttemptKey key{23, 1, 0};
+    // The worker is parked in its next lane read: the admission is published and
+    // nothing of it can have been installed yet, so this is not a race.
+    io.parkWorker();
+    player::SelectionResult result;
+    REQUIRE(service.select(key, bitmapTrack(2), result));
+    REQUIRE(waitUntil([&] { return io.workerParked(); }, 5000ms));
+
+    // Requested, not applied: the previous state is still the published one and
+    // the install in flight is named as such.
+    CHECK(result.requested == 2);
+    CHECK(result.applied == -1);
+    CHECK_FALSE(result.appliedKnown);
+    CHECK(result.error.empty());
+    const player::SubtitleService::State pending = service.state();
+    CHECK(pending.selected == -1);
+    CHECK(pending.installing == 2);
+    CHECK(pending.backend == "none");
+
+    io.releaseWorker();
+    REQUIRE(waitUntil([&] { return service.state().selected == 2; }, 5000ms));
+    const player::SubtitleService::State installed = service.state();
+    CHECK(installed.installing == -1);
+    CHECK(installed.backend == "bitmap");
+    CHECK(installed.error == player::SubtitleError::None);
+    const nlohmann::json published = nlohmann::json::parse(player::subtitleStateJson(installed));
+    CHECK(published["selected"] == 2);
+    CHECK(published["installing"].is_null());
+
+    service.stop();
+}
+
+TEST_CASE("subtitle service: a replacement selection owns the publish of an install in flight") {
+    ScriptedSubtitleIo io;
+    player::SubtitleService service(io, serviceConfig());
+    const player::AttemptKey key{24, 1, 0};
+    io.parkWorker();
+    player::SelectionResult first;
+    REQUIRE(service.select(key, bitmapTrack(4), first));
+    REQUIRE(waitUntil([&] { return io.workerParked(); }, 5000ms));
+    CHECK(service.state().selected == -1);
+    CHECK(service.state().backend == "none");
+
+    // A replacement arrives while the first install is in flight: the first one
+    // can neither be installed nor publish its backend under the new selection.
+    player::SelectionResult second;
+    REQUIRE(service.select(key, bitmapTrack(5), second));
+    CHECK(service.state().backend == "none");
+    io.releaseWorker();
+    REQUIRE(waitUntil([&] { return service.state().selected == 5; }, 5000ms));
+    const player::SubtitleService::State state = service.state();
+    CHECK(state.installing == -1);
+    CHECK(state.backend == "bitmap");
+    CHECK(state.error == player::SubtitleError::None);
+
+    service.stop();
+}
+
+TEST_CASE("subtitle service: a selection that fails to install keeps the previous track running") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 125));
+    REQUIRE(harness.subtitle >= 0);
+    const player::StreamInfo* track = streamOf(*harness.media, player::StreamKind::Subtitle);
+    REQUIRE(track != nullptr);
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *track, result));
+    REQUIRE(harness.prepare());
+    REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
+    service.setClock(clockAt(1000000000));
+    player::SubtitleFrame shown;
+    REQUIRE(harness.pump([&] { return takePresented(service, shown) && shown.visible; }));
+    REQUIRE(service.state().visible);
+
+    // The same stream, with a header this layer has to drop: the install cannot
+    // be ready, so it must not be applied.
+    player::StreamInfo broken = *track;
+    broken.extradata.assign(300u * 1024u, 'a');
+    player::SelectionResult refused;
+    REQUIRE(service.select(harness.key, broken, refused));
+    REQUIRE(harness.pump(
+        [&] { return service.state().error == player::SubtitleError::Oversized; }, 5000ms));
+
+    const player::SubtitleService::State failed = service.state();
+    // The running track is still the applied one, with its own backend: the
+    // refused selection never claimed it.
+    CHECK(failed.selected == harness.subtitle);
+    CHECK(failed.backend == "ass");
+    CHECK_FALSE(failed.errorDetail.empty());
+    // The producer was put back on it, so it keeps receiving cues: the cue due at
+    // this clock composes again instead of the track going silent.
+    player::SubtitleFrame again;
+    REQUIRE(harness.pump([&] { return takePresented(service, again) && again.visible; }, 5000ms));
+    CHECK(again.cueStartMs == 500);
+    CHECK(service.state().selected == harness.subtitle);
+    // ... and the reason it failed is still published, not overwritten by the
+    // restore that followed it.
+    CHECK(service.state().error == player::SubtitleError::Oversized);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: the cue count is only published by its owner") {
+    const std::string path = fixture("subs-dense.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 126));
+    REQUIRE(harness.subtitle >= 0);
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(3000000000));
+    REQUIRE(harness.pump([&] { return harness.worker.subtitleState().endOfInput; }));
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+
+    // The frame thread reads the count while the worker adds cues to the history
+    // it alone writes. Every read is a whole count (no torn value) and it never
+    // goes backwards while cues are only being added.
+    size_t previous = 0;
+    size_t previousSettled = 0;
+    bool regressed = false;
+    bool settled = false;
+    const auto deadline = std::chrono::steady_clock::now() + 5000ms;
+    while (std::chrono::steady_clock::now() < deadline) {
+        const size_t observed = service.state().cues;
+        if (observed < previous) regressed = true;
+        previous = observed;
+        if (observed > 1 && observed == previousSettled) {
+            settled = true;
+            break;
+        }
+        previousSettled = observed;
+        std::this_thread::sleep_for(1ms);
+    }
+    CHECK_FALSE(regressed);
+    CHECK(settled);
+    CHECK(previous > 1);
+    CHECK(previous <= player::SubtitleService::Config{}.maxCues);
+    CHECK(service.state().cues == previous);
+    // The count is the history the compositor actually holds, not a second tally.
+    CHECK(service.state().cues == service.state().diagnostics.packetsDecoded);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: a withdrawal clears the pixels on the same call") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 127));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000));
+    player::SubtitleFrame shown;
+    REQUIRE(harness.pump([&] { return takePresented(service, shown) && shown.visible; }));
+    const uint64_t serial = service.state().renderSerial;
+
+    // The frame thread withdraws: the cleared overlay is the very next frame, on
+    // this call, without a clock change and without waiting for the worker.
+    service.withdraw();
+    player::SubtitleFrame cleared;
+    REQUIRE(service.takeFrame(cleared));
+    CHECK_FALSE(cleared.visible);
+    CHECK(cleared.key == service.state().key);
+    CHECK(cleared.renderSerial == serial); // a clear is not a render
+    CHECK_FALSE(service.state().visible);
+
+    // And a render that was in flight cannot put the cue back afterwards.
+    const auto until = std::chrono::steady_clock::now() + 120ms;
+    while (std::chrono::steady_clock::now() < until) {
+        player::SubtitleFrame seen;
+        while (takePresented(service, seen)) CHECK_FALSE(seen.visible);
+        CHECK_FALSE(service.state().visible);
+        std::this_thread::sleep_for(2ms);
+    }
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+}
+
+TEST_CASE("subtitle service: visibility requires a display that took the frame") {
+    const std::string path = fixture("spike-subs.mkv");
+    REQUIRE_FALSE(path.empty());
+    Harness harness;
+    REQUIRE(harness.open(path, 128));
+
+    player::SubtitleService service(harness.worker, serviceConfig());
+    player::SelectionResult result;
+    REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
+                           result));
+    REQUIRE(harness.prepare());
+    service.setClock(clockAt(1000000000));
+
+    // Composed, and taken by nobody: the pixels are not on screen, so the state
+    // says so and names the serial that is missing its presentation.
+    player::SubtitleFrame frame;
+    REQUIRE(harness.pump([&] { return service.takeFrame(frame) && frame.visible; }));
+    const player::SubtitleService::State composed = service.state();
+    CHECK(composed.renderSerial == frame.renderSerial);
+    CHECK(composed.presentedSerial != frame.renderSerial);
+    CHECK_FALSE(composed.visible);
+    const nlohmann::json before = nlohmann::json::parse(player::subtitleStateJson(composed));
+    CHECK(before["visible"] == false);
+    CHECK(before["rect"].is_null());
+
+    // The display owner took that serial: only now is the cue visible, with its
+    // placement and span, and /state shows the serial that carried it.
+    service.present(frame.renderSerial);
+    const player::SubtitleService::State shown = service.state();
+    CHECK(shown.visible);
+    CHECK(shown.presentedSerial == frame.renderSerial);
+    CHECK(shown.width == frame.width);
+    CHECK(shown.cueStartNs == 500000000);
+    const nlohmann::json after = nlohmann::json::parse(player::subtitleStateJson(shown));
+    CHECK(after["visible"] == true);
+    CHECK(after["presentedSerial"] == frame.renderSerial);
+    CHECK(after["rect"]["w"] == frame.width);
+
+    service.stop();
+    harness.worker.close(harness.key);
+    CHECK(harness.worker.waitClosed(harness.key, 10000ms));
 }
 
 #endif // SILO_HAVE_FFMPEG && SILO_HAVE_LIBASS

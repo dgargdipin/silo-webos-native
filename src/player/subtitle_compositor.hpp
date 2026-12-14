@@ -68,6 +68,11 @@ public:
     ~SubtitleCompositor();
     SubtitleCompositor(const SubtitleCompositor&) = delete;
     SubtitleCompositor& operator=(const SubtitleCompositor&) = delete;
+    // A track is proven on a candidate compositor and installed by taking it:
+    // nothing the committed selection already holds is torn down by an install
+    // that has not succeeded yet.
+    SubtitleCompositor(SubtitleCompositor&& other) noexcept;
+    SubtitleCompositor& operator=(SubtitleCompositor&& other) noexcept;
 
     bool open(const Config& cfg, SubtitleError& error, std::string& detail);
     void close();

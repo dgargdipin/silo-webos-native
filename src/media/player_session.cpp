@@ -416,6 +416,9 @@ bool PlayerSession::seekToNs(int64_t targetNs) {
         publish();
         return false;
     }
+    // The cue on screen belongs to the picture the attempt just left: the pixels
+    // go away on this call, not on the next composed frame.
+    withdrawSubtitleOverlay();
     // The seek is a new segment of the same session: the close this attempt
     // still owes is requested and awaited with the key the core now posts.
     key_ = core_->attemptKey();
@@ -468,6 +471,10 @@ bool PlayerSession::disableSubtitles() {
     player::SelectionResult result;
     const bool disabled = subtitle_->disable(key_, result);
     subtitleSelection_ = result;
+    // Off is admitted, so the picture goes away here: the cleared frame the
+    // service published is handed to the display on this call.
+    pumpSubtitleOverlay();
+    snapshot_.subtitles = subtitle_->state();
     return disabled;
 }
 
@@ -522,20 +529,29 @@ std::string PlayerSession::subtitleStateJson() const {
 
 void PlayerSession::syncSubtitles() {
     if (!subtitle_) return;
+    subtitle_->setClock(subtitleClock());
+    // The overlay is handed to the display owner first: `visible` is only
+    // published for a picture that display took, so the state read below cannot
+    // claim pixels nobody received.
+    pumpSubtitleOverlay();
     player::SelectionResult observed = subtitleSelection_;
     const player::SubtitleService::State state = subtitle_->state();
     observed.applied = state.selected;
     observed.appliedKnown = state.selected >= 0;
     observed.revision = state.revision;
     subtitleSelection_ = observed;
-    subtitle_->setClock(subtitleClock());
     snapshot_.subtitles = state;
-    pumpSubtitleOverlay();
 }
 
 void PlayerSession::setSubtitleOverlaySink(
     std::function<void(const player::SubtitleFrame&)> sink) {
     subtitleOverlaySink_ = std::move(sink);
+}
+
+void PlayerSession::withdrawSubtitleOverlay() {
+    if (!subtitle_) return;
+    subtitle_->withdraw();
+    pumpSubtitleOverlay();
 }
 
 void PlayerSession::pumpSubtitleOverlay() {
@@ -545,6 +561,9 @@ void PlayerSession::pumpSubtitleOverlay() {
     player::SubtitleFrame frame;
     if (!subtitle_->takeFrame(frame)) return;
     subtitleOverlaySink_(frame);
+    // The display owner accepted these pixels for drawing: only now is the
+    // overlay visible, and the serial it took is what /state can be held to.
+    subtitle_->present(frame.renderSerial);
 }
 
 player::PipelineStats PlayerSession::pipelineStats() const {    if (core_) return core_->pipelineStats();
@@ -600,6 +619,9 @@ bool PlayerSession::stop(std::string& cleanupError, SessionOutcome reason) {
     // LIFETIME: stop admission, wake and JOIN the subtitle worker here, before
     // the media attempt it reads from is torn down below. stop() returns only
     // once that thread is gone, so no subtitle work can touch a closed producer.
+    // The pixels go first: the display must not keep a cue of a session that is
+    // ending.
+    withdrawSubtitleOverlay();
     if (subtitle_) subtitle_->stop();
 
     std::string unloadError;

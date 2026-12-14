@@ -100,7 +100,11 @@ TEST_CASE("m4 session selects subtitles without touching the A/V attempt") {
 
     REQUIRE(session.selectSubtitle(subtitle->index));
     CHECK(session.subtitleSelection().requested == subtitle->index);
-    CHECK(session.subtitleSelection().applied == subtitle->index);
+    // Admission is not application: `applied` moves once the worker has installed
+    // the track (decoder, face and renderer ready).
+    REQUIRE(runUntil(session, [&] {
+        return session.subtitleSelection().applied == subtitle->index;
+    }));
     CHECK(session.subtitleSelection().appliedKnown);
     CHECK(session.subtitleSelection().revision > 0);
     CHECK(session.subtitleSelection().error.empty());
