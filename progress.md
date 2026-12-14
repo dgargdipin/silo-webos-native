@@ -1212,3 +1212,25 @@ sends no validator. `resourceIdentity()` is verified-only (correct), so the
 checkpoint had no key, and nothing told the viewer. The fixture server now sends
 a strong `ETag` (the proof path), and the missing product behaviour - resume on
 explicitly *uncertain* identity, labelled as such - is the next lane.
+
+## 2026-12-14 evening: a real-world remux, and what it exposed
+
+Tried a live TorBox CDN link on the TV: a 2160p DV/HDR HEVC remux with 5 audio
+tracks, 80 subtitle tracks and 24 chapters, over HTTPS ranges.
+
+- the probe read the real container over the WAN: `hevc 3840x2160`, 5 audio,
+  80 subtitle, 24 chapters - the first non-fixture inventory of the project.
+- Play refused: `audio track choice required: flac: no Starfish codec for audio
+  codec: flac` (`disposition: audioChoiceRequired`, outcome userStop, cleanup
+  succeeded). Honest in kind - this TV has no FLAC decoder and the app will not
+  silently substitute a lossy track - but wrong in degree: the release carries
+  five audio tracks, so the chooser should have been offered instead of a
+  dead-end "Cannot play".
+- the Detail screen showed the whole URL with `token=***&filename=***`: secrets
+  correctly hidden, the movie name pointlessly hidden too.
+
+Two follow-ups queued: reach the audio chooser on `AudioChoiceRequired` and
+continue the same open with the chosen index; and a display title from an
+allowlisted `filename=` value with the transport URL kept separate.
+
+Device gate on this build: transport 11/11, chapters 14/14, subtitles 12/12.
