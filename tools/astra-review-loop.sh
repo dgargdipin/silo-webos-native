@@ -1,6 +1,11 @@
 #!/bin/sh
-# Recurring whole-project Astra review. Default cadence is 4 h: the per-lane
-# work stays fast, the project-level oversight stays slow and deliberate.
+# Recurring whole-project Astra review.
+#
+# OFF BY DEFAULT (owner ruling, 2026-12-14): a review costs real money, so the
+# project does NOT run one on a timer. Reviews are deliberate events now:
+#   tools/astra-review.sh            # one whole-project review, on demand
+# and one final in-depth review before release. This loop exists for the case
+# where a long unattended stretch genuinely needs a timer; ask the owner first.
 #   REVIEW_INTERVAL=14400 tools/astra-review-loop.sh
 # Stop with: pkill -f astra-review-loop.sh
 set -eu
