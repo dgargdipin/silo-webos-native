@@ -69,6 +69,13 @@ TEST_CASE("adapter contract: the measured JSON Feed reply is classified") {
           player::FeedResult::Error);
     CHECK(player::classifyFeedResponse(R"({"returnValue":"Ok"junk})") ==
           player::FeedResult::Error);
+    // An escaped key beside a duplicate plain one parses to a success while a
+    // raw scan sees a single member: decoded members decide, and duplicates are
+    // refused (review P0.4).
+    CHECK(player::classifyFeedResponse(R"({"return\u0056alue":"Error","returnValue":"Ok"})") ==
+          player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"Ok","return\u0056alue":"Error"})") ==
+          player::FeedResult::Error);
     CHECK(player::classifyFeedResponse("{\"returnValue\":\"Ok\"") == player::FeedResult::Error);
     CHECK(player::classifyFeedResponse("") == player::FeedResult::Error);
 }

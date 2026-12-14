@@ -1097,22 +1097,33 @@ inline FeedResult classifyFeedResponse(std::string_view response) {
         response.substr(first, response.find_last_not_of(kPad) - first + 1);
     if (token == "Ok") return FeedResult::Ok;
     if (token == "BufferFull") return FeedResult::BufferFull;
-    if (token.size() < 2 || token.front() != '{' || token.back() != '}')
-        return FeedResult::Error;
+    if (token.size() < 2 || token.front() != '{' || token.back() != '}') return FeedResult::Error;
+
+    // Decode the object rather than scanning its bytes: a raw search for
+    // "returnValue" is defeated by an escaped key ("return\u0056alue") next to a
+    // duplicate plain one, which parses to a success while the scan sees a
+    // single key. nlohmann keeps the last duplicate, so duplicates are counted
+    // on the DECODED members with a parser callback and refused.
     nlohmann::json doc;
+    size_t returnValueMembers = 0;
+    size_t totalMembers = 0;
     try {
-        doc = nlohmann::json::parse(token.begin(), token.end());
+        doc = nlohmann::json::parse(
+            token.begin(), token.end(),
+            [&](int, nlohmann::json::parse_event_t event, nlohmann::json& parsed) {
+                if (event != nlohmann::json::parse_event_t::key) return true;
+                if (!parsed.is_string()) return true;
+                ++totalMembers;
+                if (parsed.get_ref<const std::string&>() == "returnValue") ++returnValueMembers;
+                return true;
+            });
     } catch (const nlohmann::json::exception&) {
         return FeedResult::Error;
     }
-    if (!doc.is_object() || doc.size() != 1) return FeedResult::Error;
-    // nlohmann keeps the last of duplicate keys, so a contradictory reply would
-    // otherwise pass with the winning value. One key, once.
-    size_t occurrences = 0;
-    for (size_t at = token.find("\"returnValue\""); at != std::string_view::npos;
-         at = token.find("\"returnValue\"", at + 1))
-        ++occurrences;
-    if (occurrences != 1) return FeedResult::Error;
+    // Exactly one member, named returnValue: unknown, contradictory or nested
+    // replies are errors, never an accepted packet.
+    if (!doc.is_object() || totalMembers != 1 || returnValueMembers != 1)
+        return FeedResult::Error;
     const auto it = doc.find("returnValue");
     if (it == doc.end() || !it->is_string()) return FeedResult::Error;
     const std::string& value = it->get_ref<const std::string&>();

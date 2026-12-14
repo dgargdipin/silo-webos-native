@@ -191,11 +191,23 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
                                   const std::string& sourceUri, int64_t positionNs,
                                   int64_t durationNs, int64_t nowMs) {
     LibraryEntry* e = findEntry(entries_, id);
-    const int64_t effectiveDuration = durationNs > 0 ? durationNs : (e ? e->durationNs : 0);
     const bool observed = positionNs >= 0;
     if (!observed && e) return; // unobserved position never overwrites a resume point
+    const bool durationKnown = durationNs > 0;
+    const int64_t effectiveDuration = durationKnown ? durationNs : (e ? e->durationNs : 0);
     int64_t position = observed ? positionNs : 0;
-    if (effectiveDuration > 0) position = std::min(position, effectiveDuration);
+    // Two different situations, two rules:
+    //  - an unfinished item carries a timeline that a later sample continues,
+    //    so a duration observed earlier still bounds it;
+    //  - a completed item's duration belongs to that finished viewing, so
+    //    progress from a new attempt is not clamped to it (that would move a
+    //    real position to the end of the old file and hide the replay).
+    const bool replayingCompleted = e != nullptr && e->watched;
+    if (durationKnown) {
+        position = std::min(position, effectiveDuration);
+    } else if (e != nullptr && !replayingCompleted && e->durationNs > 0) {
+        position = std::min(position, e->durationNs);
+    }
     if (!e) {
         entries_.push_back(
             LibraryEntry{id, title, sourceUri, position, std::max<int64_t>(0, effectiveDuration), false, nowMs});
@@ -205,9 +217,12 @@ void LibraryStore::recordProgress(const std::string& id, const std::string& titl
     e->sourceUri = sourceUri.empty() ? e->sourceUri : sourceUri;
     e->positionNs = position;
     if (durationNs > 0) e->durationNs = durationNs;
-    // Progress below the end re-opens a watched item; a completion remains the
-    // only way to retire the resume point.
-    if (e->watched && e->durationNs > 0 && position < e->durationNs) e->watched = false;
+    // A verified progress sample from a new attempt re-opens a watched item:
+    // below the end of a known duration, or at all when this attempt has no
+    // duration to compare against. A completion is still what retires it.
+    if (e->watched && (!durationKnown || replayingCompleted || e->durationNs <= 0 ||
+                       position < e->durationNs))
+        e->watched = false;
     e->updatedAtMs = nowMs;
 }
 

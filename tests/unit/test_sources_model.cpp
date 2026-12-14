@@ -147,3 +147,17 @@ TEST_CASE("m3 sources model reports corruption and never overwrites it") {
     REQUIRE(model.save(tmp.config.string(), error));
     CHECK(readFile(tmp.config).find(tmp.media.string()) != std::string::npos);
 }
+
+TEST_CASE("m3 a link's scheme case cannot create a duplicate source") {
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add("http://host/movie.mkv", error));
+    // The same source, spelled with an upper-case scheme: rejected as a
+    // duplicate, because the store keeps the normalised spelling.
+    CHECK_FALSE(model.add("HTTP://host/movie.mkv", error));
+    CHECK(error == "source already added");
+    CHECK(model.sources().size() == 1);
+    // Removal accepts either spelling and still removes the one source.
+    CHECK(model.remove("HtTp://host/movie.mkv"));
+    CHECK(model.sources().empty());
+}

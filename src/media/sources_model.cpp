@@ -130,8 +130,12 @@ bool SourcesModel::add(const std::string& uri, std::string& error) {
         error = "empty source";
         return false;
     }
+    // Compare the spelling the store would keep, not the one the viewer typed:
+    // "HTTP://host/x" and "http://host/x" are the same source, and storing both
+    // produces a list that its own loader rejects as duplicates.
+    const std::string key = SourceResolver::normalizeScheme(uri);
     for (const MediaSource& s : sources_) {
-        if (s.uri == uri) {
+        if (SourceResolver::normalizeScheme(s.uri) == key) {
             error = "source already added";
             return false;
         }
@@ -155,8 +159,10 @@ bool SourcesModel::add(const std::string& uri, std::string& error) {
 }
 
 bool SourcesModel::remove(const std::string& uri) {
-    const auto it = std::find_if(sources_.begin(), sources_.end(),
-                                [&](const MediaSource& s) { return s.uri == uri; });
+    const std::string key = SourceResolver::normalizeScheme(uri);
+    const auto it = std::find_if(sources_.begin(), sources_.end(), [&](const MediaSource& s) {
+        return SourceResolver::normalizeScheme(s.uri) == key;
+    });
     if (it == sources_.end()) return false;
     sources_.erase(it);
     select(selected_); // re-clamp after removal
