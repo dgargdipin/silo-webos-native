@@ -1307,7 +1307,8 @@ int main(int argc, char** argv) {
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
-    auto buildState = [&surface, &spike, &application, &launch, &stateDir, &storeReason]()
+    auto buildState = [&surface, &spike, &application, &launch, &stateDir, &storeReason,
+                       &collapseReason]()
         -> debugapi::State {
             if (application) {
                 debugapi::State st = application->snapshot().state;
