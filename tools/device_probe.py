@@ -210,8 +210,16 @@ def open_focused(gate, base=None, name=None):
         key("enter", 0.6, base=base)
     if obs(base=base)["route"] == "detail":
         key("enter", 0.6, base=base)  # Detail -> Play
-    return wait_for(lambda o: o["route"] == "player" and o["attempt"] is not None, 25, gate,
-                    "open", base)
+    opened = wait_for(lambda o: o["route"] == "player" and o["attempt"] is not None, 25, gate,
+                      "open", base)
+    if opened is not None and name:
+        # The gate must prove it opened the file it asked for, not merely that
+        # something started: a stale card or a mis-aimed key is a failure.
+        titles = [str(e.get("text", "")) for e in state(base).get("elements") or []
+                  if str(e.get("id")) in ("player-hud-title", "detail-title")]
+        gate.check("the opened item is the requested file",
+                   any(name in t for t in titles), {"file": name, "titles": titles})
+    return opened
 
 
 def require_build(gate, base=None, expect_commit=None):
