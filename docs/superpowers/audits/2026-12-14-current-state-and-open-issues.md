@@ -210,9 +210,43 @@ HDR10 control now matches bitrate, but not the DV payload), and the owner's CDN
 single-connection rate (50-90 Mbit/s) is below this release's 90.9 Mbit/s
 average, so a second validated connection is the next thing to measure.
 
-Open decision for DV P7 (Astra ruled (c): refuse with a named reason by default,
-convert only on explicit opt-in, never silently), pending the isolation
-experiment:
+**Fourth measurement: network ruled out, DV ruled innocent, and the real
+constraint measured.** The owner's own release, first 120 s extracted with
+`-c copy` (video bytes untouched, chapters dropped) and served over LAN:
+
+| Measurement | Value |
+|---|---|
+| video fed | 21-26 packets/s (23.976 fps) |
+| dropped frames | **0** over 75 s |
+| feed lead | 1.58-1.75 s (a real cushion) |
+| transport | 89-150 Mbit/s over LAN |
+| hold | none; position advanced ~1.0x |
+
+Dolby Vision Profile 7 with its enhancement layer decodes and presents at frame
+rate with zero drops when delivery keeps up. The earlier "DV breaks decode"
+reading is dead. The stutter is delivery.
+
+Then, from the owner's own desktop (the TV's network path), the same CDN link
+downloaded in parallel:
+
+| Connections | Throughput |
+|---|---|
+| 1 | **70 Mbit/s** |
+| 2 | **194 Mbit/s** |
+| 4 | 162 Mbit/s |
+
+The release needs 90.9 Mbit/s average. One connection cannot sustain it; **two
+can, with margin**, and four adds nothing. That is the whole defect, and it is
+now a measured number rather than an inference.
+
+Consequence: implement two validated range streams on the same pinned
+representation (Astra #04C), keep the cushion/buffering hold as the honest
+fallback when even that is not enough, and keep the retry policy for transient
+refusals. Single-reader for sources whose continuity cannot be validated.
+
+DV P7 policy (Astra ruled (c): refuse with a named reason by default, convert
+only on explicit opt-in, never silently) is now lower priority than delivery,
+because DV P7 itself plays correctly when the bytes arrive:
 (a) convert P7 -> 8.1 on the fed stream (EL dropped, RPU rewritten), with a
     visible notice and diagnostics evidence; or
 (b) refuse the P7 release with a named reason and offer another version.
