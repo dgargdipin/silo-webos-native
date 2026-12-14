@@ -1251,6 +1251,71 @@ TEST_CASE("end to end: the choosers reach the session and report back") {
     CHECK(rehearsal.session()->subtitleSelection().applied < 0);
 }
 
+TEST_CASE("a switch never produces a user stop or retires the checkpoint") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    const std::string identity = media::mediaIdentity(uri);
+    Rehearsal rehearsal({uri});
+    rehearsal.io().inventory = trackedInventory();
+    rehearsal.openAndPlay();
+    rehearsal.playUntil(25'000'000'000LL);
+    // A pause commits a checkpoint of the observed position: the last verified
+    // point the attempt has before the switch.
+    rehearsal.togglePause();
+    rehearsal.runUntil([&] { return rehearsal.sessionPhase() == media::SessionPhase::Paused; },
+                       "a paused attempt");
+    rehearsal.settleState();
+    const std::int64_t checkpointBefore = rehearsal.storedCheckpoint(identity);
+    REQUIRE(checkpointBefore >= Application::kResumeOfferMinNs);
+    // Back into playback, so the switch happens while the viewer is watching.
+    rehearsal.togglePause();
+    rehearsal.runUntil([&] { return rehearsal.playing(); }, "resumed playback");
+    const int teardowns = rehearsal.teardowns();
+    const int opens = rehearsal.producerOpens();
+
+    // Right onto Audio, Enter, down to the second track, Enter: the switch the
+    // viewer asked for.
+    rehearsal.key(ui::RemoteKey::Right);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-audio");
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    REQUIRE(rehearsal.app().snapshot().state.ui.hudMenu == "audio");
+    rehearsal.key(ui::RemoteKey::Down);
+    rehearsal.frame();
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.frame();
+    // The reload is an internal transition: the viewer is told the audio is
+    // changing while the evidence is owed.
+    CHECK(rehearsal.app().sourceStatus() == "Switching audio…");
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->audioSelection().state ==
+                       player::AudioSelectionState::Applied;
+        },
+        "the audio switch to be proven");
+    CHECK(rehearsal.app().sourceStatus() == "Audio switched");
+
+    // Nothing about the attempt moved except the track: one media attempt, one
+    // media teardown, playback still up and no navigation back to Sources.
+    CHECK(rehearsal.sessionPhase() == media::SessionPhase::Playing);
+    CHECK(rehearsal.session()->snapshot().outcome == media::SessionOutcome::None);
+    CHECK(rehearsal.teardowns() == teardowns);
+    CHECK(rehearsal.applicationStops() == 0);
+    CHECK(rehearsal.producerOpens() == opens);
+    CHECK(rehearsal.route() == "player");
+    CHECK(rehearsal.session()->audioSelection().activeIndex == 2);
+    // The checkpoint the pause committed is still resumable: a switch never
+    // retires the viewer's progress.
+    rehearsal.settleState();
+    CHECK(rehearsal.storedCheckpoint(identity) >= checkpointBefore);
+    const json switched = parseJson(rehearsal.playerJson());
+    CHECK(switched["tracks"]["audio"]["requested"] == 2);
+    CHECK(switched["tracks"]["audio"]["active"] == 2);
+    CHECK(switched["tracks"]["audio"]["state"] == "applied");
+    CHECK(switched["tracks"]["audio"]["reason"] == nullptr);
+}
+
 TEST_CASE("end to end: an unknown identity never resumes") {
     // A network resource proves no identity at the probe, so nothing durable may
     // be read or written for it, even when the store holds a row keyed by the

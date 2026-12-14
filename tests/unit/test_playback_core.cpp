@@ -85,7 +85,9 @@ struct RecordingAdapter : player::PipelineAdapter {
         st.playingObserved = reportPlayingObserved;
         // The same observation, cumulatively: a resume baselines this count.
         if (reportPlayingObserved) ++st.playingCallbacks;
-        st.generation = 1;
+        // A Load is a new pipeline generation (a reload is a new one, not the
+        // same one re-used).
+        ++st.generation;
         return true;
     }
     player::FeedResult feed(const player::Packet& p) override {
@@ -1621,7 +1623,7 @@ TEST_CASE("m3 core fails an audio tail that stops arriving after the last video 
     CHECK(adapter.eosCalls == 0);
 }
 
-TEST_CASE("m3 core rolls a switch back when its evidence never arrives") {
+TEST_CASE("m3 core reloads the pipeline for a switch and rolls it back when unproven") {
     ScriptedMediaIo io;
     io.inventory = mediaInventory();
     RecordingAdapter adapter;
@@ -1634,42 +1636,44 @@ TEST_CASE("m3 core rolls a switch back when its evidence never arrives") {
     runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; });
     REQUIRE(core.snapshot().state == player::CoreState::Playing);
     REQUIRE(core.snapshot().hasVerifiedPosition);
+    const int unloads = adapter.unloads;
+    const int loads = adapter.loads;
+    const uint64_t generation = adapter.st.generation;
 
     REQUIRE(core.selectAudio(2, error));
     CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
     CHECK(core.audioSelection().activeIndex == 1);
-    CHECK(io.selects == 1);
-    CHECK(io.seeks == 0); // the reprime waits for the selection to complete
-    CHECK(adapter.codecChanges.size() == 1);
-
-    // The producer acknowledges the selection and nothing else: an
-    // acknowledgement is not evidence that the target track decodes.
-    io.completeSelect();
-    clock.step();
-    core.tick(clock.nowNs);
-    CHECK(io.seeks == 1); // the reprime flushes the pipeline for the re-read segment
-    CHECK(core.snapshot().segment != 1);
-    CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
-    CHECK(core.audioSelection().activeIndex == 1);
+    // The switch is a reload on this firmware: the in-place codec change is not
+    // called, the old pipeline is retired, and a fresh generation is loaded for
+    // the requested stream at the captured position.
+    CHECK(adapter.codecChanges.empty());
+    CHECK(adapter.unloads == unloads + 1);
+    CHECK(adapter.loads == loads + 1);
+    CHECK(adapter.st.generation > generation);
+    CHECK(adapter.lastSpec.audioCodec == "AAC");
+    REQUIRE(io.selection.has_value());
+    CHECK(io.selection->audio == 2);
+    const int64_t captured = io.selection->startNs;
+    CHECK(adapter.lastSpec.ptsToDecodeNs == captured);
+    CHECK(core.snapshot().segment == adapter.st.generation);
+    // The old route is still the committed one: nothing is claimed yet.
+    CHECK(core.route().audio.streamIndex == 1);
 
     // Past the active-playback budget the working track is restored instead of
-    // being claimed, and the restore re-selects the original index.
+    // being claimed, and the restoration reloads for the original index.
     clock.step(11000000000LL);
     core.tick(clock.nowNs);
     CHECK(core.audioSelection().state == player::AudioSelectionState::Restoring);
-    CHECK(io.selects == 2);
+    CHECK(adapter.loads == loads + 2); // one bounded restoration
     REQUIRE(io.selection.has_value());
     CHECK(io.selection->audio == 1);
-    CHECK(adapter.codecChanges.size() == 2);
+    CHECK(io.selection->startNs == captured);
 
-    // The restore proves itself the same way: acknowledgement plus accepted
-    // audio of the restored track near the reprime point.
-    io.completeSelect();
-    clock.step();
-    core.tick(clock.nowNs); // the rollback's own reprime
-    REQUIRE(io.seekTargetNs.has_value());
-    io.pushAudio(1, *io.seekTargetNs + 20000000LL);
-    for (int i = 0; i < 3; ++i) {
+    // The restoration proves itself the same way: acknowledged preparation plus
+    // the restored track's audio and a fresh picture near the captured position.
+    io.pushVideo(0, captured);
+    io.pushAudio(1, captured + 20000000LL);
+    for (int i = 0; i < 4; ++i) {
         clock.step();
         core.tick(clock.nowNs);
     }
@@ -1711,15 +1715,17 @@ TEST_CASE("m3 core never changes the active route for an unacknowledged switch")
 
     REQUIRE(core.selectAudio(2, error));
     CHECK(core.audioSelection().state == player::AudioSelectionState::Pending);
-    // The codec moved, the route did not: only evidence opens the switch.
-    CHECK(adapter.codecChanges.size() == 1);
-    CHECK(adapter.codecChanges.back() == "AAC");
+    // The pipeline was reloaded for the target; the committed route did not
+    // move, and the queued old-route media was dropped with it.
+    CHECK(adapter.codecChanges.empty());
+    CHECK(adapter.lastSpec.audioCodec == "AAC");
     CHECK(core.route().audio.streamIndex == 1);
     CHECK(core.snapshot().state == player::CoreState::Playing);
+    CHECK(core.snapshot().stale > staleBefore);
+    CHECK(core.snapshot().fedAudio == fedAudioBefore);
 
-    // Nothing acknowledges the selection: the committed route stays the track
-    // that is playing, no queued old-route packet is submitted, and the
-    // superseded queue is dropped as stale by the key fence.
+    // No target audio arrives: the committed route stays the track that is
+    // playing and no superseded packet is submitted.
     for (int i = 0; i < 3; ++i) {
         clock.step();
         core.tick(clock.nowNs);
@@ -1728,17 +1734,15 @@ TEST_CASE("m3 core never changes the active route for an unacknowledged switch")
     CHECK(core.snapshot().state == player::CoreState::Playing);
     CHECK(core.snapshot().error.empty());
     CHECK(core.route().audio.streamIndex == 1);
-    CHECK(core.snapshot().stale > staleBefore);
     CHECK(core.snapshot().fedAudio == fedAudioBefore);
 
-    // Proven by the producer's acknowledgement plus accepted target audio near
-    // the reprime point: now the active route moves.
-    io.completeSelect();
-    clock.step();
-    core.tick(clock.nowNs);
-    REQUIRE(io.seekTargetNs.has_value());
-    io.pushAudio(2, *io.seekTargetNs + 20000000LL);
-    for (int i = 0; i < 3; ++i) {
+    // Proven by the target track's own accepted audio near the captured position
+    // plus a fresh picture: now the active route moves.
+    REQUIRE(io.selection.has_value());
+    const int64_t captured = io.selection->startNs;
+    io.pushVideo(0, captured);
+    io.pushAudio(2, captured + 20000000LL);
+    for (int i = 0; i < 4; ++i) {
         clock.step();
         core.tick(clock.nowNs);
     }

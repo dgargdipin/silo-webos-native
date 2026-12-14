@@ -383,9 +383,24 @@ void Application::syncTrackModels() {
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Subtitle));
     if (!player_.audioSelection) return;
+    const player::AudioSelectionResult audio = player_.audioSelection();
+    // The switch reloads the pipeline: the viewer is told the audio is changing
+    // instead of being left with silence and no explanation, and told once per
+    // transaction (its request identity, never the state alone).
+    if (audio.state == player::AudioSelectionState::Pending) {
+        if (audioStatusRevision_ != audio.revision) {
+            audioStatusRevision_ = audio.revision;
+            shell_->setSourceStatus("Switching audio…");
+        }
+        return;
+    }
+    if (audioStatusRevision_ != 0 && audioStatusRevision_ == audio.revision) {
+        audioStatusRevision_ = 0;
+        if (audio.state == player::AudioSelectionState::Applied)
+            shell_->setSourceStatus("Audio switched");
+    }
     // The audio switch is a transaction: one refused after admission keeps the
     // track that was playing, and the viewer hears why exactly once.
-    const player::AudioSelectionResult audio = player_.audioSelection();
     if (audio.state != player::AudioSelectionState::Refused) {
         audioRefusalReported_ = false;
         return;

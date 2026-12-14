@@ -8,6 +8,10 @@
 namespace player {
 namespace {
 
+// Bound on the teardown that precedes a reload's Load. Long enough for the
+// firmware's UNLOADCOMPLETED, short enough that a switch cannot hang the frame.
+constexpr int kSwitchRetireTimeoutMs = 1500;
+
 // A resume is observed only by a PLAYING callback that arrived after it: the
 // adapter publishes the cumulative count of genuine PLAYING callbacks, and every
 // callback from before the resume is already part of the baseline. An accepted
@@ -327,6 +331,7 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     // is what the pipeline decodes.
     audioSel_.activeIndex = route_.audio.streamIndex;
     snap_.requestedStartNs = spec.startNs;
+    windowId_ = spec.windowId;
 
     // Stream selection and the resume position are the producer's work: this
     // only admits them, and every outcome (Prepared/Failed) comes back as
@@ -342,27 +347,14 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
         return false;
     }
 
-    LoadSpec load;
-    load.windowId = spec.windowId;
-    load.videoCodec = route_.videoCodec;
-    load.audioCodec = route_.audio.attached() ? route_.audio.wireCodec : "";
-    load.needAudio = route_.audio.attached();
-    load.width = route_.width;
-    load.height = route_.height;
-    load.fpsRate = route_.fpsRate;
-    load.fpsScale = route_.fpsScale;
-    load.ptsToDecodeNs = spec.startNs;
-    load.audioOptJson = route_.audio.optInfoJson;
-    load.dolbyProfile = route_.dolbyProfile;
-    load.dolbyDualTrack = route_.dolbyDualTrack;
+    LoadSpec load = loadSpecFor(route_.audio, spec.startNs);
     // HDR signalling is a route precondition and travels WITH the Load, so the
     // pipeline declares the picture before it can report LOADCOMPLETED. A
     // declaration submitted after Load could lose the race with an inline
     // completion, letting the first Play start an undeclared picture.
-    const std::string hdrPayload = buildHdrInfoPayload(route_.hdr);
+    const std::string hdrPayload = load.hdrInfoJson;
     snap_.hdr.sourceMetadata = hdrMetadataObserved(route_.hdr);
     snap_.hdr.declarationSubmitted = !hdrPayload.empty();
-    if (!hdrPayload.empty()) load.hdrInfoJson = hdrPayload;
     std::string loadError;
     if (!pipe_.load(load, loadError)) {
         error = "pipeline load failed: " + loadError;
@@ -516,26 +508,26 @@ void PlaybackCore::serviceIo() {
                 // a second one is not something this layer acts on.
                 break;
             case IoEvent::Kind::SelectCompleted:
-                // The producer applied a track selection. An acknowledgement is
-                // not proof of a switch: it only opens the evidence gate, and
-                // only for the revision and segment this transaction posted -
-                // a completion for another identity is another attempt's fact.
-                if (audioSwitch_.active && event->key == audioSwitch_.selectKey &&
-                    event->selection.audio == audioSwitch_.target)
-                    audioSwitch_.selectAcked = true;
+                // The producer applied the selection the reload posted. That is
+                // not proof of a switch: the evidence this transaction requires
+                // is the preparation acknowledgement plus target audio near the
+                // captured position and a fresh landing.
                 break;
             case IoEvent::Kind::Prepared:
             case IoEvent::Kind::SeekCompleted: {
                 // The producer reached the new segment's first packet. Only now
                 // is a presentation evidence about this segment.
-                const bool reprime = event->kind == IoEvent::Kind::SeekCompleted &&
-                                     audioSwitch_.active &&
-                                     event->key == audioSwitch_.reprimeKey;
-                if (reprime) {
-                    audioSwitch_.reprimeAcked = true;
-                } else if (setupTargetNs_ >= 0) {
-                    // An audio switch has its own evidence: its reprime is not
-                    // the landing fence of a seek the viewer asked for.
+                const bool prepared = audioSwitch_.active &&
+                                      event->key == audioSwitch_.prepareKey;
+                if (prepared) {
+                    // The preparation this switch posted is acknowledged: the
+                    // acknowledgement of any other identity is not this
+                    // transaction's evidence.
+                    audioSwitch_.prepareAcked = true;
+                }
+                if (setupTargetNs_ >= 0) {
+                    // A switch resumes at its captured position: the landing it
+                    // owes is measured from there, in the new generation.
                     armLanding(setupTargetNs_);
                 }
                 producerSetupAcknowledged_ = true;
@@ -546,8 +538,10 @@ void PlaybackCore::serviceIo() {
                 eofWatermark_ = event->lastSequence;
                 break;
             case IoEvent::Kind::Failed:
-                fail(event->error.empty() ? "media I/O failed"
-                                          : "media I/O failed: " + event->error);
+                // A failure while a switch is in flight is not terminal yet: the
+                // previous route still has its one restoration.
+                audioSwitchFailure(event->error.empty() ? "media I/O failed"
+                                                        : "media I/O failed: " + event->error);
                 break;
             case IoEvent::Kind::Cancelled:
                 // Cancellation is an explicit outcome, never a natural end.
@@ -590,10 +584,12 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
                         }
                     } else {
                         ++snap_.fedAudio;
-                        // Accepted target audio near the reprime point is the
-                        // feed-side half of a switch's proof: media the
-                        // pipeline took, not media the producer handed off.
-                        if (audioSwitch_.active && p.streamIndex == audioSwitch_.target)
+                        // Accepted target audio with a timestamp near the
+                        // captured position is the feed-side half of a switch's
+                        // proof; an untimestamped packet proves nothing about
+                        // where the target track has data.
+                        if (audioSwitch_.active && p.streamIndex == audioSwitch_.target &&
+                            (p.hasPts || p.hasDts))
                             audioSwitch_.window.onAccepted(p.feedPtsNs());
                         // The picture is final: music that keeps arriving is
                         // progress, and the watchdog still fails a tail that
@@ -659,13 +655,15 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     // Failure precedence is global: a decoder/pipeline error is terminal in
     // every phase (Loading, Playing, Paused, Draining). Completion can never
     // outrun an observed error, so an error during drain is not a natural end.
+    // A switch in flight owns its own failure handling: the previous route still
+    // has its one restoration before the attempt is written off.
     if (st.startupFailed) {
-        fail("pipeline rejected playback start" +
-             (st.lastError.empty() ? std::string() : ": " + st.lastError));
+        audioSwitchFailure("pipeline rejected playback start" +
+                           (st.lastError.empty() ? std::string() : ": " + st.lastError));
         return;
     }
     if (st.errors > 0 && !st.lastError.empty()) {
-        fail("pipeline error: " + st.lastError);
+        audioSwitchFailure("pipeline error: " + st.lastError);
         return;
     }
 
@@ -789,6 +787,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             return;
         }
         case CoreState::Playing: {
+            // A pending switch blocks feeding while it waits for the producer, so
+            // the stall and landing watchdogs must not end the attempt for a
+            // transition this layer asked for: the switch has its own budget.
+            if (audioSwitch_.active) return;
             if (awaitingLanding_) {
                 if (activeNs_ - landingArmedActiveNs_ > cfg_.landingTimeoutNs)
                     fail("seek did not land: no presentation within " +
@@ -796,10 +798,6 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                          " ms of the target from the new segment");
                 return;
             }
-            // A pending switch blocks feeding while it waits for the producer and
-            // carries a bounded budget of its own: the stall watchdogs must not
-            // end the attempt for a stop this layer asked for.
-            if (audioSwitch_.active) return;
             if (!snap_.firstFrameSeen) {
                 // Absolute: accepted packets can never defer it.
                 if (nowNs >= firstFrameDeadlineNs_) fail("no first frame");
@@ -911,72 +909,88 @@ void PlaybackCore::tick(int64_t nowNs) {
     serviceAudioSwitch();
 }
 
-bool PlaybackCore::applyAudioCodec(const AudioRoute& audio, std::string& error) {
-    if (!pipe_.changeAudioCodec(audio.wireCodec, audio.optInfoJson)) {
-        error = "the pipeline refused the audio codec switch to " + audio.wireCodec;
+LoadSpec PlaybackCore::loadSpecFor(const AudioRoute& audio, int64_t startNs) const {
+    LoadSpec load;
+    load.windowId = windowId_;
+    load.videoCodec = route_.videoCodec;
+    load.audioCodec = audio.attached() ? audio.wireCodec : "";
+    load.needAudio = audio.attached();
+    load.width = route_.width;
+    load.height = route_.height;
+    load.fpsRate = route_.fpsRate;
+    load.fpsScale = route_.fpsScale;
+    load.ptsToDecodeNs = startNs;
+    load.audioOptJson = audio.optInfoJson;
+    load.dolbyProfile = route_.dolbyProfile;
+    load.dolbyDualTrack = route_.dolbyDualTrack;
+    load.hdrInfoJson = buildHdrInfoPayload(route_.hdr);
+    return load;
+}
+
+bool PlaybackCore::retirePipeline(std::string& error) {
+    // This firmware refuses the in-place codec change; a switch is only a
+    // reload, so the pipeline that decodes the old route is torn down and
+    // proven torn down before a new one is loaded over it. False means nothing
+    // was retired and the working route is untouched.
+    if (!pipe_.unload(kSwitchRetireTimeoutMs, error)) {
+        error = "the pipeline could not be retired: " +
+                (error.empty() ? std::string("no teardown proof") : error);
         return false;
     }
     return true;
 }
 
-bool PlaybackCore::postAudioSelection(int target, std::string& error) {
-    // The producer advances its track revision: media of the previous revision
-    // is stale from the instant this is admitted.
+bool PlaybackCore::loadAudioRoute(const AudioRoute& audio, int streamIndex, int64_t resumeNs,
+                                  std::string& error) {
+    // The identity advances at admission: media of the route being left can no
+    // longer be admitted against the one being established.
     ++key_.trackRevision;
     IoSelection selection;
     selection.video = route_.videoStreamIndex;
-    selection.audio = target;
+    selection.audio = streamIndex;
     selection.subtitle = -1;
+    // The reader is positioned at the captured position BEFORE the Load, so the
+    // reload resumes there instead of reopening the resource or asking again.
+    selection.startNs = resumeNs;
     if (!io_.select(key_, selection)) {
         error = "the media selection was refused for this attempt";
         return false;
     }
-    audioSwitch_.selectKey = key_;
-    audioSwitch_.target = target;
-    audioSwitch_.selectAcked = false;
-    audioSwitch_.reprimePosted = false;
-    audioSwitch_.reprimeAcked = false;
-    audioSwitch_.startedActiveNs = activeNs_;
-    audioSwitch_.active = true;
-    return true;
-}
+    if (!io_.prepare(key_, selection)) {
+        error = "the media prepare was refused for this attempt";
+        return false;
+    }
+    // The queued media of the retired route belongs to a route that is no
+    // longer admitted: dropped here, counted as stale, never submitted.
+    fenceQueuedMedia();
 
-bool PlaybackCore::postAudioReprime(int64_t reprimeNs, std::string& error) {
-    // The reprime: after read-ahead the target track's packets around the
-    // picture were already consumed, so without it a switch could only observe
-    // audio far ahead (or none before the end). It is a new segment, so
-    // everything already handed off is stale at once.
-    ++key_.segment;
-    if (!io_.seek(key_, reprimeNs)) {
-        error = "the media reprime seek was refused for this attempt";
+    std::string loadError;
+    if (!pipe_.load(loadSpecFor(audio, resumeNs), loadError)) {
+        error = "pipeline load failed: " + loadError;
         return false;
     }
-    audioSwitch_.reprimeKey = key_;
-    audioSwitch_.reprimeNs = reprimeNs;
-    audioSwitch_.reprimePosted = true;
-    audioSwitch_.reprimeAcked = false;
-    audioSwitch_.window.arm(reprimeNs);
-    audioSwitch_.startedActiveNs = activeNs_;
-    // The re-read segment is a new pipeline generation: the flush drops the old
-    // segment's picture and audio, and the seek sequence expects its first
-    // video packet from the keyframe.
-    if (!pipe_.flush()) {
-        error = "pipeline flush failed";
-        return false;
-    }
-    pipe_.armSeek();
+    // The preparation acknowledgement this transaction waits for carries
+    // exactly this identity.
+    audioSwitch_.prepareKey = key_;
+    audioSwitch_.prepareAcked = false;
+    audioSwitch_.resumeNs = resumeNs;
+    // A Load is a new pipeline generation and a new segment of the same
+    // attempt: the fence, the tail, the EOS and the presentation of the retired
+    // pipeline's segment do not survive it.
     snap_.segment = pipe_.stats().generation;
     producerSetupAcknowledged_ = false;
-    // The picture restarts from the keyframe, so the pre-switch sample is no
-    // longer the position: the new segment's samples re-verify it.
+    setupTargetNs_ = resumeNs;
+    awaitingLanding_ = false;
     havePresentation_ = false;
     regressing_ = false;
     snap_.hasVerifiedPosition = false;
     snap_.hasLanding = false;
+    snap_.firstFrameSeen = false;
+    snap_.loadCompleted = false;
     audioTail_ = false;
     sched_.setAudioTail(false);
     sched_.onSeek();
-    sched_.onStreamReprime(StreamKind::Audio, reprimeNs);
+    sched_.onStreamReprime(StreamKind::Audio, resumeNs);
     hasFedVideoPts_ = false;
     tailProgressed_ = false;
     eofSeen_ = false;
@@ -984,19 +998,37 @@ bool PlaybackCore::postAudioReprime(int64_t reprimeNs, std::string& error) {
     eosSent_ = false;
     eosRequestId_ = 0;
     snap_.eosRequested = false;
-    lastProgressNs_ = nowNs();
-    lastTickNs_ = lastProgressNs_;
+    audioSwitch_.window.arm(resumeNs);
+    audioSwitch_.startedActiveNs = activeNs_;
+    // The stall and switch budgets are measured on the tick clock: the reload
+    // does not move that baseline.
+    lastProgressNs_ = lastTickNs_;
+    if (audioSwitch_.paused) {
+        // The fresh Load starts playing; the viewer's transport is pause, so it
+        // is restored before anything is fed. A paused switch stays pending
+        // until a resume supplies the evidence it owes.
+        if (!pipe_.pause()) {
+            error = "the pipeline refused to preserve pause across the reload";
+            return false;
+        }
+        snap_.state = CoreState::Paused;
+    }
     return true;
 }
 
 bool PlaybackCore::selectAudio(int streamIndex, std::string& error) {
-    audioSel_ = AudioSelectionResult{};
-    audioSel_.requestedIndex = streamIndex;
-    audioSel_.activeIndex = route_.audio.streamIndex;
-    audioSel_.revision = key_.trackRevision;
-    const auto refuse = [this, &error](const std::string& why) {
-        audioSel_.state = AudioSelectionState::Refused;
-        audioSel_.reason = why;
+    // A refusal before admission publishes its own result, but never over a
+    // transaction in flight: that transaction's identity and verdict stay the
+    // ones the viewer is waiting for.
+    const auto refuse = [this, &error, streamIndex](const std::string& why) {
+        if (!audioSwitch_.active) {
+            audioSel_ = AudioSelectionResult{};
+            audioSel_.requestedIndex = streamIndex;
+            audioSel_.activeIndex = route_.audio.streamIndex;
+            audioSel_.revision = key_.trackRevision;
+            audioSel_.state = AudioSelectionState::Refused;
+            audioSel_.reason = why;
+        }
         error = why;
         return false;
     };
@@ -1019,45 +1051,77 @@ bool PlaybackCore::selectAudio(int streamIndex, std::string& error) {
     if (streamIndex == route_.audio.streamIndex) {
         // Already the routed track: there is nothing to switch and nothing to
         // prove.
+        audioSel_ = AudioSelectionResult{};
+        audioSel_.requestedIndex = streamIndex;
+        audioSel_.activeIndex = streamIndex;
+        audioSel_.revision = key_.trackRevision;
         audioSel_.state = AudioSelectionState::Applied;
         return true;
     }
 
-    // Snapshot the working route and the position the reprime returns to. The
-    // pause state is left untouched: a paused pipeline feeds nothing, so the
-    // switch stays pending (its budget is active-playback time) until the
-    // resume feeds the target track.
+    // The transaction begins by retiring the pipeline; a retirement that never
+    // proved itself is refused here, while the working route is still untouched.
+    std::string retireError;
+    if (!retirePipeline(retireError)) return refuse(retireError);
+
+    // Snapshot what the reload must come back to: the working route, the
+    // verified position, and the transport. The committed route_ keeps naming
+    // the track that was proven until the switch (or its rollback) settles.
     audioSwitch_ = AudioSwitch{};
     audioSwitch_.previous = route_.audio.streamIndex;
     audioSwitch_.previousAudio = route_.audio;
-    // The position the reprime returns to, kept for a rollback that never
-    // reaches its own reprime.
-    audioSwitch_.reprimeNs = std::max<int64_t>(
-        0, snap_.hasVerifiedPosition
-               ? snap_.verifiedPositionNs
-               : (havePresentation_ ? lastPresentationNs_ : 0));
-    std::string codecError;
-    if (!applyAudioCodec(plan.audio, codecError)) {
-        // Refused before anything moved: the working track keeps decoding, so
-        // this never becomes a transaction.
-        return refuse(codecError);
-    }
-    // The transaction boundary: the pipeline already decodes the target codec,
-    // so media is admitted and fed against the target from here on while the
-    // committed route keeps naming the track that is playing until the switch
-    // is proven.
+    audioSwitch_.target = streamIndex;
     audioSwitch_.targetAudio = plan.audio;
-    std::string postError;
-    if (!postAudioSelection(streamIndex, postError)) {
-        // The codec already moved but the producer did not follow: roll the
-        // working track back instead of claiming a switch.
-        beginAudioRestore(postError);
-        return true;
-    }
+    audioSwitch_.paused = snap_.state == CoreState::Paused;
+    audioSwitch_.resumeNs = std::max<int64_t>(
+        0, snap_.hasVerifiedPosition ? snap_.verifiedPositionNs
+                                     : (havePresentation_ ? lastPresentationNs_ : 0));
+    audioSwitch_.active = true;
+    audioSwitch_.startedActiveNs = activeNs_;
+    std::string reloadError;
+    const bool loaded =
+        loadAudioRoute(plan.audio, streamIndex, audioSwitch_.resumeNs, reloadError);
+    // The request's own identity, published once and never rewritten: whatever the
+    // transaction becomes afterwards (proven, restored, failed) keeps the track
+    // and revision the viewer asked for.
+    audioSel_ = AudioSelectionResult{};
+    audioSel_.requestedIndex = streamIndex;
+    audioSel_.activeIndex = route_.audio.streamIndex;
     audioSel_.revision = key_.trackRevision;
     audioSel_.state = AudioSelectionState::Pending;
     error.clear();
+    if (!loaded) {
+        // The pipeline that decoded the old route is gone: the only honest
+        // outcomes left are a proven restoration or a playback error.
+        beginAudioRestore(reloadError);
+    }
     return true;
+}
+
+void PlaybackCore::audioSwitchFailure(const std::string& why) {
+    if (!audioSwitch_.active) {
+        fail(why);
+        return;
+    }
+    if (audioSwitch_.restoring) {
+        failAudioRestore(why);
+        return;
+    }
+    beginAudioRestore(why);
+}
+
+void PlaybackCore::failAudioRestore(const std::string& why) {
+    // Neither route can be established: this is a playback error, and no track
+    // may be named merely because it was playing before the request.
+    audioSwitch_.active = false;
+    audioSwitch_.restoring = false;
+    audioSwitch_.window.settle();
+    audioSel_.state = AudioSelectionState::Failed;
+    audioSel_.activeIndex = -1;
+    route_.audio = AudioRoute{};
+    audioSel_.reason = "audio switch failed (" + audioSwitch_.refusal +
+                       ") and the previous track could not be restored: " + why;
+    fail(audioSel_.reason);
 }
 
 void PlaybackCore::beginAudioRestore(const std::string& why) {
@@ -1067,61 +1131,42 @@ void PlaybackCore::beginAudioRestore(const std::string& why) {
     audioSwitch_.window.settle();
     audioSel_.state = AudioSelectionState::Restoring;
     audioSel_.reason = audioSwitch_.refusal;
-    // The restore re-selects the ORIGINAL index with a new revision and
-    // re-primes: the previous selection is never assumed to still be live. Its
-    // media is fed against the previous route again, while the committed route
-    // is unchanged by a switch that never proved itself.
+    // One bounded restoration of the ORIGINAL track, at the captured position,
+    // with a fresh pipeline and a new revision: the previous selection is never
+    // assumed to still be live. Its media is fed against the previous route
+    // again, while the committed route_ is unchanged by a switch that never
+    // proved itself.
+    audioSwitch_.target = audioSwitch_.previous;
     audioSwitch_.targetAudio = audioSwitch_.previousAudio;
     std::string restoreError;
-    if (!applyAudioCodec(audioSwitch_.previousAudio, restoreError) ||
-        !postAudioSelection(audioSwitch_.previous, restoreError)) {
-        // Nothing working can be named: this is a playback error, not a switch.
-        audioSwitch_.active = false;
-        audioSel_.state = AudioSelectionState::Failed;
-        audioSel_.reason = "audio switch failed (" + audioSwitch_.refusal +
-                           ") and the previous track could not be restored: " + restoreError;
-        fail(audioSel_.reason);
+    if (!retirePipeline(restoreError) ||
+        !loadAudioRoute(audioSwitch_.previousAudio, audioSwitch_.previous,
+                        audioSwitch_.resumeNs, restoreError)) {
+        failAudioRestore(restoreError);
         return;
     }
+    audioSwitch_.active = true;
     audioSwitch_.restoring = true;
 }
 
 void PlaybackCore::serviceAudioSwitch() {
     if (!audioSwitch_.active) return;
-    // The reprime is posted only once the selection completed: a second
-    // identity-advancing command queued behind it would supersede it at the
-    // producer, which then never applies the new track.
-    if (!audioSwitch_.reprimePosted) {
-        if (audioSwitch_.selectAcked) {
-            std::string error;
-            if (!postAudioReprime(audioSwitch_.reprimeNs, error)) {
-                if (audioSwitch_.restoring) {
-                    audioSwitch_.active = false;
-                    audioSel_.state = AudioSelectionState::Failed;
-                    audioSel_.reason = "audio switch failed (" + audioSwitch_.refusal +
-                                       ") and the previous track could not be restored: " + error;
-                    fail(audioSel_.reason);
-                } else {
-                    beginAudioRestore(error);
-                }
-            }
-            return;
-        }
-    } else if (audioSwitch_.reprimeAcked && audioSwitch_.window.qualifyingAccepted()) {
-        // Committed only from the producer's acknowledgements for the revision
-        // and segment this transaction posted AND target audio the pipeline
-        // accepted near the reprime point. Either one alone proves nothing.
+    // Committed only from the evidence this transaction requires: the producer
+    // acknowledged the preparation it was posted, the new pipeline loaded,
+    // target audio the pipeline accepted near the captured position, and a
+    // fresh presentation from the new segment inside the landing tolerance.
+    // Any one of them alone proves nothing.
+    if (audioSwitch_.prepareAcked && audioSwitch_.window.qualifyingAccepted() &&
+        snap_.hasLanding) {
         audioSwitch_.window.settle();
         audioSwitch_.active = false;
-        // Proven by its own evidence: only now does the committed route move,
-        // to the track the pipeline is decoding (the previous one, for a
-        // rollback).
+        // Proven by its own evidence: only now does the committed route move, to
+        // the track the pipeline is decoding (the previous one, for a rollback).
         route_.audio = audioSwitch_.targetAudio;
-        audioSel_.revision = audioSwitch_.selectKey.trackRevision;
         audioSel_.activeIndex = audioSwitch_.target;
         if (audioSwitch_.restoring) {
-            // The rollback is proven: the request was refused and the track
-            // that was playing is decoding again.
+            // The rollback is proven: the request was refused and the track that
+            // was playing is decoding again.
             audioSel_.state = AudioSelectionState::Refused;
             audioSel_.reason = audioSwitch_.refusal;
             audioSwitch_.restoring = false;
@@ -1131,17 +1176,15 @@ void PlaybackCore::serviceAudioSwitch() {
         }
         return;
     }
+    // The budget is active-playback time: a paused switch consumes none of it
+    // and stays pending until a resume feeds the target track.
     if (activeNs_ - audioSwitch_.startedActiveNs <= cfg_.audioSwitchTimeoutNs) return;
     if (audioSwitch_.restoring) {
-        audioSwitch_.active = false;
-        audioSel_.state = AudioSelectionState::Failed;
-        audioSel_.reason = "the previous audio track could not be restored after the switch "
-                           "budget expired";
-        fail(audioSel_.reason);
+        failAudioRestore("the switch budget expired before the restoration could be proven");
         return;
     }
-    beginAudioRestore("no accepted target audio near the reprime point within the switch "
-                      "budget");
+    beginAudioRestore("no accepted target audio near the captured position was proven within "
+                      "the switch budget");
 }
 
 bool PlaybackCore::pause(std::string& error) {

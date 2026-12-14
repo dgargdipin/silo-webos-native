@@ -61,6 +61,13 @@ void PlayerSession::publishRoute() {
 }
 
 void PlayerSession::publish() {
+    if (core_) {
+        // The core's route is the one it admits and feeds: it moves only when a
+        // switch (or its rollback) settles, and it names NO track when neither
+        // route could be established. Taking it before the route is published
+        // keeps a failed switch from reporting the track it used to decode.
+        route_.audio = core_->route().audio;
+    }
     publishRoute();
     // The subtitle worker's facts belong to the attempt whatever its phase: an
     // attempt that never used subtitles publishes the honest "none"/null object.
@@ -70,9 +77,8 @@ void PlayerSession::publish() {
         // audio choice.
         return;
     }
-    // The core's route is the one it filters with (the intended track); the
-    // track the pipeline is proven to decode comes from the selection result.
-    route_.audio = core_->route().audio;
+    // The track the pipeline is proven to decode comes from the selection
+    // result, never from the request.
     audioSelection_ = core_->audioSelection();
     if (audioSelection_.activeIndex >= 0) snapshot_.audioStream = audioSelection_.activeIndex;
     const player::CoreSnapshot& c = core_->snapshot();
@@ -482,6 +488,10 @@ bool PlayerSession::selectAudio(int streamIndex) {
     audioSelection_ = core_->audioSelection();
     if (!admitted) {
         publish();
+        // A request refused while another transaction is in flight leaves that
+        // transaction's published result alone, so its reason is named here: the
+        // viewer is told why this choice was not taken.
+        if (audioSelection_.reason.empty()) audioSelection_.reason = error;
         return false;
     }
     // The transaction advanced the attempt's identity: the close this session

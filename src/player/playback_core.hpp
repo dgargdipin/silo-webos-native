@@ -55,11 +55,13 @@ enum class AudioSelectionState {
 };
 
 struct AudioSelectionResult {
-    // The track revision this transaction posted (0 = none yet). A later
-    // transaction advances it, so a stale acknowledgement cannot match.
+    // The track revision this transaction posted (0 = none yet): its request
+    // identity. Published once at admission and never rewritten, so a later
+    // request cannot overwrite it and a stale acknowledgement cannot match it.
     uint64_t revision = 0;
     int requestedIndex = -1;
-    // The track the pipeline is proven to decode, never the request.
+    // The track the pipeline is proven to decode, never the request; -1 when no
+    // route could be established at all.
     int activeIndex = -1;
     AudioSelectionState state = AudioSelectionState::Idle;
     std::string reason;
@@ -265,16 +267,21 @@ public:
     // evidence and every later filter carry the new one. A repeat of the target
     // the current position is already verified at is a no-op.
     bool seek(int64_t targetNs, std::string& error);
-    // Audio selection is a transaction, not a flag flip: the candidate is
-    // qualified by planPlaybackRoute (an unsupported one is refused and the
-    // audio that was playing keeps playing), the producer advances its track
-    // revision and is reprimed near the picture, and the switch is committed
-    // only from SelectCompleted for the posted revision plus target audio the
-    // pipeline accepted inside SwitchReprimeWindow. A switch whose evidence
-    // never arrives restores the previous track, and a failed restore is a
-    // playback error. True means admitted; what it became is audioSelection().
-    // route() is the route that is proven, not the one requested: it moves only
-    // when the switch (or its rollback) settles, never when it is admitted.
+    // Audio selection is a transaction, not a flag flip: it RELOADS the
+    // pipeline (this firmware refuses the in-place codec change). The candidate
+    // is qualified by planPlaybackRoute (an unsupported one is refused and the
+    // audio that was playing keeps playing), the working route, verified
+    // position and pause state are snapshotted, then the old pipeline is retired
+    // and a fresh one is loaded for the requested stream, resuming at the
+    // captured position. The subtitle lane is never part of the reload: an A/V
+    // selection keeps the track it already extracts. The switch is committed
+    // only from the preparation acknowledgement, target audio the pipeline
+    // accepted inside SwitchReprimeWindow and a fresh verified presentation
+    // inside the landing tolerance. A switch whose evidence never arrives
+    // restores the previous track once, and a failed restore is a playback
+    // error. True means admitted; what it became is audioSelection(). route() is
+    // the route that is proven, not the one requested: it moves only when the
+    // switch (or its rollback) settles, never when it is admitted.
     bool selectAudio(int streamIndex, std::string& error);
     const AudioSelectionResult& audioSelection() const { return audioSel_; }
     // Cancel + close the media attempt (the producer owns reclamation; this
@@ -306,19 +313,18 @@ private:
         // in flight: the target track, then the previous track while restoring.
         // The committed route_ moves only when the transaction settles.
         AudioRoute targetAudio;
-        // The identities this transaction posted, one per step. An
-        // acknowledgement for any other identity belongs to another attempt
-        // (or to the revision it superseded) and completes nothing.
-        AttemptKey selectKey;
-        AttemptKey reprimeKey;
-        bool selectAcked = false;
-        // The producer drops a command whose identity a later one already
-        // left, so the reprime is posted only once the selection completed.
-        bool reprimePosted = false;
-        bool reprimeAcked = false;
-        int64_t reprimeNs = 0;
+        // The producer identity the reload's preparation was posted with. An
+        // acknowledgement for any other identity belongs to another attempt (or
+        // to the revision it superseded) and completes nothing.
+        AttemptKey prepareKey;
+        bool prepareAcked = false;
+        // The position the reload resumes at, and the transport it restores: a
+        // paused switch stays paused and stays pending until a resume feeds the
+        // evidence it owes.
+        int64_t resumeNs = 0;
+        bool paused = false;
         int64_t startedActiveNs = 0; // active-playback origin of the budget
-        SwitchReprimeWindow window; // target-audio acceptance, near the reprime
+        SwitchReprimeWindow window; // target-audio acceptance, near the resume
         std::string refusal;        // why the target was given up on
     };
 
@@ -347,14 +353,22 @@ private:
     // Advance the audio switch: commit it from the evidence it requires, or
     // roll it back when the evidence never arrives.
     void serviceAudioSwitch();
-    // The in-place codec change. False means the pipeline refused and nothing
-    // moved, so the working track keeps decoding.
-    bool applyAudioCodec(const AudioRoute& audio, std::string& error);
-    // Post one step of a switch: advance the producer's track revision and
-    // select, then (once that completed) reprime with a new segment near
-    // `reprimeNs` and start a new pipeline generation for the re-read segment.
-    bool postAudioSelection(int target, std::string& error);
-    bool postAudioReprime(int64_t reprimeNs, std::string& error);
+    // The Load transaction for `audio` at `startNs`: video, HDR and Dolby
+    // configuration are the route's, so a reload changes only the audio it was
+    // asked for.
+    LoadSpec loadSpecFor(const AudioRoute& audio, int64_t startNs) const;
+    // Retire the pipeline this transaction replaces, proving the teardown.
+    // False means nothing was torn down and the working route is untouched.
+    bool retirePipeline(std::string& error);
+    // One step of a switch, after retirePipeline(): establish a fresh producer
+    // identity, prepare the explicitly requested stream at `resumeNs` and load a
+    // new pipeline for it.
+    bool loadAudioRoute(const AudioRoute& audio, int streamIndex, int64_t resumeNs,
+                        std::string& error);
+    // A failure while a switch is in flight is not a playback error until the
+    // previous route could not be restored either.
+    void audioSwitchFailure(const std::string& why);
+    void failAudioRestore(const std::string& why);
     // The audio route this attempt admits and feeds: the committed route, or
     // the in-flight switch's target (the target track while it is being proven,
     // the previous track while restoring). A switch never feeds media through
@@ -366,8 +380,8 @@ private:
     // dropped here and counted as stale instead of being submitted and failing
     // the route invariant.
     void fenceQueuedMedia();
-    // Roll back to the track that was playing, re-selecting its index with a
-    // new revision (the previous selection is never assumed to be live).
+    // Roll back to the track that was playing, once, with a fresh pipeline and
+    // a new revision (the previous selection is never assumed to be live).
     void beginAudioRestore(const std::string& why);
     void enterDraining(int64_t nowNs);
     // Capture the post-setup evidence baselines: only a presentation from this
@@ -377,6 +391,9 @@ private:
 
     MediaIo& io_;
     AttemptKey key_;
+    // The exported plane the attempt loads into; a reload loads into the same
+    // one.
+    std::string windowId_;
     std::shared_ptr<const OpenedMedia> inventory_;
     PipelineAdapter& pipe_;
     CoreConfig cfg_;

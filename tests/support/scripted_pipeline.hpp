@@ -248,6 +248,11 @@ inline bool ScriptedPipeline::load(const player::LoadSpec& spec, std::string& er
         // A Load is a new generation AND a new callback registration: every
         // EOS request of the previous one is fenced out by identity.
         stats_.generation++;
+        // A reload reserves its own single initial Play: the previous Load's
+        // reservation is not this generation's (production: StarfishPipeline::
+        // load resets both), so this Load's LOADCOMPLETED is not a duplicate.
+        stats_.playRequests = 0;
+        stats_.initialPlayPending = false;
         context_ = stats_.generation;
         eos_.reset(stats_.generation);
         eos_.setCallbackContext(context_);

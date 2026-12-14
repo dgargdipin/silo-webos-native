@@ -337,6 +337,44 @@ TEST_CASE("t1 scripted adapter delivers reordered callbacks by deadline") {
     CHECK(stats.eosStaleRejected == 1);
 }
 
+TEST_CASE("t1 scripted adapter counts a duplicate LOADCOMPLETED in one generation") {
+    VirtualClock clock;
+    ScriptedPipeline pipeline(clock, playingBehavior());
+    std::string error;
+    REQUIRE(pipeline.load(loadSpec(), error));
+    REQUIRE(pipeline.plays() == 1);
+
+    // The firmware raises a second LOADCOMPLETED for the SAME Load: the
+    // generation already reserved and dispatched its single initial Play, so the
+    // duplicate is counted and plays nothing.
+    pipeline.schedule({.dueNs = clock.nowNs(), .event = CallbackEvent::LoadCompleted});
+    CHECK(pipeline.deliverDue() == 1);
+    const player::PipelineStats stats = pipeline.stats();
+    CHECK(stats.playDuplicates == 1);
+    CHECK(stats.playRequests == 1);
+    CHECK(pipeline.plays() == 1);
+}
+
+TEST_CASE("t1 scripted adapter gives a reload its own initial Play") {
+    VirtualClock clock;
+    ScriptedPipeline pipeline(clock, playingBehavior());
+    std::string error;
+    REQUIRE(pipeline.load(loadSpec(), error));
+    REQUIRE(pipeline.plays() == 1);
+    REQUIRE(pipeline.unload(100, error));
+
+    // A second Load is a new generation with its own reservation: its completion
+    // is not a duplicate of the retired Load's, so it plays once.
+    REQUIRE(pipeline.load(loadSpec(), error));
+    const player::PipelineStats stats = pipeline.stats();
+    CHECK(stats.generation == 2);
+    CHECK(stats.loaded);
+    CHECK(stats.playAccepted);
+    CHECK(stats.playDuplicates == 0);
+    CHECK(stats.playRequests == 1);
+    CHECK(pipeline.plays() == 2);
+}
+
 TEST_CASE("t1 scripted adapter never settles an eos the firmware omitted") {
     VirtualClock clock;
     ScriptedPipeline pipeline(clock, playingBehavior());

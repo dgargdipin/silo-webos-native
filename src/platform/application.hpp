@@ -228,6 +228,9 @@ private:
     // One status line per refusal: the audio switch is a transaction the
     // session can refuse after admission, so its verdict is reported once.
     bool audioRefusalReported_ = false;
+    // The audio transaction whose pending status was published (its request
+    // identity), so "Switching audio…" is shown once and never for an old one.
+    std::uint64_t audioStatusRevision_ = 0;
     ui::FramePainter painter_;
     AppSnapshot snapshot_;
 };

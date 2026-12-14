@@ -204,11 +204,12 @@ public:
     const player::SelectionResult& subtitleSelection() const { return subtitleSelection_; }
     // Audio selection is a transaction over the running attempt, not a flag:
     // the candidate is qualified through planPlaybackRoute (an unsupported one
-    // is refused and the audio that was playing keeps playing), the producer
-    // advances its track revision and is reprimed near the picture, and the
-    // switch is committed only from the producer's acknowledgement plus target
-    // audio the pipeline accepted near that point. True means admitted; what it
-    // became, and which track is proven to decode, is audioSelection().
+    // is refused and the audio that was playing keeps playing), the pipeline is
+    // retired and reloaded for the requested stream at the captured position,
+    // and the switch is committed only from the preparation acknowledgement,
+    // target audio the pipeline accepted near that position and a fresh
+    // verified landing. True means admitted; what it became, and which track is
+    // proven to decode, is audioSelection().
     bool selectAudio(int streamIndex);
     const player::AudioSelectionResult& audioSelection() const { return audioSelection_; }
     // The verified clock the subtitle worker composes against. Only a
