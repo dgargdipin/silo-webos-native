@@ -107,12 +107,12 @@ PROMPT_EOF
 )
 
 echo "astra-review: $RANGE ($(git rev-list --count $RANGE) commits) -> $OUT"
-codex exec -m gpt-6.3-astra -c model_reasoning_effort="high" \
-  --dangerously-bypass-approvals-and-sandbox --cd "$REVIEW_WT" \
-  "$PROMPT" > /tmp/astra/review-raw.md 2>/tmp/astra/review-err.log || {
-    echo "astra-review: review failed, see /tmp/astra/review-err.log" >&2
-    exit 1
-  }
+# Astra runs through pi (OpenAI provider, gpt-6.3-astra, high reasoning) with the
+# full repo reach it needs: it reads files and runs commands inside the review
+# worktree, and never writes to it.
+printf '%s' "$PROMPT" > /tmp/astra/review-prompt.md
+SILO_REPO="$REVIEW_WT" "$REPO/tools/astra-consult.sh" /tmp/astra/review-prompt.md /tmp/astra/review-raw.md \
+  || { echo "astra-review: review failed, see /tmp/astra/review-raw-err.log" >&2; exit 1; }
 
 {
   echo "# Periodic Astra review - $(date -Is)"

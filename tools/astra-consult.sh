@@ -10,7 +10,8 @@
 # the API; without that entry pi warns "model not found" and sends it as a
 # custom id, which still reaches the API but cannot be verified from here.
 set -eu
-REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# SILO_REPO lets the periodic reviewer run against its own checkout.
+REPO=${SILO_REPO:-$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)}
 PROMPT_FILE=${1:?usage: astra-consult.sh <prompt-file> [output-file]}
 OUT=${2:-/tmp/astra/consult-out.md}
 MODEL=${ASTRA_MODEL:-gpt-6.3-astra}
