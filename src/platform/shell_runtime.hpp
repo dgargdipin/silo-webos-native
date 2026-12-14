@@ -192,7 +192,8 @@ private:
     // Commits `next` only when it is durable; the visible model never diverges
     // from what was stored. Session-only runtimes commit in memory and say so
     // on the status line.
-    SourceResult commitSource(media::SourcesModel next, const char* sessionOnlyStatus);
+    SourceResult commitSource(media::SourcesModel next, const char* sessionOnlyStatus,
+                             int focusRow = -1);
     // After a retry: close the recovery actions when the row is usable again,
     // otherwise keep them (with the reason) reachable.
     void settleRecovery();

@@ -48,6 +48,11 @@ public:
     void setStatus(const std::string& text);
     const std::string& status() const { return status_; }
 
+    // Moves focus to a row of the current model (-1 keeps the add row). Used
+    // when the list changes under the viewer: a source they just added is the
+    // one they want to open, and a removed row must not leave focus dangling.
+    void focusRow(int index, FrameTime now);
+
 private:
     // Rebuilds the row window around focusRow (-1: nothing openable). Focus
     // lands on the recovery actions while they are open.

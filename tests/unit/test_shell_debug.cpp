@@ -834,3 +834,25 @@ TEST_CASE("m3 an unavailable source is removed from the remote, durably") {
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }
+
+TEST_CASE("m3 adding a source focuses the new row so one Enter opens it") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-add-focus.json";
+    fs::remove(sourcesPath);
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    // Empty list: focus starts on the add row.
+    CHECK(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    const platform::SourceResult added = rt.addSource("http://host/one.mkv");
+    CHECK(added.outcome != platform::SourceOutcome::Rejected);
+    // After the add, the new row is focused and Enter opens it rather than the
+    // add screen (this is what the device batch presses).
+    CHECK(rt.focusedId() == "source-0");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    const auto open = rt.takePendingOpen();
+    REQUIRE(open.has_value());
+    CHECK(open->uri == "http://host/one.mkv");
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}

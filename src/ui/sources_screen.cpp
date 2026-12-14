@@ -198,6 +198,12 @@ void SourcesScreen::refresh(FrameTime now) {
     animator_.reset(focus_.focusedId());
 }
 
+void SourcesScreen::focusRow(int index, FrameTime now) {
+    (void)now;
+    build(initialRow(model_.sources(), index));
+    animator_.reset(focus_.focusedId());
+}
+
 void SourcesScreen::closeRecovery(FrameTime now) {
     (void)now;
     if (recoveryIndex_ < 0) return;

@@ -77,7 +77,10 @@ SourceResult ShellRuntime::addSource(const std::string& uri) {
     media::SourcesModel next = sourcesModel_;
     std::string error;
     if (!next.add(uri, error)) return {SourceOutcome::Rejected, std::move(error)};
-    return commitSource(std::move(next), "Added for this session only (no durable state directory)");
+    // The viewer added this link to play it, so focus lands on the new row:
+    // pressing Enter once must open it, not the add screen.
+    return commitSource(std::move(next), "Added for this session only (no durable state directory)",
+                        (int)next.sources().size() - 1);
 }
 
 SourceResult ShellRuntime::removeSource(const std::string& uri) {
@@ -88,11 +91,12 @@ SourceResult ShellRuntime::removeSource(const std::string& uri) {
 }
 
 SourceResult ShellRuntime::commitSource(media::SourcesModel next,
-                                       const char* sessionOnlyStatus) {
+                                       const char* sessionOnlyStatus, int focusRow) {
     const ui::FrameTime now = std::chrono::steady_clock::now();
     if (sourcesPath_.empty()) {
         sourcesModel_ = std::move(next);
         sourcesScreen_->refresh(now);
+        if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
         sourcesScreen_->setStatus(sessionOnlyStatus);
         return {SourceOutcome::SessionOnly, "session only: no durable state directory"};
     }
@@ -100,6 +104,7 @@ SourceResult ShellRuntime::commitSource(media::SourcesModel next,
     if (!next.save(sourcesPath_, error)) return {SourceOutcome::Rejected, std::move(error)};
     sourcesModel_ = std::move(next); // the visible list moves only with the store
     sourcesScreen_->refresh(now);
+    if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
     return {SourceOutcome::Applied, {}};
 }
 
