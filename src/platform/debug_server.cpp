@@ -1,5 +1,6 @@
 #include "debug_server.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -7,9 +8,12 @@
 #include <httplib/httplib.h>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <utility>
+#include <vector>
 
 #include "media/redact.hpp"
+#include "platform/diagnostics.hpp"
 #include "platform/remote_input.hpp"
 
 namespace debugapi {
@@ -22,6 +26,15 @@ namespace {
 
 using namespace std::chrono_literals;
 constexpr auto kShotDeadline = 2000ms; // frame thread must service a capture
+// /events bounds: a poller asks for a window, never for everything.
+constexpr std::size_t kDefaultEventLimit = 256;
+constexpr std::size_t kMaxEventLimit = 1024;
+// /diagnostics bounds (Astra ruling 6): default 60 s, maximum 180 s, and the
+// serialized response is capped so a report never becomes an unbounded copy.
+constexpr int kDefaultDiagnosticsSeconds = 60;
+constexpr int kMaxDiagnosticsSeconds = 180;
+constexpr std::size_t kMaxDiagnosticsBytes = 2u * 1024u * 1024u;
+constexpr int kDiagnosticsSchemaVersion = 1;
 // Nothing on the debug API takes a body bigger than a source URI, so a large
 // body is rejected before it is parsed (bounded work per request).
 constexpr std::size_t kMaxRequestBytes = 4096;
@@ -111,6 +124,72 @@ std::string resultState(const nlohmann::json& result) {
     return it != result.end() && it->is_string() ? it->get<std::string>() : std::string();
 }
 
+// One event on the wire. Every field is a fact the recorder published; a fact
+// that does not apply is null, never a comfortable zero. Nanosecond values are
+// decimal strings so no consumer loses precision.
+nlohmann::json eventJson(const platform::Recorder& recorder,
+                         const platform::EventRecord& event) {
+    using namespace platform;
+    bool utcKnown = false;
+    const std::int64_t utcMs = recorder.utcMsFor(static_cast<std::int64_t>(event.monoNs), &utcKnown);
+    const auto nullable = [](std::uint64_t value) -> nlohmann::json {
+        return value == 0 ? nlohmann::json(nullptr) : nlohmann::json(value);
+    };
+    const auto nullableSigned = [](std::int64_t value) -> nlohmann::json {
+        return value == 0 ? nlohmann::json(nullptr) : nlohmann::json(value);
+    };
+    return nlohmann::json{
+        {"seq", event.seq},
+        {"monoNs", std::to_string(event.monoNs)},
+        {"utcMs", utcKnown ? nlohmann::json(utcMs) : nlohmann::json(nullptr)},
+        {"level", levelName(static_cast<Level>(event.level))},
+        {"subsystem", subsystemName(static_cast<Subsystem>(event.subsystem))},
+        {"code", eventCodeName(static_cast<EventCode>(event.code))},
+        {"evidence", evidenceName(static_cast<Evidence>(event.evidence))},
+        {"producer", producerName(static_cast<ProducerSlot>(event.producer))},
+        {"routeBefore", routeName(static_cast<RouteId>(event.routeBefore))},
+        {"routeAfter", routeName(static_cast<RouteId>(event.routeAfter))},
+        {"framePhase", framePhaseName(static_cast<FramePhase>(event.framePhase))},
+        {"attempt", nullable(event.attempt)},
+        {"segment", nullable(event.segment)},
+        {"pipelineGeneration", nullable(event.pipelineGeneration)},
+        {"trackRevision", nullable(event.trackRevision)},
+        {"commandId", nullable(event.commandId)},
+        {"a", nullableSigned(event.a)},
+        {"b", nullableSigned(event.b)},
+        {"critical", (event.flags & 1u) != 0}};
+}
+
+nlohmann::json sampleJson(const platform::Sample& sample) {
+    using namespace platform;
+    return nlohmann::json{
+        {"monoNs", std::to_string(sample.monoNs)},
+        {"intervalMs", sample.intervalMs},
+        {"frame", sample.frame},
+        {"heartbeatAgeMs", sample.heartbeatAgeMs},
+        {"eventsPublished", sample.eventsPublished},
+        {"producerDrops", sample.producerDrops},
+        {"overwritten", sample.overwritten},
+        {"queueHighWater", sample.queueHighWater},
+        {"reporterDrainUs", sample.reporterDrainUs},
+        {"route", routeName(static_cast<RouteId>(sample.route))},
+        {"phase", framePhaseName(static_cast<FramePhase>(sample.phase))},
+        {"frameLate", sample.frameLate != 0}};
+}
+
+std::vector<const char*> buildFeatures(const platform::BuildInfo& build) {
+    std::vector<const char*> features;
+    if (build.ffmpeg) features.push_back("ffmpeg");
+    if (build.libass) features.push_back("libass");
+    return features;
+}
+
+std::int64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 } // namespace
 
 Config loadConfig(const std::string& flagPath, const std::string& tokenPath,
@@ -148,11 +227,191 @@ void Server::logLine(std::string line) {
     while (log_.size() > 50) log_.pop_front();
 }
 
+platform::Recorder& Server::rec() {
+    return recorder_ ? *recorder_ : platform::recorder();
+}
+
+std::string Server::eventsJson(bool haveSince, std::uint64_t since, std::size_t limit,
+                               const std::string& bootRequest, int* status) {
+    using namespace platform;
+    Recorder& recorder = rec();
+    const std::string boot = recorder.bootId();
+    // A cursor from another process is not a cursor: say so instead of serving
+    // this boot's events under the previous boot's identity.
+    if (!bootRequest.empty() && bootRequest != boot) {
+        if (status) *status = 409;
+        return nlohmann::json{{"error", "boot_changed"}, {"bootId", boot}}.dump();
+    }
+    std::uint64_t oldestSeq = 1;
+    std::uint64_t latestSeq = 0;
+    recorder.eventsRange(&oldestSeq, &latestSeq);
+    // No cursor starts at the oldest retained event.
+    const std::uint64_t cursor = haveSince ? since : (oldestSeq > 0 ? oldestSeq - 1 : 0);
+    std::vector<EventRecord> events(limit);
+    const std::size_t count = recorder.eventsSince(cursor, events.data(), events.size());
+
+    nlohmann::json gap = nullptr;
+    if (haveSince && count > 0 && cursor + 1 < oldestSeq) {
+        // Retention moved on: name the missing range, never hide it.
+        gap = nlohmann::json{
+            {"reason", "overwritten"}, {"fromSeq", cursor + 1}, {"toSeq", oldestSeq - 1}};
+    }
+    nlohmann::json list = nlohmann::json::array();
+    for (std::size_t i = 0; i < count; ++i) list.push_back(eventJson(recorder, events[i]));
+    const std::uint64_t nextSince = count > 0 ? events[count - 1].seq : cursor;
+    const RecorderCounters counters = recorder.counters();
+    return nlohmann::json{{"schemaVersion", kDiagnosticsSchemaVersion},
+                          {"bootId", boot},
+                          {"oldestSeq", oldestSeq},
+                          {"latestSeq", latestSeq},
+                          {"nextSince", nextSince},
+                          {"hasMore", count == limit && nextSince < latestSeq},
+                          {"gap", std::move(gap)},
+                          {"producerDrops", counters.producerDrops},
+                          {"events", std::move(list)}}
+        .dump();
+}
+
+std::string Server::diagnosticsJson(int seconds) {
+    using namespace platform;
+    Recorder& recorder = rec();
+    const BuildInfo build = recorder.build();
+    const RecorderCounters counters = recorder.counters();
+    const std::int64_t nowNs = steadyNowNs();
+    std::uint64_t oldestSeq = 1;
+    std::uint64_t latestSeq = 0;
+    recorder.eventsRange(&oldestSeq, &latestSeq);
+
+    // Events: the requested window, bounded by the ring and by the response cap.
+    std::vector<EventRecord> events(static_cast<std::size_t>(Recorder::kEventCapacity));
+    const std::size_t eventCount = recorder.eventsSince(0, events.data(), events.size());
+    const std::int64_t windowNs = static_cast<std::int64_t>(seconds) * 1'000'000'000LL;
+    nlohmann::json wireEvents = nlohmann::json::array();
+    std::size_t serializedBytes = 0;
+    bool truncated = false;
+    std::int64_t oldestRetainedNs = nowNs;
+    for (std::size_t i = 0; i < eventCount; ++i) {
+        const EventRecord& event = events[i];
+        if (static_cast<std::int64_t>(event.monoNs) < nowNs - windowNs) continue;
+        if (serializedBytes >= kMaxDiagnosticsBytes) {
+            truncated = true;
+            break;
+        }
+        nlohmann::json json = eventJson(recorder, event);
+        serializedBytes += json.dump().size();
+        wireEvents.push_back(std::move(json));
+        if (static_cast<std::int64_t>(event.monoNs) < oldestRetainedNs)
+            oldestRetainedNs = static_cast<std::int64_t>(event.monoNs);
+    }
+
+    // Samples come from their own history: an event burst cannot erase them.
+    std::vector<Sample> samples(static_cast<std::size_t>(Recorder::kSampleCapacity));
+    const std::size_t sampleCount =
+        recorder.samplesWithin(windowNs, samples.data(), samples.size());
+    nlohmann::json wireSamples = nlohmann::json::array();
+    std::int64_t oldestSampleNs = nowNs;
+    for (std::size_t i = 0; i < sampleCount; ++i) {
+        wireSamples.push_back(sampleJson(samples[i]));
+        if (static_cast<std::int64_t>(samples[i].monoNs) < oldestSampleNs)
+            oldestSampleNs = static_cast<std::int64_t>(samples[i].monoNs);
+    }
+
+    nlohmann::json wireAnchors = nlohmann::json::array();
+    std::array<ClockAnchor, Recorder::kClockAnchors> anchors{};
+    const std::size_t anchorCount = recorder.clockAnchors(anchors.data(), anchors.size());
+    for (std::size_t i = 0; i < anchorCount; ++i)
+        wireAnchors.push_back({{"monoNs", std::to_string(anchors[i].monoNs)},
+                               {"utcMs", anchors[i].utcMs},
+                               {"uncertaintyMs", anchors[i].uncertaintyMs}});
+
+    std::vector<EventRecord> critical(static_cast<std::size_t>(Recorder::kCriticalCapacity));
+    const std::size_t criticalCount = recorder.criticalEvents(critical.data(), critical.size());
+    nlohmann::json wireCritical = nlohmann::json::array();
+    for (std::size_t i = 0; i < criticalCount; ++i)
+        wireCritical.push_back(eventJson(recorder, critical[i]));
+
+    // /state rides along, so one request answers "what is on screen and how did
+    // it get here"; both halves publish their own observation time.
+    nlohmann::json state = nlohmann::json::object();
+    try {
+        state = nlohmann::json::parse(stateJson());
+    } catch (const std::exception&) {
+    }
+
+    bool utcKnown = false;
+    const std::int64_t utcMs = recorder.utcMsFor(nowNs, &utcKnown);
+    nlohmann::json features = nlohmann::json::array();
+    for (const char* feature : buildFeatures(build)) features.push_back(feature);
+
+    const std::int64_t eventCoverageMs =
+        oldestRetainedNs >= nowNs ? 0 : (nowNs - oldestRetainedNs) / 1'000'000;
+    const std::int64_t sampleCoverageMs =
+        oldestSampleNs >= nowNs ? 0 : (nowNs - oldestSampleNs) / 1'000'000;
+    return nlohmann::json{
+        {"schemaVersion", kDiagnosticsSchemaVersion},
+        {"bootId", recorder.bootId()},
+        {"build",
+         {{"version", build.version},
+          {"commit", build.commit},
+          {"dirty", build.dirty},
+          {"mode", build.mode},
+          {"features", std::move(features)}}},
+        {"capture",
+         {{"monoNs", std::to_string(nowNs)},
+          {"utcMs", utcKnown ? nlohmann::json(utcMs) : nlohmann::json(nullptr)},
+          {"stateAgeMs", 0},
+          {"frameHeartbeatAgeMs", recorder.heartbeatAgeMs()},
+          {"lastFramePhase", framePhaseName(recorder.lastFramePhase())},
+          {"throughSeq", latestSeq},
+          {"requestedSeconds", seconds},
+          {"eventCoverageMs", eventCoverageMs},
+          {"sampleCoverageMs", sampleCoverageMs},
+          {"complete", eventCoverageMs >= static_cast<std::int64_t>(seconds) * 1000 &&
+                           sampleCoverageMs >= static_cast<std::int64_t>(seconds) * 1000},
+          {"truncated", truncated}}},
+        {"state", std::move(state)},
+        {"events", std::move(wireEvents)},
+        {"samples", std::move(wireSamples)},
+        // /metrics is a later stage (frame-owned measurement window); an empty
+        // object here is the honest "no window requested" answer.
+        {"metrics", nlohmann::json::object()},
+        {"recorder",
+         {{"capacity", Recorder::kEventCapacity},
+          {"criticalCapacity", Recorder::kCriticalCapacity},
+          {"sampleCapacity", Recorder::kSampleCapacity},
+          {"oldestSeq", oldestSeq},
+          {"latestSeq", latestSeq},
+          {"attempted", counters.attempted},
+          {"published", counters.published},
+          {"overwritten", counters.overwritten},
+          {"producerDrops", counters.producerDrops},
+          {"suppressed", counters.suppressed},
+          {"criticalEvents", criticalCount},
+          {"sampleGaps", counters.sampleGaps},
+          {"maxReporterLagMs", counters.maxReporterLagMs},
+          {"queueHighWater", counters.queueHighWater},
+          {"reporterWakes", counters.reporterWakes},
+          {"reporterDrainUs", counters.reporterDrainUs},
+          {"detailLevel", levelName(recorder.detailLevel())},
+          {"storageBytes", counters.storageBytes},
+          // The ruling asks for the target's real answer, not an assumption.
+          {"lockFree64", std::atomic<std::uint64_t>::is_always_lock_free}}},
+        {"clockAnchors", std::move(wireAnchors)},
+        // Reserved critical history: what an error burst must not erase.
+        {"critical", std::move(wireCritical)},
+        {"incidents", nlohmann::json::array()}}
+        .dump();
+}
+
 bool Server::start(const Config& cfg) {
     if (running_.load()) return false;
     if (!cfg.enabled || cfg.token.empty()) {
         std::fprintf(stderr, "silo-debug: not started (enabled=%d tokenSet=%d)\n",
                      (int)cfg.enabled, (int)!cfg.token.empty());
+        SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiDisabled,
+                        {.level = platform::Level::Warn,
+                         .a = cfg.enabled ? 1 : 0,
+                         .b = cfg.token.empty() ? 0 : 1});
         return false;
     }
     cfg_ = cfg;
@@ -176,6 +435,53 @@ bool Server::start(const Config& cfg) {
     svr.Get("/state", [this](const httplib::Request&, httplib::Response& res) {
         InflightGuard guard(this);
         res.set_content(stateJson(), "application/json");
+    });
+
+    svr.Get("/diagnostics", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        int seconds = kDefaultDiagnosticsSeconds;
+        if (req.has_param("seconds")) {
+            std::uint64_t raw = 0;
+            if (!parseCommandId(req.get_param_value("seconds"), raw) || raw == 0) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad seconds\"}", "application/json");
+                return;
+            }
+            seconds = static_cast<int>(std::min<std::uint64_t>(raw, kMaxDiagnosticsSeconds));
+        }
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(diagnosticsJson(seconds), "application/json");
+    });
+
+    svr.Get("/events", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        bool haveSince = false;
+        std::uint64_t since = 0;
+        if (req.has_param("since")) {
+            if (!parseCommandId(req.get_param_value("since"), since)) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad since\"}", "application/json");
+                return;
+            }
+            haveSince = true;
+        }
+        std::uint64_t limit = kDefaultEventLimit;
+        if (req.has_param("limit")) {
+            std::uint64_t raw = 0;
+            if (!parseCommandId(req.get_param_value("limit"), raw)) {
+                res.status = 400;
+                res.set_content("{\"error\":\"bad limit\"}", "application/json");
+                return;
+            }
+            limit = std::clamp<std::uint64_t>(raw == 0 ? kDefaultEventLimit : raw, 1,
+                                              kMaxEventLimit);
+        }
+        int status = 200;
+        std::string body = eventsJson(haveSince, since, static_cast<std::size_t>(limit),
+                                      req.get_param_value("bootId"), &status);
+        res.status = status;
+        res.set_header("Cache-Control", "no-store");
+        res.set_content(body, "application/json");
     });
 
     svr.Get("/screenshot", [this](const httplib::Request&, httplib::Response& res) {
@@ -323,6 +629,8 @@ bool Server::start(const Config& cfg) {
     int port = cfg.port == 0 ? svr.bind_to_any_port(host) : (svr.bind_to_port(host, cfg.port) ? cfg.port : -1);
     if (port < 0) {
         std::fprintf(stderr, "silo-debug: cannot bind %s:%u\n", host, cfg.port);
+        SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiBindFailed,
+                        {.level = platform::Level::Warn, .a = cfg.port});
         impl_.reset();
         return false;
     }
@@ -331,6 +639,8 @@ bool Server::start(const Config& cfg) {
     thread_ = std::thread([this] { impl_->svr.listen_after_bind(); });
     logLine("debugapi listening port " + std::to_string(boundPort_) + (cfg.bindAny() ? " (LAN)" : " (loopback)"));
     std::fprintf(stderr, "silo-debug: listening on port %u (%s)\n", boundPort_, cfg.bindAny() ? "LAN" : "loopback");
+    SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiListening,
+                    {.a = boundPort_, .b = cfg.bindAny() ? 1 : 0});
     return true;
 }
 
@@ -344,6 +654,7 @@ void Server::stop() {
     }
     impl_.reset();
     logLine("debugapi stopped");
+    SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiStopped);
 }
 
 void Server::serviceScreenshot() {

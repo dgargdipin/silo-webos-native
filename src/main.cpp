@@ -16,6 +16,7 @@
 
 #include "version.hpp"
 #include "platform/debug_server.hpp"
+#include "platform/diagnostics.hpp"
 #include "platform/playback_evidence.hpp"
 #include "platform/headless_shell.hpp"
 #include "platform/qa_launch.hpp"
@@ -72,6 +73,18 @@ extern "C" {
 
 #ifdef TARGET_WEBOS
 namespace {
+// The recorder keeps a source CATEGORY, never a link: what kind of source this
+// is, in the vocabulary the media resolver already uses.
+platform::SourceCategory sourceCategoryOf(media::SourceType type) {
+    switch (type) {
+        case media::SourceType::LocalFile: return platform::SourceCategory::LocalFile;
+        case media::SourceType::Http: return platform::SourceCategory::Http;
+        case media::SourceType::Ether: return platform::SourceCategory::Ether;
+        case media::SourceType::Unknown: return platform::SourceCategory::Unknown;
+    }
+    return platform::SourceCategory::Unknown;
+}
+
 // Kodi SetupAudio (:850-947) codec-specific options for the EFFECTIVE wire
 // codec of one stream (see player::audioOptInfoJson).
 std::string audioOptInfo(const player::StreamInfo& a, const std::string& wireCodec) {
@@ -150,7 +163,23 @@ std::string hashRunningExecutable() { return hashFile("/proc/self/exe"); }
 #endif
 
 int main(int argc, char** argv) {
-    std::cout << "silo " << silo::version() << std::endl;
+    // Boot identity first: every later event is stamped after this one, so a
+    // trace always says which build produced it.
+    {
+        std::int64_t avVersion = 0;
+        std::int64_t assVersion = 0;
+#ifdef SILO_HAVE_FFMPEG
+        avVersion = avformat_version();
+#endif
+#ifdef SILO_HAVE_LIBASS
+        assVersion = ass_library_version();
+#endif
+        SILO_EVENT(platform::EventCode::AppBoot, {.a = avVersion, .b = assVersion});
+    }
+    // Which mode this process is: a spike harness and a production launch must
+    // never be mistaken for one another in a report.
+    platform::recorder().setMode(
+        (argc > 1 && std::string(argv[1]) == "--headless") ? "headless" : "production");
 #ifndef TARGET_WEBOS
     if (argc > 1 && std::string(argv[1]) == "--headless") {
         // Host shell: same runtime + debug API as the device, no GPU/TV.
@@ -164,14 +193,6 @@ int main(int argc, char** argv) {
         return platform::runHeadlessShell(cfg);
     }
 #endif
-#ifdef SILO_HAVE_FFMPEG
-    std::cout << av_version_info() << std::endl;
-    std::cout << "avformat " << avformat_version() << std::endl;
-#endif
-#ifdef SILO_HAVE_LIBASS
-    std::cout << "libass " << ass_library_version() << std::endl;
-#endif
-
 #ifdef TARGET_WEBOS
     std::string text = "silo ";
     text += silo::version();
@@ -191,9 +212,13 @@ int main(int argc, char** argv) {
 #endif
     platform::Surface surface;
     if (!surface.init(text)) {
+        SILO_EVENT(platform::EventCode::AppSurfaceFailed, {.level = platform::Level::Fatal});
         std::cerr << "silo: surface init failed" << std::endl;
         return 1;
     }
+    // The exported plane is the panel fact the runtime actually got.
+    SILO_EVENT(platform::EventCode::AppSurfaceReady,
+               {.a = surface.width(), .b = surface.height()});
 
     const char* dirEnv = std::getenv("SILO_DEBUG_DIR");
     const std::string appDir = (dirEnv && *dirEnv)
@@ -208,8 +233,11 @@ int main(int argc, char** argv) {
     textEngine.setPixelSize(ui::theme::kTextBody);
     const bool fontLoaded =
         textEngine.setFontInSearchPath("DejaVuSans.ttf", {appDir, appDir + "/fonts"});
-    std::cout << "silo: font " << (fontLoaded ? textEngine.fontPath() : textEngine.error())
-              << std::endl;
+    // The text backend is a fact the UI depends on; a fallback is a warning.
+    if (fontLoaded)
+        SILO_EVENT(platform::EventCode::AppFontLoaded);
+    else
+        SILO_EVENT(platform::EventCode::AppFontFallback, {.level = platform::Level::Warn});
     surface.setGlyphSource(fontLoaded ? &textEngine.atlas() : nullptr);
 
     // QA staging dir: the installed app dir can be root-owned, so QA fixtures
@@ -616,6 +644,9 @@ int main(int argc, char** argv) {
                     // One-shot capture; process lifetime bounds the leak.
                 }, spike.cfgState).detach();
                 spike.active = true;
+                // A spike run and a production run must never be confused for
+                // one another in a report.
+                platform::recorder().setMode("spike");
                 spike.pipe = player::makeStarfishPipeline();
                 spike.stageAt = std::chrono::steady_clock::now();
                 std::cout << "silo: spike mode on (" << spike.mode << "), fixture opened" << std::endl;
@@ -632,9 +663,10 @@ int main(int argc, char** argv) {
     // verified directory the app runs session-only and says so, instead of
     // quietly writing into the shared QA staging dir.
     const media::StateDirectory stateDir = media::resolveStateDirectory();
-    std::cout << "silo: state " << (stateDir.durable ? stateDir.path : std::string("session-only"))
-              << (stateDir.error.empty() ? std::string() : " (" + stateDir.error + ")")
-              << std::endl;
+    // Durable or session-only, and whether the directory was verified. The path
+    // itself stays out of the recorder (privacy: it names an account's storage).
+    SILO_EVENT(platform::EventCode::StateDirResolved,
+               {.a = stateDir.durable ? 1 : 0, .b = stateDir.error.empty() ? 1 : 0});
     media::StateWorker stateWorker(stateDir);
     const std::string sourcesPath =
         stateDir.durable ? stateDir.path + "/" + media::StateWorker::kSourcesFile : std::string();
@@ -672,6 +704,11 @@ int main(int argc, char** argv) {
     // can never answer for a newer attempt (the session and the media worker
     // both use exactly this id).
     uint64_t nextPlaybackAttempt = 1;
+    // The attempt the frame thread is currently naming in its events (0 = none).
+    std::uint64_t currentAttemptId = 0;
+    // The session phase last observed for this attempt (-1 = none yet), so a
+    // phase transition event names both sides of the change.
+    std::optional<media::SessionPhase> lastSessionPhase;
     int64_t attemptStartedNs = -1;
     // Real per-frame samples for the evidence timing groups; a group with no
     // sample stays null. swap/demux/feed are not separable at this layer.
@@ -696,7 +733,9 @@ int main(int argc, char** argv) {
             if (result->library) library = std::move(result->library);
             if (!result->error.empty() && result->outcome != media::StateOutcome::Applied &&
                 result->outcome != media::StateOutcome::Ignored)
-                std::cout << "silo: state: " << result->error << std::endl;
+                SILO_EVENT(platform::EventCode::StateSourcesRejected,
+                           {.level = platform::Level::Warn,
+                            .a = static_cast<std::int64_t>(result->outcome)});
         }
     };
     // Persistence goes through the state worker: observed progress only, one
@@ -786,7 +825,21 @@ int main(int argc, char** argv) {
         const bool naturalEnd = reason == media::SessionOutcome::NaturalEnd;
         const std::string uri = sessionUri;
         std::string stopError;
+        // The span goes in BEFORE the call: this is the path that can block for
+        // seconds (subtitle stop, media close, pipeline unload), and a record of
+        // where we entered is what a "it froze" report is answered from.
+        const std::int64_t stopStartNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                             std::chrono::steady_clock::now().time_since_epoch())
+                                             .count();
+        SILO_EVENT(platform::EventCode::SessionStopStarted,
+                   {.attempt = currentAttemptId, .a = static_cast<std::int64_t>(reason)});
         const bool stopped = session->stop(stopError, reason);
+        const std::int64_t stopUs =
+            (std::chrono::duration_cast<std::chrono::nanoseconds>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+                 .count() -
+             stopStartNs) /
+            1000;
         // Read the terminal facts from the still-owned attempt: stop() resolved
         // the cleanup, and the adapter it owns keeps its final counters
         // (including UNLOADCOMPLETED) after the core is gone.
@@ -795,7 +848,42 @@ int main(int argc, char** argv) {
         const player::PipelineStats terminalStats = session->pipelineStats();
         // A teardown that did not happen must not retire the resume point.
         saveProgress(terminal, naturalEnd && stopped, uri);
-        if (!stopError.empty()) std::cout << "silo: stop: " << stopError << std::endl;
+        if (stopped) {
+            SILO_EVENT(platform::EventCode::SessionStopCompleted,
+                       {.attempt = currentAttemptId,
+                        .a = stopUs,
+                        .b = stopError.empty() ? 1 : 0});
+        } else {
+            SILO_EVENT(platform::EventCode::SessionStopFailed,
+                       {.level = platform::Level::Warn,
+                        .attempt = currentAttemptId,
+                        .a = stopUs});
+        }
+        // The terminal outcome with the attempt it belongs to: the fact a "why
+        // did it stop" report is answered from. Outcome and cleanup are separate
+        // numbers, never merged into one verdict.
+        platform::SessionOutcomeId outcome = platform::SessionOutcomeId::Failed;
+        platform::Level level = platform::Level::Warn;
+        switch (reason) {
+            case media::SessionOutcome::NaturalEnd:
+                outcome = platform::SessionOutcomeId::NaturalEnd;
+                level = platform::Level::Info;
+                break;
+            case media::SessionOutcome::Cancelled:
+                outcome = platform::SessionOutcomeId::Cancelled;
+                level = platform::Level::Info;
+                break;
+            case media::SessionOutcome::UserStop:
+                outcome = platform::SessionOutcomeId::UserStop;
+                level = platform::Level::Info;
+                break;
+            default: break;
+        }
+        SILO_EVENT(platform::EventCode::SessionTerminal,
+                   {.level = level,
+                    .attempt = currentAttemptId,
+                    .a = static_cast<std::int64_t>(outcome),
+                    .b = stopped ? 1 : 0});
         const int64_t stoppedAtNs =
             std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch())
@@ -804,6 +892,7 @@ int main(int argc, char** argv) {
         // identity; /state keeps answering after the session object is gone.
         publishEvidence(terminal, terminalRoute, terminalStats, stoppedAtNs);
         session.reset();
+        lastSessionPhase.reset();
         attemptStartedNs = -1;
         sessionUri.clear();
         attemptIdentity.clear();
@@ -855,6 +944,7 @@ int main(int argc, char** argv) {
             attemptStartedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch())
                                    .count();
+            currentAttemptId = sessionConfig.attemptId;
             if (session->open(req, error)) {
                 sessionUri = req.source.uri;
                 lastCheckpointPositionNs = 0;
@@ -862,14 +952,20 @@ int main(int argc, char** argv) {
                 resumeCallbackBase.reset();
                 resumePending = false;
                 // Admission is not playback: the inventory and the phase come
-                // from observed evidence.
-                std::cout << "silo: session probing " << media::redactText(uri) << std::endl;
+                // from observed evidence. The request names the source CATEGORY
+                // only: a signed link never enters the recorder.
+                SILO_EVENT(platform::EventCode::SessionOpenRequested,
+                           {.attempt = currentAttemptId,
+                            .a = static_cast<std::int64_t>(sourceCategoryOf(req.source.type))});
                 return platform::PlayerBinding::OpenState::Probing;
             }
             // A refused open is a terminal attempt like any other: its evidence
             // is published and frozen by the single teardown path, never
             // dropped with the object.
-            std::cout << "silo: session open failed: " << error << std::endl;
+            SILO_EVENT(platform::EventCode::SessionOpenFailed,
+                       {.level = platform::Level::Warn,
+                        .attempt = currentAttemptId,
+                        .a = static_cast<std::int64_t>(sourceCategoryOf(req.source.type))});
             endSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
         };
@@ -1362,7 +1458,18 @@ int main(int argc, char** argv) {
             });
         }
         surface.setRemoteKeyHandler([app = application.get()](ui::RemoteKey key) {
-            if (app && app->enqueue(key)) return;
+            // Physical arrival is recorded separately from admission: "the TV
+            // never delivered the key" and "the FIFO refused it" are different
+            // answers, and the command id links the two.
+            if (app) {
+                const platform::CommandAck ack = app->submit(
+                    platform::AppCommand{platform::AppCommand::Kind::Key, key, {}});
+                SILO_EVENT(platform::EventCode::InputReceived,
+                           {.commandId = ack.id,
+                            .a = static_cast<std::int64_t>(key),
+                            .b = ack.accepted ? 1 : 0});
+                if (ack.accepted) return;
+            }
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
         });
         // Publish the first real snapshot BEFORE the server accepts
@@ -1370,15 +1477,22 @@ int main(int argc, char** argv) {
         // null codec and could classify it as a final answer
         // (codec-unverified) while the app is still starting.
         server.publishState(buildState());
-        if (!server.start(cfg))
-            std::cout << "silo: debug server not started (no flag/token; frame loop continues)" << std::endl;
+        server.start(cfg); // a refusal is the server's own debugapi.disabled event
     }
-    std::cout << "silo: hello frame loop starting" << std::endl;
+    SILO_EVENT(platform::EventCode::AppFrameLoopStarted);
+    // Late-progress detection is armed only while the frame loop is running: a
+    // suspended app is not a stalled one.
+    platform::recorder().setActive(true);
+    // The frame phase marker the reporter reads: one atomic store per step, so a
+    // stalled frame says WHERE it stopped instead of only that it did.
+    std::uint64_t frameIndex = 0;
     for (;;) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
         // and state publication below.
         const auto frameStart = std::chrono::steady_clock::now();
+        ++frameIndex;
+        platform::recorder().frameHeartbeat(platform::FramePhase::Input, frameIndex);
         surface.dispatchEvents(spike.nextWaitMs);
         if (application) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
@@ -1387,12 +1501,23 @@ int main(int argc, char** argv) {
             // The live attempt advances first: its observed facts are this
             // frame's evidence, and a terminal outcome retires the attempt.
             if (session) {
+                platform::recorder().frameHeartbeat(platform::FramePhase::SessionTick, frameIndex);
                 session->tick(monoNs);
                 // Periodic checkpoint: 15 s of verified advancing playback.
                 persistProgress(/*force=*/false);
                 // The observed outcome decides the terminal path: a cancelled
                 // attempt is never reported as a natural end.
                 const media::SessionSnapshot snap = session->snapshot();
+                // The session's own phase, at the transition: requested is not
+                // admitted, admitted is not observed.
+                if (!lastSessionPhase || *lastSessionPhase != snap.phase) {
+                    SILO_EVENT(platform::EventCode::SessionPhaseChanged,
+                               {.attempt = currentAttemptId,
+                                .a = lastSessionPhase ? static_cast<std::int64_t>(*lastSessionPhase)
+                                                      : -1,
+                                .b = static_cast<std::int64_t>(snap.phase)});
+                    lastSessionPhase = snap.phase;
+                }
                 if (snap.phase == media::SessionPhase::Terminal) {
                     switch (snap.outcome) {
                         case media::SessionOutcome::NaturalEnd:
@@ -1433,10 +1558,12 @@ int main(int argc, char** argv) {
             const platform::WindowState window{
                 surface.exportedReady() && !surface.exportedWindowId().empty(),
                 surface.exportedWindowId()};
+            platform::recorder().frameHeartbeat(platform::FramePhase::CommandApply, frameIndex);
             application->step(now, window);
             // While the player owns the video plane the shell must not paint
             // over it: playback presents overlay-only.
             const auto renderStart = std::chrono::steady_clock::now();
+            platform::recorder().frameHeartbeat(platform::FramePhase::Render, frameIndex);
             if (application->snapshot().playerOwnsSurface) {
                 // Playback clears fully transparent and paints only the chrome:
                 // the exported video plane below this surface stays visible.
@@ -1457,7 +1584,9 @@ int main(int argc, char** argv) {
         } else {
             surface.renderFrame();
         }
+        platform::recorder().frameHeartbeat(platform::FramePhase::Capture, frameIndex);
         server.serviceScreenshot(); // EGL-affine capture before swap
+        platform::recorder().frameHeartbeat(platform::FramePhase::Swap, frameIndex);
         surface.presentFrame();
 #ifdef SILO_HAVE_FFMPEG
         if (spike.active) {

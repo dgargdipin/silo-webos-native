@@ -10,10 +10,15 @@
 #include <optional>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "ui/input.hpp"
+
+namespace platform {
+class Recorder;
+}
 
 // Minimal debug API server (M0 Task 6; reworks the Task 5 skeleton that
 // lived here — kept in src/platform/ rather than the brief's src/debugapi/
@@ -30,6 +35,13 @@
 //   GET  /commands/{id} -> {"id":n,"state":"pending|applied|rejected|
 //                            cancelled|expired","error":...,
 //                            "routeGeneration":n|null}
+//   GET  /diagnostics?seconds=<n> -> {schemaVersion, bootId, build, capture,
+//                                     state, events[], samples[], metrics,
+//                                     recorder, clockAnchors, critical[]}
+//                         (seconds defaults to 60, capped at 180)
+//   GET  /events?since=<seq>&limit=<n>&bootId=<id> -> {schemaVersion, bootId,
+//                         oldestSeq, latestSeq, nextSince, hasMore, gap,
+//                         producerDrops, events[]}; 409 on a boot change
 //
 // Gating: the server starts only when enabled AND a token is set
 // (flag file + token file; LAN bind additionally needs the second flag
@@ -173,6 +185,9 @@ public:
     void setCommandLookup(std::function<std::string(std::uint64_t)> fn) {
         commandLookup_ = std::move(fn);
     }
+    // The recorder the diagnostics endpoints serve. Unset (the default, and
+    // the device's wiring) is the process recorder platform::recorder().
+    void setRecorder(platform::Recorder* recorder) { recorder_ = recorder; }
 
     bool start(const Config& cfg);
     void stop();
@@ -187,6 +202,11 @@ public:
 private:
     bool captureViaFrameThread(std::string& pngOut);
     std::string stateJson();
+    platform::Recorder& rec();
+    std::string diagnosticsJson(int seconds);
+    // status is set on a refusal (400 bad cursor/limit, 409 boot change).
+    std::string eventsJson(bool haveSince, std::uint64_t since, std::size_t limit,
+                           const std::string& bootRequest, int* status);
     // RAII in-flight-handler count: stop() drains these before impl_
     // is reset, so a handler blocked in captureViaFrameThread (<=2 s)
     // can never touch a freed Impl.
@@ -226,6 +246,7 @@ private:
     std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
     std::function<std::string(std::uint64_t)> commandLookup_;
+    platform::Recorder* recorder_ = nullptr;
 
     std::mutex logMutex_;
     std::deque<std::string> log_; // last 50 lines, server-side

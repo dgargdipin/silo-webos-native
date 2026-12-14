@@ -1,10 +1,10 @@
 #include "platform/application.hpp"
 
 #include <chrono>
-#include <iostream>
 #include <utility>
 
 #include "media/redact.hpp"
+#include "platform/diagnostics.hpp"
 #include "ui/text_engine.hpp"
 
 namespace platform {
@@ -249,6 +249,8 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     requestedChapter_ = -1;
     resume_ = debugapi::ResumeState{};
     if (state == PlayerBinding::OpenState::Failed) {
+        SILO_EVENT(EventCode::SessionOpenFailed,
+                   {.level = Level::Warn, .evidence = Evidence::Observed});
         pendingUri_.clear();
         phase_ = Phase::Idle;
         shell_->setSourceStatus("Cannot play: " + error);
@@ -313,7 +315,6 @@ void Application::beginPlayback(std::int64_t startNs, ui::FrameTime now) {
     // never copies it.
     hud_->setChapters(chapters_);
 }
-
 int Application::chapterIndexForTarget(std::int64_t targetNs) const {
     if (!chapters_) return -1;
     for (int i = 0; i < chapters_->count(); ++i)
@@ -479,8 +480,11 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                     now - pendingAt_);
                 if (waited.count() < kWindowReadyTimeoutMs) break; // Back stays serviceable
                 shell_->setSourceStatus("Cannot play: no video plane");
-                std::cout << "silo: video plane not available after " << kWindowReadyTimeoutMs
-                          << "ms" << std::endl;
+                // The window never appeared: a measured wait, not a message.
+                SILO_EVENT(EventCode::UiOpenTimedOut,
+                           {.level = Level::Warn,
+                            .evidence = Evidence::Observed,
+                            .a = kWindowReadyTimeoutMs});
                 pendingUri_.clear();
                 phase_ = Phase::Idle;
                 break;
@@ -493,6 +497,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             const PlayerBinding::OpenState state = player_.poll(error);
             if (state == PlayerBinding::OpenState::Probing) break;
             if (state == PlayerBinding::OpenState::Failed) {
+                SILO_EVENT(EventCode::SessionOpenFailed,
+                           {.level = Level::Warn, .evidence = Evidence::Observed});
                 shell_->setSourceStatus("Cannot play: " + error);
                 finishAttempt();
                 break;

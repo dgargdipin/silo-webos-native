@@ -184,7 +184,15 @@ private:
         ui::RemoteKey key = ui::RemoteKey::Enter;
         std::string uri;
         std::uint64_t routeGeneration = 0;
+        // When the command was admitted: the delay to application is a measured
+        // fact, not a guess.
+        std::int64_t admittedNs = 0;
     };
+    // Frame-thread clock of the command being applied (0 = none), so finish
+    // reports the apply duration it actually took, and the delay the command
+    // spent in the FIFO before it started.
+    std::int64_t applyStartNs_ = 0;
+    std::int64_t applyQueueDelayUs_ = 0;
     void applyCommand(const Command& cmd, ui::FrameTime now);
     // Visible route change: publishes the new id and invalidates work admitted
     // for the previous screen.

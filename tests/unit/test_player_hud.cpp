@@ -13,33 +13,17 @@
 #include <string_view>
 #include <vector>
 
+#include "alloc_counter.hpp"
 #include "player/chapter_navigation.hpp"
 #include "ui/player_hud.hpp"
 #include "ui/shell_paint.hpp"
 
-// Every heap allocation in this binary is counted, so a "warm frame allocates
-// nothing" claim is measured rather than asserted. Replacing the global
-// operators is the only way to see a class's own std::string and container
-// traffic without instrumenting the class under test.
+// Every heap allocation in this binary is counted (test_main.cpp owns the
+// global operators), so a "warm frame allocates nothing" claim is measured
+// rather than asserted.
 namespace {
-std::atomic<std::size_t> g_allocations{0};
-std::size_t allocations() { return g_allocations.load(std::memory_order_relaxed); }
+std::size_t allocations() { return testsupport::testAllocationCount(); }
 } // namespace
-
-void* operator new(std::size_t size) {
-    g_allocations.fetch_add(1, std::memory_order_relaxed);
-    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
-    throw std::bad_alloc();
-}
-void* operator new[](std::size_t size) {
-    g_allocations.fetch_add(1, std::memory_order_relaxed);
-    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
-    throw std::bad_alloc();
-}
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
 
 using namespace std::chrono_literals;
 

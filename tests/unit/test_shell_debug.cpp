@@ -14,6 +14,7 @@
 #include <linux/input.h>
 #include <nlohmann/json.hpp>
 
+#include "platform/diagnostics.hpp"
 #include "platform/remote_input.hpp"
 #include "platform/shell_runtime.hpp"
 
@@ -855,4 +856,252 @@ TEST_CASE("m3 adding a source focuses the new row so one Enter opens it") {
     CHECK(open->uri == "http://host/one.mkv");
     std::error_code ec;
     fs::remove(sourcesPath, ec);
+}
+
+namespace {
+
+// The reporter publishes asynchronously; a test asserts on a settled recorder.
+// Flushing first makes the cursor a real boundary: everything before it is
+// already published, so a later read cannot be crowded out by an older backlog.
+std::uint64_t recorderLatestSeq() {
+    platform::recorder().flush();
+    std::uint64_t oldest = 0, latest = 0;
+    platform::recorder().eventsRange(&oldest, &latest);
+    return latest;
+}
+
+std::vector<platform::EventRecord> recorderEventsSince(std::uint64_t seq) {
+    platform::recorder().flush();
+    std::vector<platform::EventRecord> events(platform::Recorder::kEventCapacity);
+    const std::size_t count =
+        platform::recorder().eventsSince(seq, events.data(), events.size());
+    events.resize(count);
+    return events;
+}
+
+const platform::EventRecord* findEvent(const std::vector<platform::EventRecord>& events,
+                                      platform::EventCode code) {
+    for (const platform::EventRecord& event : events)
+        if (event.code == static_cast<std::uint16_t>(code)) return &event;
+    return nullptr;
+}
+
+} // namespace
+
+TEST_CASE("m4 diagnostics is served behind the debug token with the state body") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, "", /*enableSources=*/true);
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    REQUIRE(srv.start(testConfig()));
+
+    // The existing token gate covers the new endpoints.
+    httplib::Client anon("127.0.0.1", srv.port());
+    auto res = anon.Get("/diagnostics");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+    res = anon.Get("/events");
+    REQUIRE(res);
+    CHECK(res->status == 401);
+
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+    platform::recorder().flush();
+    res = cli.Get("/diagnostics");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    const json body = json::parse(res->body);
+    CHECK(body["schemaVersion"] == 1);
+    CHECK(body["bootId"].is_string());
+    CHECK(body["bootId"].get<std::string>().size() == 16);
+    CHECK(body["build"]["version"].is_string());
+    CHECK(body["build"]["commit"].is_string());
+    CHECK(body["build"]["dirty"].is_boolean());
+    CHECK(body["build"]["mode"] == "production");
+    CHECK(body["build"]["features"].is_array());
+    // Coverage is described, not assumed: a young process cannot answer 60 s.
+    CHECK(body["capture"]["requestedSeconds"] == 60);
+    CHECK(body["capture"]["throughSeq"].is_number_unsigned());
+    CHECK(body["capture"]["frameHeartbeatAgeMs"].is_number_unsigned());
+    CHECK(body["capture"]["lastFramePhase"].is_string());
+    CHECK(body["capture"]["complete"].is_boolean());
+    CHECK(body["capture"]["monoNs"].is_string()); // nanoseconds are decimal strings
+    // The /state body rides along, unchanged.
+    CHECK(body["state"]["route"] == "sources");
+    CHECK(body["events"].is_array());
+    REQUIRE(!body["events"].empty());
+    CHECK(body["samples"].is_array());
+    CHECK(body["recorder"]["capacity"] == 4096);
+    CHECK(body["recorder"]["criticalCapacity"] == 128);
+    CHECK(body["recorder"]["producerDrops"].is_number_unsigned());
+    CHECK(body["recorder"]["lockFree64"].is_boolean());
+    CHECK(body["recorder"]["detailLevel"] == "info");
+    CHECK(body["clockAnchors"].is_array());
+    REQUIRE(!body["clockAnchors"].empty());
+    CHECK(body["critical"].is_array());
+    CHECK(body["incidents"].is_array());
+    // The server's own lifecycle is in the history it serves.
+    bool listening = false;
+    for (const auto& event : body["events"]) {
+        CHECK(event["seq"].is_number_unsigned());
+        CHECK(event["monoNs"].is_string());
+        CHECK(event["level"].is_string());
+        CHECK(event["subsystem"].is_string());
+        CHECK(event["code"].is_string());
+        CHECK(event["evidence"].is_string());
+        CHECK(event["producer"].is_string());
+        if (event["code"] == "debugapi.listening") listening = true;
+    }
+    CHECK(listening);
+
+    res = cli.Get("/state");
+    REQUIRE(res);
+    CHECK(json::parse(res->body) == body["state"]);
+    // A request for a longer history is clamped, never refused.
+    res = cli.Get("/diagnostics?seconds=999999");
+    REQUIRE(res);
+    CHECK(res->status == 200);
+    CHECK(json::parse(res->body)["capture"]["requestedSeconds"] == 180);
+    res = cli.Get("/diagnostics?seconds=nope");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+}
+
+TEST_CASE("m4 events are polled from an exclusive cursor with explicit gaps") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, "", /*enableSources=*/true);
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    REQUIRE(srv.start(testConfig()));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+    const std::string boot = platform::recorder().bootId();
+
+    platform::recorder().flush();
+    auto res = cli.Get("/events?limit=2");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    json page = json::parse(res->body);
+    REQUIRE(page["events"].is_array());
+    REQUIRE(page["events"].size() == 2);
+    CHECK(page["bootId"] == boot);
+    CHECK(page["schemaVersion"] == 1);
+    CHECK(page["gap"].is_null());
+    CHECK(page["hasMore"] == true); // the ring has more than two records
+    // `nextSince` is the last cursor handed out: polling from it repeats nothing.
+    const std::uint64_t nextSince = page["nextSince"].get<std::uint64_t>();
+    CHECK(nextSince == page["events"].back()["seq"].get<std::uint64_t>());
+    res = cli.Get("/events?since=" + std::to_string(nextSince) + "&limit=5");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    for (const auto& event : json::parse(res->body)["events"])
+        CHECK(event["seq"].get<std::uint64_t>() > nextSince);
+
+    // A cursor from another boot is refused, not silently reinterpreted.
+    res = cli.Get("/events?bootId=0000000000000000");
+    REQUIRE(res);
+    CHECK(res->status == 409);
+    CHECK(json::parse(res->body)["error"] == "boot_changed");
+    CHECK(json::parse(res->body)["bootId"] == boot);
+
+    // Malformed cursors and limits are refused.
+    res = cli.Get("/events?since=x");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+    res = cli.Get("/events?limit=-1");
+    REQUIRE(res);
+    CHECK(res->status == 400);
+}
+
+TEST_CASE("m4 the command lifecycle is recorded with queue and apply costs") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, "", /*enableSources=*/true);
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    REQUIRE(srv.start(testConfig()));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+
+    const std::uint64_t mark = recorderLatestSeq();
+    std::string error;
+    const std::uint64_t id =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Right, {}, error);
+    REQUIRE(id != 0);
+    rt.step(t0);
+
+    const auto events = recorderEventsSince(mark);
+    const platform::EventRecord* admitted = findEvent(events, platform::EventCode::CommandAdmitted);
+    const platform::EventRecord* started =
+        findEvent(events, platform::EventCode::CommandApplyStarted);
+    const platform::EventRecord* completed =
+        findEvent(events, platform::EventCode::CommandCompleted);
+    REQUIRE(admitted != nullptr);
+    REQUIRE(started != nullptr);
+    REQUIRE(completed != nullptr);
+    // All three name the command they are about, so the path is one query.
+    CHECK(admitted->commandId == id);
+    CHECK(started->commandId == id);
+    CHECK(completed->commandId == id);
+    // Queue delay and apply duration are measured, not inferred.
+    CHECK(started->a >= 0);
+    CHECK(completed->a == started->a); // the same queue delay, on both records
+    CHECK(completed->b >= 0);          // apply duration
+    CHECK(completed->level == static_cast<std::uint8_t>(platform::Level::Info));
+
+    // The same lifecycle is visible through the endpoint the owner will use,
+    // polled the way a collector polls it: from a cursor, page by page.
+    bool sawCompleted = false;
+    std::uint64_t cursor = mark;
+    for (int page = 0; page < 16 && !sawCompleted; ++page) {
+        auto res = cli.Get("/events?since=" + std::to_string(cursor) + "&limit=256");
+        REQUIRE(res);
+        REQUIRE(res->status == 200);
+        const json body = json::parse(res->body);
+        for (const auto& event : body["events"]) {
+            if (event["code"] != "command.completed") continue;
+            sawCompleted = true;
+            CHECK(event["commandId"] == id);
+            CHECK(event.contains("a")); // queue delay, in microseconds
+            CHECK(event.contains("b")); // apply duration, in microseconds
+            CHECK(event["routeAfter"] == "sources");
+        }
+        if (!body["hasMore"].get<bool>()) break;
+        cursor = body["nextSince"].get<std::uint64_t>();
+    }
+    CHECK(sawCompleted);
+}
+
+TEST_CASE("m4 a signed link never enters the recorder") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, "", /*enableSources=*/true);
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    REQUIRE(srv.start(testConfig()));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+
+    const std::string link = "https://cdn.example.com/film.mkv?token=SECRET&expires=42";
+    REQUIRE(rt.addSource(link).outcome == platform::SourceOutcome::SessionOnly);
+    const std::uint64_t mark = recorderLatestSeq();
+    std::string error;
+    const std::uint64_t id =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {}, error);
+    REQUIRE(id != 0);
+    rt.step(t0);
+    REQUIRE(rt.takePendingOpen().has_value());
+
+    const auto events = recorderEventsSince(mark);
+    const platform::EventRecord* pending = findEvent(events, platform::EventCode::UiOpenPending);
+    REQUIRE(pending != nullptr);
+    CHECK(pending->commandId == id);
+    // The category is recorded; the link is not.
+    CHECK(pending->a == static_cast<std::int64_t>(platform::SourceCategory::Http));
+
+    // And nothing anywhere in the served diagnostics contains the credential.
+    platform::recorder().flush();
+    auto res = cli.Get("/diagnostics");
+    REQUIRE(res);
+    REQUIRE(res->status == 200);
+    CHECK(res->body.find("SECRET") == std::string::npos);
+    CHECK(res->body.find("token=") == std::string::npos);
 }

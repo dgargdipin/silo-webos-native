@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 
 #include "media/redact.hpp"
+#include "platform/diagnostics.hpp"
 #include "ui/element.hpp"
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
@@ -35,6 +36,33 @@ void appendElementTree(const ui::Element& root, std::vector<Element>& out) {
 
 namespace platform {
 namespace {
+
+// Route vocabulary for the recorder: the runtime's route strings, once, so an
+// event never carries a free-form route name.
+RouteId routeIdOf(const std::string& route) {
+    if (route == "shell") return RouteId::Shell;
+    if (route == "sources") return RouteId::Sources;
+    if (route == "add-source") return RouteId::AddSource;
+    if (route == "hello") return RouteId::Hello;
+    if (route == "spike") return RouteId::Spike;
+    return RouteId::None;
+}
+
+// The recorder keeps a category, never a link: what kind of source this is.
+SourceCategory sourceCategoryOf(media::SourceType type) {
+    switch (type) {
+        case media::SourceType::LocalFile: return SourceCategory::LocalFile;
+        case media::SourceType::Http: return SourceCategory::Http;
+        case media::SourceType::Ether: return SourceCategory::Ether;
+        default: return SourceCategory::Unknown;
+    }
+}
+
+std::int64_t steadyNsNow() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
 
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
@@ -103,7 +131,8 @@ const std::string& ShellRuntime::focusedId() const {
 SourceResult ShellRuntime::addSource(const std::string& uri) {
     media::SourcesModel next = sourcesModel_;
     std::string error;
-    if (!next.add(uri, error)) return {SourceOutcome::Rejected, std::move(error)};
+    if (!next.add(uri, error))
+        return {SourceOutcome::Rejected, std::move(error)};
     // The viewer added this link to play it, so focus lands on the new row:
     // pressing Enter once must open it, not the add screen.
     return commitSource(std::move(next), "Added for this session only (no durable state directory)",
@@ -125,13 +154,20 @@ SourceResult ShellRuntime::commitSource(media::SourcesModel next,
         sourcesScreen_->refresh(now);
         if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
         sourcesScreen_->setStatus(sessionOnlyStatus);
+        SILO_EVENT(EventCode::StateSourcesSessionOnly,
+                   {.a = static_cast<std::int64_t>(sourcesModel_.sources().size())});
         return {SourceOutcome::SessionOnly, "session only: no durable state directory"};
     }
     std::string error;
-    if (!next.save(sourcesPath_, error)) return {SourceOutcome::Rejected, std::move(error)};
+    if (!next.save(sourcesPath_, error)) {
+        SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
+        return {SourceOutcome::Rejected, std::move(error)};
+    }
     sourcesModel_ = std::move(next); // the visible list moves only with the store
     sourcesScreen_->refresh(now);
     if (focusRow >= 0) sourcesScreen_->focusRow(focusRow, now);
+    SILO_EVENT(EventCode::StateSourcesApplied,
+               {.a = static_cast<std::int64_t>(sourcesModel_.sources().size())});
     return {SourceOutcome::Applied, {}};
 }
 
@@ -140,7 +176,10 @@ SourceResult ShellRuntime::retrySources() {
         return {SourceOutcome::Rejected, "session only: no stored sources to re-probe"};
     media::SourcesModel reloaded;
     std::string error;
-    if (!reloaded.load(sourcesPath_, error)) return {SourceOutcome::Rejected, std::move(error)};
+    if (!reloaded.load(sourcesPath_, error)) {
+        SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
+        return {SourceOutcome::Rejected, std::move(error)};
+    }
     sourcesModel_ = std::move(reloaded); // loading re-probes every source
     sourcesScreen_->refresh(std::chrono::steady_clock::now());
     return {SourceOutcome::Applied, {}};
@@ -221,6 +260,10 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
     constexpr std::size_t kMaxCompletions = 256;
     if (uri.size() > kMaxUriBytes) {
         error = "source uri too long";
+        SILO_EVENT(EventCode::CommandRejected,
+                   {.level = Level::Warn,
+                    .a = static_cast<std::int64_t>(op),
+                    .b = static_cast<std::int64_t>(RejectReason::UriTooLong)});
         return 0;
     }
     std::lock_guard<std::mutex> lock(commandMutex_);
@@ -230,6 +273,10 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
                                                    key == ui::RemoteKey::LongPress);
     if (commands_.size() >= (reserved ? kMaxQueued + kMaxQueuedBack : kMaxQueued)) {
         error = "command queue full";
+        SILO_EVENT(EventCode::CommandRejected,
+                   {.level = Level::Warn,
+                    .a = static_cast<std::int64_t>(op),
+                    .b = static_cast<std::int64_t>(RejectReason::QueueFull)});
         return 0;
     }
     Command cmd;
@@ -238,10 +285,17 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
     cmd.key = key;
     cmd.uri = uri;
     cmd.routeGeneration = routeGeneration_;
+    cmd.admittedNs = steadyNsNow();
     commands_.push_back(std::move(cmd));
     // Bound the completion log without dropping an id the caller may still
     // poll: oldest entries expire first.
     while (completions_.size() > kMaxCompletions) completions_.pop_front();
+    // route_ is frame-thread owned, so a submitting thread names the command and
+    // its op; the applied event carries the route it ran on.
+    SILO_EVENT(EventCode::CommandAdmitted,
+               {.commandId = commands_.back().id,
+                .a = static_cast<std::int64_t>(op),
+                .b = static_cast<std::int64_t>(key)});
     return commands_.back().id;
 }
 
@@ -278,10 +332,34 @@ void ShellRuntime::playerInputChanged() { ++routeGeneration_; }
 
 void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
                                  std::uint64_t generation, bool durable) {
-    std::lock_guard<std::mutex> lock(commandMutex_);
-    constexpr std::size_t kMaxCompletions = 256;
-    completions_.push_back(CommandResult{id, state, std::move(error), generation, durable});
-    while (completions_.size() > kMaxCompletions) completions_.pop_front();
+    { // the completion record is the pollable answer; the event is its trace
+        std::lock_guard<std::mutex> lock(commandMutex_);
+        constexpr std::size_t kMaxCompletions = 256;
+        completions_.push_back(CommandResult{id, state, error, generation, durable});
+        while (completions_.size() > kMaxCompletions) completions_.pop_front();
+    }
+    // The command's outcome, named by the code itself; the numbers are the
+    // apply cost and (in b) whether the outcome is durable.
+    const std::int64_t applyUs =
+        applyStartNs_ != 0 ? (steadyNsNow() - applyStartNs_) / 1000 : 0;
+    if (state == CommandResult::State::Rejected) {
+        SILO_EVENT(EventCode::CommandRejected,
+                   {.level = Level::Warn,
+                    .routeAfter = routeIdOf(route_),
+                    .commandId = id,
+                    .a = applyUs});
+        return;
+    }
+    if (state == CommandResult::State::Cancelled) {
+        SILO_EVENT(EventCode::CommandCancelled,
+                   {.routeAfter = routeIdOf(route_), .commandId = id, .a = applyUs});
+        return;
+    }
+    SILO_EVENT(EventCode::CommandCompleted,
+               {.routeAfter = routeIdOf(route_),
+                .commandId = id,
+                .a = applyQueueDelayUs_,
+                .b = applyUs});
 }
 
 void ShellRuntime::finishSourceCommand(std::uint64_t id, const SourceResult& result) {
@@ -305,8 +383,13 @@ void ShellRuntime::finishSourceCommand(std::uint64_t id, const SourceResult& res
 
 void ShellRuntime::enterRoute(std::string route) {
     if (route_ == route) return;
+    const RouteId previous = routeIdOf(route_);
     route_ = std::move(route);
     ++routeGeneration_; // queued work for the old screen must not run here
+    SILO_EVENT(EventCode::UiRouteChanged,
+               {.routeBefore = previous,
+                .routeAfter = routeIdOf(route_),
+                .a = static_cast<std::int64_t>(routeGeneration_.load())});
 }
 
 void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
@@ -342,6 +425,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
             if (route_ == "sources") {
                 switch (sourcesScreen_->handleKey(cmd.key, now)) {
                     case ui::SourcesScreen::Action::Back:
+                        if (pendingOpen_) {
+                            SILO_EVENT(EventCode::UiOpenCancelled,
+                                       {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
+                        }
                         enterRoute("shell");
                         // Back invalidates any open the same batch produced: a
                         // pending attempt must never start after the user left.
@@ -355,8 +442,16 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         // Open the focused row, never a stale model selection.
                         const int focused = sourcesScreen_->focusedIndex();
                         if (focused >= 0) sourcesModel_.select(focused);
-                        if (const media::MediaSource* selected = sourcesModel_.selected())
+                        if (const media::MediaSource* selected = sourcesModel_.selected()) {
                             pendingOpen_ = *selected;
+                            // The source category names the path taken; the link
+                            // itself is a capability and never enters the recorder.
+                            SILO_EVENT(EventCode::UiOpenPending,
+                                       {.routeBefore = routeIdOf(route_),
+                                        .commandId = cmd.id,
+                                        .a = static_cast<std::int64_t>(
+                                            sourceCategoryOf(selected->type))});
+                        }
                         break;
                     }
                     case ui::SourcesScreen::Action::Retry: {
@@ -421,6 +516,12 @@ void ShellRuntime::step(ui::FrameTime now) {
             commands_.pop_front();
             applyingId_ = cmd.id; // stays Pending until it finishes
         }
+        // Admission and application are separate facts: the delay between them
+        // is what a "Back felt slow" report is actually about.
+        applyStartNs_ = steadyNsNow();
+        applyQueueDelayUs_ = (applyStartNs_ - cmd.admittedNs) / 1000;
+        SILO_EVENT(EventCode::CommandApplyStarted,
+                   {.commandId = cmd.id, .a = applyQueueDelayUs_});
         applyCommand(cmd, now);
         std::lock_guard<std::mutex> lock(commandMutex_);
         applyingId_ = 0;

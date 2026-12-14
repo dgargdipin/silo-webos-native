@@ -42,10 +42,37 @@ if(SILO_GIT_STAMPED)
   add_compile_definitions(SILO_GIT_STAMPED=1)
 endif()
 
+# Build identity for /diagnostics: the exact commit a report belongs to, and
+# whether the tree it was built from was dirty (/diagnostics build{}).
+set(SILO_COMMIT "unknown")
+set(SILO_DIRTY 0)
+if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE SILO_COMMIT
+    RESULT_VARIABLE _silo_commit_rc
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(NOT _silo_commit_rc EQUAL 0 OR NOT SILO_COMMIT)
+    set(SILO_COMMIT "unknown")
+  endif()
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} status --porcelain
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE _silo_status
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    ERROR_QUIET)
+  if(_silo_status)
+    set(SILO_DIRTY 1)
+  endif()
+endif()
+add_compile_definitions(SILO_COMMIT="${SILO_COMMIT}" SILO_DIRTY=${SILO_DIRTY})
+
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/load_payload.cpp src/player/io_handoff.cpp
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/home_screen.cpp
-  src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
+  src/platform/remote_input.cpp src/platform/diagnostics.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
   src/platform/frame_png.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/platform/qa_launch.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/player/chapter_navigation.cpp src/ui/chapter_menu.cpp src/ui/track_menu.cpp src/ui/player_hud.cpp src/ui/resume_prompt.cpp src/platform/application.cpp src/ui/glyph_atlas.cpp)
 target_include_directories(silo PRIVATE src third_party)
 target_link_libraries(silo PRIVATE Freetype::Freetype)
@@ -131,7 +158,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     tests/unit/test_debugapi_gating.cpp tests/unit/test_player_queue.cpp
     tests/unit/test_load_payload.cpp tests/unit/test_ui_element.cpp tests/unit/test_ui_layout.cpp tests/unit/test_ui_focus.cpp tests/unit/test_shell_debug.cpp tests/unit/test_ui_paint.cpp tests/unit/test_shell_frame.cpp tests/unit/test_media_source.cpp tests/unit/test_library_store.cpp tests/unit/test_sources_model.cpp tests/unit/test_sources_screen.cpp tests/unit/test_redact.cpp tests/unit/test_state_directory.cpp tests/unit/test_state_worker.cpp src/media/source_resolver.cpp src/media/library_store.cpp src/media/sources_model.cpp src/media/json_store.cpp src/media/redact.cpp src/media/state_directory.cpp src/media/state_worker.cpp src/ui/sources_screen.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp tests/unit/test_glyph_atlas.cpp tests/unit/test_text_engine.cpp src/platform/software_frame.cpp src/platform/frame_png.cpp
-    src/platform/remote_input.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
+    src/platform/remote_input.cpp src/platform/diagnostics.cpp tests/unit/test_diagnostics.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/platform/application.cpp tests/unit/test_application.cpp
     src/player/packet_queue.cpp src/player/load_payload.cpp
     src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp tests/unit/test_pipeline_contract.cpp src/ui/text_entry.cpp tests/unit/test_text_entry.cpp tests/unit/test_playback_capture.cpp src/ether/contract.cpp tests/unit/test_ether_contract.cpp src/ui/text_layout.cpp tests/unit/test_text_layout.cpp src/ether/http_client.cpp tests/unit/test_ether_http.cpp src/ether/session.cpp tests/unit/test_ether_session.cpp tests/unit/test_ether_headers_join.cpp src/ui/add_source_screen.cpp tests/unit/test_add_source_screen.cpp src/ui/home_screen.cpp tests/unit/test_home_screen.cpp src/ui/ether_settings_screen.cpp tests/unit/test_ether_settings_screen.cpp src/ether/playback.cpp tests/unit/test_ether_playback.cpp src/player/chapter_navigation.cpp tests/unit/test_chapter_navigation.cpp src/ui/chapter_menu.cpp tests/unit/test_chapter_menu.cpp src/ui/track_menu.cpp tests/unit/test_track_menu.cpp src/ui/player_hud.cpp tests/unit/test_player_hud.cpp src/ui/resume_prompt.cpp tests/unit/test_resume_prompt.cpp)
@@ -167,7 +194,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp src/ui/sources_screen.cpp
     src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/media/sources_model.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
-    src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
+    src/platform/diagnostics.cpp src/platform/shell_runtime.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
   target_link_libraries(silo_shell_golden PRIVATE Threads::Threads Freetype::Freetype)
   option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)
