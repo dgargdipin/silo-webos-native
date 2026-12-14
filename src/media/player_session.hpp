@@ -112,6 +112,15 @@ struct SessionSnapshot {
     // Legacy projection, see SessionState above.
     SessionState state = SessionState::Idle;
     std::string error;
+    // What is holding playback right now, separate from what the viewer asked
+    // for: a refill is the player's own hold, never a user pause, and a stall it
+    // could not recover from ends the attempt with a named reason.
+    player::HoldReason holdReason = player::HoldReason::None;
+    int64_t holdSinceNs = 0;
+    uint64_t holdCount = 0;
+    uint64_t underruns = 0;
+    int64_t bufferedVideoBytes = 0;
+    int64_t bufferedAudioBytes = 0;
     // Attempt identity: increments once per open(); the evidence record uses
     // it to tell a retained terminal attempt from a newer one.
     uint64_t attempt = 0;

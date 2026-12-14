@@ -92,6 +92,12 @@ void PlayerSession::publish() {
     const player::CoreSnapshot& c = core_->snapshot();
     const player::PipelineStats st = pipeline_ ? pipeline_->stats() : player::PipelineStats{};
     snapshot_.segment = c.segment;
+    snapshot_.holdReason = c.holdReason;
+    snapshot_.holdSinceNs = c.holdSinceNs;
+    snapshot_.holdCount = c.holdCount;
+    snapshot_.underruns = c.underruns;
+    snapshot_.bufferedVideoBytes = c.bufferedVideoBytes;
+    snapshot_.bufferedAudioBytes = c.bufferedAudioBytes;
     snapshot_.loadCompleted = st.loaded;
     snapshot_.playAccepted = st.playAccepted;
     snapshot_.playingObserved = st.playingObserved;
