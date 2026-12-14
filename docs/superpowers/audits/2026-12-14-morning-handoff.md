@@ -105,16 +105,18 @@ exist; everything else is HUD focus movement).
 - **Identity strength**: an identity backed only by content length can still be
   used as a durable resume identity for the same path; treat it as unverified.
   (The mid-stream substitution case is fixed in `cb91be0`.)
-- **19 adversarial QA cases still fail** (`tools/qa-run.sh`, log at
-  `/tmp/silo-qa-run.log`). These are findings, not gate failures - the gate is
-  the unit suite - but several look real and are worth promoting:
+- **17 of 37 adversarial QA cases still fail** (`tools/qa-run.sh`, log at
+  `/tmp/silo-qa-run.log`); 20 pass. Two were fixed after the review: a scheme's
+  case no longer changes what a link is (`13bef43`) and the diagnostic snapshot
+  no longer publishes a signed link's query (`d27d5fc`). These are findings, not
+  gate failures - the gate is the unit suite - but several look real and are
+  worth promoting:
   audio-choice-open keeps a close count of 0; a second language request takes
   credit for the first switch; a failed Unload is not visible on Sources; bitmap
   subtitle downscaling loses the final word; commentary chosen by title replaces
   the default programme; closing music longer than the queue does not reach
-  natural end; uppercase HTTP links do not open; Ether stop does not deliver its
-  IDs; the Add Source editing snapshot exposes the signed query; a different
-  object key inherits a resume point; a shared modification date authorizes a
+  natural end; Ether stop does not deliver its IDs; a different object key
+  inherits a resume point; a shared modification date authorizes a
   different episode on seek; Right does not seek after a landed jump; a second
   Next during a chapter seek rewinds; an unfinished replay with unknown duration
   is not in Continue Watching; Ether does not preserve the accepted resume
