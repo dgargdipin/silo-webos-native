@@ -635,6 +635,43 @@ TEST_CASE("m3 evidence exports playing callbacks and the resume baseline") {
     CHECK(resolved["session"]["resumePending"] == false);
 }
 
+TEST_CASE("m3 evidence publishes the live playback notice and null when none") {
+    const media::SessionSnapshot session;
+    const player::RoutePlan route;
+    const player::PipelineStats stats;
+
+    platform::EvidenceDiagnostics diagnostics;
+    const json none = parseEvidence(
+        platform::playbackEvidenceJson(session, route, stats, diagnostics));
+    CHECK(none.contains("notice"));
+    CHECK(none["notice"].is_null());
+
+    platform::NoticeEvidence notice;
+    notice.kind = "refusal";
+    notice.reasonCode = "unsupported_audio";
+    notice.operationId = "audio.select";
+    notice.attempt = 7;
+    notice.ageMs = 250;
+    diagnostics.notice = notice;
+    const json shown =
+        parseEvidence(platform::playbackEvidenceJson(session, route, stats, diagnostics));
+    CHECK(shown["notice"]["kind"] == "refusal");
+    CHECK(shown["notice"]["reasonCode"] == "unsupported_audio");
+    CHECK(shown["notice"]["operationId"] == "audio.select");
+    CHECK(shown["notice"]["attempt"] == 7);
+    CHECK(shown["notice"]["ageMs"] == 250);
+
+    // Attaching a live notice to an already serialized player object replaces
+    // its field without touching the attempt's other facts.
+    const std::string base = R"({"session":{"attempt":7}})";
+    const json attached = parseEvidence(platform::playbackEvidenceWithNotice(base, notice));
+    CHECK(attached["session"]["attempt"] == 7);
+    CHECK(attached["notice"]["reasonCode"] == "unsupported_audio");
+    const json cleared = parseEvidence(platform::playbackEvidenceWithNotice(base, std::nullopt));
+    CHECK(cleared["notice"].is_null());
+    CHECK(cleared["session"]["attempt"] == 7);
+}
+
 TEST_CASE("m3 evidence publishes the track choosers' own transactions") {
     // An attempt that never asked for a switch: the audio group is null, not an
     // applied-looking track, and subtitles report the worker's unknowns.

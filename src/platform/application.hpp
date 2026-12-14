@@ -161,6 +161,49 @@ struct AppSnapshot {
     bool playerOwnsSurface = false;
 };
 
+// What a playback notice means to the viewer: a transient confirmation, a
+// refusal naming its reason, or a persistent failure that outranks a success.
+enum class PlaybackNoticeKind : std::uint8_t { Info, Success, Refusal, Persistent };
+
+// Stable reason vocabulary carried in the player JSON's notice.reasonCode and
+// in the recorder's UiPlaybackNotice.a. A value's meaning never changes.
+enum class PlaybackNoticeReason : std::uint8_t {
+    None = 0,
+    AudioSwitching,
+    AudioSwitched,
+    AudioRefused,
+    AudioRestoring,
+    AudioSwitchFailed,
+    AudioRestoreUnproven,
+    UnsupportedAudio,
+    SubtitleRefused,
+    SubtitlesApplied,
+    SubtitlesOff,
+    SeekRefused,
+    ChapterSeekRefused,
+    PauseRefused,
+    ResumeRefused,
+    LinkExpired,
+    BufferingTimeout,
+    OperationRefused,
+};
+
+const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept;
+const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept;
+
+// One viewer-visible outcome of a playback action. Application owns its whole
+// lifecycle (priority, expiry, attempt identity); the HUD never holds it.
+struct PlaybackNotice {
+    std::uint64_t attempt = 0;
+    std::string operationId;
+    PlaybackNoticeKind kind = PlaybackNoticeKind::Info;
+    std::string reasonCode;
+    std::string text;
+    // Frame-clock millisecond deadline; 0 means the notice has no expiry.
+    std::int64_t expiresAtMs = 0;
+    std::vector<std::string> recoveryActions;
+};
+
 // Frame-owned application service: the one bounded command FIFO for physical
 // and debug input, the pending-open lifecycle (window wait, the probe, the
 // resume decision, cancellation) and the player's input and transport. It owns
@@ -212,6 +255,17 @@ public:
     const ui::PlayerHud* hud() const { return hud_.get(); }
     // The resume offer on screen, null when the viewer is not being asked.
     const ui::ResumePrompt* resumePrompt() const { return resumePrompt_.get(); }
+    // The live playback notice, or null. Owned here, painted by overlayFrame.
+    const PlaybackNotice* playbackNotice() const { return notice_ ? &*notice_ : nullptr; }
+    // The notice's element tree while one is live, null otherwise. Independent
+    // of the HUD: never focusable and never part of the HUD's focus graph.
+    const ui::Element* playbackNoticeElement() const {
+        return notice_ ? &noticeRoot_ : nullptr;
+    }
+    // A notice's lifetime on the frame clock; Persistent has none (0).
+    static constexpr std::int64_t kNoticeInfoMs = 5000;
+    static constexpr std::int64_t kNoticeSuccessMs = 4000;
+    static constexpr std::int64_t kNoticeRefusalMs = 8000;
     // Production text: the FreeType face every route paints with. A null or
     // unloaded engine keeps the baked bitmap font, and /state says why.
     void setTextEngine(const ui::TextEngine* engine);
@@ -262,7 +316,17 @@ private:
     ui::TrackMenuModel trackMenuModel(ui::TrackMenuModel::Kind kind) const;
     // Pushes the rows into the HUD every frame, so the active/pending marks
     // follow the session's selection; a refusal is reported, never applied.
-    void syncTrackModels();
+    void syncTrackModels(ui::FrameTime now);
+    // Publishes one notice for the current attempt, enforcing priority and
+    // deduplicating an unchanged notice. Emits one UiPlaybackNotice event.
+    void publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason reason,
+                       std::string operationId, std::string text, ui::FrameTime now,
+                       std::vector<std::string> recoveryActions = {});
+    // Drops an expired notice on a frame boundary; no timer thread is involved.
+    void expireNotice(ui::FrameTime now);
+    void dismissNotice();
+    void rebuildNoticeElement();
+    void resetNoticeTracking();
     // The open overlay's name: "none", "chapters", "audio" or "subtitles".
     std::string hudMenuName() const;
     void cancelPending(const std::string& status);
@@ -298,6 +362,20 @@ private:
     // The audio transaction whose pending status was published (its request
     // identity), so "Switching audio…" is shown once and never for an old one.
     std::uint64_t audioStatusRevision_ = 0;
+    // Audio switch facts tracked so restoration is only called "restored" when
+    // the rollback was observed proven (Restoring -> Refused with a track).
+    bool audioRestorePending_ = false;
+    int audioRestorePreviousIndex_ = -1;
+    std::uint64_t audioAnnouncedRevision_ = 0;
+    // The subtitle selection (or -1 for off) waiting for observed confirmation.
+    int subtitleNoticeTarget_ = -2;
+    // The application's own attempt sequence, one per beginAttempt(); a notice
+    // carries it and a new attempt clears the old notice.
+    std::uint64_t attempt_ = 0;
+    std::optional<PlaybackNotice> notice_;
+    std::int64_t noticeShownAtMs_ = 0;
+    std::int64_t frameNowMs_ = 0;
+    ui::Element noticeRoot_;
     ui::FramePainter painter_;
     AppSnapshot snapshot_;
 };

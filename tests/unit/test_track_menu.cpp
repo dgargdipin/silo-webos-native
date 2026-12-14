@@ -95,6 +95,8 @@ TEST_CASE("TrackMenu: rows show the language, the codec and the labels the file 
     const ui::Element* title = ui::findElement(menu.root(), "track-menu-title");
     REQUIRE(title != nullptr);
     CHECK(title->text == "Audio tracks");
+    // The dead settings entry is absent from the audio menu too.
+    CHECK_FALSE(hasRow(menu, 3));
 }
 
 TEST_CASE("TrackMenu: current, pending and refused rows are visually distinct") {
@@ -166,11 +168,12 @@ TEST_CASE("TrackMenu: the subtitles menu offers Off before every track") {
     menu.update(subtitleModel(rows, /*activeIndex=*/1));
     menu.open();
 
-    // Row 0 is Off, then the file's tracks, then the settings entry.
+    // Row 0 is Off, then the file's tracks: the dead "Subtitle settings" row
+    // is gone, so nothing follows the last track.
     CHECK(rowText(menu, 0) == "Off");
     CHECK(rowText(menu, 1) == "English - SRT");
     CHECK(rowText(menu, 2) == "* English - ASS"); // activeIndex 1 is rows[1]
-    CHECK(ui::findElement(menu.root(), rowId(3))->text == ui::TrackMenu::kSettingsLabel);
+    CHECK_FALSE(hasRow(menu, 3));
     CHECK(ui::findElement(menu.root(), rowId(4)) == nullptr);
     CHECK(menu.focusedRow() == 2); // opens on the subtitle being shown
 

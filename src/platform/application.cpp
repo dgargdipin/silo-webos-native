@@ -7,12 +7,104 @@
 
 #include "media/redact.hpp"
 #include "platform/diagnostics.hpp"
+#include "platform/playback_evidence.hpp"
+#include "ui/layout.hpp"
 #include "ui/text_engine.hpp"
+#include "ui/theme.hpp"
 
 namespace platform {
+
+const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept {
+    switch (kind) {
+        case PlaybackNoticeKind::Info: return "info";
+        case PlaybackNoticeKind::Success: return "success";
+        case PlaybackNoticeKind::Refusal: return "refusal";
+        case PlaybackNoticeKind::Persistent: return "persistent";
+    }
+    return "info";
+}
+
+const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept {
+    switch (reason) {
+        case PlaybackNoticeReason::None: return "none";
+        case PlaybackNoticeReason::AudioSwitching: return "audio_switching";
+        case PlaybackNoticeReason::AudioSwitched: return "audio_switched";
+        case PlaybackNoticeReason::AudioRefused: return "audio_refused";
+        case PlaybackNoticeReason::AudioRestoring: return "audio_restoring";
+        case PlaybackNoticeReason::AudioSwitchFailed: return "audio_switch_failed";
+        case PlaybackNoticeReason::AudioRestoreUnproven: return "audio_restore_unproven";
+        case PlaybackNoticeReason::UnsupportedAudio: return "unsupported_audio";
+        case PlaybackNoticeReason::SubtitleRefused: return "subtitle_refused";
+        case PlaybackNoticeReason::SubtitlesApplied: return "subtitles_applied";
+        case PlaybackNoticeReason::SubtitlesOff: return "subtitles_off";
+        case PlaybackNoticeReason::SeekRefused: return "seek_refused";
+        case PlaybackNoticeReason::ChapterSeekRefused: return "chapter_seek_refused";
+        case PlaybackNoticeReason::PauseRefused: return "pause_refused";
+        case PlaybackNoticeReason::ResumeRefused: return "resume_refused";
+        case PlaybackNoticeReason::LinkExpired: return "link_expired";
+        case PlaybackNoticeReason::BufferingTimeout: return "buffering_timeout";
+        case PlaybackNoticeReason::OperationRefused: return "operation_refused";
+    }
+    return "none";
+}
+
 namespace {
 
 const char* const kOpening = "Opening ";
+// Top-centre band by default: the transport panel sits at the bottom and
+// forced subtitles are normally bottom-anchored, so the notice stays clear of
+// both without consulting a subtitle rect. No subtitle rect reaches this
+// layer today; if a forced subtitle occupies this band, it is the one place
+// the default could overlap.
+constexpr int kNoticeWidth = 1200;
+constexpr int kNoticeHeight = 104;
+constexpr int kNoticeTop = 48;
+constexpr int kNoticePadding = 16;
+constexpr int kNoticeGap = 4;
+constexpr std::string_view kNoticeRootId = "playback-notice-root";
+constexpr std::string_view kNoticePanelId = "playback-notice-panel";
+constexpr std::string_view kNoticeTextId = "playback-notice";
+constexpr std::string_view kNoticeReasonId = "playback-notice-reason";
+
+std::int64_t frameTimeMs(ui::FrameTime now) {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+}
+
+int noticeRank(PlaybackNoticeKind kind) {
+    switch (kind) {
+        case PlaybackNoticeKind::Info: return 0;
+        case PlaybackNoticeKind::Success: return 1;
+        case PlaybackNoticeKind::Refusal: return 2;
+        case PlaybackNoticeKind::Persistent: return 3;
+    }
+    return 0;
+}
+
+bool mentions(const std::string& lower, const char* needle) {
+    return lower.find(needle) != std::string::npos;
+}
+
+PlaybackNoticeReason classifyCommon(const PlaybackNoticeReason fallback, const std::string& error) {
+    std::string lower = error;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (mentions(lower, "buffering timed out")) return PlaybackNoticeReason::BufferingTimeout;
+    if (mentions(lower, "expired") || mentions(lower, "unauthorized") ||
+        mentions(lower, "forbidden") || mentions(lower, "403") || mentions(lower, "401"))
+        return PlaybackNoticeReason::LinkExpired;
+    return fallback;
+}
+
+PlaybackNoticeReason classifyAudioRefusal(const std::string& error) {
+    const PlaybackNoticeReason common = classifyCommon(PlaybackNoticeReason::AudioRefused, error);
+    if (common != PlaybackNoticeReason::AudioRefused) return common;
+    std::string lower = error;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (mentions(lower, "not supported") || mentions(lower, "unsupported") ||
+        mentions(lower, "no route") || mentions(lower, "no starfish codec") ||
+        mentions(lower, "no decoder"))
+        return PlaybackNoticeReason::UnsupportedAudio;
+    return PlaybackNoticeReason::AudioRefused;
+}
 
 // One refusal line: what was refused plus the session's own reason, so the
 // viewer is told why the track that keeps playing is the previous one.
@@ -100,6 +192,110 @@ void Application::setLibrary(std::shared_ptr<const media::LibraryStore> library)
     refreshSnapshot(); // the browser changed, not the playback attempt
 }
 
+void Application::publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason reason,
+                                std::string operationId, std::string text, ui::FrameTime now,
+                                std::vector<std::string> recoveryActions) {
+    const std::string reasonCode = playbackNoticeReasonCode(reason);
+    const std::int64_t nowMs = frameTimeMs(now);
+    if (notice_) {
+        const PlaybackNotice& current = *notice_;
+        // A persistent failure outranks a transient success from any operation.
+        if (current.kind == PlaybackNoticeKind::Persistent &&
+            kind == PlaybackNoticeKind::Success)
+            return;
+        // A lower-priority notice from another operation never covers a higher one.
+        if (current.operationId != operationId && noticeRank(kind) < noticeRank(current.kind))
+            return;
+        // The same notice again is not a new publication: no extra event and the
+        // original expiry stands.
+        if (current.attempt == attempt_ && current.operationId == operationId &&
+            current.kind == kind && current.reasonCode == reasonCode && current.text == text)
+            return;
+    }
+    PlaybackNotice notice;
+    notice.attempt = attempt_;
+    notice.operationId = std::move(operationId);
+    notice.kind = kind;
+    notice.reasonCode = reasonCode;
+    notice.text = std::move(text);
+    notice.recoveryActions = std::move(recoveryActions);
+    switch (kind) {
+        case PlaybackNoticeKind::Info: notice.expiresAtMs = nowMs + kNoticeInfoMs; break;
+        case PlaybackNoticeKind::Success: notice.expiresAtMs = nowMs + kNoticeSuccessMs; break;
+        case PlaybackNoticeKind::Refusal: notice.expiresAtMs = nowMs + kNoticeRefusalMs; break;
+        case PlaybackNoticeKind::Persistent: notice.expiresAtMs = 0; break;
+    }
+    noticeShownAtMs_ = nowMs;
+    notice_ = std::move(notice);
+    rebuildNoticeElement();
+    SILO_EVENT(EventCode::UiPlaybackNotice,
+               {.level = kind == PlaybackNoticeKind::Refusal ||
+                                 kind == PlaybackNoticeKind::Persistent
+                             ? Level::Warn
+                             : Level::Info,
+                .attempt = attempt_,
+                .a = static_cast<std::int64_t>(reason),
+                .b = static_cast<std::int64_t>(kind)});
+}
+
+void Application::expireNotice(ui::FrameTime now) {
+    frameNowMs_ = frameTimeMs(now);
+    if (!notice_ || notice_->expiresAtMs <= 0) return;
+    if (frameNowMs_ >= notice_->expiresAtMs) dismissNotice();
+}
+
+void Application::dismissNotice() {
+    notice_.reset();
+    noticeRoot_ = ui::Element{};
+}
+
+void Application::resetNoticeTracking() {
+    audioStatusRevision_ = 0;
+    audioRefusalReported_ = false;
+    audioRestorePending_ = false;
+    audioRestorePreviousIndex_ = -1;
+    audioAnnouncedRevision_ = 0;
+    subtitleNoticeTarget_ = -2;
+}
+
+void Application::rebuildNoticeElement() {
+    noticeRoot_ = ui::Element{};
+    if (!notice_) return;
+    const PlaybackNotice& notice = *notice_;
+    noticeRoot_.id = std::string(kNoticeRootId);
+    noticeRoot_.style.flow = ui::Flow::Column;
+    const int side = (ui::theme::kCanvasWidth - kNoticeWidth) / 2;
+    noticeRoot_.style.padding = ui::Insets{
+        side, kNoticeTop, side,
+        ui::theme::kCanvasHeight - kNoticeTop - kNoticeHeight};
+    ui::Element panel;
+    panel.id = std::string(kNoticePanelId);
+    panel.style.flow = ui::Flow::Column;
+    panel.style.gap = kNoticeGap;
+    panel.style.padding =
+        ui::Insets{kNoticePadding, kNoticePadding, kNoticePadding, kNoticePadding};
+    panel.style.width = ui::AxisSize{kNoticeWidth};
+    panel.style.height = ui::AxisSize{kNoticeHeight};
+    panel.style.background = ui::theme::kSurfaceRaised;
+    ui::Element text;
+    text.type = ui::ElementType::Label;
+    text.id = std::string(kNoticeTextId);
+    text.text = notice.text;
+    text.focusable = false;
+    text.style.height = ui::AxisSize{40};
+    panel.children.push_back(std::move(text));
+    ui::Element reason;
+    reason.type = ui::ElementType::Label;
+    reason.id = std::string(kNoticeReasonId);
+    reason.text = notice.reasonCode;
+    reason.focusable = false;
+    reason.style.height = ui::AxisSize{28};
+    panel.children.push_back(std::move(reason));
+    noticeRoot_.children.push_back(std::move(panel));
+    ui::solveLayout(noticeRoot_,
+                    ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
+}
+
 void Application::publishProbeSummary() {
     ProbeSummary summary;
     summary.reported = true;
@@ -133,11 +329,12 @@ ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clea
 
 ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     ShellRuntime::RouteFrame frame;
+    if (!resumePrompt_ && !hud_ && !notice_) return frame;
+    painter_.beginFrame();
+    ui::PaintContext context;
+    context.engine = textEngine_;
     if (resumePrompt_) {
         // The offer covers the plane: it is decided before anything plays.
-        painter_.beginFrame();
-        ui::PaintContext context;
-        context.engine = textEngine_;
         context.focusedId = resumePrompt_->focusedId();
         const ui::PoseSource pose = [this, now](std::string_view id) {
             return resumePrompt_->pose(id, now);
@@ -145,9 +342,6 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
         context.pose = &pose;
         painter_.append(resumePrompt_->root(), context);
     } else if (hud_) {
-        painter_.beginFrame();
-        ui::PaintContext context;
-        context.engine = textEngine_;
         context.focusedId = hud_->focusedId();
         const ui::PoseSource pose = [this, now](std::string_view id) {
             return hud_->pose(id, now);
@@ -164,8 +358,15 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
             context.pose = &menuPose;
             painter_.append(menu->root(), context);
         }
-    } else {
-        return frame;
+    }
+    if (notice_) {
+        // The notice is the frame owner's own overlay: painted even while the
+        // chrome is hidden, never focused and never in the HUD's graph.
+        ui::PaintContext noticeContext;
+        noticeContext.engine = textEngine_;
+        noticeContext.focusedId = {};
+        noticeContext.pose = nullptr;
+        painter_.append(noticeRoot_, noticeContext);
     }
     const ui::UiFrame painted = painter_.finish();
     frame.rectangles.assign(painted.rectangles.begin(), painted.rectangles.end());
@@ -188,9 +389,17 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
             return true;
         case Phase::Probing:
             // The attempt owns the plane before it plays: Back abandons it and
-            // nothing may reach the list underneath.
-            if (back) cancelPending("Cancelled");
-            else applyKeyToPlayer(key, now);
+            // nothing may reach the list underneath. An open menu, then a
+            // notice, are dismissed first.
+            if (!back) {
+                applyKeyToPlayer(key, now);
+            } else if (hud_ && (hud_->trackMenu() || hud_->chapterMenu())) {
+                applyKeyToPlayer(key, now);
+            } else if (notice_) {
+                dismissNotice();
+            } else {
+                cancelPending("Cancelled");
+            }
             return true;
         case Phase::Deciding:
             return handleDecisionKey(key, now);
@@ -203,6 +412,11 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
 
 void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     if (!hud_) return;
+    if (key == ui::RemoteKey::Back && notice_ && !hud_->trackMenu() && !hud_->chapterMenu()) {
+        // Back ordering: an open menu first, then the notice, then the player.
+        dismissNotice();
+        return;
+    }
     const ui::PlayerHudModel model = player_.hudModel();
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
@@ -211,7 +425,12 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             const bool paused = model.paused;
             const bool ok = paused ? player_.resume(error) : player_.pause(error);
             if (!ok) {
-                shell_->setSourceStatus(paused ? "Resume refused" : "Pause refused");
+                const std::string text = paused ? "Resume refused" : "Pause refused";
+                shell_->setSourceStatus(text);
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              paused ? PlaybackNoticeReason::ResumeRefused
+                                     : PlaybackNoticeReason::PauseRefused,
+                              paused ? "transport.resume" : "transport.pause", text, now);
             } else {
                 shell_->setSourceStatus(paused ? "Playing" : "Paused");
             }
@@ -223,13 +442,26 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             const int index = chapterIndexForTarget(result.positionNs);
             const bool ok = index >= 0 ? player_.seekChapter(index, error)
                                        : player_.seekTo(result.positionNs, error);
-            if (!ok) shell_->setSourceStatus("Seek refused");
+            if (!ok) {
+                shell_->setSourceStatus("Seek refused");
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              classifyCommon(PlaybackNoticeReason::SeekRefused, error), "seek",
+                              error.empty() ? std::string("Seek refused")
+                                            : "Seek refused: " + error,
+                              now);
+            }
             return;
         }
         case ui::PlayerHud::Result::Kind::SeekRelative: {
             const std::optional<std::int64_t> position = model.positionNs;
-            if (position && !player_.seekTo(*position + result.positionNs, error))
+            if (position && !player_.seekTo(*position + result.positionNs, error)) {
                 shell_->setSourceStatus("Seek refused");
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              classifyCommon(PlaybackNoticeReason::SeekRefused, error), "seek",
+                              error.empty() ? std::string("Seek refused")
+                                            : "Seek refused: " + error,
+                              now);
+            }
             return;
         }
         case ui::PlayerHud::Result::Kind::NextChapter:
@@ -241,7 +473,16 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
                                   : chapters_->prevIndex(position);
             if (index < 0) return; // the ends never wrap
             requestedChapter_ = index;
-            if (!player_.seekChapter(index, error)) shell_->setSourceStatus("Chapter seek refused");
+            if (!player_.seekChapter(index, error)) {
+                shell_->setSourceStatus("Chapter seek refused");
+                publishNotice(
+                    PlaybackNoticeKind::Refusal,
+                    classifyCommon(PlaybackNoticeReason::ChapterSeekRefused, error),
+                    "chapter.seek",
+                    error.empty() ? std::string("Chapter seek refused")
+                                  : "Chapter seek refused: " + error,
+                    now);
+            }
             return;
         }
         case ui::PlayerHud::Result::Kind::OpenChapterMenu:
@@ -251,23 +492,49 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             // The menu is a mode of the chrome: the HUD owns its rows, focus
             // and dismissal, so the caller has nothing to apply here.
             return;
-        case ui::PlayerHud::Result::Kind::AudioTrack:
+        case ui::PlayerHud::Result::Kind::AudioTrack: {
             // The session owns the switch: it qualifies the track and keeps the
             // one that was playing when it refuses. A refusal is named, never
             // turned into a silent substitute.
-            if (!player_.selectAudio || !player_.selectAudio(result.streamIndex, error))
-                shell_->setSourceStatus(choiceRefused("Audio", error));
+            const bool ok = player_.selectAudio && player_.selectAudio(result.streamIndex, error);
+            if (!ok) {
+                const std::string text = choiceRefused("Audio", error);
+                shell_->setSourceStatus(text);
+                publishNotice(PlaybackNoticeKind::Refusal, classifyAudioRefusal(error),
+                              "audio.switch", text, now);
+            }
             return;
-        case ui::PlayerHud::Result::Kind::SubtitleTrack:
-            if (!player_.selectSubtitle || !player_.selectSubtitle(result.streamIndex, error))
-                shell_->setSourceStatus(choiceRefused("Subtitles", error));
+        }
+        case ui::PlayerHud::Result::Kind::SubtitleTrack: {
+            const bool ok =
+                player_.selectSubtitle && player_.selectSubtitle(result.streamIndex, error);
+            if (!ok) {
+                const std::string text = choiceRefused("Subtitles", error);
+                shell_->setSourceStatus(text);
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              classifyCommon(PlaybackNoticeReason::SubtitleRefused, error),
+                              "subtitle.select", text, now);
+            } else {
+                subtitleNoticeTarget_ = result.streamIndex;
+            }
             return;
-        case ui::PlayerHud::Result::Kind::SubtitlesOff:
-            if (!player_.disableSubtitles || !player_.disableSubtitles(error))
-                shell_->setSourceStatus(choiceRefused("Subtitles", error));
+        }
+        case ui::PlayerHud::Result::Kind::SubtitlesOff: {
+            const bool ok = player_.disableSubtitles && player_.disableSubtitles(error);
+            if (!ok) {
+                const std::string text = choiceRefused("Subtitles", error);
+                shell_->setSourceStatus(text);
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              classifyCommon(PlaybackNoticeReason::SubtitleRefused, error),
+                              "subtitles.off", text, now);
+            } else {
+                subtitleNoticeTarget_ = -1;
+            }
             return;
+        }
         case ui::PlayerHud::Result::Kind::SubtitleSettings:
-            // The settings the caller may own are not part of this chrome.
+            // No subtitle-settings sheet exists yet: the obsolete row is no
+            // longer drawn or focusable, and this action opens nothing.
             return;
         case ui::PlayerHud::Result::Kind::Back:
             // The HUD was hidden, so Back leaves playback. The attempt's teardown
@@ -285,6 +552,10 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
 
 void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     std::string error;
+    // A different attempt begins: no notice from the previous film may survive.
+    ++attempt_;
+    dismissNotice();
+    resetNoticeTracking();
     const PlayerBinding::OpenState state = player_.open(pendingUri_, window.windowId, error);
     hud_.reset();
     resumePrompt_.reset();
@@ -437,6 +708,10 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
         return true;
     }
     if (!hud_) return true;
+    if (key == ui::RemoteKey::Back && notice_ && !hud_->trackMenu() && !hud_->chapterMenu()) {
+        dismissNotice();
+        return true;
+    }
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     if (result.kind == ui::PlayerHud::Result::Kind::AudioTrack) {
         decisionAudioIndex_ = result.streamIndex;
@@ -464,7 +739,10 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
         // the chooser stays up with the refusal named, and no other track is
         // started in its place.
         if (probe_.audioChoiceRequired && player_.awaitingStart && player_.awaitingStart()) {
-            shell_->setSourceStatus(choiceRefused("Audio", error));
+            const std::string text = choiceRefused("Audio", error);
+            shell_->setSourceStatus(text);
+            publishNotice(PlaybackNoticeKind::Refusal, classifyAudioRefusal(error), "audio.start",
+                          text, now);
             decisionAudioIndex_.reset();
             showStartDecision(now);
             return;
@@ -550,19 +828,43 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
     return model;
 }
 
-void Application::syncTrackModels() {
+void Application::syncTrackModels(ui::FrameTime now) {
     if (!hud_) return;
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Subtitle));
+    // A subtitle choice is confirmed only when the session publishes it applied.
+    if (subtitleNoticeTarget_ != -2 && player_.subtitleSelection) {
+        const player::SelectionResult selection = player_.subtitleSelection();
+        if (selection.appliedKnown && selection.applied == subtitleNoticeTarget_) {
+            const bool off = subtitleNoticeTarget_ < 0;
+            publishNotice(PlaybackNoticeKind::Success,
+                          off ? PlaybackNoticeReason::SubtitlesOff
+                              : PlaybackNoticeReason::SubtitlesApplied,
+                          off ? "subtitles.off" : "subtitle.select",
+                          off ? "Subtitles off" : "Subtitles selected", now);
+            subtitleNoticeTarget_ = -2;
+        }
+    }
     if (!player_.audioSelection) return;
     const player::AudioSelectionResult audio = player_.audioSelection();
+    // Restoring is not restored: the notice says only what is known until the
+    // rollback is observed proven.
+    if (audio.state == player::AudioSelectionState::Restoring) {
+        audioRestorePending_ = true;
+        audioRestorePreviousIndex_ = audio.activeIndex;
+        publishNotice(PlaybackNoticeKind::Info, PlaybackNoticeReason::AudioRestoring,
+                      "audio.switch", "Audio did not start. Restoring previous track\xe2\x80\xa6",
+                      now);
+    }
     // The switch reloads the pipeline: the viewer is told the audio is changing
     // instead of being left with silence and no explanation, and told once per
     // transaction (its request identity, never the state alone).
     if (audio.state == player::AudioSelectionState::Pending) {
         if (audioStatusRevision_ != audio.revision) {
             audioStatusRevision_ = audio.revision;
-            shell_->setSourceStatus("Switching audio…");
+            shell_->setSourceStatus("Switching audio\xe2\x80\xa6");
+            publishNotice(PlaybackNoticeKind::Info, PlaybackNoticeReason::AudioSwitching,
+                          "audio.switch", "Switching audio\xe2\x80\xa6", now);
         }
         return;
     }
@@ -571,15 +873,54 @@ void Application::syncTrackModels() {
         if (audio.state == player::AudioSelectionState::Applied)
             shell_->setSourceStatus("Audio switched");
     }
+    if (audio.state == player::AudioSelectionState::Applied) {
+        // Success only from the observed fact: the session names the requested
+        // stream as the track it is proven to decode.
+        const bool proven = audio.requestedIndex >= 0 &&
+                            audio.activeIndex == audio.requestedIndex;
+        if (proven && audio.revision != audioAnnouncedRevision_) {
+            audioAnnouncedRevision_ = audio.revision;
+            publishNotice(PlaybackNoticeKind::Success, PlaybackNoticeReason::AudioSwitched,
+                          "audio.switch", "Audio switched", now);
+        }
+        audioRestorePending_ = false;
+        audioRefusalReported_ = false;
+        return;
+    }
+    if (audio.state == player::AudioSelectionState::Failed) {
+        publishNotice(PlaybackNoticeKind::Persistent, PlaybackNoticeReason::AudioSwitchFailed,
+                      "audio.switch",
+                      audio.reason.empty() ? std::string("Audio switch failed")
+                                           : "Audio switch failed: " + audio.reason,
+                      now);
+        audioRestorePending_ = false;
+        audioRefusalReported_ = false;
+        return;
+    }
     // The audio switch is a transaction: one refused after admission keeps the
     // track that was playing, and the viewer hears why exactly once.
     if (audio.state != player::AudioSelectionState::Refused) {
+        if (audio.state == player::AudioSelectionState::Idle) audioRestorePending_ = false;
         audioRefusalReported_ = false;
         return;
     }
     if (audioRefusalReported_) return;
     audioRefusalReported_ = true;
+    const bool restoreProven = audioRestorePending_ && audio.activeIndex >= 0 &&
+                               audio.activeIndex == audioRestorePreviousIndex_;
+    const bool restoreUnproven = audioRestorePending_ && !restoreProven;
+    audioRestorePending_ = false;
     shell_->setSourceStatus(choiceRefused("Audio", audio.reason));
+    if (restoreUnproven) {
+        publishNotice(PlaybackNoticeKind::Persistent,
+                      PlaybackNoticeReason::AudioRestoreUnproven, "audio.switch",
+                      "Audio switch failed: the previous track could not be restored", now);
+        return;
+    }
+    std::string text = choiceRefused("Audio", audio.reason);
+    if (restoreProven) text += "; previous track restored";
+    publishNotice(PlaybackNoticeKind::Refusal, classifyAudioRefusal(audio.reason),
+                  "audio.switch", text, now);
 }
 
 std::string Application::hudMenuName() const {
@@ -608,6 +949,8 @@ void Application::cancelPending(const std::string& status) {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    dismissNotice();
+    resetNoticeTracking();
     // The decision belonged to the attempt that was cancelled: no attempt, no
     // resume fact.
     resume_ = debugapi::ResumeState{};
@@ -623,6 +966,8 @@ void Application::finishAttempt() {
     decisionStartNs_.reset();
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
+    dismissNotice();
+    resetNoticeTracking();
     // The attempt's resume facts describe a decision about it, never the list
     // underneath: a finished attempt publishes none.
     resume_ = debugapi::ResumeState{};
@@ -637,6 +982,8 @@ bool Application::openSavedSource(const std::string& uri) {
 }
 
 void Application::step(ui::FrameTime now, const WindowState& window) {
+    // A notice expires on the frame boundary; no timer thread owns it.
+    expireNotice(now);
     // One bounded batch for both input sources, applied on this thread.
     shell_->step(now);
     switch (phase_) {
@@ -721,7 +1068,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         state.chapterName = model.chapterName;
         hud_->updatePlayback(state, now);
         // The choosers follow the session's own selection facts every frame.
-        syncTrackModels();
+        syncTrackModels(now);
     }
     refreshSnapshot();
 }
@@ -732,7 +1079,21 @@ void Application::refreshSnapshot() {
         const std::string evidence = player_.evidence();
         // Retained on purpose: a terminal record must still answer after the
         // attempt is gone, so the last non-empty evidence is never cleared.
-        if (!evidence.empty()) snapshot_.state.player = evidence;
+        // The live notice is attached to the player JSON every frame so its
+        // age and null-when-none state are the frame owner's own facts.
+        if (!evidence.empty()) {
+            std::optional<NoticeEvidence> noticeEvidence;
+            if (notice_) {
+                NoticeEvidence projected;
+                projected.kind = playbackNoticeKindName(notice_->kind);
+                projected.reasonCode = notice_->reasonCode;
+                projected.operationId = notice_->operationId;
+                projected.attempt = notice_->attempt;
+                projected.ageMs = std::max<std::int64_t>(0, frameNowMs_ - noticeShownAtMs_);
+                noticeEvidence = std::move(projected);
+            }
+            snapshot_.state.player = playbackEvidenceWithNotice(evidence, noticeEvidence);
+        }
     }
     // Resume facts belong to the attempt that is being decided, never to the
     // list underneath; both are cleared when no attempt exists.
@@ -761,6 +1122,9 @@ void Application::refreshSnapshot() {
         if (const ui::TrackMenu* menu = hud_->trackMenu())
             debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
     }
+    // The notice is part of the overlay the viewer sees, whether or not the
+    // chrome is currently visible.
+    if (notice_) debugapi::appendElementTree(noticeRoot_, snapshot_.state.elements);
     snapshot_.state.route = "player";
     // "resume" is the resume question, "audio" the start decision's chooser:
     // both are decisions in which nothing plays yet.

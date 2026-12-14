@@ -56,6 +56,7 @@ constexpr CodeEntry kCodes[] = {
     {EventCode::UiOpenPending, "ui.open.pending", Subsystem::Ui},
     {EventCode::UiOpenCancelled, "ui.open.cancelled", Subsystem::Ui},
     {EventCode::UiOpenTimedOut, "ui.open.timed_out", Subsystem::Ui},
+    {EventCode::UiPlaybackNotice, "ui.playback.notice", Subsystem::Ui},
     {EventCode::SessionOpenRequested, "session.open.requested", Subsystem::Session},
     {EventCode::SessionOpenFailed, "session.open.failed", Subsystem::Session},
     {EventCode::SessionPhaseChanged, "session.phase.changed", Subsystem::Session},

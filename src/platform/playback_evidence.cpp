@@ -90,6 +90,15 @@ const char* dispositionName(player::RouteDisposition disposition) {
     return "unsupported";
 }
 
+json noticeJson(const std::optional<NoticeEvidence>& notice) {
+    if (!notice) return nullptr;
+    return json{{"kind", notice->kind},
+                {"reasonCode", nullString(notice->reasonCode)},
+                {"operationId", nullString(notice->operationId)},
+                {"attempt", notice->attempt},
+                {"ageMs", notice->ageMs}};
+}
+
 json hdrTypeJson(const player::HdrMetadata& hdr) {
     // Only a transfer the stream declared is a fact; no metadata is unknown,
     // not SDR.
@@ -463,9 +472,19 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                         : json(player::subtitleErrorName(session.subtitles.error))}}},
     };
 
+    pj["notice"] = noticeJson(diagnostics.notice);
+
     // Callback text and error text are untrusted: replace invalid UTF-8
     // instead of throwing on the frame thread.
     return pj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+std::string playbackEvidenceWithNotice(const std::string& playerJson,
+                                       const std::optional<NoticeEvidence>& notice) {
+    json parsed = json::parse(playerJson, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) parsed = json::object();
+    parsed["notice"] = noticeJson(notice);
+    return parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
 void PlaybackEvidence::observe(const media::SessionSnapshot& snapshot,

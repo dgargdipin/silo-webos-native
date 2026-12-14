@@ -40,7 +40,7 @@ struct TrackMenuModel {
 // What the viewer chose. streamIndex is the chosen stream for Audio and
 // Subtitle and -1 for every other kind.
 struct TrackMenuResult {
-    enum class Kind { None, Audio, Subtitle, SubtitlesOff, SubtitleSettings, Back };
+    enum class Kind { None, Audio, Subtitle, SubtitlesOff, Back };
     Kind kind = Kind::None;
     int streamIndex = -1;
 };
@@ -69,7 +69,6 @@ public:
     static constexpr std::string_view kActiveMarker = "* ";
     static constexpr std::string_view kPendingMarker = " (pending)";
     static constexpr std::string_view kOffLabel = "Off";
-    static constexpr std::string_view kSettingsLabel = "Subtitle settings";
     // Shown for a refused row whose model carries no reason of its own.
     static constexpr std::string_view kUnavailableLabel = "Unavailable";
 

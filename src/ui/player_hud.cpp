@@ -540,9 +540,6 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
             case TrackMenuResult::Kind::SubtitlesOff:
                 trackMenuOpen_ = false;
                 return {Result::Kind::SubtitlesOff, 0, -1};
-            case TrackMenuResult::Kind::SubtitleSettings:
-                trackMenuOpen_ = false;
-                return {Result::Kind::SubtitleSettings, 0, -1};
             case TrackMenuResult::Kind::None:
                 return {};
         }

@@ -612,14 +612,22 @@ TEST_CASE("PlayerHud: subtitles can be turned off from the HUD") {
     CHECK(off.streamIndex == -1);
     CHECK(hud.trackMenu() == nullptr);
 
-    // The subtitle menu's last row is the settings entry the caller owns.
+    // The dead "Subtitle settings" row is gone: the menu ends at the last
+    // track and no focusable element reports a settings action.
     hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
     focusControl(hud, "player-hud-subtitles");
     REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
     hud.handleKey(RemoteKey::Down, kStart);
     hud.handleKey(RemoteKey::Down, kStart);
-    CHECK(hud.trackMenu()->focusedRow() == 3); // Off, two tracks, then settings
-    CHECK(press(hud, RemoteKey::Enter).kind == Kind::SubtitleSettings);
+    CHECK(hud.trackMenu()->focusedRow() == 2); // Off and two tracks: nothing after them
+    CHECK(ui::findElement(hud.trackMenu()->root(), "track-row-3") == nullptr);
+    bool focusableSettings = false;
+    ui::visitPreorder(hud.trackMenu()->root(), [&](const ui::Element& e, const ui::Element*) {
+        if (e.focusable && e.text.find("Subtitle settings") != std::string::npos)
+            focusableSettings = true;
+    });
+    CHECK_FALSE(focusableSettings);
+    CHECK(press(hud, RemoteKey::Enter).kind != Kind::SubtitleSettings);
 }
 
 TEST_CASE("PlayerHud: an open track menu follows the session without moving focus") {

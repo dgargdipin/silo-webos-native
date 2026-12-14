@@ -79,8 +79,9 @@ public:
             // The viewer chose a stream; streamIndex names it.
             AudioTrack,
             SubtitleTrack,
-            // Subtitles were turned off (streamIndex -1), or the viewer asked
-            // for the subtitle settings the caller owns.
+            // Subtitles were turned off (streamIndex -1). SubtitleSettings is
+            // retained for the caller's no-op: no settings sheet exists yet, so
+            // the control that exposed it is gone and it is never reported.
             SubtitlesOff,
             SubtitleSettings,
             Back

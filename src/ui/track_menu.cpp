@@ -122,7 +122,7 @@ void TrackMenu::apply() {
     rowIds_.clear();
     const bool subtitles = model_.kind == TrackMenuModel::Kind::Subtitle;
     const int count = static_cast<int>(model_.rows.size());
-    entries_.reserve(static_cast<std::size_t>(count) + (subtitles ? 2 : 0));
+    entries_.reserve(static_cast<std::size_t>(count) + (subtitles ? 1 : 0));
 
     if (subtitles) {
         Entry off;
@@ -143,14 +143,6 @@ void TrackMenu::apply() {
             row.streamIndex};
         entries_.push_back(std::move(entry));
     }
-    if (subtitles) {
-        Entry settings;
-        settings.text = kSettingsLabel;
-        settings.choosable = true;
-        settings.choice = TrackMenuResult{TrackMenuResult::Kind::SubtitleSettings, -1};
-        entries_.push_back(std::move(settings));
-    }
-
     rowIds_.reserve(entries_.size());
     for (std::size_t i = 0; i < entries_.size(); ++i)
         rowIds_.push_back(std::string(kRowPrefix) + std::to_string(i));

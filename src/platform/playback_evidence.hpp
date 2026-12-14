@@ -48,6 +48,17 @@ PlaybackHoldDiagnostics playbackHoldFromCore(const player::CoreSnapshot& snapsho
                                             std::optional<double> videoBitrateBitsPerSecond =
                                                 std::nullopt);
 
+// The player JSON's notice field: the viewer-facing outcome of a playback
+// action, as the frame owner currently holds it. `ageMs` is measured from the
+// frame the notice was published; an absent notice publishes null.
+struct NoticeEvidence {
+    std::string kind; // "info" | "success" | "refusal" | "persistent"
+    std::string reasonCode;
+    std::string operationId;
+    uint64_t attempt = 0;
+    int64_t ageMs = 0;
+};
+
 // Everything /state.player needs that the session and the pipeline do not
 // own. Empty strings and negative numbers mean "not measured" and are
 // published as null.
@@ -78,6 +89,8 @@ struct EvidenceDiagnostics {
     // The attempt's cushion hold facts. Unset means the core did not report
     // them, so the whole hold group publishes nulls.
     std::optional<PlaybackHoldDiagnostics> hold;
+    // The playback notice on screen for this attempt, if any.
+    std::optional<NoticeEvidence> notice;
 };
 
 // The `player` object of /state, schemaVersion 1: run/session/clock/video/
@@ -93,6 +106,11 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                  const player::RoutePlan& route,
                                  const player::PipelineStats& stats,
                                  const EvidenceDiagnostics& diagnostics);
+
+// Replaces the `notice` field of an already-serialized player object so the
+// frame publisher can attach the live notice without rebuilding the record.
+std::string playbackEvidenceWithNotice(const std::string& playerJson,
+                                       const std::optional<NoticeEvidence>& notice);
 
 // Retains one attempt's evidence. While the attempt is live every observation
 // replaces the record; once it reached Terminal with its cleanup resolved the

@@ -97,6 +97,7 @@ enum class EventCode : std::uint16_t {
     UiOpenPending,           // commandId, routeBefore
     UiOpenCancelled,         // commandId, routeBefore
     UiOpenTimedOut,          // a = waitedMs
+    UiPlaybackNotice,        // attempt, a = reason code, b = notice kind
     // Playback lifecycle.
     SessionOpenRequested,    // attempt, commandId, a = source category
     SessionOpenFailed,       // attempt, a = failure category
