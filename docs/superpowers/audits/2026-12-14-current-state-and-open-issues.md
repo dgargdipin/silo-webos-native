@@ -119,8 +119,39 @@ average (90.9), so it never catches up. Owner also observed on device: the
 2160p remux's default FLAC 2.0 is refused with its reason and the audio
 chooser offers the DTS tracks, which played.
 
-Conclusion: the remaining stutter is a throughput ceiling, not a decode fault.
-Two candidate fixes, in Astra's order: (a) one *continuous* range response with
-a bounded consumer instead of a request per 2 MiB window, so the connection is
-never idle between windows; (b) only if that still measures under the film's
-rate, a second validated connection on the same representation.
+**Correction (owner challenged the bandwidth explanation, and was right).** A
+bandwidth ceiling cannot explain "smooth, then permanently rough": feeding
+stayed at frame rate the whole time. Re-measured at 500 ms resolution on the
+same attempt after a chapter seek:
+
+| Measurement | Value |
+|---|---|
+| video packets fed | 24/s (5310 packets fed for 221 s of film) |
+| firmware FRAMEREADY | 4.7/s |
+| firmware DROPPED_FRAME | **4.6/s** (`clock.droppedFrames` 2407 and climbing) |
+| `maxCallbackGapMs` | **1202** |
+| transport | 84 Mbit/s steady, every window prefetched, 0 pipeline errors |
+
+So the demuxer feeds every frame and the *decoder output* collapses: the
+pipeline is dropping frames continuously, and transport is no longer the
+limiter.
+
+Control (new `tools/make-4k-control-fixture.sh`, 3840x2160 HEVC 10-bit HDR10,
+no Dolby Vision, 20 s, 12 Mbit/s): same TV, same player, same attempt mechanics
+-> **ratio 0.97, 0 dropped frames**. A plain 4K HDR10 stream on this pipeline is
+fine, so 2160p feeding, 10-bit colour and HDR signaling are not the fault.
+
+The stream that fails is Dolby Vision **Profile 7 with an enhancement layer**
+(`dvProfile 7, elPresent true, rpuPresent true, dvCompatibilityId 6`), declared
+to the TV as `hdrType HDR10` *and* `DolbyHdrInfo{profileId 7, trackType single}`.
+Kodi's documented webOS behaviour (docs/kodi-reference.md §7) is to never feed
+P7 raw: it converts profile 7 to profile 8, dropping the EL, and downgrades
+`hdrType` to HDR10 when DV is removed. We feed it raw.
+
+Open decision (needs Astra/owner ruling because it is a quality choice, and the
+no-silent-demotion rule forbids doing it quietly):
+(a) convert P7 -> 8.1 on the fed stream (EL dropped, RPU rewritten), with a
+    visible notice and diagnostics evidence; or
+(b) refuse the P7 release with a named reason and offer another version.
+Until that ruling, the transport work stays justified on its own numbers
+(6.8 -> 84 Mbit/s) but is *not* the answer to this stutter.
