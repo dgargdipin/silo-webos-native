@@ -10,6 +10,8 @@
 #include <string_view>
 #include <unordered_map>
 
+#include <nlohmann/json.hpp>
+
 #include "player/load_payload.hpp"
 #include "player/packet_queue.hpp"
 
@@ -1078,17 +1080,15 @@ inline FeedResult feedAdmission(SetupOutcome outcome) {
     return FeedResult::Error;
 }
 
-// The firmware answers Feed() with a status string. Only the documented
-// statuses are accepted: the previous substring match turned "NotOk",
-// "OkHttp" or a firmware error text into an accepted packet. Padding around
-// the token is not a different status; every other reply is an error, never an
-// accepted packet.
-// The firmware answers Feed with a small JSON object, measured on device:
+// The firmware answers Feed() with a small JSON object, measured on device:
 //   {"returnValue":"Ok"}  /  {"returnValue":"BufferFull"}
-// (older builds replied with the bare token). Accept exactly the documented
-// value of a well-formed object, or the bare token; anything else - unknown
-// value, extra keys with an unknown value, truncated JSON, firmware error text
-// - is an Error, never a silent success.
+// (older builds replied with the bare token).
+//
+// A hand-rolled substring search was not enough: it accepted nested successes,
+// duplicate or contradictory keys and malformed documents. This parses the
+// reply and accepts exactly one shape - an object whose only member is
+// "returnValue" with one of the two documented values - or the bare token.
+// Anything else is an Error: never an accepted packet.
 inline FeedResult classifyFeedResponse(std::string_view response) {
     constexpr std::string_view kPad = " \t\r\n";
     const size_t first = response.find_first_not_of(kPad);
@@ -1097,19 +1097,25 @@ inline FeedResult classifyFeedResponse(std::string_view response) {
         response.substr(first, response.find_last_not_of(kPad) - first + 1);
     if (token == "Ok") return FeedResult::Ok;
     if (token == "BufferFull") return FeedResult::BufferFull;
-    // Structured reply: a complete object, then the value of "returnValue".
-    // A truncated or unterminated document is refused, never half-read.
     if (token.size() < 2 || token.front() != '{' || token.back() != '}')
         return FeedResult::Error;
-    const size_t key = token.find("\"returnValue\"");
-    if (key == std::string_view::npos) return FeedResult::Error;
-    const size_t colon = token.find(':', key);
-    if (colon == std::string_view::npos) return FeedResult::Error;
-    const size_t open = token.find('"', colon);
-    if (open == std::string_view::npos) return FeedResult::Error;
-    const size_t close = token.find('"', open + 1);
-    if (close == std::string_view::npos) return FeedResult::Error;
-    const std::string_view value = token.substr(open + 1, close - open - 1);
+    nlohmann::json doc;
+    try {
+        doc = nlohmann::json::parse(token.begin(), token.end());
+    } catch (const nlohmann::json::exception&) {
+        return FeedResult::Error;
+    }
+    if (!doc.is_object() || doc.size() != 1) return FeedResult::Error;
+    // nlohmann keeps the last of duplicate keys, so a contradictory reply would
+    // otherwise pass with the winning value. One key, once.
+    size_t occurrences = 0;
+    for (size_t at = token.find("\"returnValue\""); at != std::string_view::npos;
+         at = token.find("\"returnValue\"", at + 1))
+        ++occurrences;
+    if (occurrences != 1) return FeedResult::Error;
+    const auto it = doc.find("returnValue");
+    if (it == doc.end() || !it->is_string()) return FeedResult::Error;
+    const std::string& value = it->get_ref<const std::string&>();
     if (value == "Ok") return FeedResult::Ok;
     if (value == "BufferFull") return FeedResult::BufferFull;
     return FeedResult::Error;

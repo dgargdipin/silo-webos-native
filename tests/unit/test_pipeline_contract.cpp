@@ -59,6 +59,16 @@ TEST_CASE("adapter contract: the measured JSON Feed reply is classified") {
     CHECK(player::classifyFeedResponse(R"({"returnValue":""})") == player::FeedResult::Error);
     CHECK(player::classifyFeedResponse(R"({"other":"Ok"})") == player::FeedResult::Error);
     CHECK(player::classifyFeedResponse(R"({"returnValue":)") == player::FeedResult::Error);
+    // A real parser, not a substring search (the periodic review reproduced
+    // these three as accepted by the old hand-rolled scan).
+    CHECK(player::classifyFeedResponse(R"({"a":{"returnValue":"Ok"}})") ==
+          player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"NotOk","returnValue":"Ok"})") ==
+          player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"Ok","extra":1})") ==
+          player::FeedResult::Error);
+    CHECK(player::classifyFeedResponse(R"({"returnValue":"Ok"junk})") ==
+          player::FeedResult::Error);
     CHECK(player::classifyFeedResponse("{\"returnValue\":\"Ok\"") == player::FeedResult::Error);
     CHECK(player::classifyFeedResponse("") == player::FeedResult::Error);
 }
