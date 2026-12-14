@@ -95,14 +95,78 @@ struct StreamInfo {
     StreamRole role = StreamRole::Main;
 };
 
-// One demuxer chapter in nanoseconds (loadChapters output). endNs 0 means the
-// container stores no end for this chapter (FFmpeg's AV_NOPTS_VALUE).
+// The attempt's own time origin. A container starts its timeline wherever its
+// multiplexer put it (an MPEG-TS service carries its PTS at any value, and a
+// source whose first PTS is negative is legal), while duration is elapsed time.
+// Everything this player publishes as a position — viewer position, chapters,
+// resume checkpoints and subtitle cues — is therefore elapsed from the attempt's
+// origin, and the container's absolute values stay at this demux boundary. Conversions are checked: an unrepresentable value is refused instead
+// of being silently truncated into a wrong position.
+struct TimeOrigin {
+    int64_t ns = 0;        // container timestamp the elapsed timeline starts at
+    bool known = false;    // the container declared an origin (else elapsed == container)
+    bool negative = false; // the source starts before zero: normalised, never clamped
+    // Container timestamp -> elapsed movie nanoseconds.
+    bool toElapsed(int64_t containerNs, int64_t& elapsedNs) const {
+        if (!known) {
+            elapsedNs = containerNs;
+            return true;
+        }
+        return !__builtin_sub_overflow(containerNs, ns, &elapsedNs);
+    }
+    // Elapsed movie nanoseconds -> container timestamp. Exact inverse of
+    // toElapsed for every value toElapsed accepts.
+    bool toContainer(int64_t elapsedNs, int64_t& containerNs) const {
+        if (!known) {
+            containerNs = elapsedNs;
+            return true;
+        }
+        return !__builtin_add_overflow(elapsedNs, ns, &containerNs);
+    }
+};
+
+// One demuxer chapter in nanoseconds of the elapsed movie timeline (loadChapters
+// output). endNs 0 means the container stores no end for this chapter (FFmpeg's
+// AV_NOPTS_VALUE).
 struct Chapter {
     int64_t startNs = 0;
     int64_t endNs = 0;
     std::string name;
     bool operator==(const Chapter&) const = default;
 };
+
+// A container-timeline step reported as a discontinuity. A video/audio stream's
+// decode timestamps only move forward by about one packet at a time, so a step
+// backwards, or one much larger than the packet it follows, is evidence that the
+// container's timeline jumped (a splice, a re-mux with a different origin, or
+// FFmpeg's own wraparound handling turning a backwards step into a jump of
+// hours). The jump is published and the elapsed timeline carries it: nothing is
+// rebased for it, because a rewritten timeline would publish a position the
+// movie does not have. A seek re-establishes the read position, so the step
+// across it is not one, and sparse streams (subtitles) are not tracked at all:
+// they are events, not a cadence.
+constexpr int64_t kTimelineStepSlackNs = 1000 * 1000 * 1000;
+struct TimelineStep {
+    bool discontinuity = false;
+    int64_t jumpNs = 0; // signed container step from the previous timestamp
+    bool operator==(const TimelineStep&) const = default;
+};
+inline TimelineStep containerTimelineStep(bool havePrevious, int64_t previousDtsNs,
+                                          int64_t previousDurationNs, int64_t dtsNs) {
+    if (!havePrevious) return {};
+    const int64_t step = dtsNs - previousDtsNs;
+    return {step < 0 || step > previousDurationNs + kTimelineStepSlackNs, step};
+}
+
+// Whether an elapsed timestamp can be a position in a movie of `durationNs`
+// (0 = unknown, which bounds nothing). `slackNs` absorbs a last frame that lands
+// just past the declared end. A presentation outside that range is a different
+// timeline, so the adapter boundary refuses it instead of publishing a position
+// the movie does not have.
+inline bool elapsedInFileRange(int64_t elapsedNs, int64_t durationNs, int64_t slackNs) {
+    if (durationNs <= 0) return true;
+    return elapsedNs >= -slackNs && elapsedNs <= durationNs + slackNs;
+}
 
 // Chapter as read from AVFormatContext (rational time base + title).
 struct RawChapter {
@@ -113,18 +177,29 @@ struct RawChapter {
     std::string title;
 };
 
+// One observed container-timeline discontinuity (Demuxer::timelineJumps).
+struct TimelineJump {
+    int streamIndex = -1;
+    int64_t containerNs = 0; // where the container timeline stepped to
+    int64_t jumpNs = 0;      // signed step from the previous timestamp on that stream
+    bool operator==(const TimelineJump&) const = default;
+};
+
 // Sorts by start and synthesizes a leading empty 0-start chapter when
 // the first chapter does not start at 0 (player expects chapter 0 at
 // 00:00:00). Adapted from Kodi CDVDDemuxUtils::LoadChapters
 // (GPL-2.0-or-later, xbmc/cores/VideoPlayer/DVDDemuxers/DVDDemuxUtils.cpp
 // @ eb23114; see docs/kodi-reference.md).
-// Timestamps are converted with FFmpeg's checked rescale, so a long chapter
-// comes out exact. A chapter whose start/end cannot be represented — negative,
+// Timestamps are converted with FFmpeg's checked rescale, then placed on the
+// elapsed movie timeline of `origin` — the same timeline the position uses, so a
+// shifted source's chapters are not 300 s away from where it plays. A chapter
+// whose start/end cannot be represented — before the timeline starts,
 // overflowing int64 nanoseconds, or with an invalid time base — is refused
 // (left out of the result) and reported in `refused` when that is given,
 // rather than published at a wrong time.
 std::vector<Chapter> loadChapters(std::vector<RawChapter> input,
-                                  std::vector<RawChapter>* refused = nullptr);
+                                  std::vector<RawChapter>* refused = nullptr,
+                                  TimeOrigin origin = {});
 
 // Effective frame rate for esInfo videoFpsValue/videoFpsScale: prefer
 // avg_frame_rate; when it is 0/0 (common for VP9/AV1 in MKV) fall back
@@ -225,6 +300,14 @@ public:
     const std::vector<Chapter>& chapters() const { return chapters_; }
     const StreamInfo* findStream(StreamKind kind) const;
     int64_t durationNs() const { return durationNs_; }
+    // The attempt's own time origin, established once when the attempt opened
+    // (from the container, before the first read, so a seek needs no packet).
+    // seekToNs() converts an elapsed target back through it.
+    const TimeOrigin& timeOrigin() const { return timeOrigin_; }
+    // Container-timeline discontinuities observed while reading, and the last
+    // one. Evidence only: the elapsed timeline is never rewritten for them.
+    uint64_t timelineJumps() const { return timelineJumps_; }
+    const TimelineJump& lastTimelineJump() const { return lastTimelineJump_; }
 
     // Reads the next packet (any stream). Returns false at EOF or on
     // error; eof() distinguishes clean end from failure.
@@ -236,8 +319,11 @@ public:
     // Restrict returned audio packets to one stream (-1 = all audio).
     void selectAudioStream(int streamIndex) { selectedAudio_ = streamIndex; }
 
-    // Seek to the nearest keyframe at/before targetNs (video stream
-    // time base via AVSEEK_FLAG_BACKWARD). Returns false on failure.
+    // Seek to the nearest keyframe at/before targetNs, given in ELAPSED movie
+    // nanoseconds: the container timestamp is recovered exactly through the
+    // attempt's origin and converted with FFmpeg's checked rescale, so a
+    // shifted source is not seeked to 300 s before where it plays. Returns
+    // false on failure, including a target that cannot be represented.
     bool seekToNs(int64_t targetNs);
 
     // A backward seek re-reads video from a keyframe, so packets at or before
@@ -269,6 +355,17 @@ private:
     std::vector<Chapter> chapters_;
     int selectedAudio_ = -1;
     int64_t durationNs_ = 0;
+    TimeOrigin timeOrigin_;
+    uint64_t timelineJumps_ = 0;
+    TimelineJump lastTimelineJump_;
+    // The container read position of the last returned video/audio packet of a
+    // stream: its DTS and how much media that packet itself covers. Cleared by
+    // every seek.
+    struct StreamTimeline {
+        int64_t dtsNs = 0;
+        int64_t durationNs = 0;
+    };
+    std::map<int, StreamTimeline> timeline_;
     bool eof_ = false;
     std::string error_;
     DemuxError errorClass_ = DemuxError::None;

@@ -1884,3 +1884,117 @@ TEST_CASE("m3 core carries the HDR declaration with the Load, never after it") {
     // true because a payload existed.
     CHECK_FALSE(core.snapshot().hdr.encodedMetadataRetained);
 }
+
+// Astra H10: starting at a saved 37.9 s of a 40 s fixture, Play is accepted and
+// a frame arrives at 38.1 s -- past the 95% watched threshold -- while PLAYING
+// never does. The core is still Loading, so that frame is a preroll observation,
+// never a checkpoint-eligible position; on the startup failure it stays that
+// way, and the caller cannot turn a failed resume into a checkpoint or a
+// watched state.
+TEST_CASE("core: a landing observed before PLAYING cannot become a checkpoint") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory(); // 40 s
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false; // Play accepted, PLAYING withheld
+    FakeClock clock;
+    player::CoreConfig cfg = clock.config();
+    cfg.startingTimeoutNs = 200'000'000; // 200 ms, so the deadline is observable
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, cfg);
+    std::string error;
+    player::PlaybackCore::StartSpec spec;
+    spec.startNs = 37'900'000'000LL;
+    REQUIRE(core.start(spec, error));
+    scriptPackets(io, 10, 37'900'000'000LL);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; }, 200);
+    // The landing is observed, and the attempt is still Loading: the position is
+    // not eligible, even though it is past 95% of the duration.
+    REQUIRE(core.snapshot().hasLanding);
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+    CHECK(core.snapshot().landingNs >= 37'900'000'000LL);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().verifiedPositionNs == 0);
+    CHECK(core.snapshot().hasPresentation); // observed, just not usable
+    // A position past the watched threshold is what makes this dangerous.
+    CHECK(core.snapshot().landingNs * 100 >= 40'000'000'000LL * 95);
+
+    runUntil(core, clock,
+             [&] { return core.snapshot().state == player::CoreState::Failed; }, 1000);
+    REQUIRE(core.snapshot().state == player::CoreState::Failed);
+    CHECK(core.snapshot().error.find("playing") != std::string::npos);
+    // The failed resume kept the flag cleared: nothing to checkpoint, nothing to
+    // retire.
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().verifiedPositionNs == 0);
+}
+
+// The same resume, with the genuine PLAYING arriving late: the preroll position
+// becomes eligible only once the transport is actually observed.
+TEST_CASE("core: a late genuine PLAYING makes the preroll position eligible") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    player::PlaybackCore::StartSpec spec;
+    spec.startNs = 37'900'000'000LL;
+    REQUIRE(core.start(spec, error));
+    scriptPackets(io, 10, 37'900'000'000LL);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; }, 200);
+    REQUIRE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+
+    // The firmware reports PLAYING for this transport afterwards.
+    adapter.observePlaying();
+    runUntil(core, clock, [&] { return core.snapshot().state == player::CoreState::Playing; }, 200);
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+    // Now the position is a playable, persistable fact: transport observed.
+    CHECK(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().verifiedPositionNs >= 37'900'000'000LL);
+    CHECK(core.snapshot().error.empty());
+}
+
+// Astra H9, adapter boundary: a pipeline that reports a position outside the
+// file it was fed is a mismatched media-time basis (the container's origin
+// reported absolutely, the shape that made a 45 s fixture verify 301.62 s), and
+// it may never become a position, a checkpoint or a watched state.
+TEST_CASE("core: a presentation outside the attempt's duration is never a position") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory(); // 40 s
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    // The pipeline echoes a container timeline 300 s later: 301.62 s in a 40 s
+    // movie, past the 95% watched threshold of a resume check.
+    adapter.forcedPresentationNs = 301'620'000'000LL;
+    scriptPackets(io, 30);
+    runUntil(core, clock, [&] { return core.snapshot().hasPresentation; }, 500);
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+    REQUIRE(core.snapshot().hasPresentation);
+    CHECK(core.snapshot().presentationNs == 301'620'000'000LL);
+    // Refused as a position, and counted as evidence instead.
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().presentationOutOfFile > 0);
+
+    // The control: the same attempt with a presentation inside the file does
+    // verify, so the rule is about the value, not about samples being unusual.
+    {
+        ScriptedMediaIo controlIo;
+        controlIo.inventory = mediaInventory();
+        RecordingAdapter controlAdapter;
+        FakeClock controlClock;
+        player::PlaybackCore control(controlIo, attemptKey(), controlIo.inventory, controlAdapter,
+                                     controlClock.config());
+        std::string controlError;
+        REQUIRE(control.start({}, controlError));
+        scriptPackets(controlIo, 30);
+        runUntil(control, controlClock,
+                 [&] { return control.snapshot().hasVerifiedPosition; }, 500);
+        REQUIRE(control.snapshot().hasVerifiedPosition);
+        CHECK(control.snapshot().verifiedPositionNs < 40'000'000'000LL);
+        CHECK(control.snapshot().presentationOutOfFile == 0);
+    }
+}

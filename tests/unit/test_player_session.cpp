@@ -31,6 +31,9 @@ struct FakeAdapter : player::PipelineAdapter {
     bool loadOk = true, playOk = true, pauseOk = true, unloadOk = true, flushOk = true;
     bool eosOk = true;
     bool reportPlayAccepted = true;
+    // Play accepted, PLAYING withheld: the firmware that accepts the ABI call and
+    // never reports the transport.
+    bool reportPlayingObserved = true;
     bool settleEos = true;
     bool errorOnEos = false;
     int refuseNext = 0;
@@ -48,7 +51,7 @@ struct FakeAdapter : player::PipelineAdapter {
         // Accepted Play authorizes decoder input; PLAYING is the separate
         // transport observation the script reports.
         st.playing = reportPlayAccepted;
-        st.playingObserved = true;
+        st.playingObserved = reportPlayingObserved;
         st.loadCompleted++;
         st.generation = 1;
         return true;
@@ -95,6 +98,12 @@ struct FakeAdapter : player::PipelineAdapter {
         return true;
     }
     bool pause() override { ++pauses; return pauseOk; }
+    // The genuine PLAYING callback for the current transport (the cumulative
+    // count a resume baselines), as opposed to an accepted Play.
+    void observePlaying() {
+        st.playingObserved = true;
+        ++st.playingCallbacks;
+    }
     // EosTracker contract: reserve the request, then settle exactly that one.
     bool pushEos() override {
         ++eosCalls;
@@ -572,11 +581,21 @@ TEST_CASE("m3 session admits a resume after a paused seek and lands") {
     }
     CHECK(f.session->snapshot().hasLanding);
     CHECK(f.session->snapshot().landingTargetNs == 2000000000);
-    CHECK(f.session->snapshot().positionVerified);
-    // The observed sample is checkpoint eligible, but the resumed transport is
-    // still unobserved: the session reports Starting, never Playing.
+    // Astra H10: the landing is observed, but the resumed transport is
+    // unobserved, so the sample is not checkpoint eligible yet -- the rule that
+    // keeps a failed resume from becoming a checkpoint or a watched state. The
+    // session reports Starting, never Playing.
+    CHECK_FALSE(f.session->snapshot().positionVerified);
     CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
     CHECK(f.session->snapshot().state != media::SessionState::Playing);
+
+    // The PLAYING callback that follows the resume makes it eligible.
+    f.fake->observePlaying();
+    for (int i = 0; i < 200 && !f.session->snapshot().positionVerified; ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+    }
+    CHECK(f.session->snapshot().positionVerified);
 }
 
 TEST_CASE("m3 session resumes a paused seek on the PLAYING callback that follows it [qa-f002]") {
@@ -1068,4 +1087,51 @@ TEST_CASE("a stalled link cannot block the frame loop") {
     REQUIRE(waitTeardown(session));
     std::string cleanupError;
     CHECK(session.finishStop(cleanupError));
+}
+
+// Astra H10 at the publishing seam: the caller (src/main.cpp) checkpoints and
+// retires from the SessionSnapshot, so a resume landing reached while the
+// attempt is still Starting must not appear there as a verified position -- even
+// when it is past 95% of the clip, which is what made a failed resume look
+// watched.
+TEST_CASE("m3 session a resume landing before PLAYING is never a verified position") {
+    SessionFixture f(startDecisionConfig());
+    f.fake->reportPlayingObserved = false; // Play accepted, PLAYING never raised
+    REQUIRE(f.session->open(SessionFixture::request(), f.error));
+    f.session->tick(f.nowNs);
+    f.nowNs += 1000000;
+    REQUIRE(f.session->snapshot().phase == media::SessionPhase::AwaitingStartDecision);
+    // The viewer accepts a resume at a saved 37.9 s of the 40 s clip.
+    REQUIRE(f.session->continueOpen(37'900'000'000LL));
+    // The resume segment presents a frame at 38.1 s: past the 95% threshold.
+    f.io.pushVideo(0, 37'900'000'000LL);
+    f.io.pushAudio(1, 37'900'000'000LL);
+    f.io.pushVideo(0, 38'100'000'000LL);
+    for (int i = 0; i < 100; ++i) {
+        f.session->tick(f.nowNs);
+        f.nowNs += 1000000;
+    }
+    // The picture landed and is published as observed...
+    REQUIRE(f.session->snapshot().hasLanding);
+    CHECK(f.session->snapshot().hasObservedPosition);
+    CHECK(f.session->snapshot().landingNs >= 38'000'000'000LL);
+    // ...but the attempt is not playing and the position is not checkpoint
+    // eligible, so the caller cannot persist it or retire the item.
+    CHECK(f.session->snapshot().phase != media::SessionPhase::Playing);
+    CHECK_FALSE(f.session->snapshot().positionVerified);
+    CHECK_FALSE(f.session->snapshot().hasPosition);
+    CHECK(f.session->snapshot().positionNs == 0);
+
+    // The resumed segment fails on the pipeline's own evidence (the live
+    // never-PLAYING deadline is the same failure after a real-clock wait, which
+    // test_playback_core.cpp's landing case drives with an injected clock).
+    f.fake->feedFails = true;
+    f.io.pushVideo(0, 38'200'000'000LL);
+    REQUIRE(f.tickUntilTerminal());
+    CHECK(f.session->snapshot().phase == media::SessionPhase::Terminal);
+    CHECK(f.session->snapshot().outcome == media::SessionOutcome::Failed);
+    // The failure keeps the snapshot exactly as ineligible as it was.
+    CHECK_FALSE(f.session->snapshot().positionVerified);
+    CHECK_FALSE(f.session->snapshot().hasPosition);
+    CHECK(f.session->snapshot().positionNs == 0);
 }

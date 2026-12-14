@@ -191,10 +191,18 @@ struct CoreSnapshot {
     bool hasLanding = false;
     int64_t landingNs = 0;
     int64_t landingTargetNs = 0;
-    // Presentation that belongs to the current segment and may be persisted
-    // or displayed as the current position.
+    // Presentation that belongs to the current segment and was reached while
+    // the attempt's own transport was observed (a genuine PLAYING callback). It
+    // is the ONLY fact a resume checkpoint or a watched retirement may use: a
+    // landing observed during preroll is a picture, not proof that playback
+    // resumed. See CoreSnapshot::hasLanding for the observation itself.
     bool hasVerifiedPosition = false;
     int64_t verifiedPositionNs = 0;
+    // Presentation samples outside this file's own duration, i.e. a media-time
+    // basis that cannot be a position in the movie being played (see
+    // presentationInFile). They are refused, never clamped, and counted so the
+    // mismatch is evidence rather than a silent wrong position.
+    uint64_t presentationOutOfFile = 0;
     bool firstFrameSeen = false;
     // Observed transport evidence for this attempt (never assumed).
     bool loadCompleted = false;
@@ -341,6 +349,15 @@ private:
     // segment, acknowledged producer setup, accepted transport and no blocking
     // or refused HDR declaration.
     bool mayPump(const PipelineStats& st) const;
+    // Transport genuinely observed for the segment this attempt presents: a
+    // PLAYING callback, or one that arrived after a resume baselined the
+    // transport. An accepted Play is readiness, never observation.
+    bool transportObserved(const PipelineStats& st) const;
+    // Whether a pipeline presentation sample can be a position in this file.
+    // The pipeline reports media time in the units it was fed, which are elapsed
+    // movie nanoseconds from the demuxer's attempt origin; a sample outside the
+    // route's own duration is a mismatched basis and is never a position.
+    bool presentationInFile(int64_t presentationNs) const;
     // Pop handed-off packets into the queues, bounded per tick; nothing is
     // converted or decoded here. Each lane is drained against its own room, so
     // a full lane never withholds the other one's evidence.

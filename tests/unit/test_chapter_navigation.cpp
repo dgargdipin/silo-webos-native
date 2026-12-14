@@ -259,3 +259,27 @@ TEST_CASE("ChapterNavigation: duplicate timestamps keep one current chapter") {
     CHECK_FALSE(nav.isCurrent(0, 600 * kSecond));
     CHECK(nav.nextIndex(600 * kSecond) == -1);
 }
+
+TEST_CASE("ChapterNavigation: an elapsed position and elapsed chapters share one timeline") {
+    const int64_t S = 1000000000LL;
+    // The same chapter list read two ways: from the container's absolute
+    // timeline (starts at 300 s and 360 s, as an MPEG-TS service carries them)
+    // and elapsed from the attempt's origin, which is what the demuxer publishes
+    // and what a position is in (Astra H9: the container origin used to reach the
+    // chapter list but not the position, putting every chapter 300 s away).
+    const ChapterNavigation absolute({chapter(300, 360, "Opening"), chapter(360, 900, "Middle")},
+                                     600 * S);
+    const ChapterNavigation elapsed({chapter(0, 60, "Opening"), chapter(60, 600, "Middle")},
+                                    600 * S);
+    // A position observed 61 s into the movie:
+    CHECK(absolute.currentIndex(61 * S) == -1); // no chapter contains it there
+    CHECK(elapsed.currentIndex(61 * S) == 1);   // the second chapter, where it is
+    // The chapter jump target is in the same units as the position it is
+    // compared with, so the ordinary seek path receives the elapsed instant.
+    CHECK(absolute.jumpTarget(1) == 360 * S);
+    CHECK(elapsed.jumpTarget(1) == 60 * S);
+    // The label the viewer reads is the elapsed timestamp too, so the chapter
+    // list and the position readout agree.
+    CHECK(elapsed.entries()[1].label.rfind("0:01:00", 0) == 0);
+    CHECK(absolute.entries()[1].label.rfind("0:06:00", 0) == 0);
+}

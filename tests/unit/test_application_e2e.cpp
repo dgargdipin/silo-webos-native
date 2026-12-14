@@ -172,10 +172,24 @@ json parseJson(const std::string& text) {
 // dies before the attempt it drives.
 class Rehearsal {
 public:
+    // The production firmware double: LOADCOMPLETED owns the initial Play,
+    // PLAYING arrives from inside Play() (the production ordering), an accepted
+    // packet presents, and ENDOFSTREAM settles the request it was raised for.
+    static ScriptedPipelineBehavior defaultBehavior() {
+        ScriptedPipelineBehavior behavior;
+        behavior.inlineLoadCompleted = 1;
+        behavior.playingBeforePlayReturns = true;
+        behavior.framePerAcceptedVideo = true;
+        behavior.inlineEndOfStreams = 1;
+        return behavior;
+    }
+
     // `durable` false models a session-only state directory: every mutation
-    // still applies in memory and nothing is read or written.
-    explicit Rehearsal(std::vector<std::string> uris, bool durable = true)
-        : worker_(directoryUnder(dir_, durable)) {
+    // still applies in memory and nothing is read or written. `behavior` scripts
+    // the firmware: with PLAYING withheld the attempt is accepted-but-unproven.
+    explicit Rehearsal(std::vector<std::string> uris, bool durable = true,
+                       ScriptedPipelineBehavior behavior = defaultBehavior())
+        : worker_(directoryUnder(dir_, durable)), behavior_(behavior) {
         io_.inventory = scriptedInventory();
         ++submitted_;
         worker_.load();
@@ -217,6 +231,9 @@ public:
     void frame(int64_t playbackNs = kFrameNs) {
         clock_.advance(playbackNs);
         now_ += kChromeStep;
+        // What the firmware would raise at this instant, before the core samples
+        // its evidence for the frame.
+        if (pipeline_) pipeline_->deliverDue();
         serveMedia();
         if (session_) {
             session_->tick(clock_.nowNs());
@@ -375,6 +392,25 @@ public:
         pumpState();
     }
 
+    // ---- scripted firmware callbacks ----
+
+    // A decoder error, due at this instant: the attempt fails on its own
+    // evidence instead of waiting out a timeout.
+    void failPipeline(const char* text) {
+        REQUIRE(pipeline_ != nullptr);
+        pipeline_->schedule({clock_.nowNs(), 1, player::CallbackEvent::StrError, 0, text});
+    }
+    // The genuine PLAYING callback, delivered `delayNs` from now. It belongs to
+    // the Load registration current when it is scheduled, so it must be
+    // scheduled after the attempt's Load.
+    void playAfter(int64_t delayNs) {
+        REQUIRE(pipeline_ != nullptr);
+        pipeline_->schedule({clock_.nowNs() + delayNs, 1, player::CallbackEvent::Playing, 0, ""});
+    }
+    bool loadCompleted() const {
+        return session_ && session_->snapshot().loadCompleted;
+    }
+
     // A checkpoint a previous session already committed for this resource.
     void seedCheckpoint(const std::string& id, std::int64_t positionNs) {
         ++progressRevision_;
@@ -446,6 +482,7 @@ private:
             // the viewer's answer, never an assumption.
             config.awaitStartDecision = true;
             auto pipeline = std::make_unique<ScriptedPipeline>(clock_, behavior_);
+            pipeline_ = pipeline.get();
             session_ = std::make_unique<media::PlayerSession>(io_, std::move(pipeline), config);
             media::PlaybackRequest request;
             request.source.uri = uri;
@@ -592,6 +629,7 @@ private:
     // freeze the terminal record, then destroy the attempt.
     void endSession(media::SessionOutcome reason, const std::string& status) {
         if (!session_) return;
+        pipeline_ = nullptr; // the attempt's adapter dies with the session
         const bool naturalEnd = reason == media::SessionOutcome::NaturalEnd;
         const std::string uri = sessionUri_;
         std::string stopError;
@@ -721,15 +759,9 @@ private:
     // The firmware double: LOADCOMPLETED owns the initial Play, PLAYING arrives
     // from inside Play() (the production ordering), an accepted packet presents,
     // and ENDOFSTREAM settles the request it was raised for.
-    ScriptedPipelineBehavior behavior_ = [] {
-        ScriptedPipelineBehavior behavior;
-        behavior.inlineLoadCompleted = 1;
-        behavior.playingBeforePlayReturns = true;
-        behavior.framePerAcceptedVideo = true;
-        behavior.inlineEndOfStreams = 1;
-        return behavior;
-    }();
+    ScriptedPipelineBehavior behavior_;
     media::StateWorker worker_;
+    ScriptedPipeline* pipeline_ = nullptr;
     std::shared_ptr<const media::LibraryStore> library_;
     platform::PlaybackEvidence evidence_;
     platform::EvidenceDiagnostics evidenceDiag_;
@@ -1391,6 +1423,85 @@ TEST_CASE("end to end: a session-only store never claims durability") {
     restarted.runUntil([&] { return restarted.playing(); }, "playback on a later run");
     CHECK(restarted.app().resumePrompt() == nullptr);
     CHECK(restarted.startRequests().back() == 0);
+}
+
+
+// Astra H10 through the whole loop: a resume whose picture lands while the
+// transport was never observed is a preroll observation, so the failed attempt
+// leaves the previous checkpoint and the watched state exactly as they were.
+TEST_CASE("end to end: a resume that never plays leaves the checkpoint and watched state alone") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    const std::string identity = media::mediaIdentity(uri);
+    // The firmware accepts Play and never reports PLAYING, but frames arrive:
+    // the shape that let a 37.9 s resume of a 40 s clip look watched.
+    ScriptedPipelineBehavior quiet = Rehearsal::defaultBehavior();
+    quiet.playingBeforePlayReturns = false;
+    Rehearsal rehearsal({uri}, true, quiet);
+    // A checkpoint past 95% of the 2 h clip: retirement would fire if the
+    // landing were ever treated as a verified position.
+    const std::int64_t seededNs = 6870'000'000'000LL;
+    rehearsal.seedCheckpoint(identity, seededNs);
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.app().resumePrompt() != nullptr; },
+                       "the resume offer");
+    REQUIRE(rehearsal.app().resumePrompt()->positionNs() == seededNs);
+    rehearsal.key(ui::RemoteKey::Enter); // accept the resume
+    rehearsal.runUntil(
+        [&] {
+            return rehearsal.session() != nullptr &&
+                   rehearsal.session()->snapshot().hasLanding;
+        },
+        "a landing frame");
+    REQUIRE(rehearsal.startRequests().back() == seededNs);
+    // The landing is observed at a near-end position, and the attempt is not
+    // playing: nothing here may be persisted.
+    CHECK_FALSE(rehearsal.playing());
+    CHECK_FALSE(rehearsal.session()->snapshot().positionVerified);
+    CHECK_FALSE(rehearsal.session()->snapshot().hasPosition);
+    CHECK(rehearsal.session()->snapshot().landingNs >= seededNs);
+
+    // The resumed segment fails on the firmware's own evidence.
+    rehearsal.failPipeline("decoder refused the resumed segment");
+    rehearsal.runUntil([&] { return rehearsal.session() == nullptr; },
+                       "the failed resume teardown");
+    rehearsal.settleState();
+    // The old checkpoint is untouched and the item is still unwatched.
+    CHECK(rehearsal.storedCheckpoint(identity) == seededNs);
+    REQUIRE(rehearsal.storedEntry(identity) != nullptr);
+    CHECK_FALSE(rehearsal.storedEntry(identity)->watched);
+    CHECK(rehearsal.storedEntry(identity)->positionNs == seededNs);
+    CHECK(rehearsal.stateErrorEmpty());
+}
+
+// The control for the same resume: the genuine PLAYING arrives late, and then
+// the very same near-end position is eligible -- it checkpoints and retires.
+TEST_CASE("end to end: a late genuine PLAYING makes the near-end resume eligible") {
+    const std::string uri = fixture("spike-long-aac.mkv");
+    const std::string identity = media::mediaIdentity(uri);
+    ScriptedPipelineBehavior quiet = Rehearsal::defaultBehavior();
+    quiet.playingBeforePlayReturns = false;
+    Rehearsal rehearsal({uri}, true, quiet);
+    const std::int64_t seededNs = 6870'000'000'000LL;
+    rehearsal.seedCheckpoint(identity, seededNs);
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.app().resumePrompt() != nullptr; },
+                       "the resume offer");
+    rehearsal.key(ui::RemoteKey::Enter);
+    rehearsal.runUntil([&] { return rehearsal.loadCompleted(); }, "the resumed Load");
+    // This transport is observed two seconds later.
+    rehearsal.playAfter(2'000'000'000LL);
+    rehearsal.runUntil([&] { return rehearsal.playing(); }, "the late PLAYING");
+    rehearsal.runUntil([&] { return rehearsal.session()->snapshot().positionVerified; },
+                       "an eligible resume position");
+    CHECK(rehearsal.session()->snapshot().positionNs >= seededNs);
+
+    // Leaving now retires the near-end item: the position a failed resume could
+    // not touch is a legitimate retirement once playback was observed.
+    rehearsal.leavePlayback();
+    rehearsal.runUntil([&] { return rehearsal.session() == nullptr; }, "the attempt teardown");
+    rehearsal.settleState();
+    REQUIRE(rehearsal.storedEntry(identity) != nullptr);
+    CHECK(rehearsal.storedEntry(identity)->watched);
 }
 
 #endif // SILO_HAVE_FFMPEG

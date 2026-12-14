@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -22,6 +23,283 @@
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
 #endif
+
+namespace {
+
+// A committed fixture by name, or empty when none of the candidate roots has it.
+std::string timelineFixture(const char* name) {
+    for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"),
+                                    std::string("/src/tests/fixtures")}) {
+        std::string cand = base + "/" + name;
+        if (std::filesystem::exists(cand)) return cand;
+    }
+    return {};
+}
+
+// Elapsed presentation timestamps of the first `count` video packets, in read
+// order: exactly what the player feeds the pipeline and what a position is made
+// of.
+std::vector<int64_t> firstVideoElapsedNs(player::Demuxer& d, int count) {
+    std::vector<int64_t> out;
+    player::Packet p;
+    for (int guard = 0; guard < 4000 && (int)out.size() < count && d.readNext(p); ++guard)
+        if (p.kind == player::StreamKind::Video && p.hasPts) out.push_back(p.ptsNs);
+    return out;
+}
+
+} // namespace
+
+// Astra H9: a container can start its timeline anywhere (an MPEG-TS service
+// carries its PTS wherever the multiplexer put it), while duration is elapsed
+// time. ts-shifted.ts is ts-clear.ts muxed with -output_ts_offset 300, i.e. the
+// same media on a timeline 300 s later — the shape that made a 45 s fixture
+// report a verified position of 301.62 s, past the watched threshold. Regenerate
+// both with FFmpeg (7.x):
+//   ffmpeg -f lavfi -i testsrc2=size=160x120:rate=10:duration=12 \
+//          -f lavfi -i sine=frequency=440:duration=12:sample_rate=44100 \
+//          -map 0:v -map 1:a -c:v libx264 -preset ultrafast -crf 34 \
+//          -pix_fmt yuv420p -g 10 -c:a aac -b:a 48k -ac 1 \
+//          -muxdelay 0 -muxpreload 0 ts-clear.ts
+//   ... and the same command with -output_ts_offset 300 ts-shifted.ts
+TEST_CASE("demuxer: a shifted MPEG-TS reports the same elapsed positions as the unshifted one") {
+    const std::string clearPath = timelineFixture("ts-clear.ts");
+    const std::string shiftedPath = timelineFixture("ts-shifted.ts");
+    REQUIRE_MESSAGE(!clearPath.empty(), "missing fixture ts-clear.ts");
+    REQUIRE_MESSAGE(!shiftedPath.empty(), "missing fixture ts-shifted.ts");
+    player::Demuxer clear;
+    player::Demuxer shifted;
+    std::string err;
+    REQUIRE_MESSAGE(clear.open(clearPath, err), err);
+    REQUIRE_MESSAGE(shifted.open(shiftedPath, err), err);
+    // Both are the same 12 s content, and both are MPEG-TS with the same streams.
+    REQUIRE(clear.findStream(player::StreamKind::Video) != nullptr);
+    REQUIRE(shifted.findStream(player::StreamKind::Video) != nullptr);
+    CHECK(std::llabs(clear.durationNs() - shifted.durationNs()) < 1000000000LL);
+
+    const std::vector<int64_t> plain = firstVideoElapsedNs(clear, 20);
+    const std::vector<int64_t> offset = firstVideoElapsedNs(shifted, 20);
+    REQUIRE(plain.size() == 20);
+    REQUIRE(offset.size() == plain.size());
+    // The equal elapsed positions are the whole point: the two files differ only
+    // by the container's own origin, so every position agrees to within the
+    // container's microsecond rounding.
+    for (size_t i = 0; i < plain.size(); ++i)
+        CHECK_MESSAGE(std::llabs(plain[i] - offset[i]) <= 1000000LL,
+                      "packet " << i << ": clear " << plain[i] << " vs shifted " << offset[i]);
+    // And the shifted file really is shifted: its origin is the 300 s the muxer
+    // wrote, which is what the elapsed values were measured from.
+    CHECK_FALSE(shifted.timeOrigin().negative);
+    CHECK(shifted.timeOrigin().known);
+    CHECK(std::llabs(shifted.timeOrigin().ns - 300 * 1000000000LL) < 1000000000LL);
+    // No discontinuity was invented to get there.
+    CHECK(shifted.timelineJumps() == 0);
+    CHECK(clear.timelineJumps() == 0);
+}
+
+TEST_CASE("demuxer: a nonzero time origin is normalised at the boundary, never carried into a position") {
+    const std::string shiftedPath = timelineFixture("ts-shifted.ts");
+    REQUIRE_MESSAGE(!shiftedPath.empty(), "missing fixture ts-shifted.ts");
+    player::Demuxer d;
+    std::string err;
+    REQUIRE_MESSAGE(d.open(shiftedPath, err), err);
+    REQUIRE(d.durationNs() > 0);
+    const player::TimeOrigin origin = d.timeOrigin();
+    REQUIRE(origin.known);
+
+    // Every packet is on the elapsed timeline: a 12 s movie cannot have a
+    // position 300 s in, which is what the raw container timestamps carried.
+    player::Packet p;
+    int video = 0, audio = 0;
+    while (d.readNext(p)) {
+        const int64_t elapsed = p.hasPts ? p.ptsNs : p.dtsNs;
+        // The container's own microsecond rounding can put a packet a few ns
+        // before the origin it declared; nothing larger than that belongs to the
+        // start of a 12 s movie.
+        CHECK(elapsed >= -1000000LL);
+        CHECK_MESSAGE(elapsed <= d.durationNs() + 1000000000LL,
+                      "packet at " << elapsed << " ns is outside the movie");
+        if (p.kind == player::StreamKind::Video) {
+            ++video;
+            if (video == 1) CHECK(elapsed < 1000000000LL); // the movie starts at 0
+        }
+        if (p.kind == player::StreamKind::Audio && audio++ == 0)
+            CHECK(elapsed < 1000000000LL);
+    }
+    CHECK(video > 0);
+    CHECK(audio > 0);
+    // One origin for the whole attempt, so the A/V offset survives it.
+    int64_t container = 0;
+    REQUIRE(origin.toContainer(0, container));
+    CHECK(container == origin.ns);
+}
+
+TEST_CASE("demuxer: a seek target in elapsed units round-trips through the demux timeline exactly") {
+    const std::string shiftedPath = timelineFixture("ts-shifted.ts");
+    REQUIRE_MESSAGE(!shiftedPath.empty(), "missing fixture ts-shifted.ts");
+    player::Demuxer d;
+    std::string err;
+    REQUIRE_MESSAGE(d.open(shiftedPath, err), err);
+    const player::TimeOrigin origin = d.timeOrigin();
+    REQUIRE(origin.known);
+    const int64_t S = 1000000000LL;
+    // Exact inverse both ways at the values a viewer uses, so a seek target in
+    // elapsed units is the same instant as its container timestamp.
+    for (const int64_t elapsed : std::initializer_list<int64_t>{0, 6 * S, d.durationNs()}) {
+        int64_t container = 0;
+        int64_t back = -1;
+        REQUIRE(origin.toContainer(elapsed, container));
+        REQUIRE(origin.toElapsed(container, back));
+        CHECK(back == elapsed);
+    }
+
+    // The real seek uses that conversion: 6 s of elapsed movie lands 6 s in,
+    // never at the container's 306 s.
+    REQUIRE(d.seekToNs(6 * S));
+    player::Packet p;
+    bool landed = false;
+    for (int guard = 0; guard < 200 && !landed && d.readNext(p); ++guard)
+        landed = p.kind == player::StreamKind::Video && p.hasPts;
+    REQUIRE(landed);
+    CHECK_MESSAGE(p.ptsNs <= 6 * S + S, "landed at " << p.ptsNs << " for a 6 s target");
+    CHECK_MESSAGE(p.ptsNs >= 6 * S - 3 * S, "landed at " << p.ptsNs << " for a 6 s target");
+    // A seek re-establishes the read position: the step across it is not a
+    // container discontinuity.
+    CHECK(d.timelineJumps() == 0);
+}
+
+TEST_CASE("demuxer: a negative time origin is normalised, not clamped to zero silently") {
+    int64_t elapsed = 0;
+    int64_t container = 0;
+    // A source whose first timestamp is -2 s: the attempt's own origin is where
+    // it starts, so the movie's first frame is 0 and its second is 0.5 s -- not
+    // both clamped to 0, and not published as -1.5 s.
+    const player::TimeOrigin negative{-2 * 1000000000LL, true, true};
+    CHECK(negative.negative);
+    REQUIRE(negative.toElapsed(-2 * 1000000000LL, elapsed));
+    CHECK(elapsed == 0);
+    REQUIRE(negative.toElapsed(-1500000000LL, elapsed));
+    CHECK(elapsed == 500000000LL);
+    REQUIRE(negative.toContainer(500000000LL, container));
+    CHECK(container == -1500000000LL);
+
+    // A container that declares no origin at all is not shifted: elapsed is the
+    // container value, and the absence of an origin stays visible.
+    const player::TimeOrigin undeclared{};
+    CHECK_FALSE(undeclared.known);
+    REQUIRE(undeclared.toElapsed(1234, elapsed));
+    CHECK(elapsed == 1234);
+
+    // A value that cannot be represented is refused, never wrapped into a
+    // position on the far side of the int64 range.
+    CHECK_FALSE(negative.toElapsed(INT64_MAX, elapsed));
+    const player::TimeOrigin later{2 * 1000000000LL, true, false};
+    CHECK_FALSE(later.toContainer(INT64_MAX, container));
+    CHECK_FALSE(later.toElapsed(INT64_MIN + 1, elapsed));
+
+    // Chapters follow the same origin: a chapter 1 s before a -2 s start is the
+    // movie's 1 s, while one before the timeline is refused as evidence.
+    std::vector<player::RawChapter> refused;
+    const std::vector<player::Chapter> chapters = player::loadChapters(
+        {{1, 1000000000, -1000000000LL, 0, "cold open"},
+         {1, 1000000000, -3000000000LL, -2000000000LL, "pre-roll"}},
+        &refused, negative);
+    // The -2 s source's own chapters: one at -1 s is the movie's 1 s (kept, with
+    // the leading chapter the player expects at 0), and one before the source
+    // starts has no position in it at all.
+    REQUIRE(chapters.size() == 2);
+    CHECK(chapters[0].startNs == 0);
+    CHECK(chapters[1].startNs == 1000000000LL);
+    CHECK(chapters[1].endNs == 2000000000LL);
+    REQUIRE(refused.size() == 1);
+    CHECK(refused[0].title == "pre-roll");
+}
+
+TEST_CASE("loadChapters: chapters use the elapsed timeline the position uses") {
+    const int64_t S = 1000000000LL;
+    // A container whose timeline starts at 300 s, as an MPEG-TS service does.
+    const player::TimeOrigin origin{300 * S, true, false};
+    const std::vector<player::Chapter> chapters = player::loadChapters(
+        {{1, 1000, 300000, 360000, "Opening"}, {1, 1000, 360000, 420000, "Main"}}, nullptr,
+        origin);
+    REQUIRE(chapters.size() == 2);
+    // Elapsed, like every position: chapter 1 at 00:00, chapter 2 one minute in.
+    CHECK(chapters[0].startNs == 0);
+    CHECK(chapters[0].endNs == 60 * S);
+    CHECK(chapters[1].startNs == 60 * S);
+    CHECK(chapters[1].endNs == 120 * S);
+
+    // A chapter before the attempt's timeline has no position in the movie: it
+    // is refused and reported, not clamped onto 0.
+    std::vector<player::RawChapter> refused;
+    const std::vector<player::Chapter> partial = player::loadChapters(
+        {{1, 1000, 290000, 300000, "Pre-roll"}, {1, 1000, 300000, 360000, "Opening"}}, &refused,
+        origin);
+    REQUIRE(partial.size() == 1);
+    CHECK(partial[0].startNs == 0);
+    REQUIRE(refused.size() == 1);
+    CHECK(refused[0].title == "Pre-roll");
+}
+
+TEST_CASE("demuxer: a container discontinuity is reported as evidence, never absorbed") {
+    const int64_t S = 1000000000LL;
+    using player::TimelineStep;
+    // The rule: a video/audio stream's decode timestamps advance by about one
+    // packet at a time, so a step backwards -- or one much larger than the
+    // packet it follows -- is a container-timeline jump. The first packet on a
+    // stream has nothing to compare with.
+    CHECK_FALSE(player::containerTimelineStep(false, 0, 0, 5 * S).discontinuity);
+    CHECK(player::containerTimelineStep(true, 5 * S, 100000000LL, 5 * S + 100000000LL) ==
+          TimelineStep{false, 100000000LL});
+    CHECK(player::containerTimelineStep(true, 5 * S, 100000000LL, 4 * S) ==
+          TimelineStep{true, -1 * S}); // backwards
+    CHECK(player::containerTimelineStep(true, 5 * S, 100000000LL, 7 * S).discontinuity); // jumped
+    CHECK_FALSE(player::containerTimelineStep(true, 5 * S, 0, 5 * S + 900000000LL).discontinuity);
+    CHECK(player::containerTimelineStep(true, 5 * S, 0, 5 * S + 2 * S).discontinuity);
+
+    // The core's adapter-boundary rule: a position outside the movie's own
+    // timeline is not a position in it (unknown duration bounds nothing).
+    CHECK(player::elapsedInFileRange(0, 40 * S, S));
+    CHECK(player::elapsedInFileRange(41 * S, 40 * S, S));
+    CHECK_FALSE(player::elapsedInFileRange(45 * S, 40 * S, S));
+    CHECK_FALSE(player::elapsedInFileRange(-2 * S, 40 * S, S));
+    CHECK(player::elapsedInFileRange(301 * S, 0, S));
+
+    // A real spliced stream: the shifted and clear fixtures concatenated, so the
+    // container's timeline jumps at the join. That is visible evidence with its
+    // own numbers, and the elapsed timeline carries the jump instead of being
+    // rebased underneath the positions already published.
+    const std::string clearPath = timelineFixture("ts-clear.ts");
+    const std::string shiftedPath = timelineFixture("ts-shifted.ts");
+    REQUIRE_FALSE(clearPath.empty());
+    REQUIRE_FALSE(shiftedPath.empty());
+    const std::filesystem::path splicePath =
+        std::filesystem::temp_directory_path() / "silo-demuxer-timeline-splice.ts";
+    {
+        std::ofstream out(splicePath, std::ios::binary);
+        REQUIRE(out);
+        for (const std::string& part : {shiftedPath, clearPath}) {
+            std::ifstream in(part, std::ios::binary);
+            REQUIRE(in);
+            out << in.rdbuf();
+        }
+    }
+    player::Demuxer spliced;
+    std::string err;
+    const bool opened = spliced.open(splicePath.string(), err);
+    std::filesystem::remove(splicePath);
+    REQUIRE_MESSAGE(opened, err);
+    player::Packet p;
+    int64_t maxElapsedNs = 0;
+    while (spliced.readNext(p))
+        if (p.hasPts && p.ptsNs > maxElapsedNs) maxElapsedNs = p.ptsNs;
+    CHECK_MESSAGE(spliced.timelineJumps() > 0, "a spliced timeline was absorbed silently");
+    // The step is hours, not media, and it names the stream it happened on.
+    CHECK(std::llabs(spliced.lastTimelineJump().jumpNs) > 3600 * S);
+    CHECK(spliced.lastTimelineJump().streamIndex >= 0);
+    CHECK(spliced.lastTimelineJump().containerNs > 0);
+    // Not rebased: the movie after the join reads as hours in, not back at 0.
+    CHECK(maxElapsedNs > 3600 * S);
+}
 
 TEST_CASE("demuxer: spike fixture inventory + packets + seek") {
     player::Demuxer d;

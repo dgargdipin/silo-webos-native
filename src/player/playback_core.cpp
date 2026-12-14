@@ -22,6 +22,10 @@ bool freshTransportObserved(uint64_t baseline, const PipelineStats& now) {
 
 int64_t distanceTo(int64_t a, int64_t b) { return a > b ? a - b : b - a; }
 
+// A presentation this far outside the route's duration is not a rounding
+// difference or a last frame past the end: it is a different timeline.
+constexpr int64_t kPresentationRangeSlackNs = 5LL * 1000 * 1000 * 1000;
+
 // Whether a lane can take another packet at all. Each lane is drained against
 // its own room, so neither a full audio horizon nor a full video queue can stop
 // the other lane from being read (and from reaching the producer's EOF).
@@ -288,6 +292,22 @@ PlaybackCore::PlaybackCore(MediaIo& io, AttemptKey key, std::shared_ptr<const Op
 }
 
 int64_t PlaybackCore::nowNs() const { return cfg_.clockNs(); }
+
+bool PlaybackCore::transportObserved(const PipelineStats& st) const {
+    return resumePending_ ? freshTransportObserved(resumeTransportBase_, st) : st.playingObserved;
+}
+
+bool PlaybackCore::presentationInFile(int64_t presentationNs) const {
+    // An unknown duration cannot bound anything; it is not an invented range.
+    if (elapsedInFileRange(presentationNs, route_.durationNs, kPresentationRangeSlackNs))
+        return true;
+    // The target this attempt asked the producer to position at is this
+    // attempt's own timeline even when the container's declared duration is
+    // short or wrong: the caller asked for that instant, and the landing
+    // tolerance is what qualifies it.
+    return landingTargetNs_ >= 0 &&
+           distanceTo(presentationNs, landingTargetNs_) <= cfg_.landingToleranceNs;
+}
 
 void PlaybackCore::fail(const std::string& why) {
     snap_.state = CoreState::Failed;
@@ -686,7 +706,9 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             lastPresentationAdvanceNs_ = nowNs;
             lastProgressNs_ = nowNs;
             regressing_ = false;
-            if (!awaitingLanding_ && snap_.state != CoreState::Loading) {
+            const bool inFile = presentationInFile(st.presentationPtsNs);
+            if (!inFile) ++snap_.presentationOutOfFile;
+            if (!awaitingLanding_ && snap_.state != CoreState::Loading && inFile) {
                 snap_.hasVerifiedPosition = true;
                 snap_.verifiedPositionNs = st.presentationPtsNs;
             }
@@ -720,16 +742,21 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             !landingBaselineValid_ ||
             distanceTo(st.presentationPtsNs, landingTargetNs_) <
                 distanceTo(landingBaselineNs_, landingTargetNs_);
-        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs) {
+        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs &&
+            presentationInFile(st.presentationPtsNs)) {
             awaitingLanding_ = false;
             snap_.hasLanding = true;
             snap_.landingNs = st.presentationPtsNs;
             snap_.landingTargetNs = landingTargetNs_;
-            snap_.hasVerifiedPosition = true;
-            snap_.verifiedPositionNs = st.presentationPtsNs;
             snap_.firstFrameSeen = true;
             lastProgressNs_ = nowNs;
             regressing_ = false;
+            // The landing is an observation; becoming a PERSISTABLE position is a
+            // separate fact. A preroll frame is a picture, not proof that the
+            // transport resumed, so only a landing reached with the attempt's own
+            // PLAYING evidence can feed a checkpoint or a retirement.
+            snap_.hasVerifiedPosition = transportObserved(st);
+            if (snap_.hasVerifiedPosition) snap_.verifiedPositionNs = st.presentationPtsNs;
         }
     }
     snap_.seekPending = awaitingLanding_;
@@ -751,20 +778,18 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             // Startup needs a genuine PLAYING observation for this segment. A
             // resume needs one that arrived after it: the pre-pause callback is
             // not evidence about the resumed transport.
-            const bool transportObserved =
-                resumePending_ ? freshTransportObserved(resumeTransportBase_, st)
-                               : st.playingObserved;
+            const bool transport = transportObserved(st);
             // Only facts of this segment can start playback: a stale
             // generation must not bootstrap a Playing phase.
-            if (st.loaded && st.playAccepted && transportObserved &&
-                st.generation == snap_.segment) {
+            if (st.loaded && st.playAccepted && transport && st.generation == snap_.segment) {
                 resumePending_ = false;
                 snap_.resumePending = false; // the same tick that resolved it
                 snap_.state = CoreState::Playing;
                 // A presentation observed during preroll belongs to this
                 // segment, and transport is now observed: it is checkpoint
                 // eligible until a pending landing says otherwise.
-                if (!awaitingLanding_ && havePresentation_) {
+                if (!awaitingLanding_ && havePresentation_ &&
+                    presentationInFile(lastPresentationNs_)) {
                     snap_.hasVerifiedPosition = true;
                     snap_.verifiedPositionNs = lastPresentationNs_;
                 }

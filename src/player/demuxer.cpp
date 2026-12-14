@@ -54,16 +54,25 @@ int cancelInterrupt(void* opaque) {
 }
 
 // Container timestamp -> absolute nanoseconds. av_rescale_q multiplies 64-bit
-// values safely and returns INT64_MIN when the result does not fit, so a
-// chapter that cannot be placed is refused instead of landing at a wrong time:
-// the plain `value * num * 1e9 / den` product overflows int64 for ordinary
-// files (a 60 s Matroska chapter with its 1/1000000000 time base already does).
-// Chapter timestamps are never negative; `value < 0` also covers
-// AV_NOPTS_VALUE (INT64_MIN), which is not a position on the timeline.
-bool chapterTimeNs(int64_t value, AVRational timeBase, int64_t& ns) {
-    if (value < 0 || timeBase.num <= 0 || timeBase.den <= 0) return false;
+// values safely and returns INT64_MIN when the result does not fit, so a value
+// that cannot be placed is refused instead of landing at a wrong time: the plain
+// `value * num * 1e9 / den` product overflows int64 for ordinary files (a 60 s
+// Matroska chapter with its 1/1000000000 time base already does). A negative
+// timestamp is legal here (a container may start before zero); AV_NOPTS_VALUE
+// is not a position and is refused.
+bool containerTimeNs(int64_t value, AVRational timeBase, int64_t& ns) {
+    if (value == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return false;
     ns = av_rescale_q(value, timeBase, AVRational{1, 1000000000});
-    return ns >= 0;
+    return ns != AV_NOPTS_VALUE;
+}
+
+// A chapter's container timestamp on the elapsed movie timeline. A chapter that
+// would land before the timeline starts has no position in the movie, so it is
+// refused: clamping it to 0 would publish it at the wrong time.
+bool chapterTimeNs(int64_t value, AVRational timeBase, const TimeOrigin& origin, int64_t& ns) {
+    int64_t containerNs = 0;
+    if (!containerTimeNs(value, timeBase, containerNs)) return false;
+    return origin.toElapsed(containerNs, ns) && ns >= 0;
 }
 
 } // namespace
@@ -102,6 +111,10 @@ void Demuxer::close() {
     streams_.clear();
     chapters_.clear();
     durationNs_ = 0;
+    timeOrigin_ = {};
+    timelineJumps_ = 0;
+    lastTimelineJump_ = {};
+    timeline_.clear();
     eof_ = false;
     source_.clear();
     resourceIdentity_.clear();
@@ -148,7 +161,7 @@ bool Demuxer::failOpen(DemuxError cls, const std::string& message, std::string& 
 // DVDDemuxUtils.cpp @ eb23114): convert via time_base, sort by start,
 // synthesize a leading empty chapter at 0 when the first starts later.
 std::vector<Chapter> loadChapters(std::vector<RawChapter> input,
-                                  std::vector<RawChapter>* refused) {
+                                  std::vector<RawChapter>* refused, TimeOrigin origin) {
     std::vector<Chapter> result;
     result.reserve(input.size());
     for (const auto& c : input) {
@@ -158,8 +171,8 @@ std::vector<Chapter> loadChapters(std::vector<RawChapter> input,
         // for chapters whose end the container does not record, which keeps
         // endNs 0 ("no end known").
         int64_t endNs = 0;
-        if (!chapterTimeNs(c.start, timeBase, out.startNs) ||
-            (c.end != AV_NOPTS_VALUE && !chapterTimeNs(c.end, timeBase, endNs))) {
+        if (!chapterTimeNs(c.start, timeBase, origin, out.startNs) ||
+            (c.end != AV_NOPTS_VALUE && !chapterTimeNs(c.end, timeBase, origin, endNs))) {
             if (refused) refused->push_back(c);
             continue;
         }
@@ -327,6 +340,28 @@ bool Demuxer::finishOpen(std::string& error) {
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
                       : 0;
     resourceIdentity_ = impl_->avio ? impl_->avio->resourceIdentity() : std::string();
+    // The attempt's own origin, established here once and never rewritten by a
+    // packet: a seek needs it before the first read, and a later discontinuity
+    // must not re-baseline the positions already published. The container's own
+    // start_time covers the whole attempt, so A/V offsets survive; the earliest
+    // stream start is the fallback for a format that declares none.
+    {
+        int64_t originNs = 0;
+        bool known = fmt->start_time != AV_NOPTS_VALUE &&
+                     containerTimeNs(fmt->start_time, AVRational{1, AV_TIME_BASE}, originNs);
+        if (!known) {
+            bool haveStream = false;
+            for (unsigned i = 0; i < fmt->nb_streams; ++i) {
+                const AVStream* st = fmt->streams[i];
+                int64_t streamNs = 0;
+                if (!containerTimeNs(st->start_time, st->time_base, streamNs)) continue;
+                if (!haveStream || streamNs < originNs) originNs = streamNs;
+                haveStream = true;
+            }
+            known = haveStream;
+        }
+        timeOrigin_ = TimeOrigin{known ? originNs : 0, known, known && originNs < 0};
+    }
     streams_.clear();
     {
         std::vector<RawChapter> raw;
@@ -343,7 +378,7 @@ bool Demuxer::finishOpen(std::string& error) {
                 rc.title = t->value;
             raw.push_back(std::move(rc));
         }
-        chapters_ = loadChapters(std::move(raw));
+        chapters_ = loadChapters(std::move(raw), nullptr, timeOrigin_);
     }
     for (unsigned i = 0; i < fmt->nb_streams; ++i) {
         const AVStream* st = fmt->streams[i];
@@ -578,9 +613,38 @@ bool Demuxer::readNext(Packet& out) {
     p.streamIndex = pkt->stream_index;
     p.hasPts = pkt->pts != AV_NOPTS_VALUE;
     p.hasDts = pkt->dts != AV_NOPTS_VALUE;
-    p.ptsNs = rescaleToNs(pkt->pts, st->time_base);
-    p.dtsNs = rescaleToNs(pkt->dts, st->time_base);
+    // Container timestamps are placed on the attempt's elapsed timeline here, at
+    // the one boundary that owns them, with a checked conversion: a timestamp
+    // that cannot be placed is refused instead of being truncated into a wrong
+    // position (positions, checkpoints and cues all come from these values).
+    int64_t ptsContainerNs = 0, dtsContainerNs = 0;
+    const bool ptsPlaced = !p.hasPts || (containerTimeNs(pkt->pts, st->time_base, ptsContainerNs) &&
+                                         timeOrigin_.toElapsed(ptsContainerNs, p.ptsNs));
+    const bool dtsPlaced = !p.hasDts || (containerTimeNs(pkt->dts, st->time_base, dtsContainerNs) &&
+                                         timeOrigin_.toElapsed(dtsContainerNs, p.dtsNs));
+    if (!ptsPlaced || !dtsPlaced) {
+        av_packet_free(&pkt);
+        error_ = "packet timestamp does not fit the elapsed movie timeline";
+        errorClass_ = DemuxError::Read;
+        return false;
+    }
     p.durationNs = pkt->duration > 0 ? rescaleToNs(pkt->duration, st->time_base) : 0;
+    // A video/audio stream's timeline step is evidence: a backwards step, or one
+    // much larger than the packet it follows, means the container's timeline
+    // jumped. It is published, never absorbed: the elapsed timeline of the
+    // segments already handed out is not rewritten under the caller.
+    if (p.hasDts && (p.kind == StreamKind::Video || p.kind == StreamKind::Audio)) {
+        const auto it = timeline_.find(p.streamIndex);
+        const bool havePrevious = it != timeline_.end();
+        const TimelineStep step =
+            containerTimelineStep(havePrevious, havePrevious ? it->second.dtsNs : 0,
+                                  havePrevious ? it->second.durationNs : 0, dtsContainerNs);
+        if (step.discontinuity) {
+            ++timelineJumps_;
+            lastTimelineJump_ = TimelineJump{p.streamIndex, dtsContainerNs, step.jumpNs};
+        }
+        timeline_[p.streamIndex] = StreamTimeline{dtsContainerNs, p.durationNs};
+    }
     p.keyFrame = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
     if (p.kind == StreamKind::Video) {
         if (dedupeVideo_ && p.streamIndex == dedupeStream_) {
@@ -681,7 +745,21 @@ bool Demuxer::seekToNs(int64_t targetNs) {
     const AVStream* st = streamIndex >= 0 ? impl_->fmt->streams[streamIndex] : nullptr;
     int64_t ts = 0;
     if (st) {
-        ts = av_rescale_q(targetNs, AVRational{1, 1000000000}, st->time_base);
+        // Back through the attempt's origin, then FFmpeg's checked rescale: the
+        // elapsed target the viewer/caller used lands on the container
+        // timestamp this stream is indexed in, never a cast-shaped guess.
+        int64_t containerNs = 0;
+        if (!timeOrigin_.toContainer(targetNs, containerNs)) {
+            error_ = "seek target does not fit the container timeline";
+            errorClass_ = DemuxError::Seek;
+            return false;
+        }
+        ts = av_rescale_q(containerNs, AVRational{1, 1000000000}, st->time_base);
+        if (ts == AV_NOPTS_VALUE) {
+            error_ = "seek target does not fit the stream time base";
+            errorClass_ = DemuxError::Seek;
+            return false;
+        }
     }
     int rc = av_seek_frame(impl_->fmt, streamIndex, ts, AVSEEK_FLAG_BACKWARD);
     if (rc < 0) {
@@ -700,6 +778,10 @@ bool Demuxer::seekToNs(int64_t targetNs) {
         return false;
     }
     eof_ = false;
+    // The read position was re-established deliberately: the step across the
+    // seek is not a container discontinuity, and the next packet of each stream
+    // is the new baseline.
+    timeline_.clear();
     errorClass_ = DemuxError::None;
     return true;
 }
