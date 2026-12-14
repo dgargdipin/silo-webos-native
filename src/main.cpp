@@ -832,6 +832,11 @@ int main(int argc, char** argv) {
             // is the viewer's answer (Resume/Start over), never an assumption,
             // so a remembered position is not applied here.
             sessionConfig.awaitStartDecision = true;
+            // libass gets the same packaged face the UI uses: webOS has no
+            // fontconfig, so a subtitle track without this path renders
+            // nothing and says so ("no_font") instead of showing text.
+            sessionConfig.subtitleFontPath =
+                fontLoaded ? textEngine.fontPath() : appDir + "/DejaVuSans.ttf";
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
             // Bound once per attempt: the session hands over each newly composed
