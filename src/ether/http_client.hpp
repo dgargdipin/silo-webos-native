@@ -69,6 +69,10 @@ struct HttpRequest {
     // Extra request headers (e.g. a caller correlation id). Values containing
     // CR/LF are dropped by the client, never split into new headers.
     std::map<std::string, std::string> extraHeaders;
+    // Cancels an in-flight transfer when the caller's request is superseded.
+    // The transport decides whether it can honour it; a result after it is
+    // still ignored by the caller's generation check.
+    std::stop_token cancel;
 };
 
 struct HttpResponse {

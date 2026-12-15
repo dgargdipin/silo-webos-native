@@ -1,0 +1,580 @@
+#include <doctest.h>
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <unistd.h>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include <httplib/httplib.h>
+#include <nlohmann/json.hpp>
+
+#include "ether/catalog.hpp"
+#include "ether/session.hpp"
+#include "platform/debug_server.hpp"
+#include "platform/shell_runtime.hpp"
+#include "ui/element.hpp"
+
+#ifndef SILO_FIXTURE_DIR
+#define SILO_FIXTURE_DIR "tests/fixtures"
+#endif
+
+using namespace std::chrono_literals;
+using json = nlohmann::json;
+
+namespace {
+
+std::string fixture(const char* name) {
+    for (const std::string& base :
+         {std::string(SILO_FIXTURE_DIR) + "/ether", std::string("tests/fixtures/ether"),
+          std::string("/src/tests/fixtures/ether")}) {
+        std::ifstream file(base + "/" + name);
+        if (file) {
+            std::ostringstream body;
+            body << file.rdbuf();
+            return body.str();
+        }
+    }
+    return {};
+}
+
+std::string homeWithTitle(const std::string& contentId, const std::string& title) {
+    json doc = json::parse(fixture("home-sections.json"));
+    json card = doc["sections"][0]["items"][0];
+    card["content_id"] = contentId;
+    card["play_content_id"] = contentId;
+    card["title"] = title;
+    doc["sections"][0]["items"] = json::array({card});
+    doc["sections"][0]["total_count"] = 1;
+    return doc.dump();
+}
+
+std::string detailWithEditions(const std::string& contentId, const std::string& title,
+                               const std::vector<std::pair<std::string, std::string>>& editions) {
+    json doc = json::parse(fixture("item-detail.json"));
+    doc["content_id"] = contentId;
+    doc["title"] = title;
+    const json base = doc["versions"][0];
+    json versions = json::array();
+    for (const auto& [fileId, resolution] : editions) {
+        json version = base;
+        version["file_id"] = fileId;
+        version["resolution"] = resolution;
+        version["file_name"] = title + "." + resolution + ".mkv";
+        versions.push_back(std::move(version));
+    }
+    doc["versions"] = std::move(versions);
+    return doc.dump();
+}
+
+// Local fixture HTTP service: the real transport reaches it over loopback,
+// never a remote server. Handlers may be replaced per case; request history is
+// recorded for assertions about retries, headers and who called.
+struct FixtureServer {
+    FixtureServer() {
+        homeBody = fixture("home-sections.json");
+        detailBody = fixture("item-detail.json");
+        srv.set_logger([](const httplib::Request&, const httplib::Response&) {});
+        srv.Get("/api/v2/home/sections", [this](const httplib::Request& req, httplib::Response& res) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                paths.push_back(req.path);
+                auths.push_back(req.get_header_value("Authorization"));
+                profiles.push_back(req.get_header_value("X-Profile-Id"));
+                ++homeHits;
+            }
+            if (onHome) {
+                onHome(req, res);
+                return;
+            }
+            res.set_content(homeBody, "application/json");
+        });
+        srv.Get(R"(/api/v2/catalog/items/([^/]+))",
+                 [this](const httplib::Request& req, httplib::Response& res) {
+                     {
+                         std::lock_guard<std::mutex> lock(mutex);
+                         paths.push_back(req.path);
+                         ++detailHits;
+                     }
+                     if (onDetail) {
+                         onDetail(req, res);
+                         return;
+                     }
+                     res.set_content(detailBody, "application/json");
+                 });
+    }
+    ~FixtureServer() { stop(); }
+    bool start() {
+        port = srv.bind_to_any_port("127.0.0.1");
+        if (port <= 0) return false;
+        thread = std::thread([this] { srv.listen_after_bind(); });
+        srv.wait_until_ready();
+        return true;
+    }
+    void stop() {
+        srv.stop();
+        if (thread.joinable()) thread.join();
+    }
+    std::string baseUrl() const { return "http://127.0.0.1:" + std::to_string(port); }
+
+    httplib::Server srv;
+    std::thread thread;
+    int port = -1;
+    std::mutex mutex;
+    std::vector<std::string> paths;
+    std::vector<std::string> auths;
+    std::vector<std::string> profiles;
+    int homeHits = 0;
+    int detailHits = 0;
+    std::string homeBody;
+    std::string detailBody;
+    std::function<void(const httplib::Request&, httplib::Response&)> onHome;
+    std::function<void(const httplib::Request&, httplib::Response&)> onDetail;
+};
+
+ether::EtherSettings settingsFor(const std::string& baseUrl, const std::string& profileId) {
+    ether::EtherSettings settings;
+    settings.baseUrl = baseUrl;
+    settings.token = "FIXTURE-TOKEN-abc";
+    settings.profileId = profileId;
+    settings.serverId = "server-fixture";
+    settings.accountId = "account-fixture";
+    settings.clientName = "silo-webos-native";
+    settings.clientVersion = "0.1.0";
+    settings.devicePlatform = "webos";
+    return settings;
+}
+
+ether::Transport loopbackTransport() {
+    return [](const ether::HttpRequest& request) {
+        return ether::perform(request, ether::HttpLimits{}, request.cancel);
+    };
+}
+
+ether::EtherSession sessionFor(FixtureServer& server, const std::string& profileId) {
+    return ether::EtherSession(loopbackTransport(), settingsFor(server.baseUrl(), profileId));
+}
+
+void press(platform::ShellRuntime& rt, ui::RemoteKey key) {
+    std::string error;
+    const std::uint64_t id =
+        rt.submit(platform::ShellRuntime::CommandOp::Key, key, {}, error);
+    REQUIRE(id != 0);
+    for (int i = 0; i < 200; ++i) {
+        rt.step(ui::FrameTime{});
+        const auto result = rt.completion(id);
+        if (result.state != platform::ShellRuntime::CommandResult::State::Pending &&
+            result.state != platform::ShellRuntime::CommandResult::State::Idle)
+            return;
+        std::this_thread::sleep_for(1ms);
+    }
+    FAIL("command did not settle");
+}
+
+template <typename Predicate>
+bool waitFor(platform::ShellRuntime& rt, Predicate predicate,
+             std::chrono::milliseconds timeout = 3000ms) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (std::chrono::steady_clock::now() < deadline) {
+        rt.step(ui::FrameTime{});
+        if (predicate()) return true;
+        std::this_thread::sleep_for(5ms);
+    }
+    rt.step(ui::FrameTime{});
+    return predicate();
+}
+
+std::string elementText(const platform::ShellRuntime& rt, const std::string& id) {
+    const ui::Element* element = ui::findElement(rt.root(), id);
+    return element ? element->text : std::string();
+}
+
+const debugapi::Element* stateElement(const debugapi::State& state, const std::string& id) {
+    for (const debugapi::Element& element : state.elements)
+        if (element.id == id) return &element;
+    return nullptr;
+}
+
+bool anyElementTextContains(const debugapi::State& state, const std::string& needle) {
+    for (const debugapi::Element& element : state.elements)
+        if (element.text.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+json catalogueState(platform::ShellRuntime& rt) {
+    const debugapi::State state = rt.snapshot(0, 0);
+    const json player = json::parse(state.player);
+    return player.value("catalogue", json::object());
+}
+
+} // namespace
+
+TEST_CASE("ether-catalog: cache scopes separate server/account/profile from local-only") {
+    const ether::EtherSettings a = settingsFor("https://ether.example:8090/silo", "profile-a");
+    ether::EtherSettings b = a;
+    b.profileId = "profile-b";
+    ether::EtherSettings otherAccount = a;
+    otherAccount.accountId = "account-other";
+    ether::EtherSettings otherServer = a;
+    otherServer.serverId = "server-other";
+
+    const ether::CatalogueScope scopeA = ether::catalogueScopeFor(a);
+    const ether::CatalogueScope scopeB = ether::catalogueScopeFor(b);
+    CHECK_FALSE(scopeA.localOnly);
+    CHECK(scopeA.key() != scopeB.key());
+    CHECK(scopeA.key() != ether::catalogueScopeFor(otherAccount).key());
+    CHECK(scopeA.key() != ether::catalogueScopeFor(otherServer).key());
+    CHECK(scopeA.key().find("server-fixture") != std::string::npos);
+    CHECK(scopeA.key().find("account-fixture") != std::string::npos);
+    CHECK(scopeA.key().find("profile-a") != std::string::npos);
+
+    const ether::CatalogueScope local = ether::catalogueScopeFor(ether::EtherSettings{});
+    CHECK(local.localOnly);
+    CHECK(local.key() == "local-only");
+    CHECK(local.key() != scopeA.key());
+}
+
+#ifdef SILO_HAVE_LIBCURL
+
+TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real metadata") {
+    FixtureServer server;
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+
+    // Immediately after handing the session over, the state is loading and no
+    // blocking request has run on this thread.
+    CHECK(elementText(rt, "home-ether-status") == "Ether: loading");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+    }));
+
+    const debugapi::State homeState = rt.snapshot(0, 0);
+    CHECK(homeState.rails == std::vector<std::string>{"home-ether-rail"});
+    REQUIRE(stateElement(homeState, "home-ether-0") != nullptr);
+    CHECK(stateElement(homeState, "home-ether-0")->text == "Sanitized Movie");
+    CHECK(stateElement(homeState, "home-ether-1")->text == "Sanitized Series");
+    CHECK(catalogueState(rt)["state"] == "loaded");
+    CHECK(catalogueState(rt)["count"] == 2);
+
+    // Walk from the empty Home action card into the Ether rail and open the
+    // first catalogue title through the ordinary Open route.
+    press(rt, ui::RemoteKey::Down);
+    REQUIRE(rt.focusedId() == "home-ether-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-0").find("2160p") != std::string::npos;
+    }));
+    CHECK(elementText(rt, "detail-title") == "Sanitized Movie");
+    // Metadata comes from the fixture's versions[0], not from a guess.
+    const std::string row = elementText(rt, "version-row-0");
+    CHECK(row.find("hevc/eac3") != std::string::npos);
+    CHECK(row.find("HDR") != std::string::npos);
+    CHECK(row.find("mkv") != std::string::npos);
+    CHECK(row.find("8280s") != std::string::npos);
+    CHECK(row.find("19044761600 bytes") != std::string::npos);
+    CHECK(row.find("18000 kbps") != std::string::npos);
+    CHECK(row.find("Sanitized.Movie.2019.2160p.mkv") != std::string::npos);
+    // A single exact edition is labelled available to try, yet there is no
+    // Play action in this build and the reason code is explicit.
+    CHECK(row.find("available to try") != std::string::npos);
+    CHECK(row.find(ether::kCataloguePlayReasonCode) != std::string::npos);
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    REQUIRE(versionRow != nullptr);
+    CHECK_FALSE(versionRow->focusable);
+    CHECK(rt.takePendingOpen().has_value() == false);
+
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        REQUIRE(server.homeHits == 1);
+        REQUIRE(server.detailHits == 1);
+        CHECK(server.paths[0] == "/api/v2/home/sections");
+        CHECK(server.paths[1] ==
+              "/api/v2/catalog/items/00000000000000010000000000002a2f");
+        CHECK(server.auths[0] == "Bearer FIXTURE-TOKEN-abc");
+        CHECK(server.profiles[0] == "profile-a");
+    }
+}
+
+TEST_CASE("ether-catalog: Ether down leaves Home and manually added links usable") {
+    FixtureServer dead;
+    REQUIRE(dead.start());
+    const std::string baseUrl = dead.baseUrl();
+    dead.stop(); // the local fixture no longer answers: connection refused
+
+    namespace fs = std::filesystem;
+    const fs::path list =
+        fs::temp_directory_path() / ("silo-ether-down-" + std::to_string(::getpid()) + ".json");
+    std::ofstream(list) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/manual.mkv\"}]}";
+    {
+        platform::ShellRuntime rt(ui::FrameTime{}, list.string());
+        rt.setEtherSession(ether::EtherSession(
+            loopbackTransport(), settingsFor(baseUrl, "profile-a")));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status").find("offline") != std::string::npos;
+        }));
+        const std::string status = elementText(rt, "home-ether-status");
+        CHECK(status.find("transport") != std::string::npos);
+        CHECK(catalogueState(rt)["state"] == "offline");
+        CHECK(catalogueState(rt)["reasonCode"] == "transport");
+
+        // Saved links are still on Home and still openable.
+        const debugapi::State state = rt.snapshot(0, 0);
+        REQUIRE(stateElement(state, "home-ra-0") != nullptr);
+        CHECK(state.rails == std::vector<std::string>{"home-ra-rail"});
+        CHECK(rt.openSavedSource("http://host/manual.mkv"));
+        const auto opened = rt.takePendingOpen();
+        REQUIRE(opened.has_value());
+        CHECK(opened->uri == "http://host/manual.mkv");
+    }
+    std::error_code ec;
+    fs::remove(list, ec);
+}
+
+TEST_CASE("ether-catalog: unauthorized names the reason and never retries in a storm") {
+    FixtureServer server;
+    server.onHome = [](const httplib::Request&, httplib::Response& res) {
+        res.status = 401;
+        res.set_content(
+            R"({"type":"https://siloserver.org/docs/api/v2/problems/unauthorized",)"
+            R"("title":"Unauthorized","status":401,"detail":"The credential was not accepted."})",
+            "application/problem+json");
+    };
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status").find("unauthorized") != std::string::npos;
+    }));
+    CHECK(elementText(rt, "home-ether-status") == "Ether: unauthorized (http_401)");
+    CHECK(catalogueState(rt)["state"] == "unauthorized");
+    CHECK(catalogueState(rt)["reasonCode"] == "http_401");
+
+    // Stepping frames must not turn an auth refusal into a retry loop.
+    for (int i = 0; i < 20; ++i) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.homeHits == 1);
+    }
+}
+
+TEST_CASE("ether-catalog: a profile switch cancels in-flight work and drops the late answer") {
+    FixtureServer server;
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool releaseA = false;
+    std::atomic<bool> startedA{false};
+    server.onHome = [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.get_header_value("X-Profile-Id") == "profile-a") {
+            startedA.store(true);
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait_for(lock, 5s, [&] { return releaseA; });
+            res.set_content(homeWithTitle("content-a", "Profile A Title"), "application/json");
+            return;
+        }
+        res.set_content(homeWithTitle("content-b", "Profile B Title"), "application/json");
+    };
+    REQUIRE(server.start());
+
+    std::atomic<bool> sawCancelOnA{false};
+    std::atomic<bool> aReturned{false};
+    // Deliberately ignores the stop token: the late answer still arrives, so
+    // the generation/scope guard is what must discard it.
+    auto transport = [&](const ether::HttpRequest& request) {
+        const ether::HttpResponse response =
+            ether::perform(request, ether::HttpLimits{}, std::stop_token{});
+        if (request.identity.profileId == "profile-a") {
+            sawCancelOnA.store(request.cancel.stop_requested());
+            aReturned.store(true);
+        }
+        return response;
+    };
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-a")));
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!startedA.load() && std::chrono::steady_clock::now() < deadline) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(startedA.load());
+
+    // Switch profile while A is still in flight: A's generation is stale and
+    // its stop token fired, even though the transport will answer late.
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-b")));
+    rt.step(ui::FrameTime{});
+    CHECK(elementText(rt, "home-ether-status") == "Ether: loading");
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Profile A Title"));
+
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        releaseA = true;
+    }
+    gateCv.notify_all();
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    CHECK(sawCancelOnA.load());
+    CHECK(elementText(rt, "home-ether-0") == "Profile B Title");
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Profile A Title"));
+    CHECK(catalogueState(rt)["scopeKey"].get<std::string>().find("profile-b") !=
+          std::string::npos);
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        REQUIRE(server.profiles.size() == 2);
+        CHECK(server.profiles[0] == "profile-a");
+        CHECK(server.profiles[1] == "profile-b");
+    }
+}
+
+TEST_CASE("ether-catalog: no request is made from the frame thread") {
+    FixtureServer server;
+    std::atomic<bool> release{false};
+    std::atomic<int> hits{0};
+    server.onHome = [&](const httplib::Request&, httplib::Response& res) {
+        hits.fetch_add(1);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!release.load() && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::sleep_for(5ms);
+        res.set_content(server.homeBody, "application/json");
+    };
+    REQUIRE(server.start());
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    // Stepping frames before any configured session makes no fixture request.
+    for (int i = 0; i < 5; ++i) rt.step(ui::FrameTime{});
+    CHECK(hits.load() == 0);
+
+    const std::thread::id frameThread = std::this_thread::get_id();
+    std::mutex threadMutex;
+    std::thread::id transportThread;
+    std::atomic<bool> transportCalled{false};
+    auto transport = [&](const ether::HttpRequest& request) {
+        {
+            std::lock_guard<std::mutex> lock(threadMutex);
+            transportThread = std::this_thread::get_id();
+        }
+        transportCalled.store(true);
+        return ether::perform(request, ether::HttpLimits{}, request.cancel);
+    };
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-a")));
+
+    // The frame loop keeps running while the fixture holds the response open;
+    // a blocking request here would take the fixture's 5 s wait.
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) rt.step(ui::FrameTime{});
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+    CHECK(elapsed < 500ms);
+    CHECK(elementText(rt, "home-ether-status") == "Ether: loading");
+
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    while (!transportCalled.load() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::sleep_for(5ms);
+    REQUIRE(transportCalled.load());
+    {
+        std::lock_guard<std::mutex> lock(threadMutex);
+        CHECK(transportThread != frameThread);
+    }
+    release.store(true);
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+    }));
+}
+
+TEST_CASE("ether-catalog: the token never appears in /state or /diagnostics") {
+    const std::string token = "SECRET-TOKEN-XYZ-987";
+    FixtureServer server;
+    server.onHome = [&](const httplib::Request&, httplib::Response& res) {
+        res.status = 503;
+        res.set_content(
+            json{{"type", "https://siloserver.org/docs/api/v2/problems/unavailable"},
+                 {"title", "Unavailable"},
+                 {"status", 503},
+                 {"detail", "upstream refused credential " + token}}
+                .dump(),
+            "application/problem+json");
+    };
+    REQUIRE(server.start());
+    ether::EtherSettings settings = settingsFor(server.baseUrl(), "profile-a");
+    settings.token = token;
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(ether::EtherSession(loopbackTransport(), settings));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status").find("offline") != std::string::npos;
+    }));
+    const std::string status = elementText(rt, "home-ether-status");
+    CHECK(status.find(token) == std::string::npos);
+
+    debugapi::Config cfg;
+    cfg.enabled = true;
+    cfg.token = "t";
+    cfg.port = 0;
+    debugapi::Server srv;
+    srv.publishState(rt.snapshot(0, 0));
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+    auto res = cli.Get("/state");
+    REQUIRE(res);
+    CHECK(res->body.find(token) == std::string::npos);
+    CHECK(res->body.find("***") != std::string::npos);
+    res = cli.Get("/diagnostics");
+    REQUIRE(res);
+    CHECK(res->body.find(token) == std::string::npos);
+    srv.stop();
+}
+
+TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") {
+    FixtureServer server;
+    server.homeBody = homeWithTitle("content-multi", "Multi Edition Film");
+    server.detailBody = detailWithEditions(
+        "content-multi", "Multi Edition Film", {{"9001", "2160p"}, {"9002", "1080p"}});
+    REQUIRE(server.start());
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Down);
+    REQUIRE(rt.focusedId() == "home-ether-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-1").find("1080p") != std::string::npos;
+    }));
+
+    CHECK(elementText(rt, "detail-title") == "Multi Edition Film");
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    const std::string first = elementText(rt, "version-row-0");
+    const std::string second = elementText(rt, "version-row-1");
+    CHECK(first.find("2160p") != std::string::npos);
+    CHECK(second.find("1080p") != std::string::npos);
+    CHECK(first.find(ether::kCataloguePlayReasonCode) != std::string::npos);
+    CHECK(second.find(ether::kCataloguePlayReasonCode) != std::string::npos);
+    // Neither edition is advertised as directly playable or silently picked.
+    CHECK(first.find("available to try") == std::string::npos);
+    CHECK(second.find("available to try") == std::string::npos);
+    for (const char* id : {"version-row-0", "version-row-1"}) {
+        const ui::Element* row = ui::findElement(rt.root(), id);
+        REQUIRE(row != nullptr);
+        CHECK_FALSE(row->focusable);
+    }
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+}
+
+#endif // SILO_HAVE_LIBCURL

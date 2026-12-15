@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "ether/catalog.hpp"
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "ui/focus.hpp"
@@ -20,6 +21,7 @@
 #include "media/state_worker.hpp"
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
+#include "ui/ether_settings_screen.hpp"
 #include "ui/home_screen.hpp"
 #include "ui/search_screen.hpp"
 #include "ui/sources_screen.hpp"
@@ -123,6 +125,16 @@ public:
     // resume facts read. Owned by the caller (the state worker's committed
     // value); a change rebuilds the two screens that read it.
     void setLibrary(std::shared_ptr<const media::LibraryStore> library);
+    // The Ether connection (main constructs it from persisted settings). The
+    // runtime hands the session to its catalogue worker; every request runs
+    // off the frame thread and a configured session starts one Home request.
+    void setEtherSession(ether::EtherSession session);
+    // Persists the owner's settings (and keeps profile scope current) without
+    // the runtime touching the filesystem itself.
+    void setEtherSettingsSink(std::function<void(const ether::EtherSettings&)> sink);
+    // Stable profile scope for the catalogue/track records: local-only while
+    // Ether is unconfigured, otherwise {server, account, profile}.
+    std::string etherProfileScope() const;
     // What the last probe reported. Published by the playback owner once its
     // probe answers; the Detail route shows it only for the version whose
     // delivery path was probed.
@@ -249,6 +261,32 @@ private:
     std::string detailReturnRoute_ = "home";
     std::vector<ui::DetailVersion> detailVersions_;
     std::vector<media::MediaSource> detailSources_;
+    // Ether catalogue state owned off the frame thread; the screens read only
+    // the immutable snapshots published by step().
+    std::unique_ptr<ether::CatalogueService> catalogue_;
+    ether::EtherSettings etherSettings_;
+    std::function<void(const ether::EtherSettings&)> etherSettingsSink_;
+    std::unique_ptr<ui::EtherSettingsScreen> etherSettingsScreen_;
+    std::string etherSettingsReturnRoute_ = "home";
+    std::vector<ui::HomeCard> homeEtherCards_;
+    bool homeEtherFocused_ = false;
+    int homeEtherIndex_ = 0;
+    bool homeEtherSettingsFocused_ = false;
+    std::uint64_t lastCatalogueRevision_ = 0;
+    // The catalogue Detail currently on screen and its fetch state.
+    std::string etherDetailContentId_;
+    ether::CatalogueState etherDetailState_ = ether::CatalogueState::Unconfigured;
+    std::string etherDetailReasonCode_ = "unconfigured";
+    std::string etherDetailReason_;
+    std::uint64_t etherDetailRequestId_ = 0;
+    void openEtherSettings();
+    void applyEtherSettings(const ether::EtherSettings& submitted);
+    void applyCatalogueUpdates(ui::FrameTime now);
+    void refreshCatalogueViews(ui::FrameTime now);
+    std::string catalogueStatusText() const;
+    bool isCatalogueItem(const std::string& itemId) const;
+    bool isCatalogueFocused() const;
+    std::string homeFocusedId() const;
     ProbeSummary probeSummary_;
     std::optional<media::MediaSource> pendingOpen_;
 

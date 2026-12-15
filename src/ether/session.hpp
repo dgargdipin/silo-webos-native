@@ -23,6 +23,10 @@ struct EtherSettings {
     std::string baseUrl;
     std::string token;     // bearer credential; "Bearer <token>" on the wire
     std::string profileId; // X-Profile-Id, optional
+    // Stable scope ids, persisted when known. The catalogue cache is keyed by
+    // {serverId, accountId, profileId}; local-only sources have their own scope.
+    std::string serverId;
+    std::string accountId;
     std::string clientName;     // X-Silo-Client
     std::string clientVersion;  // X-Silo-Client-Version
     std::string deviceId;       // X-Silo-Device-Id
@@ -65,7 +69,8 @@ nlohmann::json settingsToJson(const EtherSettings& settings);
 
 struct SettingsLoad {
     bool ok = false;
-    std::string reason; // why the document was refused; empty when ok
+    bool present = false; // false when the file was absent and defaults were returned
+    std::string reason;   // why the document was refused; empty when ok
     EtherSettings settings;
 };
 
@@ -73,8 +78,16 @@ struct SettingsLoad {
 // document instead of silently dropping the value.
 SettingsLoad settingsFromJson(const nlohmann::json& document);
 
+// Durable settings file under the verified state directory. The document is the
+// one written by settingsToJson(); a missing file returns `defaults` with
+// ok=true and present=false. The token is written 0600 by the atomic store.
+SettingsLoad loadSettingsFile(const std::string& path, const EtherSettings& defaults);
+bool saveSettingsFile(const std::string& path, const EtherSettings& settings,
+                      std::string& error);
+
 class EtherSession {
 public:
+    EtherSession() = default;
     EtherSession(Transport transport, EtherSettings settings = {});
 
     // Re-validates and drops the capabilities of the previous settings.
@@ -93,7 +106,11 @@ public:
     // server-relative so the base URL cannot be bypassed. A 401 answer turns
     // the credential state Expired; it is never retried.
     HttpResponse getJson(const std::string& path,
-                         const std::map<std::string, std::string>& headers = {});
+                         const std::map<std::string, std::string>& headers = {},
+                         std::stop_token cancel = {});
+
+    // The injected transport, for a service that owns its own worker session.
+    const Transport& transport() const { return transport_; }
 
     // Every string that reaches a log or the UI passes through here: the bearer
     // token and any ?token= value become "***".

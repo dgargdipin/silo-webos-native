@@ -195,6 +195,22 @@ TEST_CASE("es ether settings description names the server without the credential
     CHECK(refused.description().find("s3cret") == std::string::npos);
 }
 
+TEST_CASE("es ether settings clears server and token when the URL is empty") {
+    // With the server field empty, Save is the explicit clear: the token is
+    // cleared with it so no credential remains without a server.
+    EtherSettingsScreen screen({.baseUrl = "", .token = "s3cret-token"});
+    press(screen, RemoteKey::Down); // token
+    press(screen, RemoteKey::Down); // save
+    REQUIRE(screen.focusedId() == "ether-settings-save");
+    const EtherSettingsScreen::Result cleared = screen.handleKey(RemoteKey::Enter, kNow);
+    CHECK(cleared.kind == EtherSettingsScreen::Result::Kind::Submit);
+    CHECK(cleared.settings.baseUrl.empty());
+    CHECK(cleared.settings.token.empty());
+    CHECK(elementText(screen, "ether-settings-error").empty());
+    CHECK(screen.description() == "Ether not configured (not connected)");
+    CHECK(screen.description().find("s3cret") == std::string::npos);
+}
+
 TEST_CASE("es ether settings moves between fields and actions and Back cancels") {
     EtherSettingsScreen screen;
     CHECK(screen.focusedId() == "ether-settings-url");

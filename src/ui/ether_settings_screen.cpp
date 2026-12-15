@@ -105,7 +105,16 @@ std::string EtherSettingsScreen::description() const {
 }
 
 EtherSettingsScreen::Result EtherSettingsScreen::submit() {
-    const ether::EtherSettings settings = current();
+    ether::EtherSettings settings = current();
+    if (settings.baseUrl.find_first_not_of(" \t\r\n") == std::string::npos) {
+        // An empty server is the explicit clear: the token is cleared with it,
+        // so no credential is left behind without a server to send it to.
+        settings.baseUrl.clear();
+        settings.token.clear();
+        error_.clear();
+        rebuild();
+        return Result{Result::Kind::Submit, settings};
+    }
     const ether::SettingsCheck check = ether::checkSettings(settings);
     if (!check.ok) {
         error_ = check.reason; // the exact reason, inline

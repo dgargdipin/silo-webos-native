@@ -1819,6 +1819,67 @@ TEST_CASE("m3 search commits platform text intact or refuses it visibly") {
     CHECK(error == "Search is not open");
 }
 
+TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    REQUIRE(rt.route() == "home");
+    CHECK(rt.etherProfileScope() == "local-only");
+    const ui::Element* etherButton = ui::findElement(rt.root(), "home-ether-settings");
+    REQUIRE(etherButton != nullptr);
+    CHECK(etherButton->text == "Ether");
+    CHECK(etherButton->focusable);
+    CHECK(elementTextIn(rt, "home-ether-status") ==
+          "Ether: not configured (base URL is empty)");
+
+    // Add -> Right -> Sources -> Right -> Ether settings -> Enter.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == ui::HomeScreen::kSourcesCardId);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "home-ether-settings");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "ether-settings");
+    CHECK(rt.focusedId() == "ether-settings-url");
+
+    // Cancel returns to Home where the viewer left it.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == ui::HomeScreen::kSourcesCardId);
+
+    // Submit through the route calls the persistence sink (no network here).
+    bool saved = false;
+    ether::EtherSettings savedSettings;
+    rt.setEtherSettingsSink([&](const ether::EtherSettings& settings) {
+        saved = true;
+        savedSettings = settings;
+    });
+    ether::EtherSettings initial;
+    initial.baseUrl = "http://127.0.0.1:1";
+    initial.token = "route-token";
+    rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.focusedId() == "home-ether-settings");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "ether-settings");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // token
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // save
+    REQUIRE(rt.focusedId() == "ether-settings-save");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK(saved);
+    CHECK(savedSettings.baseUrl == "http://127.0.0.1:1");
+    CHECK(savedSettings.token == "route-token");
+    CHECK(rt.etherProfileScope().find("http://127.0.0.1:1") != std::string::npos);
+}
+
 TEST_CASE("m3 Back on the landing Home route requests the exit flow") {
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0);

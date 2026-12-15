@@ -3,6 +3,8 @@
 #include <cctype>
 #include <utility>
 
+#include "media/json_store.hpp"
+
 namespace ether {
 namespace {
 
@@ -103,6 +105,8 @@ nlohmann::json settingsToJson(const EtherSettings& settings) {
         {"base_url", settings.baseUrl},
         {"token", settings.token},
         {"profile_id", settings.profileId},
+        {"server_id", settings.serverId},
+        {"account_id", settings.accountId},
         {"client", settings.clientName},
         {"client_version", settings.clientVersion},
         {"device_id", settings.deviceId},
@@ -121,6 +125,8 @@ SettingsLoad settingsFromJson(const nlohmann::json& document) {
         {"base_url", &EtherSettings::baseUrl},
         {"token", &EtherSettings::token},
         {"profile_id", &EtherSettings::profileId},
+        {"server_id", &EtherSettings::serverId},
+        {"account_id", &EtherSettings::accountId},
         {"client", &EtherSettings::clientName},
         {"client_version", &EtherSettings::clientVersion},
         {"device_id", &EtherSettings::deviceId},
@@ -146,6 +152,48 @@ SettingsLoad settingsFromJson(const nlohmann::json& document) {
     }
     out.ok = true;
     return out;
+}
+
+SettingsLoad loadSettingsFile(const std::string& path, const EtherSettings& defaults) {
+    SettingsLoad out;
+    out.ok = true;
+    out.settings = defaults;
+    if (path.empty()) return out;
+    const media::StoreRead read = media::readJsonStore(path);
+    if (read.status == media::StoreStatus::Absent) return out;
+    if (read.status != media::StoreStatus::Ok) {
+        out.ok = false;
+        out.reason = read.error.empty() ? "ether settings file could not be read" : read.error;
+        return out;
+    }
+    SettingsLoad parsed = settingsFromJson(read.document);
+    if (!parsed.ok) return parsed;
+    out.ok = true;
+    out.present = true;
+    // Preserve runtime defaults for fields the stored document does not carry.
+    const ether::EtherSettings& defaultsRef = defaults;
+    if (parsed.settings.clientName.empty()) parsed.settings.clientName = defaultsRef.clientName;
+    if (parsed.settings.clientVersion.empty())
+        parsed.settings.clientVersion = defaultsRef.clientVersion;
+    if (parsed.settings.deviceId.empty()) parsed.settings.deviceId = defaultsRef.deviceId;
+    if (parsed.settings.deviceName.empty()) parsed.settings.deviceName = defaultsRef.deviceName;
+    if (parsed.settings.devicePlatform.empty())
+        parsed.settings.devicePlatform = defaultsRef.devicePlatform;
+    if (parsed.settings.language.empty()) parsed.settings.language = defaultsRef.language;
+    out.settings = std::move(parsed.settings);
+    return out;
+}
+
+bool saveSettingsFile(const std::string& path, const EtherSettings& settings, std::string& error) {
+    error.clear();
+    if (path.empty()) {
+        error = "no durable state directory";
+        return false;
+    }
+    const media::StoreWrite write = media::writeJsonStoreAtomic(path, settingsToJson(settings));
+    if (write.status == media::StoreStatus::Ok) return true;
+    error = write.error.empty() ? "ether settings write failed" : write.error;
+    return false;
 }
 
 EtherSession::EtherSession(Transport transport, EtherSettings settings)
@@ -218,7 +266,8 @@ bool EtherSession::refreshCapabilities() {
 }
 
 HttpResponse EtherSession::getJson(const std::string& path,
-                                   const std::map<std::string, std::string>& headers) {
+                                   const std::map<std::string, std::string>& headers,
+                                   std::stop_token cancel) {
     HttpResponse failed;
     failed.error = HttpError::Transport;
     if (path.empty() || path.front() != '/') {
@@ -240,6 +289,7 @@ HttpResponse EtherSession::getJson(const std::string& path,
     request.url = base_ + path;
     request.identity = identity();
     request.extraHeaders = headers; // validated by the transport (no CRLF injection)
+    request.cancel = cancel;
     HttpResponse response = transport_(request);
     // A dead credential is session state whichever error shape and route
     // reported it (§8).

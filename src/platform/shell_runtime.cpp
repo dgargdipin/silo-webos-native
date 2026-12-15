@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <set>
 
 #include <nlohmann/json.hpp>
 
@@ -91,6 +92,31 @@ std::string versionLabel(const media::MediaSource& source) {
     return label;
 }
 
+// Real edition facts from GET /api/v2/catalog/items/{id} (§5.3); nothing is
+// inferred when a field is empty. file_id stays the row identity.
+std::string catalogueVersionLabel(const ether::MediaVersion& version) {
+    std::string label;
+    const auto append = [&label](const std::string& part) {
+        if (part.empty()) return;
+        if (!label.empty()) label += " ";
+        label += part;
+    };
+    append(version.resolution);
+    std::string codecs = version.videoCodec;
+    if (!version.audioCodec.empty()) {
+        if (!codecs.empty()) codecs += "/";
+        codecs += version.audioCodec;
+    }
+    append(codecs);
+    if (version.hdr) append("HDR");
+    append(version.container);
+    if (version.durationSeconds > 0) append(std::to_string(version.durationSeconds) + "s");
+    if (version.fileSize > 0) append(std::to_string(version.fileSize) + " bytes");
+    if (version.bitrateKbps > 0) append(std::to_string(version.bitrateKbps) + " kbps");
+    append(version.fileName);
+    return label.empty() ? "Ether edition" : label;
+}
+
 // The recorder keeps a category, never a link: what kind of source this is.
 SourceCategory sourceCategoryOf(media::SourceType type) {
     switch (type) {
@@ -112,7 +138,8 @@ std::int64_t steadyNsNow() {
 constexpr const char* kSessionOnlyReason = "session only: nothing durable was written";
 constexpr const char* kSessionOnlyStatus = "This change is for this session only";
 const std::string kHomeSearchFocusedId = "home-search";
-
+const std::string kHomeEtherSettingsFocusedId = "home-ether-settings";
+constexpr std::string_view kHomeEtherPrefix = "home-ether-";
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
         case SubtitlePath::EmbeddedText: return "embedded-text";
@@ -162,26 +189,65 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
     // landing route and the source list is reached from it.
     std::string error;
     sourcesModel_.load(sourcesPath_, error); // missing file = empty list
+    catalogue_ = std::make_unique<ether::CatalogueService>();
+    etherSettings_ = catalogue_->settings();
+    lastCatalogueRevision_ = catalogue_->revision();
     homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
     sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
     searchScreen_ = std::make_unique<ui::SearchScreen>(searchItems(), now);
     rebuildHomeRoot();
 }
 
+void ShellRuntime::setEtherSession(ether::EtherSession session) {
+    if (!catalogue_) catalogue_ = std::make_unique<ether::CatalogueService>();
+    etherSettings_ = session.settings();
+    catalogue_->applySession(std::move(session));
+    lastCatalogueRevision_ = 0; // force the next step/frame to rebuild
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    refreshHome(now);
+    if (detailScreen_) refreshDetail(now);
+}
+
+void ShellRuntime::setEtherSettingsSink(
+    std::function<void(const ether::EtherSettings&)> sink) {
+    etherSettingsSink_ = std::move(sink);
+}
+
+std::string ShellRuntime::etherProfileScope() const {
+    return ether::catalogueScopeFor(etherSettings_).key();
+}
+
 const ui::Element& ShellRuntime::activeRoot() const {
     if (route_ == "add-source" && addScreen_) return addScreen_->root();
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
     if (route_ == "search" && searchScreen_) return searchScreen_->root();
+    if (route_ == "ether-settings" && etherSettingsScreen_) return etherSettingsScreen_->root();
     if (route_ == "sources") return sourcesScreen_->root();
     return homeRoot_.id.empty() ? homeScreen_->root() : homeRoot_;
+}
+
+std::string ShellRuntime::homeFocusedId() const {
+    if (homeEtherSettingsFocused_) return kHomeEtherSettingsFocusedId;
+    if (homeSearchFocused_) return kHomeSearchFocusedId;
+    if (homeEtherFocused_ && homeEtherIndex_ >= 0 &&
+        homeEtherIndex_ < static_cast<int>(homeEtherCards_.size()))
+        return std::string(kHomeEtherPrefix) + std::to_string(homeEtherIndex_);
+    return homeScreen_->focusedId();
 }
 
 const std::string& ShellRuntime::activeFocusedId() const {
     if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
+    if (route_ == "ether-settings" && etherSettingsScreen_) return etherSettingsScreen_->focusedId();
     if (route_ == "sources") return sourcesScreen_->focusedId();
-    if (route_ == "home" && homeSearchFocused_) return kHomeSearchFocusedId;
+    if (route_ == "home") {
+        // Dynamic Home entries keep their own stable ids; a static string is
+        // returned through a small per-runtime cache below.
+        static thread_local std::string cached;
+        cached = homeFocusedId();
+        return cached;
+    }
     return homeScreen_->focusedId();
 }
 
@@ -252,33 +318,172 @@ void ShellRuntime::refreshHome(ui::FrameTime now) {
     rebuildHomeRoot();
 }
 
+std::string ShellRuntime::catalogueStatusText() const {
+    if (!catalogue_) return "Ether: not configured";
+    const ether::CatalogueStatus status = catalogue_->status();
+    switch (status.state) {
+        case ether::CatalogueState::Unconfigured:
+            return status.reason.empty() ? "Ether: not configured"
+                                         : "Ether: not configured (" + status.reason + ")";
+        case ether::CatalogueState::Loading:
+            return "Ether: loading";
+        case ether::CatalogueState::Loaded:
+            return "Ether: loaded(" + std::to_string(status.count) + ")";
+        case ether::CatalogueState::Offline:
+            return "Ether: offline (" + status.reasonCode + ")";
+        case ether::CatalogueState::Unauthorized:
+            return "Ether: unauthorized (" + status.reasonCode + ")";
+    }
+    return "Ether: offline";
+}
+
 void ShellRuntime::rebuildHomeRoot() {
     if (!homeScreen_) return;
     homeRoot_ = homeScreen_->root();
-    ui::Element* hero = ui::findElement(homeRoot_, "home-hero");
-    if (!hero) return;
-    ui::Element row;
-    row.id = "home-search-row";
-    row.style.flow = ui::Flow::Row;
-    row.style.height = ui::AxisSize{144};
-    ui::Element spacer;
-    spacer.id = "home-search-spacer";
-    spacer.style.height = ui::AxisSize{144};
-    row.children.push_back(std::move(spacer));
-    ui::Element search;
-    search.type = ui::ElementType::Button;
-    search.id = "home-search";
-    search.text = "Search";
-    search.focusable = true;
-    search.style.width = ui::AxisSize{208};
-    search.style.height = ui::AxisSize{144};
-    row.children.push_back(std::move(search));
-    hero->children.push_back(std::move(row));
+    homeEtherCards_.clear();
+    if (catalogue_) {
+        if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
+            std::set<std::string> seen;
+            for (const ether::HomeSection& section : page->sections) {
+                for (const ether::TitleCard& item : section.items) {
+                    if (item.contentId.empty() || !seen.insert(item.contentId).second) continue;
+                    ui::HomeCard card;
+                    card.id = item.contentId;
+                    card.title = item.title;
+                    if (item.year > 0) card.subtitle = std::to_string(item.year);
+                    if (!item.type.empty()) {
+                        if (!card.subtitle.empty()) card.subtitle += " ";
+                        card.subtitle += item.type;
+                    }
+                    homeEtherCards_.push_back(std::move(card));
+                }
+            }
+        }
+    }
+    if (homeEtherFocused_ && homeEtherCards_.empty()) homeEtherFocused_ = false;
+    if (homeEtherIndex_ >= static_cast<int>(homeEtherCards_.size()))
+        homeEtherIndex_ = std::max(0, static_cast<int>(homeEtherCards_.size()) - 1);
+
+    if (ui::Element* hero = ui::findElement(homeRoot_, "home-hero")) {
+        ui::Element row;
+        row.id = "home-search-row";
+        row.style.flow = ui::Flow::Row;
+        row.style.height = ui::AxisSize{144};
+        ui::Element spacer;
+        spacer.id = "home-search-spacer";
+        spacer.style.height = ui::AxisSize{144};
+        row.children.push_back(std::move(spacer));
+        ui::Element search;
+        search.type = ui::ElementType::Button;
+        search.id = "home-search";
+        search.text = "Search";
+        search.focusable = true;
+        search.style.width = ui::AxisSize{208};
+        search.style.height = ui::AxisSize{144};
+        row.children.push_back(std::move(search));
+        ui::Element etherButton;
+        etherButton.type = ui::ElementType::Button;
+        etherButton.id = "home-ether-settings";
+        etherButton.text = "Ether";
+        etherButton.focusable = true;
+        etherButton.style.width = ui::AxisSize{208};
+        etherButton.style.height = ui::AxisSize{144};
+        row.children.push_back(std::move(etherButton));
+        hero->children.push_back(std::move(row));
+    }
+
+    // The read-only Ether catalogue: a status line in every state and a rail
+    // of its titles when loaded. It is always additive to the local links.
+    ui::Element section;
+    section.id = "home-ether-section";
+    section.style.flow = ui::Flow::Column;
+    section.style.gap = 8;
+    ui::Element status;
+    status.type = ui::ElementType::Label;
+    status.id = "home-ether-status";
+    status.text = catalogueStatusText();
+    status.style.height = ui::AxisSize{32};
+    section.children.push_back(std::move(status));
+    if (!homeEtherCards_.empty()) {
+        ui::Element rail;
+        rail.id = "home-ether-rail";
+        rail.style.flow = ui::Flow::Column;
+        rail.style.gap = 8;
+        rail.style.height = ui::AxisSize{280};
+        ui::Element title;
+        title.type = ui::ElementType::Label;
+        title.id = "home-ether-title";
+        title.text = "Ether catalogue";
+        title.style.height = ui::AxisSize{32};
+        rail.children.push_back(std::move(title));
+        ui::Element cards;
+        cards.id = "home-ether-cards";
+        cards.style.flow = ui::Flow::Row;
+        cards.style.gap = 24;
+        cards.style.height = ui::AxisSize{240};
+        cards.style.clipChildren = true;
+        for (std::size_t i = 0; i < homeEtherCards_.size() && i < 7; ++i) {
+            const ui::HomeCard& card = homeEtherCards_[i];
+            ui::Element button;
+            button.type = ui::ElementType::Button;
+            button.id = std::string(kHomeEtherPrefix) + std::to_string(i);
+            button.text = card.title;
+            button.focusable = true;
+            button.style.width = ui::AxisSize{200};
+            button.style.height = ui::AxisSize{240};
+            button.style.flow = ui::Flow::Column;
+            button.style.padding = ui::Insets{0, 168, 0, 0};
+            button.style.gap = 4;
+            if (!card.subtitle.empty()) {
+                ui::Element sub;
+                sub.type = ui::ElementType::Label;
+                sub.id = button.id + "-subtitle";
+                sub.text = card.subtitle;
+                sub.style.height = ui::AxisSize{24};
+                button.children.push_back(std::move(sub));
+            }
+            cards.children.push_back(std::move(button));
+        }
+        rail.children.push_back(std::move(cards));
+        section.children.push_back(std::move(rail));
+    }
+    homeRoot_.children.push_back(std::move(section));
     ui::solveLayout(homeRoot_, ui::LayoutConstraints{1920, 1080});
+}
+
+bool ShellRuntime::isCatalogueFocused() const {
+    return homeEtherFocused_ && homeEtherIndex_ >= 0 &&
+           homeEtherIndex_ < static_cast<int>(homeEtherCards_.size());
+}
+
+void ShellRuntime::openEtherSettings() {
+    if (route_ != "home") return;
+    etherSettingsReturnRoute_ = route_;
+    etherSettingsScreen_ = std::make_unique<ui::EtherSettingsScreen>(etherSettings_);
+    enterRoute("ether-settings");
+}
+
+void ShellRuntime::applyEtherSettings(const ether::EtherSettings& submitted) {
+    ether::EtherSettings next = etherSettings_;
+    next.baseUrl = submitted.baseUrl;
+    next.token = submitted.token;
+    if (submitted.baseUrl.empty()) next.token.clear();
+    etherSettings_ = next;
+    if (catalogue_) catalogue_->applySettings(etherSettings_);
+    lastCatalogueRevision_ = 0;
+    etherDetailRequestId_ = 0;
+    etherDetailState_ = ether::CatalogueState::Unconfigured;
+    etherDetailReasonCode_ = "unconfigured";
+    etherDetailReason_.clear();
+    if (etherSettingsSink_) etherSettingsSink_(etherSettings_);
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    refreshHome(now);
+    if (detailScreen_) refreshDetail(now);
 }
 
 bool ShellRuntime::handleHomeKey(ui::RemoteKey key, ui::FrameTime now,
                                  ui::HomeScreen::Result& out) {
+    (void)now;
     if (homeSearchFocused_) {
         switch (key) {
             case ui::RemoteKey::Enter:
@@ -288,27 +493,96 @@ bool ShellRuntime::handleHomeKey(ui::RemoteKey key, ui::FrameTime now,
                 openSearch();
                 out = {};
                 return true;
-            case ui::RemoteKey::Back:
             case ui::RemoteKey::Right:
+                homeSearchFocused_ = false;
+                homeEtherSettingsFocused_ = true;
+                out = {};
+                return true;
+            case ui::RemoteKey::Back:
+            case ui::RemoteKey::Left:
                 homeSearchFocused_ = false;
                 out = {};
                 return true;
             default:
-                return true; // Up/Down/Left clamp on the search card
+                return true; // Up/Down clamp on the search card
+        }
+    }
+    if (homeEtherSettingsFocused_) {
+        switch (key) {
+            case ui::RemoteKey::Enter:
+                homeEtherSettingsFocused_ = false;
+                openEtherSettings();
+                out = {};
+                return true;
+            case ui::RemoteKey::Left:
+                homeEtherSettingsFocused_ = false;
+                homeSearchFocused_ = true;
+                out = {};
+                return true;
+            case ui::RemoteKey::Back:
+            case ui::RemoteKey::Right:
+                homeEtherSettingsFocused_ = false;
+                out = {};
+                return true;
+            default:
+                return true;
+        }
+    }
+    if (isCatalogueFocused()) {
+        const int count = static_cast<int>(homeEtherCards_.size());
+        switch (key) {
+            case ui::RemoteKey::Left:
+                if (homeEtherIndex_ > 0) --homeEtherIndex_;
+                return true;
+            case ui::RemoteKey::Right:
+                if (homeEtherIndex_ + 1 < count) ++homeEtherIndex_;
+                return true;
+            case ui::RemoteKey::Enter:
+                out = {ui::HomeScreen::Result::Kind::Open,
+                       homeEtherCards_[homeEtherIndex_].id};
+                return true;
+            case ui::RemoteKey::Up:
+            case ui::RemoteKey::Back:
+                homeEtherFocused_ = false;
+                out = {};
+                return true;
+            default:
+                return true; // Down clamps on the bottom Ether rail
         }
     }
     const std::string& focus = homeScreen_->focusedId();
     if (focus == ui::HomeScreen::kAddCardId && key == ui::RemoteKey::Left) {
         homeSearchFocused_ = true; // one move from empty Home's focused Add card
         out = {};
-        (void)now;
         return true;
     }
     if (focus == ui::HomeScreen::kSourcesCardId && key == ui::RemoteKey::Down) {
         homeSearchFocused_ = true;
         out = {};
-        (void)now;
         return true;
+    }
+    if (focus == ui::HomeScreen::kSourcesCardId && key == ui::RemoteKey::Right) {
+        homeEtherSettingsFocused_ = true;
+        out = {};
+        return true;
+    }
+    // Enter the Ether rail from the bottom of the non-Ether Home view only
+    // when a catalogue title exists, so an empty/unconfigured Home behaves
+    // exactly as before.
+    if (!homeEtherCards_.empty() && key == ui::RemoteKey::Down) {
+        const ui::HomeModel model = homeModel();
+        const bool onAction = focus == ui::HomeScreen::kAddCardId ||
+                              focus == ui::HomeScreen::kSourcesCardId;
+        const bool atBottomRail =
+            focus.rfind("home-ra-", 0) == 0 ||
+            (model.recentlyAdded.empty() && focus.rfind("home-cw-", 0) == 0);
+        const bool noRails = model.continueWatching.empty() && model.recentlyAdded.empty();
+        if ((onAction && noRails) || atBottomRail) {
+            homeEtherFocused_ = true;
+            homeEtherIndex_ = 0;
+            out = {};
+            return true;
+        }
     }
     return false;
 }
@@ -454,20 +728,40 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     } else {
         for (const media::MediaSource& source : sourcesModel_.sources())
             if (source.uri == itemId) saved = &source;
-        if (!saved) return std::nullopt; // neither store knows this item
-        out.model.itemId = saved->uri;
-        out.model.title = media::displayTitle(saved->uri);
-        // A saved source may already have progress recorded for its bytes.
-        if (library_) {
-            const std::string path = media::redactUri(saved->uri);
-            for (const media::LibraryEntry& e : library_->entries()) {
-                if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
-                if (e.positionNs <= 0 || e.watched) break;
-                if (e.durationNs > 0)
-                    out.model.progressFraction =
-                        static_cast<float>(e.positionNs) / static_cast<float>(e.durationNs);
-                out.model.resumeLabel = "Resume from " + timestampLabel(e.positionNs);
-                break;
+        if (!saved) {
+            if (!isCatalogueItem(itemId)) return std::nullopt; // neither store knows this item
+            out.model.itemId = itemId;
+            if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId))
+                out.model.title = detail->title;
+            if (out.model.title.empty()) {
+                if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+                    for (const ether::HomeSection& section : home->sections) {
+                        for (const ether::TitleCard& card : section.items) {
+                            if (card.contentId != itemId) continue;
+                            out.model.title = card.title;
+                            break;
+                        }
+                        if (!out.model.title.empty()) break;
+                    }
+                }
+            }
+            if (out.model.title.empty()) out.model.title = itemId;
+            out.model.resumeLabel = "Ether catalogue";
+        } else {
+            out.model.itemId = saved->uri;
+            out.model.title = media::displayTitle(saved->uri);
+            // A saved source may already have progress recorded for its bytes.
+            if (library_) {
+                const std::string path = media::redactUri(saved->uri);
+                for (const media::LibraryEntry& e : library_->entries()) {
+                    if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
+                    if (e.positionNs <= 0 || e.watched) break;
+                    if (e.durationNs > 0)
+                        out.model.progressFraction =
+                            static_cast<float>(e.positionNs) / static_cast<float>(e.durationNs);
+                    out.model.resumeLabel = "Resume from " + timestampLabel(e.positionNs);
+                    break;
+                }
             }
         }
     }
@@ -490,14 +784,53 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         // Exactly the release this history belongs to. Not "every source that
         // looks like it": that is how a resume lands on the wrong film.
         if (entryLink) addVersion(*entryLink);
-    } else {
+    } else if (saved) {
         addVersion(*saved);
+    } else {
+        // Catalogue entries are read-only metadata in this build: the contract
+        // names file_id but no direct media URL, and a playback session is
+        // prohibited (owner ruling 13). Every edition is listed with its own
+        // facts and the explicit reason there is no Play action; only a single
+        // exact edition is labelled available to try.
+        if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+            const bool single = detail->versions.size() == 1;
+            for (const ether::MediaVersion& v : detail->versions) {
+                ui::DetailVersion version;
+                version.row.id = "ether:" + itemId + ":" + v.fileId;
+                version.row.label = catalogueVersionLabel(v);
+                if (single) version.row.label += " (available to try)";
+                version.row.available = false;
+                version.row.reason = ether::kCataloguePlayReasonCode;
+                out.model.versions.push_back(std::move(version));
+            }
+            if (out.model.versions.empty()) {
+                ui::DetailVersion version;
+                version.row.id = "ether:empty";
+                version.row.label = "Ether catalogue has no versions";
+                version.row.available = false;
+                version.row.reason = "ether_catalogue_no_versions";
+                out.model.versions.push_back(std::move(version));
+            }
+        } else {
+            ui::DetailVersion version;
+            version.row.id = "ether:pending";
+            version.row.available = false;
+            if (etherDetailState_ == ether::CatalogueState::Loading) {
+                version.row.label = "Ether versions loading";
+                version.row.reason = "loading";
+            } else {
+                version.row.label = "Ether versions unavailable";
+                version.row.reason = etherDetailReasonCode_.empty() ? "offline"
+                                                                    : etherDetailReasonCode_;
+            }
+            out.model.versions.push_back(std::move(version));
+        }
     }
 
     // The probe's summary is shown only for the delivery path it actually
     // opened; other versions of the item have proved nothing yet.
     if (probeSummary_.reported) {
-        for (std::size_t i = 0; i < out.model.versions.size(); ++i) {
+        for (std::size_t i = 0; i < out.model.versions.size() && i < out.sources.size(); ++i) {
             if (out.sources[i].uri != probeSummary_.uri) continue;
             ui::DetailProbe probe;
             probe.videoCodec = probeSummary_.videoCodec;
@@ -514,7 +847,44 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     return out;
 }
 
+bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
+    if (!catalogue_ || itemId.empty()) return false;
+    if (library_ && library_->find(itemId) != nullptr) return false;
+    for (const media::MediaSource& source : sourcesModel_.sources())
+        if (source.uri == itemId) return false;
+    if (catalogue_->cachedDetail(itemId).has_value()) return true;
+    if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+        for (const ether::HomeSection& section : home->sections)
+            for (const ether::TitleCard& card : section.items)
+                if (card.contentId == itemId) return true;
+    }
+    return itemId == etherDetailContentId_;
+}
+
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
+    if (!catalogue_) return false;
+    const bool catalogueItem = isCatalogueItem(itemId);
+    if (catalogue_ && etherDetailRequestId_ != 0) {
+        catalogue_->cancel(etherDetailRequestId_);
+        etherDetailRequestId_ = 0;
+    }
+    if (catalogueItem) {
+        etherDetailContentId_ = itemId;
+        if (catalogue_->cachedDetail(itemId).has_value()) {
+            etherDetailState_ = ether::CatalogueState::Loaded;
+            etherDetailReasonCode_ = "loaded";
+            etherDetailReason_.clear();
+        } else {
+            etherDetailState_ = ether::CatalogueState::Loading;
+            etherDetailReasonCode_ = "loading";
+            etherDetailReason_.clear();
+        }
+    } else {
+        etherDetailContentId_.clear();
+        etherDetailState_ = ether::CatalogueState::Unconfigured;
+        etherDetailReasonCode_ = "unconfigured";
+        etherDetailReason_.clear();
+    }
     std::optional<DetailBuild> built = buildDetail(itemId);
     if (!built) return false;
     detailItemId_ = built->model.itemId;
@@ -522,8 +892,55 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailSources_ = std::move(built->sources);
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
+    if (catalogueItem && !catalogue_->cachedDetail(itemId).has_value()) {
+        etherDetailRequestId_ = catalogue_->requestDetail(itemId);
+        if (etherDetailRequestId_ == 0) {
+            const ether::CatalogueStatus status = catalogue_->status();
+            etherDetailState_ = status.state == ether::CatalogueState::Unauthorized
+                                    ? ether::CatalogueState::Unauthorized
+                                    : (status.state == ether::CatalogueState::Unconfigured
+                                           ? ether::CatalogueState::Unconfigured
+                                           : ether::CatalogueState::Offline);
+            etherDetailReasonCode_ = status.reasonCode.empty() ? "offline" : status.reasonCode;
+            etherDetailReason_ = status.reason;
+        }
+    }
     enterRoute("detail");
     return true;
+}
+
+void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
+    if (!catalogue_) return;
+    bool changed = false;
+    const std::string currentScope = catalogue_->scope().key();
+    while (std::optional<ether::CatalogueResult> result = catalogue_->poll()) {
+        if (result->scopeKey != currentScope) continue; // another scope never lands here
+        if (result->kind == ether::CatalogueRequestKind::Detail) {
+            if (result->contentId != etherDetailContentId_) continue;
+            etherDetailState_ = result->state;
+            etherDetailReasonCode_ = result->reasonCode;
+            etherDetailReason_ = result->reason;
+            changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::Home) {
+            changed = true;
+        }
+    }
+    const std::uint64_t revision = catalogue_->revision();
+    if (revision != lastCatalogueRevision_) {
+        lastCatalogueRevision_ = revision;
+        changed = true;
+    }
+    if (changed) {
+        refreshHome(now);
+        if (route_ == "detail" && detailScreen_ && !etherDetailContentId_.empty())
+            refreshDetail(now);
+    }
+}
+
+void ShellRuntime::refreshCatalogueViews(ui::FrameTime now) {
+    refreshHome(now);
+    if (route_ == "detail" && detailScreen_ && !etherDetailContentId_.empty())
+        refreshDetail(now);
 }
 
 void ShellRuntime::refreshDetail(ui::FrameTime now) {
@@ -713,12 +1130,19 @@ const std::string& ShellRuntime::sourceStatus() const { return sourcesScreen_->s
 // The focus pose of the route that owns the screen. The add screen paints its
 // own focus visuals (its TextEntry already marks the caret), so it has none.
 ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
-    if (route_ == "home")
-        return [this, now](std::string_view id) { return homeScreen_->pose(id, now); };
+    if (route_ == "home") {
+        return [this, now](std::string_view id) {
+            if (id == kHomeSearchFocusedId || id == kHomeEtherSettingsFocusedId ||
+                id.rfind(kHomeEtherPrefix, 0) == 0)
+                return ui::FocusPose{1.06f, 8.0f, 8.0f};
+            return homeScreen_->pose(id, now);
+        };
+    }
     if (route_ == "detail")
         return [this, now](std::string_view id) { return detailScreen_->pose(id, now); };
     if (route_ == "add-source") return [](std::string_view) { return ui::FocusPose{}; };
     if (route_ == "search") return [](std::string_view) { return ui::FocusPose{}; };
+    if (route_ == "ether-settings") return [](std::string_view) { return ui::FocusPose{}; };
     return [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); };
 }
 
@@ -899,6 +1323,20 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     return;
                 }
             }
+            if (route_ == "ether-settings" && etherSettingsScreen_) {
+                const ui::EtherSettingsScreen::Result r =
+                    etherSettingsScreen_->handleKey(cmd.key, now);
+                if (r.kind == ui::EtherSettingsScreen::Result::Kind::Submit) {
+                    etherSettingsScreen_.reset();
+                    applyEtherSettings(r.settings);
+                    enterRoute(etherSettingsReturnRoute_);
+                } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::Cancel) {
+                    etherSettingsScreen_.reset();
+                    enterRoute(etherSettingsReturnRoute_);
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             if (addScreen_) {
                 const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
@@ -935,6 +1373,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
                         pendingOpen_.reset();
+                        if (catalogue_ && etherDetailRequestId_ != 0) {
+                            catalogue_->cancel(etherDetailRequestId_);
+                            etherDetailRequestId_ = 0;
+                        }
                         enterRoute(detailReturnRoute_);
                         break;
                     case ui::DetailScreen::Result::Kind::None:
@@ -1077,6 +1519,7 @@ void ShellRuntime::step(ui::FrameTime now) {
     // A source mutation's result is the store's, not this thread's guess: adopt
     // whatever the worker committed before this frame's commands run.
     adoptSourceCommits(now);
+    applyCatalogueUpdates(now);
     // Bounded per-frame work. Each command leaves the queue under the mutex and
     // is applied without it (callbacks may call back into the runtime); work
     // submitted meanwhile lands behind the unapplied remainder, so FIFO holds.
@@ -1114,13 +1557,39 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.focusedElement = focusedId();
     // The rails actually drawn on Home, in screen order; no other route has
     // rails, so it publishes none rather than a stale list.
-    if (route_ == "home" && homeScreen_) s.rails = homeScreen_->visibleRailIds();
+    if (route_ == "home" && homeScreen_) {
+        s.rails = homeScreen_->visibleRailIds();
+        if (!homeEtherCards_.empty()) s.rails.push_back("home-ether-rail");
+    }
     s.width = 1920;
     s.height = 1080;
     s.frames = frames;
     s.presentErrors = presentErrors;
     debugapi::appendElementTree(root(), s.elements);
     s.player = playerSnapshotJson(stats_, diagnostics_);
+    if (catalogue_) {
+        try {
+            nlohmann::json player = nlohmann::json::parse(s.player);
+            if (!player.is_object()) player = nlohmann::json::object();
+            const ether::CatalogueStatus status = catalogue_->status();
+            nlohmann::json node{
+                {"state", ether::catalogueStateName(status.state)},
+                {"reasonCode", status.reasonCode},
+                {"reason", status.reason},
+                {"count", status.count},
+                {"scopeKey", status.scope.key()},
+            };
+            if (!etherDetailContentId_.empty()) {
+                node["detail"] = {{"contentId", etherDetailContentId_},
+                                  {"state", ether::catalogueStateName(etherDetailState_)},
+                                  {"reasonCode", etherDetailReasonCode_},
+                                  {"reason", etherDetailReason_}};
+            }
+            player["catalogue"] = std::move(node);
+            s.player = player.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+        } catch (const std::exception&) {
+        }
+    }
     // The last committed source mutation with its durability bit: a session-only
     // or uncertain change can never be read here as stored.
     s.sources.outcome = reportedSourceOutcome_ ? media::sourceOutcomeName(lastSourceOutcome_)

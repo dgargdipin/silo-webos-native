@@ -45,6 +45,8 @@ extern "C" {
 #include <luna-service2/lunaservice.h>
 #include <nlohmann/json.hpp>
 
+#include "ether/catalog.hpp"
+#include "ether/session.hpp"
 #include "platform/application.hpp"
 #include "platform/debug_server.hpp"
 #include "platform/frame_metrics.hpp"
@@ -74,6 +76,19 @@ extern "C" {
 
 #ifdef TARGET_WEBOS
 namespace {
+// Client identity defaults for the Ether settings document. The owner enters
+// only the server URL and bearer token; the rest travels with each request.
+ether::EtherSettings defaultEtherSettings() {
+    ether::EtherSettings settings;
+    settings.clientName = "silo-webos-native";
+    settings.clientVersion = SILO_VERSION;
+    settings.deviceId = "silo-webos-native-tv";
+    settings.deviceName = "webOS TV";
+    settings.devicePlatform = "webos";
+    settings.language = "en-US";
+    return settings;
+}
+
 // The recorder keeps a source CATEGORY, never a link: what kind of source this
 // is, in the vocabulary the media resolver already uses.
 platform::SourceCategory sourceCategoryOf(media::SourceType type) {
@@ -716,6 +731,40 @@ int main(int argc, char** argv) {
     // the player's input and transport. Created below, once its playback
     // binding exists.
     std::unique_ptr<platform::Application> application;
+    // Ether connection from the verified state directory. The token is stored
+    // 0600 by the atomic state store, never logged, and redacted from every
+    // snapshot the catalogue publishes. A missing/corrupt file leaves Ether
+    // unconfigured while manual links keep working.
+    ether::EtherSettings etherSettings = defaultEtherSettings();
+    const std::string etherSettingsPath =
+        stateDir.durable ? stateDir.path + "/ether.json" : std::string();
+    if (!etherSettingsPath.empty()) {
+        const ether::SettingsLoad loaded =
+            ether::loadSettingsFile(etherSettingsPath, etherSettings);
+        if (loaded.ok) {
+            etherSettings = loaded.settings;
+        } else {
+            std::cerr << "silo: ether settings not loaded" << std::endl;
+        }
+    }
+    if (shellRuntime) {
+        shellRuntime->setEtherSettingsSink(
+            [&application, etherSettingsPath](const ether::EtherSettings& settings) {
+                if (!etherSettingsPath.empty()) {
+                    std::string error;
+                    if (!ether::saveSettingsFile(etherSettingsPath, settings, error))
+                        std::cerr << "silo: ether settings not saved" << std::endl;
+                }
+                if (application)
+                    application->setProfileScope(ether::catalogueScopeFor(settings).key());
+            });
+        ether::EtherSession etherSession(
+            [](const ether::HttpRequest& request) {
+                return ether::perform(request, ether::HttpLimits{}, request.cancel);
+            },
+            etherSettings);
+        shellRuntime->setEtherSession(std::move(etherSession));
+    }
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
     std::unique_ptr<media::PlayerSession> session;
@@ -1341,6 +1390,7 @@ int main(int argc, char** argv) {
         application = std::make_unique<platform::Application>(std::move(shellRuntime),
                                                               std::move(playbackBinding));
         application->setTextEngine(fontLoaded ? &textEngine : nullptr);
+        application->setProfileScope(ether::catalogueScopeFor(etherSettings).key());
     }
 #endif
 

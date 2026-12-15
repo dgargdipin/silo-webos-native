@@ -1,7 +1,9 @@
 #include <doctest.h>
 
+#include <filesystem>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 #include <nlohmann/json.hpp>
 
@@ -378,6 +380,53 @@ TEST_CASE("m4 ether getJson is a transport passthrough") {
     }
 }
 
+TEST_CASE("m4 ether settings file persists under the state directory and defaults absent fields") {
+    namespace fs = std::filesystem;
+    const fs::path path = fs::temp_directory_path() /
+                          ("silo-ether-settings-" + std::to_string(::getpid()) + ".json");
+    std::error_code ec;
+    fs::remove(path, ec);
+
+    ether::EtherSettings defaults;
+    defaults.clientName = "silo-webos-native";
+    defaults.clientVersion = "0.1.0";
+    defaults.devicePlatform = "webos";
+    // A missing file is the honest unconfigured state, not an error.
+    const ether::SettingsLoad absent = ether::loadSettingsFile(path.string(), defaults);
+    REQUIRE(absent.ok);
+    CHECK_FALSE(absent.present);
+    CHECK(absent.settings.baseUrl.empty());
+    CHECK(absent.settings.clientName == "silo-webos-native");
+
+    ether::EtherSettings saved = goodSettings();
+    saved.serverId = "server-1";
+    saved.accountId = "account-1";
+    std::string error;
+    REQUIRE(ether::saveSettingsFile(path.string(), saved, error));
+    const ether::SettingsLoad loaded = ether::loadSettingsFile(path.string(), defaults);
+    REQUIRE(loaded.ok);
+    CHECK(loaded.present);
+    CHECK(loaded.settings.baseUrl == saved.baseUrl);
+    CHECK(loaded.settings.token == saved.token);
+    CHECK(loaded.settings.profileId == saved.profileId);
+    CHECK(loaded.settings.serverId == "server-1");
+    CHECK(loaded.settings.accountId == "account-1");
+    CHECK(loaded.settings.deviceId == saved.deviceId);
+    fs::remove(path, ec);
+}
+
+TEST_CASE("m4 ether getJson carries a cancellation token to the transport") {
+    FakeTransport fake;
+    fake.answer = reply(200, "{}");
+    ether::EtherSession session([&fake](const ether::HttpRequest& r) { return fake(r); },
+                                goodSettings());
+    std::stop_source stop;
+    stop.request_stop();
+    session.getJson("/api/v2/home/sections", {}, stop.get_token());
+    REQUIRE(fake.requests.size() == 1);
+    CHECK(fake.requests.front().cancel.stop_requested());
+}
+
 TEST_CASE("m4 ether settings round-trip through JSON") {
     const ether::EtherSettings settings = goodSettings();
     const ether::SettingsLoad loaded = ether::settingsFromJson(ether::settingsToJson(settings));
@@ -385,6 +434,8 @@ TEST_CASE("m4 ether settings round-trip through JSON") {
     CHECK(loaded.settings.baseUrl == settings.baseUrl);
     CHECK(loaded.settings.token == settings.token);
     CHECK(loaded.settings.profileId == settings.profileId);
+    CHECK(loaded.settings.serverId == settings.serverId);
+    CHECK(loaded.settings.accountId == settings.accountId);
     CHECK(loaded.settings.clientName == settings.clientName);
     CHECK(loaded.settings.clientVersion == settings.clientVersion);
     CHECK(loaded.settings.deviceId == settings.deviceId);
