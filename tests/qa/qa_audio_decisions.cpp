@@ -61,6 +61,7 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
     };
     binding.hudModel = [] { return ui::PlayerHudModel{}; };
     binding.active = [&] { return session.snapshot().phase != media::SessionPhase::Terminal; };
+    binding.playingObserved = [&] { return session.snapshot().playingObserved; };
     ui::FrameTime now{};
     auto shell = std::make_unique<platform::ShellRuntime>(now, "", true);
     REQUIRE(shell->addSource("https://cdn.test/remux.mkv").outcome == platform::SourceOutcome::SessionOnly);

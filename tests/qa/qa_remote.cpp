@@ -42,6 +42,7 @@ struct RemoteMovie {
         };
         binding.start = [](int64_t, auto&) { return true; };
         binding.active = [] { return true; };
+        binding.playingObserved = [] { return true; };
         binding.hudModel = [this] { return model; };
         // As in main.cpp, the HUD gets no position while landing is pending.
         binding.seekTo = [this](int64_t target, auto&) {

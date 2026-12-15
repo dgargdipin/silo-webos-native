@@ -78,6 +78,7 @@ struct StubPlayer {
     PlayerBinding::OpenState pollState = PlayerBinding::OpenState::AwaitingStartDecision;
     bool active = true;
     bool paused = false;
+    bool playingObserved = true;
     int stopCalls = 0;
     std::string evidence = "{}";
     platform::ProbeFacts probeFacts;
@@ -131,6 +132,7 @@ struct StubPlayer {
         b.seekChapter = [](int, std::string&) { return true; };
         b.resumeFacts = [this](const std::string&) { return resumeData; };
         b.active = [this] { return active; };
+        b.playingObserved = [this] { return playingObserved; };
         b.hudModel = [this] {
             ui::PlayerHudModel model;
             model.title = "Film";

@@ -50,6 +50,7 @@ TEST_CASE("QA Back keeps a failed Unload visible on Sources") {
     };
     binding.hudModel = [] { return ui::PlayerHudModel{}; };
     binding.active = [&] { return session.snapshot().phase != media::SessionPhase::Terminal; };
+    binding.playingObserved = [&] { return session.snapshot().playingObserved; };
     binding.stop = [&](const std::string&, std::string& why) {
         // main.cpp publishes cleanup failures to the list inside endSession
         // and returns true from the stop binding after handling the command.

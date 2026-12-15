@@ -107,6 +107,7 @@ platform::PlayerBinding playbackBinding() {
     b.stop = [](const std::string&, std::string&) { return true; };
     b.seekTo = [](std::int64_t, std::string&) { return true; };
     b.active = [] { return true; };
+    b.playingObserved = [] { return true; };
     b.hudModel = [] {
         ui::PlayerHudModel model;
         model.title = "Fixture";

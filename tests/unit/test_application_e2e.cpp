@@ -656,6 +656,9 @@ private:
             return facts;
         };
         binding.active = [this] { return session_ != nullptr; };
+        binding.playingObserved = [this] {
+            return session_ && session_->snapshot().playingObserved;
+        };
         binding.hudModel = [this]() -> ui::PlayerHudModel {
             ui::PlayerHudModel model;
             // The viewer's label, never the transport value (the signed query).
