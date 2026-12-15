@@ -6,6 +6,7 @@
 #include <fstream>
 #include <iterator>
 #include <array>
+#include <vector>
 #include <algorithm>
 #include <memory>
 #include <deque>
@@ -716,6 +717,11 @@ int main(int argc, char** argv) {
     const auto storeReason = [&collapseReason](const media::StateDirectory& dir) {
         return dir.durable ? std::string("durable") : collapseReason(dir.error, 180);
     };
+    // The candidate probe creates directories and writes a probe file, so it
+    // runs once here; /state republishes this bounded list from memory.
+    std::vector<std::string> stateCandidates;
+    for (const media::StateDirectoryAttempt& a : media::probeStateDirectoryCandidates())
+        stateCandidates.push_back(a.id + (a.durable ? ": ok" : ": " + collapseReason(a.reason, 80)));
     media::StateWorker stateWorker(stateDir);
     const std::string sourcesPath =
         stateDir.durable ? stateDir.path + "/" + media::StateWorker::kSourcesFile : std::string();
@@ -808,6 +814,9 @@ int main(int argc, char** argv) {
     // In-memory mirror of the committed library, refreshed from worker results
     // on the frame thread; resume decisions read only this snapshot.
     std::shared_ptr<const media::LibraryStore> library;
+    // The last pointer handed to the application: an unchanged snapshot is not
+    // pushed again every frame.
+    std::shared_ptr<const media::LibraryStore> appliedLibrary;
     uint64_t progressRevision = 0;
     stateWorker.load();
     // The attempt's one authoritative identity, captured at its probe and used
@@ -1402,7 +1411,7 @@ int main(int argc, char** argv) {
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
     auto buildState = [&surface, &spike, &application, &launch, &stateDir, &storeReason,
-                       &collapseReason]()
+                       &stateCandidates]()
         -> debugapi::State {
             if (application) {
                 debugapi::State st = application->snapshot().state;
@@ -1410,10 +1419,7 @@ int main(int argc, char** argv) {
                 st.presentErrors = surface.presentErrors();
                 st.stateStore.durable = stateDir.durable;
                 st.stateStore.reason = storeReason(stateDir);
-                for (const media::StateDirectoryAttempt& a :
-                     media::probeStateDirectoryCandidates())
-                    st.stateStore.candidates.push_back(
-                        a.id + (a.durable ? ": ok" : ": " + collapseReason(a.reason, 80)));
+                st.stateStore.candidates = stateCandidates;
                 if (application->snapshot().playerOwnsSurface) return st;
                 try {
                     auto pj = nlohmann::json::parse(st.player);
@@ -1887,7 +1893,10 @@ int main(int argc, char** argv) {
             pumpState();
             // The browser reads only the committed library: Continue Watching
             // and the Detail resume facts follow what the worker persisted.
-            application->setLibrary(library);
+            if (library != appliedLibrary) {
+                application->setLibrary(library);
+                appliedLibrary = library;
+            }
             platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::StateAdoption,
                                           elapsedNs(evidenceAdoptStart));
             // Frame-owned input and open lifecycle: every physical and debug

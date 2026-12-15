@@ -5,6 +5,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <set>
 #include <string>
 #include <thread>
@@ -15,6 +16,7 @@
 #include <nlohmann/json.hpp>
 
 #include "media/state_worker.hpp"
+#include "platform/application.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/remote_input.hpp"
 #include "platform/shell_runtime.hpp"
@@ -1899,4 +1901,61 @@ TEST_CASE("m3 Back on the landing Home route requests the exit flow") {
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.exitRequested());
     CHECK(rt.route() == "home");
+}
+
+TEST_CASE("m3 setLibrary with the same committed pointer refreshes nothing") {
+    const ui::FrameTime t0{};
+    int evidenceCalls = 0;
+    platform::PlayerBinding binding;
+    binding.evidence = [&evidenceCalls] {
+        return nlohmann::json{{"refresh", ++evidenceCalls}}.dump();
+    };
+    platform::Application app(std::make_unique<platform::ShellRuntime>(t0), binding);
+    const int afterConstruct = evidenceCalls;
+
+    auto library = std::make_shared<media::LibraryStore>();
+    const std::string uri = "http://host/movie.mkv";
+    library->recordProgress("cw-1", "Movie", media::redactUri(uri),
+                            media::IdentityStrength::Verified, 600'000'000'000LL,
+                            7200'000'000'000LL, 1000, media::sourceIdFor(uri));
+    app.setLibrary(library);
+    REQUIRE(evidenceCalls == afterConstruct + 1); // a changed pointer refreshes
+    const int afterCommit = evidenceCalls;
+    const std::vector<std::string> rails = app.snapshot().state.rails;
+    REQUIRE(rails == std::vector<std::string>{"home-cw-rail"});
+
+    // The same shared_ptr is the same committed snapshot: no snapshot refresh
+    // and no Home re-render.
+    app.setLibrary(library);
+    CHECK(evidenceCalls == afterCommit);
+    CHECK(app.snapshot().state.rails == rails);
+
+    // A genuinely new committed pointer is still adopted.
+    app.setLibrary(std::make_shared<media::LibraryStore>());
+    CHECK(evidenceCalls == afterCommit + 1);
+}
+
+TEST_CASE("m3 /state republishes the state-store diagnostic unchanged") {
+    debugapi::State st;
+    st.stateStore.durable = false;
+    st.stateStore.reason = "session-only";
+    st.stateStore.candidates = {"app-data: ok", "var-palm: cannot create: Permission denied"};
+    debugapi::Server srv;
+    srv.publishState(st);
+    REQUIRE(srv.start(testConfig()));
+    httplib::Client cli("127.0.0.1", srv.port());
+    cli.set_default_headers({{"Authorization", "Bearer t"}});
+    auto res = cli.Get("/state");
+    REQUIRE(res);
+    const json first = json::parse(res->body)["stateStore"];
+    CHECK(first["durable"] == false);
+    CHECK(first["reason"] == "session-only");
+    CHECK(first["candidates"] ==
+          json::array({"app-data: ok", "var-palm: cannot create: Permission denied"}));
+    // Two publications of the same state answer the same candidate list.
+    srv.publishState(st);
+    res = cli.Get("/state");
+    REQUIRE(res);
+    CHECK(json::parse(res->body)["stateStore"]["candidates"] == first["candidates"]);
+    srv.stop();
 }

@@ -416,6 +416,7 @@ void Application::setTextEngine(const ui::TextEngine* engine) {
 }
 
 void Application::setLibrary(std::shared_ptr<const media::LibraryStore> library) {
+    if (library_ == library) return; // unchanged committed snapshot
     library_ = library;
     shell_->setLibrary(std::move(library));
     refreshSnapshot(); // the browser changed, not the playback attempt
