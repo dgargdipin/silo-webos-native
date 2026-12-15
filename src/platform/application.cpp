@@ -442,6 +442,7 @@ void Application::resetPreferenceTracking() {
     subtitleRestorePending_ = false;
     audioPreferenceNoticeShown_ = false;
     subtitlePreferenceNoticeShown_ = false;
+    pendingAudioPreference_ = PendingAudioPreference{};
     preferenceAudio_ = PreferenceEvidence{};
     preferenceSubtitle_ = PreferenceEvidence{};
 }
@@ -470,6 +471,14 @@ void Application::evaluateTrackPreferences() {
             probe_.identityStrength == media::IdentityStrength::Unknown) {
             evidence.restored = false;
             evidence.reason = "identity-unknown";
+            return nullptr;
+        }
+        // Remembered tracks require the exact verified edition identity. An
+        // uncertain identity may still be offered the resume question, but it
+        // never auto-restores a saved track choice.
+        if (probe_.identityStrength != media::IdentityStrength::Verified) {
+            evidence.restored = false;
+            evidence.reason = "identity-uncertain";
             return nullptr;
         }
         if (!library_) {
@@ -573,10 +582,40 @@ void Application::evaluateTrackPreferences() {
     }
 }
 
+bool Application::observedPlaying() const {
+    return player_.playingObserved && player_.playingObserved();
+}
+
 void Application::saveTrackPreference(media::TrackPreference preference) {
     if (!preferenceSink_) return;
+    if (preference.identityStrength != media::IdentityStrength::Verified) return;
     if (preference.profileScope.empty()) preference.profileScope = profileScope_;
     preferenceSink_(preference);
+}
+
+void Application::syncPendingAudioPreference(ui::FrameTime now) {
+    if (!pendingAudioPreference_.valid || !observedPlaying()) return;
+    PendingAudioPreference pending = std::move(pendingAudioPreference_);
+    pendingAudioPreference_ = PendingAudioPreference{};
+    if (pending.restored) {
+        if (audioPreferenceRestored_ && pending.streamIndex == restoredAudioIndex_) {
+            preferenceAudio_.applied = true;
+            notePreferenceRestored(true, now);
+        }
+        return;
+    }
+    preferenceAudio_.kind = "audio";
+    preferenceAudio_.sourceId = pending.preference.sourceId;
+    preferenceAudio_.restored = false;
+    preferenceAudio_.reason = "selection-applied";
+    preferenceAudio_.explicitOff = false;
+    preferenceAudio_.applied = true;
+    preferenceAudio_.stableTrackId =
+        pending.preference.stableTrackId.empty()
+            ? std::optional<std::string>{}
+            : std::optional<std::string>{pending.preference.stableTrackId};
+    // Observed playback is the proof that lets this selection be remembered.
+    saveTrackPreference(std::move(pending.preference));
 }
 
 void Application::notePreferenceRestored(bool audio, ui::FrameTime now) {
@@ -1243,30 +1282,27 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
     // The chapter list was published by the probe; the choosers still read
     // `probe_.streams`, which is where the restore matched the saved track.
     hud_->setChapters(chapters_);
+    // TransportAccepted is not ObservedApplied: capture the choice now, but
+    // wait for observed PLAYING before marking it applied, announcing restore
+    // or writing it to durable storage.
     if (audioPreferenceRestored_ && audioIndex == restoredAudioIndex_) {
-        preferenceAudio_.applied = true;
-        notePreferenceRestored(true, now);
+        pendingAudioPreference_.valid = true;
+        pendingAudioPreference_.restored = true;
+        pendingAudioPreference_.streamIndex = audioIndex;
     } else if (audioIndex >= 0) {
         audioPreferenceRestored_ = false;
         CandidateTrack candidate;
         if (candidateForStreamIndex(probe_, player::StreamKind::Audio, audioIndex, candidate) &&
             !pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
-            probe_.identityStrength != media::IdentityStrength::Unknown) {
+            probe_.identityStrength == media::IdentityStrength::Verified) {
             uint64_t revision = 0;
             if (player_.audioSelection) revision = player_.audioSelection().revision;
-            media::TrackPreference preference = makeStreamPreference(
+            pendingAudioPreference_.valid = true;
+            pendingAudioPreference_.restored = false;
+            pendingAudioPreference_.streamIndex = audioIndex;
+            pendingAudioPreference_.preference = makeStreamPreference(
                 probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
                 probe_.identityStrength, media::TrackKind::Audio, candidate, revision);
-            preferenceAudio_.kind = "audio";
-            preferenceAudio_.sourceId = pendingSourceId_;
-            preferenceAudio_.restored = false;
-            preferenceAudio_.reason = "selection-applied";
-            preferenceAudio_.stableTrackId = preference.stableTrackId.empty()
-                                                 ? std::optional<std::string>{}
-                                                 : std::optional<std::string>{preference.stableTrackId};
-            preferenceAudio_.explicitOff = false;
-            preferenceAudio_.applied = true;
-            saveTrackPreference(std::move(preference));
         }
     }
     applyRestoredSubtitle();
@@ -1343,12 +1379,15 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
 
 void Application::syncTrackModels(ui::FrameTime now) {
     if (!hud_) return;
+    syncPendingAudioPreference(now);
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Subtitle));
-    // A subtitle choice is confirmed only when the session publishes it applied.
+    // A subtitle choice is confirmed only when the session publishes it applied
+    // and playback itself has been observed as advancing.
     if (subtitleNoticeTarget_ != -2 && player_.subtitleSelection) {
         const player::SelectionResult selection = player_.subtitleSelection();
-        if (selection.appliedKnown && selection.applied == subtitleNoticeTarget_) {
+        if (observedPlaying() && selection.appliedKnown &&
+            selection.applied == subtitleNoticeTarget_) {
             const int target = subtitleNoticeTarget_;
             const bool off = target < 0;
             publishNotice(PlaybackNoticeKind::Success,
@@ -1359,7 +1398,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
             subtitleNoticeTarget_ = -2;
             // Proven applied: only now may this selection be remembered.
             if (!pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
-                probe_.identityStrength != media::IdentityStrength::Unknown) {
+                probe_.identityStrength == media::IdentityStrength::Verified) {
                 preferenceSubtitle_.kind = "subtitle";
                 preferenceSubtitle_.sourceId = pendingSourceId_;
                 preferenceSubtitle_.restored = false;
@@ -1391,7 +1430,8 @@ void Application::syncTrackModels(ui::FrameTime now) {
     }
     // A restored subtitle choice is announced only once the session proves it
     // active, never when it was merely decided.
-    if (subtitleRestorePending_ && restoredSubtitleTarget_ && player_.subtitleSelection) {
+    if (subtitleRestorePending_ && restoredSubtitleTarget_ && player_.subtitleSelection &&
+        observedPlaying()) {
         const player::SelectionResult selection = player_.subtitleSelection();
         if (selection.appliedKnown && selection.applied == *restoredSubtitleTarget_) {
             subtitleRestorePending_ = false;
@@ -1434,7 +1474,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
     if (audio.state == player::AudioSelectionState::Applied) {
         // Success only from the observed fact: the session names the requested
         // stream as the track it is proven to decode.
-        const bool proven = audio.requestedIndex >= 0 &&
+        const bool proven = observedPlaying() && audio.requestedIndex >= 0 &&
                             audio.activeIndex == audio.requestedIndex;
         if (proven && audio.revision != audioAnnouncedRevision_) {
             audioAnnouncedRevision_ = audio.revision;
@@ -1445,7 +1485,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
             if (candidateForStreamIndex(probe_, player::StreamKind::Audio, audio.activeIndex,
                                         candidate) &&
                 !pendingSourceId_.empty() && !probe_.resourceIdentity.empty() &&
-                probe_.identityStrength != media::IdentityStrength::Unknown) {
+                probe_.identityStrength == media::IdentityStrength::Verified) {
                 const bool alreadyRestored = audioPreferenceRestored_ &&
                                              audio.activeIndex == restoredAudioIndex_ &&
                                              preferenceAudio_.applied.value_or(false);

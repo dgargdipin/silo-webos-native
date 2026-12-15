@@ -1322,6 +1322,9 @@ int main(int argc, char** argv) {
             return facts;
         };
         playbackBinding.active = [&] { return session != nullptr; };
+        playbackBinding.playingObserved = [&] {
+            return session && session->snapshot().playingObserved;
+        };
         playbackBinding.hudModel = [&]() -> ui::PlayerHudModel {
             ui::PlayerHudModel model;
             // The viewer's label, never the transport value: the signed query
@@ -1400,6 +1403,12 @@ int main(int argc, char** argv) {
                                                               std::move(playbackBinding));
         application->setTextEngine(fontLoaded ? &textEngine : nullptr);
         application->setProfileScope(ether::catalogueScopeFor(etherSettings).key());
+        // Remembered track choices are durable only through the worker's own
+        // preference sidecar; the application calls this only after observed
+        // playback proved the choice applied.
+        application->setPreferenceSink([&stateWorker](const media::TrackPreference& preference) {
+            stateWorker.savePreference(preference);
+        });
     }
 #endif
 

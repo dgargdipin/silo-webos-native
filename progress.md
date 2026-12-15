@@ -1371,6 +1371,16 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   sidecars block only preference writes, and old-build library edits/deletes
   win while proven preferences survive the downgrade round trip. Full host
   suite 3/3 green (unit 59.9 s); ARM cross build requested after commit.
-- **Still queued from the source review**: H2 (preference sink + observed
-  commit model), H4 typed refill recovery at the TV boundary, H5 idempotent
-  `PlatformClose`, M1/M2/M3/M4 fixes, then remaining P0 parity items.
+- **H2 remembered-track commit model**: the production binding now wires
+  `Application::setPreferenceSink` to `StateWorker::savePreference` and
+  publishes observed PLAYING. Startup audio captures its profile/source/edition/
+  identity/revision at TransportAccepted and commits only after observed
+  playback; restore notices and subtitle/audio save/notice paths require the
+  same observation. Remembered choices require exact Verified identity and a
+  unique compatible track; uncertain identity reports `identity-uncertain` and
+  never auto-restores. Tests cover ACK-without-playback, deferred restore
+  notice, uncertain probe identity, plus the existing application and library
+  suites (59/59 and 22/22). ARM cross build green.
+- **Still queued from the source review**: H4 typed refill recovery at the TV
+  boundary, H5 idempotent `PlatformClose`, M1/M2/M3/M4 fixes, then remaining P0
+  parity items.

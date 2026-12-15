@@ -146,6 +146,11 @@ struct PlayerBinding {
     std::function<ResumeFacts(const std::string& uri)> resumeFacts;
     // True while the attempt exists, probing or playing.
     std::function<bool()> active;
+    // Observed transport evidence for this attempt: the firmware PLAYING
+    // callback arrived. A start acknowledgement alone is not playback, so no
+    // remembered-track notice or durable write is committed before this is
+    // true.
+    std::function<bool()> playingObserved;
     std::function<ui::PlayerHudModel()> hudModel;
     // What the viewer's last audio/subtitle choice became, as the session
     // observed it: the request, the track it proved, the revision and why a
@@ -387,6 +392,8 @@ private:
     void resetPreferenceTracking();
     void evaluateTrackPreferences();
     void applyRestoredSubtitle();
+    void syncPendingAudioPreference(ui::FrameTime now);
+    bool observedPlaying() const;
     void saveTrackPreference(media::TrackPreference preference);
     void notePreferenceRestored(bool audio, ui::FrameTime now);
 
@@ -438,6 +445,15 @@ private:
     bool subtitleRestorePending_ = false;
     bool audioPreferenceNoticeShown_ = false;
     bool subtitlePreferenceNoticeShown_ = false;
+    // Captured when the start is admitted (TransportAccepted), committed only
+    // after observed playback. The optional is empty when nothing is owed.
+    struct PendingAudioPreference {
+        bool valid = false;
+        bool restored = false;
+        int streamIndex = -1;
+        media::TrackPreference preference;
+    };
+    PendingAudioPreference pendingAudioPreference_;
     PreferenceEvidence preferenceAudio_;
     PreferenceEvidence preferenceSubtitle_;
     // The application's own attempt sequence, one per beginAttempt(); a notice
