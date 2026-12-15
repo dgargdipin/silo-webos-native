@@ -1363,6 +1363,14 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   instead of each request getting its own 60 s timeout. Range tests 44/44
   passed; full unit run had only the known flaky subtitle-service timing case,
   which passed on targeted rerun. ARM cross build requested after commit.
-- **Still queued from the source review**: H2/H3 (preference sink + sidecar
-  store), H4 typed refill recovery at the TV boundary, H5 idempotent
+- **H3 preferences sidecar**: track preferences moved out of `library.json`
+  into an independent versioned `preferences.json` with its own atomic write,
+  blocked/uncertain status and reset path; `library.json` now carries only
+  links/progress. Legacy embedded preferences migrate idempotently on first
+  load, invalid embedded preferences never block healthy progress, corrupt
+  sidecars block only preference writes, and old-build library edits/deletes
+  win while proven preferences survive the downgrade round trip. Full host
+  suite 3/3 green (unit 59.9 s); ARM cross build requested after commit.
+- **Still queued from the source review**: H2 (preference sink + observed
+  commit model), H4 typed refill recovery at the TV boundary, H5 idempotent
   `PlatformClose`, M1/M2/M3/M4 fixes, then remaining P0 parity items.

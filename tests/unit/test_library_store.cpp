@@ -430,12 +430,18 @@ TEST_CASE("m3 library store round-trips proven track preferences per profile and
     REQUIRE(store.preferences().size() == 3);
 
     REQUIRE(store.save(tmp.file(), error));
-    const std::string bytes = readFile(tmp.file());
+    const std::string preferencesPath = tmp.file("preferences.json");
+    REQUIRE(store.savePreferences(preferencesPath, error));
+    const std::string libraryBytes = readFile(tmp.file());
+    CHECK(libraryBytes.find("preferences") == std::string::npos);
+    CHECK(libraryBytes.find("profileScope") == std::string::npos);
+    const std::string bytes = readFile(preferencesPath);
     CHECK(bytes.find("\"profileScope\": \"profile-7\"") != std::string::npos);
     CHECK(bytes.find("\"explicitOff\": true") != std::string::npos);
 
     media::LibraryStore loaded;
     REQUIRE(loaded.load(tmp.file(), error));
+    REQUIRE(loaded.loadPreferences(preferencesPath, error));
     REQUIRE(loaded.preferences().size() == 3);
     const media::TrackPreference* audio = loaded.findPreference(
         audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
@@ -490,29 +496,202 @@ TEST_CASE("m3 library store round-trips proven track preferences per profile and
     CHECK(loaded.preferences().size() == 3);
 }
 
-TEST_CASE("m3 library store rejects schema-invalid preference documents") {
+TEST_CASE("m3 preferences sidecar rejects schema-invalid documents without touching the library") {
     TempDir tmp;
-    const std::string badDocs[] = {
-        R"({"version": 1, "entries": [], "preferences": {}})",
-        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "video", "codec": "aac"}]})",
-        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "unknown", "kind": "audio", "codec": "aac"}]})",
-        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "identityStrength": "verified", "kind": "audio", "codec": "aac"}]})",
-        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "aac", "explicitOff": true}]})",
-        R"({"version": 1, "entries": [], "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio"}]})",
-        R"({"version": 1, "entries": [], "preferences": [)"
+    const std::string preferencesPath = tmp.file("preferences.json");
+    const std::string libraryPath = tmp.file();
+    writeFile(libraryPath, R"({"version": 1, "entries": [{"id": "keep", "positionNs": 5, "durationNs": 10, "updatedAtMs": 1}]})");
+    const std::string badSidecars[] = {
+        R"({"version": 1, "preferences": {}})",
+        R"({"version": 1, "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "video", "codec": "aac"}]})",
+        R"({"version": 1, "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "unknown", "kind": "audio", "codec": "aac"}]})",
+        R"({"version": 1, "preferences": [{"profileScope": "local-only", "mediaId": "m", "identityStrength": "verified", "kind": "audio", "codec": "aac"}]})",
+        R"({"version": 1, "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "aac", "explicitOff": true}]})",
+        R"({"version": 1, "preferences": [{"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio"}]})",
+        R"({"version": 1, "preferences": [)"
         R"({"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "aac"},)"
         R"({"profileScope": "local-only", "mediaId": "m", "sourceId": "s", "identityStrength": "verified", "kind": "audio", "codec": "ac3"}]})",
+        R"({"version": 2, "preferences": []})",
     };
-    for (const std::string& doc : badDocs) {
-        writeFile(tmp.file(), doc);
+    for (const std::string& doc : badSidecars) {
+        writeFile(preferencesPath, doc);
         media::LibraryStore store;
         std::string error;
-        CHECK_FALSE(store.load(tmp.file(), error));
-        CHECK(store.status() == media::StoreStatus::UnsupportedSchema);
-        CHECK(store.needsReset());
+        REQUIRE(store.load(libraryPath, error));
+        REQUIRE(store.find("keep") != nullptr);
+        CHECK_FALSE(store.loadPreferences(preferencesPath, error));
+        CHECK(store.preferencesStatus() == media::StoreStatus::UnsupportedSchema);
+        CHECK(store.preferencesNeedReset());
         CHECK(store.preferences().empty());
-        CHECK(error.find("invalid library document") != std::string::npos);
+        CHECK(error.find("invalid preferences document") != std::string::npos);
+        CHECK_FALSE(store.savePreferences(preferencesPath, error));
+        CHECK(error.find("reset") != std::string::npos);
+        // Healthy links/progress still save and load independently.
+        REQUIRE(store.save(libraryPath, error));
+        CHECK(readFile(preferencesPath) == doc); // never overwritten unreadably
     }
+    // Corrupt JSON is also isolated; resetPreferences() is the explicit recovery.
+    writeFile(preferencesPath, "{ not json");
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(libraryPath, error));
+    CHECK_FALSE(store.loadPreferences(preferencesPath, error));
+    CHECK(store.preferencesStatus() == media::StoreStatus::Corrupt);
+    store.resetPreferences();
+    REQUIRE(store.recordPreference(preference(media::TrackKind::Audio)));
+    REQUIRE(store.savePreferences(preferencesPath, error));
+}
+
+TEST_CASE("m3 corrupt embedded legacy preferences never block healthy links and progress") {
+    TempDir tmp;
+    writeFile(
+        tmp.file(),
+        R"({"version": 1, "entries": [{"id": "keep", "positionNs": 5, "durationNs": 10, "updatedAtMs": 1}], "preferences": {}})");
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(tmp.file(), error));
+    REQUIRE(store.find("keep") != nullptr);
+    CHECK(store.size() == 1);
+    CHECK(store.preferences().empty());
+    CHECK(store.status() == media::StoreStatus::Ok);
+}
+
+TEST_CASE("m3 state worker migrates embedded preferences to the sidecar and keeps old-build progress edits") {
+    TempDir tmp;
+    const media::StateDirectory dir =
+        media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
+    REQUIRE(dir.durable);
+    const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    const std::string preferencesPath = dir.path + "/" + media::StateWorker::kPreferencesFile;
+    media::TrackPreference audioPref = preference(media::TrackKind::Audio);
+    audioPref.profileScope = "profile-7";
+    audioPref.stableTrackId = "track-42";
+    std::string error;
+
+    // A pre-sidecar library with embedded preferences and progress, exactly as
+    // the earlier build wrote it.
+    writeFile(libraryPath,
+              R"({"version": 1, "entries": [{"id": "movie-1", "title": "Movie", "sourceUri": "http://host/a.mkv", "sourceId": "", "identityStrength": "verified", "positionNs": 5000000000, "durationNs": 10000000000, "watched": false, "updatedAtMs": 1000}], "preferences": [{"profileScope": "profile-7", "mediaId": "ether:item-1:rel-1", "sourceId": "src-link-a", "identityStrength": "verified", "kind": "audio", "stableTrackId": "track-42", "language": "eng", "codec": "ac3", "channelLayout": "5.1", "titleHint": "English 5.1", "explicitOff": false, "selectionRevision": 7}]})");
+    CHECK(readFile(libraryPath).find("\"preferences\"") != std::string::npos);
+    CHECK_FALSE(std::filesystem::exists(preferencesPath));
+
+    {
+        media::StateWorker worker(dir);
+        worker.load();
+        const auto loaded = waitResult(worker);
+        REQUIRE(loaded.has_value());
+        CHECK(loaded->outcome == media::StateOutcome::Applied);
+        REQUIRE(loaded->library != nullptr);
+        CHECK(loaded->library->find("movie-1") != nullptr);
+        const media::TrackPreference* stored = loaded->library->findPreference(
+            audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
+        REQUIRE(stored != nullptr);
+        CHECK(*stored == audioPref);
+    }
+    CHECK(std::filesystem::exists(preferencesPath));
+    CHECK(readFile(preferencesPath).find("\"profileScope\": \"profile-7\"") != std::string::npos);
+
+    // Downgrade simulation: the old build rewrites library.json with only the
+    // keys it knows (dropping embedded preferences) and deletes the progress
+    // entry. Upgrading again must not resurrect the deleted entry and must
+    // still load the proven preference from the independent sidecar.
+    media::LibraryStore oldBuild;
+    REQUIRE(oldBuild.load(libraryPath, error));
+    REQUIRE(oldBuild.recordPreference(audioPref)); // no-op; overwritten below
+    REQUIRE(oldBuild.savePreferences(preferencesPath, error));
+    oldBuild.reset();
+    oldBuild.recordProgress("other", "Other", "http://host/b.mkv",
+                           media::IdentityStrength::Verified, 1, 10, 2000);
+    REQUIRE(oldBuild.save(libraryPath, error));
+    CHECK(readFile(libraryPath).find("\"preferences\"") == std::string::npos);
+    CHECK(readFile(libraryPath).find("movie-1") == std::string::npos);
+
+    {
+        media::StateWorker worker(dir);
+        worker.load();
+        const auto loaded = waitResult(worker);
+        REQUIRE(loaded.has_value());
+        CHECK(loaded->outcome == media::StateOutcome::Applied);
+        REQUIRE(loaded->library != nullptr);
+        CHECK(loaded->library->find("movie-1") == nullptr);
+        CHECK(loaded->library->find("other") != nullptr);
+        const media::TrackPreference* stored = loaded->library->findPreference(
+            audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
+        REQUIRE(stored != nullptr);
+        CHECK(*stored == audioPref);
+        // A second load is idempotent: exactly one preference, no duplicate.
+        worker.load();
+        const auto again = waitResult(worker);
+        REQUIRE(again.has_value());
+        CHECK(again->outcome == media::StateOutcome::Applied);
+        CHECK(again->library->preferences().size() == 1);
+    }
+}
+
+TEST_CASE("m3 corrupt preferences sidecar blocks only preference writes and never progress") {
+    TempDir tmp;
+    const media::StateDirectory dir =
+        media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
+    REQUIRE(dir.durable);
+    const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    const std::string preferencesPath = dir.path + "/" + media::StateWorker::kPreferencesFile;
+    {
+        media::StateWorker worker(dir);
+        media::ProgressUpdate progress;
+        progress.id = "movie-1";
+        progress.title = "Movie";
+        progress.sourceUri = "http://host/a.mkv";
+        progress.identityStrength = media::IdentityStrength::Verified;
+        progress.positionNs = 1000;
+        progress.durationNs = 5000;
+        progress.revision = 1;
+        worker.checkpoint(progress);
+        const auto result = waitResult(worker);
+        REQUIRE(result.has_value());
+        CHECK(result->outcome == media::StateOutcome::Applied);
+    }
+    writeFile(preferencesPath, "{ not json");
+
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->outcome == media::StateOutcome::Failed);
+    REQUIRE(loaded->library != nullptr);
+    CHECK(loaded->library->find("movie-1") != nullptr); // progress still readable
+
+    media::ProgressUpdate next;
+    next.id = "movie-1";
+    next.title = "Movie";
+    next.sourceUri = "http://host/a.mkv";
+    next.identityStrength = media::IdentityStrength::Verified;
+    next.positionNs = 2000;
+    next.durationNs = 5000;
+    next.revision = 2;
+    worker.checkpoint(next);
+    const auto progress = waitResult(worker);
+    REQUIRE(progress.has_value());
+    CHECK(progress->outcome == media::StateOutcome::Applied); // progress unaffected
+    CHECK(progress->library->find("movie-1")->positionNs == 2000);
+    CHECK(readFile(libraryPath).find("2000") != std::string::npos);
+    CHECK(readFile(preferencesPath) == "{ not json"); // corrupt sidecar preserved
+
+    worker.savePreference(preference(media::TrackKind::Audio));
+    const auto rejected = waitResult(worker);
+    REQUIRE(rejected.has_value());
+    CHECK(rejected->outcome == media::StateOutcome::Rejected);
+    CHECK(rejected->error.find("preferences") != std::string::npos);
+
+    worker.reset();
+    const auto reset = waitResult(worker);
+    REQUIRE(reset.has_value());
+    CHECK(reset->outcome == media::StateOutcome::Applied);
+    worker.savePreference(preference(media::TrackKind::Audio));
+    const auto saved = waitResult(worker);
+    REQUIRE(saved.has_value());
+    CHECK(saved->outcome == media::StateOutcome::Applied);
+    CHECK(saved->library->find("movie-1") != nullptr); // reset kept progress
+    CHECK(saved->library->preferences().size() == 1);
 }
 
 TEST_CASE("m3 state worker persists track preferences through the library write path") {
@@ -521,6 +700,7 @@ TEST_CASE("m3 state worker persists track preferences through the library write 
         media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
     REQUIRE(dir.durable);
     const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    const std::string preferencesPath = dir.path + "/" + media::StateWorker::kPreferencesFile;
 
     media::TrackPreference audioPref = preference(media::TrackKind::Audio);
     audioPref.profileScope = "profile-7";
@@ -549,8 +729,10 @@ TEST_CASE("m3 state worker persists track preferences through the library write 
             audioPref.mediaId, audioPref.sourceId, media::TrackKind::Audio, "profile-7");
         REQUIRE(stored != nullptr);
         CHECK(*stored == audioPref);
-        CHECK(readFile(libraryPath).find("\"profileScope\": \"profile-7\"") !=
+        CHECK(readFile(preferencesPath).find("\"profileScope\": \"profile-7\"") !=
               std::string::npos);
+        CHECK(readFile(libraryPath).find("\"preferences\"") == std::string::npos);
+        CHECK(readFile(libraryPath).find("\"profileScope\"") == std::string::npos);
 
         media::TrackPreference invalid = audioPref;
         invalid.identityStrength = media::IdentityStrength::Unknown;
@@ -562,7 +744,8 @@ TEST_CASE("m3 state worker persists track preferences through the library write 
     }
     if (::geteuid() != 0) {
         media::StateWorker worker(dir);
-        const std::string before = readFile(libraryPath);
+        const std::string before = readFile(preferencesPath);
+        const std::string beforeLibrary = readFile(libraryPath);
         std::error_code ec;
         std::filesystem::permissions(dir.path,
                                      std::filesystem::perms::owner_read |
@@ -576,7 +759,8 @@ TEST_CASE("m3 state worker persists track preferences through the library write 
         REQUIRE(failed.has_value());
         CHECK(failed->outcome == media::StateOutcome::Failed);
         CHECK(failed->status == media::StoreStatus::WriteFailed);
-        CHECK(readFile(libraryPath) == before);
+        CHECK(readFile(preferencesPath) == before);
+        CHECK(readFile(libraryPath) == beforeLibrary);
         std::filesystem::permissions(dir.path, std::filesystem::perms::owner_all,
                                      std::filesystem::perm_options::replace, ec);
     }
@@ -592,6 +776,7 @@ TEST_CASE("m3 state worker treats a preference-only uncertain write as uncertain
         media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
     REQUIRE(dir.durable);
     const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    const std::string preferencesPath = dir.path + "/" + media::StateWorker::kPreferencesFile;
     media::TrackPreference first = preference(media::TrackKind::Audio);
     media::TrackPreference foreignPref = first;
     foreignPref.language = "spa";
@@ -602,15 +787,16 @@ TEST_CASE("m3 state worker treats a preference-only uncertain write as uncertain
     const auto committed = waitResult(worker);
     REQUIRE(committed.has_value());
     REQUIRE(committed->outcome == media::StateOutcome::Applied);
+    const std::string libraryBefore = readFile(libraryPath);
 
-    // A document written outside the worker: entries are unchanged, only the
-    // preference differs. A failed save that adopted this file must still be
-    // classified as uncertain rather than "nothing landed".
+    // A sidecar written outside the worker: the preference list differs while
+    // the committed entries are untouched. A failed save that adopted this
+    // file must still be classified as uncertain rather than "nothing landed".
     media::LibraryStore foreign;
     REQUIRE(foreign.recordPreference(foreignPref));
     std::string error;
-    REQUIRE(foreign.save(libraryPath, error));
-    const std::string foreignBytes = readFile(libraryPath);
+    REQUIRE(foreign.savePreferences(preferencesPath, error));
+    const std::string foreignBytes = readFile(preferencesPath);
 
     std::error_code ec;
     std::filesystem::permissions(dir.path,
@@ -625,7 +811,8 @@ TEST_CASE("m3 state worker treats a preference-only uncertain write as uncertain
     REQUIRE(uncertain.has_value());
     CHECK(uncertain->outcome == media::StateOutcome::DurabilityUncertain);
     CHECK(uncertain->status == media::StoreStatus::DurabilityUncertain);
-    CHECK(readFile(libraryPath) == foreignBytes);
+    CHECK(readFile(preferencesPath) == foreignBytes);
+    CHECK(readFile(libraryPath) == libraryBefore);
     REQUIRE(uncertain->library != nullptr);
     const media::TrackPreference* adopted = uncertain->library->findPreference(
         first.mediaId, first.sourceId, media::TrackKind::Audio, first.profileScope);

@@ -194,10 +194,51 @@ bool findPreferenceIn(const std::vector<TrackPreference>& preferences,
     return false;
 }
 
-// Strict on purpose: a structurally invalid document is reported, never
-// loaded as partial state.
-bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out,
-                 std::vector<TrackPreference>& preferences, std::string& why) {
+nlohmann::json preferenceJson(const TrackPreference& p) {
+    return {{"profileScope", p.profileScope},
+            {"mediaId", p.mediaId},
+            {"sourceId", p.sourceId},
+            {"identityStrength", identityStrengthName(p.identityStrength)},
+            {"kind", trackKindName(p.kind)},
+            {"stableTrackId", p.stableTrackId},
+            {"language", p.language},
+            {"codec", p.codec},
+            {"channelLayout", p.channelLayout},
+            {"titleHint", p.titleHint},
+            {"explicitOff", p.explicitOff},
+            {"selectionRevision", p.selectionRevision}};
+}
+
+nlohmann::json preferencesArrayJson(const std::vector<TrackPreference>& preferences) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const TrackPreference& p : preferences) out.push_back(preferenceJson(p));
+    return out;
+}
+
+bool readPreferencesArray(const nlohmann::json& stored,
+                          std::vector<TrackPreference>& out, std::string& why) {
+    if (!stored.is_array()) {
+        why = "\"preferences\" is not an array";
+        return false;
+    }
+    out.clear();
+    for (const auto& j : stored) {
+        TrackPreference preference;
+        if (!readPreference(j, preference, why)) return false;
+        if (findPreferenceIn(out, preference.profileScope, preference.mediaId,
+                             preference.sourceId, preference.kind)) {
+            why = "duplicate preference for one profile, edition and kind";
+            return false;
+        }
+        out.push_back(std::move(preference));
+    }
+    return true;
+}
+
+// Strict on purpose: a structurally invalid library document is reported,
+// never loaded as partial state. Embedded preferences are legacy migration
+// input only and are parsed separately; they can never block links/progress.
+bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out, std::string& why) {
     if (!doc.is_object()) {
         why = "document is not an object";
         return false;
@@ -222,24 +263,6 @@ bool readEntries(const nlohmann::json& doc, std::vector<LibraryEntry>& out,
             return false;
         }
         out.push_back(std::move(entry));
-    }
-    // Preferences are optional so a file written before they existed still
-    // loads; when present every record is validated like an entry.
-    const auto storedPreferences = doc.find("preferences");
-    if (storedPreferences == doc.end() || storedPreferences->is_null()) return true;
-    if (!storedPreferences->is_array()) {
-        why = "\"preferences\" is not an array";
-        return false;
-    }
-    for (const auto& j : *storedPreferences) {
-        TrackPreference preference;
-        if (!readPreference(j, preference, why)) return false;
-        if (findPreferenceIn(preferences, preference.profileScope, preference.mediaId,
-                             preference.sourceId, preference.kind)) {
-            why = "duplicate preference for one profile, edition and kind";
-            return false;
-        }
-        preferences.push_back(std::move(preference));
     }
     return true;
 }
@@ -269,6 +292,9 @@ bool LibraryStore::load(const std::string& path, std::string& error) {
     entries_.clear();
     preferences_.clear();
     needsReset_ = false;
+    preferencesNeedsReset_ = false;
+    preferencesStatus_ = StoreStatus::Absent;
+    legacyPreferencesUnmigrated_ = false;
     error.clear();
     const StoreRead read = readJsonStore(path);
     status_ = read.status;
@@ -279,19 +305,103 @@ bool LibraryStore::load(const std::string& path, std::string& error) {
         return false;
     }
     std::string why;
-    if (!readEntries(read.document, entries_, preferences_, why)) {
+    if (!readEntries(read.document, entries_, why)) {
         entries_.clear();
-        preferences_.clear();
         needsReset_ = true;
         status_ = StoreStatus::UnsupportedSchema;
         error = path + ": invalid library document: " + why;
         return false;
+    }
+    // Legacy embedded preferences (written by the pre-sidecar build) are
+    // migration input only. A malformed embedded block never makes healthy
+    // links/progress unreadable and is simply not migrated.
+    const auto embedded = read.document.find("preferences");
+    if (embedded != read.document.end() && !embedded->is_null()) {
+        std::vector<TrackPreference> migrated;
+        std::string ignored;
+        if (readPreferencesArray(*embedded, migrated, ignored) && !migrated.empty()) {
+            preferences_ = std::move(migrated);
+            legacyPreferencesUnmigrated_ = true;
+        }
     }
     // A repaired entry is reported, not hidden: the file on disk still holds the
     // impossible record until the next successful save rewrites it.
     for (const LibraryEntry& e : entries_)
         if (e.repaired) { status_ = StoreStatus::Repaired; break; }
     return true;
+}
+
+bool LibraryStore::loadPreferences(const std::string& path, std::string& error) {
+    error.clear();
+    const StoreRead read = readJsonStore(path);
+    preferencesStatus_ = read.status;
+    if (read.status == StoreStatus::Absent) {
+        // Keep any embedded legacy preferences loaded by load() as migration
+        // input; the worker adopts them only after saving this sidecar.
+        return true;
+    }
+    if (read.status != StoreStatus::Ok) {
+        preferences_.clear();
+        preferencesNeedsReset_ = true;
+        legacyPreferencesUnmigrated_ = false;
+        error = read.error;
+        return false;
+    }
+    std::string why;
+    const auto& doc = read.document;
+    if (!doc.is_object()) {
+        why = "preferences document is not an object";
+    } else if (const auto version = doc.find("version");
+               version == doc.end() || !version->is_number_integer()) {
+        why = "missing preferences schema version";
+    } else if (version->get<int64_t>() != kSchemaVersion) {
+        why = "unsupported preferences schema version " +
+              std::to_string(version->get<int64_t>());
+    } else if (const auto stored = doc.find("preferences");
+               stored == doc.end() || !stored->is_array()) {
+        why = "\"preferences\" is not an array";
+    } else if (!readPreferencesArray(doc.at("preferences"), preferences_, why)) {
+        // readPreferencesArray filled why and may have partially filled us.
+        preferences_.clear();
+    }
+    if (!why.empty()) {
+        preferences_.clear();
+        preferencesNeedsReset_ = true;
+        legacyPreferencesUnmigrated_ = false;
+        preferencesStatus_ = StoreStatus::UnsupportedSchema;
+        error = path + ": invalid preferences document: " + why;
+        return false;
+    }
+    legacyPreferencesUnmigrated_ = false;
+    preferencesStatus_ = StoreStatus::Ok;
+    return true;
+}
+
+bool LibraryStore::savePreferences(const std::string& path, std::string& error) {
+    error.clear();
+    if (preferencesNeedsReset_) {
+        error = path +
+                ": refusing to save over a preferences store that could not be read (reset it first)";
+        return false;
+    }
+    nlohmann::json doc;
+    doc["version"] = kSchemaVersion;
+    doc["preferences"] = preferencesArrayJson(preferences_);
+    const StoreWrite write = writeJsonStoreAtomic(path, doc);
+    if (write.status != StoreStatus::Ok) {
+        error = write.error;
+        preferencesStatus_ = write.status;
+        return false;
+    }
+    preferencesStatus_ = StoreStatus::Ok;
+    legacyPreferencesUnmigrated_ = false;
+    return true;
+}
+
+void LibraryStore::replacePreferences(std::vector<TrackPreference> preferences) {
+    preferences_ = std::move(preferences);
+    preferencesStatus_ = StoreStatus::Ok;
+    legacyPreferencesUnmigrated_ = false;
 }
 
 bool LibraryStore::save(const std::string& path, std::string& error) {
@@ -315,22 +425,11 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
                                   {"watched", e.watched},
                                   {"updatedAtMs", e.updatedAtMs}});
     }
-    doc["preferences"] = json::array();
-    for (const TrackPreference& p : preferences_) {
-        doc["preferences"].push_back(
-            {{"profileScope", p.profileScope},
-             {"mediaId", p.mediaId},
-             {"sourceId", p.sourceId},
-             {"identityStrength", identityStrengthName(p.identityStrength)},
-             {"kind", trackKindName(p.kind)},
-             {"stableTrackId", p.stableTrackId},
-             {"language", p.language},
-             {"codec", p.codec},
-             {"channelLayout", p.channelLayout},
-             {"titleHint", p.titleHint},
-             {"explicitOff", p.explicitOff},
-             {"selectionRevision", p.selectionRevision}});
-    }
+    // Normal files carry links/progress only. If a legacy embedded preference
+    // block was loaded but not yet migrated to its sidecar, keep it through
+    // this library write rather than silently dropping it.
+    if (legacyPreferencesUnmigrated_)
+        doc["preferences"] = preferencesArrayJson(preferences_);
     const StoreWrite write = writeJsonStoreAtomic(path, doc);
     if (write.status != StoreStatus::Ok) {
         error = write.error;
@@ -340,11 +439,27 @@ bool LibraryStore::save(const std::string& path, std::string& error) {
     return true;
 }
 
+void LibraryStore::resetPreferences() {
+    preferences_.clear();
+    preferencesStatus_ = StoreStatus::Absent;
+    preferencesNeedsReset_ = false;
+    legacyPreferencesUnmigrated_ = false;
+}
+
+void LibraryStore::resetEntries() {
+    entries_.clear();
+    status_ = StoreStatus::Absent;
+    needsReset_ = false;
+}
+
 void LibraryStore::reset() {
     entries_.clear();
     preferences_.clear();
     status_ = StoreStatus::Absent;
+    preferencesStatus_ = StoreStatus::Absent;
     needsReset_ = false;
+    preferencesNeedsReset_ = false;
+    legacyPreferencesUnmigrated_ = false;
 }
 
 bool LibraryStore::recordPreference(const TrackPreference& preference) {

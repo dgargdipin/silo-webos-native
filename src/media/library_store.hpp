@@ -100,6 +100,18 @@ public:
     // reset(), so a bad store is never replaced by an empty one.
     bool load(const std::string& path, std::string& error);
     bool save(const std::string& path, std::string& error);
+    // Track preferences live in their own versioned document, separate from
+    // links/progress so a downgrade-safe legacy writer or a corrupt preference
+    // file can never block or erase the library. loadPreferences() on an
+    // existing file replaces the in-memory list; Absent is not an error and
+    // leaves any embedded legacy preferences loaded by load() in place for
+    // idempotent migration. Corrupt/invalid sidecars refuse save until reset.
+    bool loadPreferences(const std::string& path, std::string& error);
+    bool savePreferences(const std::string& path, std::string& error);
+    StoreStatus preferencesStatus() const { return preferencesStatus_; }
+    bool preferencesNeedReset() const { return preferencesNeedsReset_; }
+    void resetPreferences();
+    void replacePreferences(std::vector<TrackPreference> preferences);
 
     // Outcome of the last load(); Ok and Absent both mean the in-memory store
     // is trustworthy.
@@ -107,6 +119,7 @@ public:
     // True when load() failed: saves are refused until reset().
     bool needsReset() const { return needsReset_; }
     void reset(); // explicitly discard an unreadable store
+    void resetEntries(); // discard only links/progress, keep preferences
 
     // Clamps to [0, effective duration]. An observed position always wins; a
     // negative `positionNs` means "not observed" and leaves an existing resume
@@ -145,7 +158,13 @@ private:
     std::vector<LibraryEntry> entries_;
     std::vector<TrackPreference> preferences_;
     StoreStatus status_ = StoreStatus::Absent;
+    StoreStatus preferencesStatus_ = StoreStatus::Absent;
     bool needsReset_ = false;
+    bool preferencesNeedsReset_ = false;
+    // True only while legacy embedded preferences loaded from library.json
+    // have not yet been written to their sidecar; save() then keeps that
+    // legacy field so a failed migration cannot lose them on the next write.
+    bool legacyPreferencesUnmigrated_ = false;
 };
 
 } // namespace media

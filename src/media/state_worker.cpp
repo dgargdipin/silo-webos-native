@@ -54,11 +54,37 @@ SaveFailure<LibraryStore> classifyLibrarySaveFailure(const std::string& path,
         return out;
     }
     out.committed = probe;
-    if (probe.entries() == previous.entries() &&
-        probe.preferences() == previous.preferences()) {
+    if (probe.entries() == previous.entries()) {
         out.status = StoreStatus::WriteFailed; // nothing landed
         return out;
     }
+    out.status = StoreStatus::DurabilityUncertain;
+    return out;
+}
+
+struct PreferencesSaveFailure {
+    StoreStatus status = StoreStatus::WriteFailed;
+    bool committedKnown = false;
+    std::vector<TrackPreference> committedPreferences;
+};
+
+PreferencesSaveFailure classifyPreferencesSaveFailure(const std::string& path,
+                                                      const LibraryStore& previous) {
+    PreferencesSaveFailure out;
+    LibraryStore probe;
+    std::string error;
+    if (!probe.loadPreferences(path, error)) {
+        // Unreadable after a failed save: the rename may have landed, so keep
+        // the attempted state in memory and block further preference writes.
+        out.status = StoreStatus::DurabilityUncertain;
+        return out;
+    }
+    out.committedPreferences = probe.preferences();
+    if (probe.preferences() == previous.preferences()) {
+        out.status = StoreStatus::WriteFailed; // nothing landed
+        return out;
+    }
+    out.committedKnown = true;
     out.status = StoreStatus::DurabilityUncertain;
     return out;
 }
@@ -304,9 +330,10 @@ void StateWorker::executeLoad(StateResult& out) {
         library_ = std::make_shared<LibraryStore>();
         sources_ = std::make_shared<SourcesModel>();
         libraryStatus_ = StoreStatus::Absent;
+        preferencesStatus_ = StoreStatus::Absent;
         sourcesStatus_ = StoreStatus::Absent;
-        libraryBlocked_ = sourcesBlocked_ = false;
-        libraryUncertain_ = sourcesUncertain_ = false;
+        libraryBlocked_ = preferencesBlocked_ = sourcesBlocked_ = false;
+        libraryUncertain_ = preferencesUncertain_ = sourcesUncertain_ = false;
         out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Absent;
         out.error = directory_.error.empty() ? "session-only: no verified state directory"
@@ -318,8 +345,7 @@ void StateWorker::executeLoad(StateResult& out) {
     auto library = std::make_shared<LibraryStore>();
     std::string why;
     if (library->load(libraryPath(), why)) {
-        library_ = std::move(library);
-        libraryStatus_ = library_->status();
+        libraryStatus_ = library->status();
         libraryBlocked_ = false;
         libraryUncertain_ = false;
         libraryBlockedError_.clear();
@@ -329,6 +355,36 @@ void StateWorker::executeLoad(StateResult& out) {
         libraryBlockedError_ = why;
         errors.push_back(why);
     }
+    // Preferences are their own versioned sidecar. A corrupt sidecar blocks
+    // only preference writes; links/progress remain usable. When the sidecar
+    // is absent, embedded legacy preferences migrate once, idempotently.
+    std::string preferenceWhy;
+    if (library->loadPreferences(preferencesPath(), preferenceWhy)) {
+        preferencesStatus_ = library->preferencesStatus();
+        preferencesBlocked_ = false;
+        preferencesUncertain_ = false;
+        preferencesBlockedError_.clear();
+        if (preferencesStatus_ == StoreStatus::Absent && !library->preferences().empty()) {
+            std::string migrationError;
+            if (library->savePreferences(preferencesPath(), migrationError)) {
+                preferencesStatus_ = StoreStatus::Ok;
+            } else {
+                preferencesStatus_ = library->preferencesStatus();
+                preferencesBlocked_ = true;
+                preferencesBlockedStatus_ = preferencesStatus_;
+                preferencesBlockedError_ = migrationError;
+                errors.push_back(migrationError);
+            }
+        }
+    } else {
+        preferencesStatus_ = library->preferencesStatus();
+        preferencesBlocked_ = true;
+        preferencesUncertain_ = false;
+        preferencesBlockedStatus_ = preferencesStatus_;
+        preferencesBlockedError_ = preferenceWhy;
+        errors.push_back(preferenceWhy);
+    }
+    library_ = std::move(library);
 
     auto sources = std::make_shared<SourcesModel>();
     why.clear();
@@ -347,7 +403,9 @@ void StateWorker::executeLoad(StateResult& out) {
 
     if (!errors.empty()) {
         out.outcome = StateOutcome::Failed;
-        out.status = libraryBlocked_ ? libraryBlockedStatus_ : sourcesBlockedStatus_;
+        out.status = libraryBlocked_         ? libraryBlockedStatus_
+                     : preferencesBlocked_   ? preferencesBlockedStatus_
+                                             : sourcesBlockedStatus_;
         out.error = joinErrors(errors);
         return;
     }
@@ -467,24 +525,28 @@ void StateWorker::executePreference(const TrackPreference& preference, StateResu
                "preference rejected: no track identity or fingerprint");
         return;
     }
-    if (libraryUnavailable(out)) return;
+    if (preferencesUnavailable(out)) return;
     auto candidate = std::make_shared<LibraryStore>(*library_);
     std::string why;
     if (!candidate->recordPreference(preference)) {
         reject(out, StoreStatus::Ok, "preference rejected");
         return;
     }
-    persistLibrary(std::move(candidate), out);
+    persistPreferences(std::move(candidate), out);
 }
 
 void StateWorker::executeFlush(StateResult& out) {
-    if (libraryBlocked_ || sourcesBlocked_) {
-        const bool library = libraryBlocked_;
-        reject(out, library ? libraryBlockedStatus_ : sourcesBlockedStatus_,
-               library ? blockedMessage("library", libraryBlockedStatus_, libraryBlockedError_,
-                                        "reset it")
-                       : blockedMessage("sources", sourcesBlockedStatus_, sourcesBlockedError_,
-                                        "reset it"));
+    if (libraryBlocked_ || preferencesBlocked_ || sourcesBlocked_) {
+        const char* store = libraryBlocked_ ? "library"
+                            : preferencesBlocked_ ? "preferences"
+                                                   : "sources";
+        const StoreStatus status = libraryBlocked_ ? libraryBlockedStatus_
+                                   : preferencesBlocked_ ? preferencesBlockedStatus_
+                                                         : sourcesBlockedStatus_;
+        const std::string& why = libraryBlocked_ ? libraryBlockedError_
+                                 : preferencesBlocked_ ? preferencesBlockedError_
+                                                       : sourcesBlockedError_;
+        reject(out, status, blockedMessage(store, status, why, "reset it"));
         return;
     }
     if (!directory_.durable) {
@@ -497,18 +559,35 @@ void StateWorker::executeFlush(StateResult& out) {
     // clears a store an earlier failed save left uncertain.
     persistLibrary(std::make_shared<LibraryStore>(*library_), out);
     if (out.outcome != StateOutcome::Applied) return;
+    if (preferencesUncertain_ || preferencesStatus_ != StoreStatus::Absent) {
+        persistPreferences(std::make_shared<LibraryStore>(*library_), out);
+        if (out.outcome != StateOutcome::Applied) return;
+    }
     persistSources(std::make_shared<SourcesModel>(*sources_), out);
 }
 
 void StateWorker::executeReset(StateResult& out) {
     bool cleared = false;
     if (libraryBlocked_ || libraryUncertain_) {
-        library_ = std::make_shared<LibraryStore>();
+        auto reset = std::make_shared<LibraryStore>(*library_);
+        reset->resetEntries();
+        library_ = std::move(reset);
         libraryStatus_ = StoreStatus::Absent;
         libraryBlocked_ = false;
         libraryUncertain_ = false;
         libraryBlockedStatus_ = StoreStatus::Absent;
         libraryBlockedError_.clear();
+        cleared = true;
+    }
+    if (preferencesBlocked_ || preferencesUncertain_) {
+        auto reset = std::make_shared<LibraryStore>(*library_);
+        reset->resetPreferences();
+        library_ = std::move(reset);
+        preferencesStatus_ = StoreStatus::Absent;
+        preferencesBlocked_ = false;
+        preferencesUncertain_ = false;
+        preferencesBlockedStatus_ = StoreStatus::Absent;
+        preferencesBlockedError_.clear();
         cleared = true;
     }
     if (sourcesBlocked_ || sourcesUncertain_) {
@@ -555,12 +634,53 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
     out.outcome = outcomeForFailedWrite(out.status);
     out.error = error;
     if (out.outcome == StateOutcome::DurabilityUncertain) {
-        // The rename may have landed. Adopting the file's own state is what
+        // The rename may have landed. Adopting the file's own entries is what
         // keeps the next mutation from overwriting a change that is already
-        // on disk, and the store refuses mutations until flush() verifies it.
-        library_ = std::make_shared<LibraryStore>(failure.committed);
+        // on disk; preferences stay with their independent sidecar.
+        auto adopted = std::make_shared<LibraryStore>(failure.committed);
+        adopted->replacePreferences(library_->preferences());
+        library_ = std::move(adopted);
         libraryUncertain_ = true;
         libraryBlockedError_ = out.error;
+    }
+}
+
+void StateWorker::persistPreferences(std::shared_ptr<LibraryStore> candidate, StateResult& out) {
+    if (!directory_.durable) {
+        library_ = std::move(candidate);
+        out.outcome = StateOutcome::SessionOnly;
+        out.status = StoreStatus::Ok;
+        out.error = kSessionOnlyReason;
+        return;
+    }
+    std::string error;
+    if (candidate->savePreferences(preferencesPath(), error)) {
+        preferencesStatus_ = candidate->preferencesStatus();
+        library_ = std::move(candidate);
+        preferencesUncertain_ = false;
+        out.outcome = StateOutcome::Applied;
+        out.status = StoreStatus::Ok;
+        return;
+    }
+    const PreferencesSaveFailure failure =
+        classifyPreferencesSaveFailure(preferencesPath(), *library_);
+    out.status = failure.status;
+    out.outcome = outcomeForFailedWrite(out.status);
+    out.error = error;
+    if (out.outcome == StateOutcome::DurabilityUncertain) {
+        // Adopt the sidecar's own preference list while keeping the committed
+        // library entries untouched; the store blocks preference mutations
+        // until flush() verifies it. If the sidecar cannot be read back, the
+        // attempted state is what the rename most likely published.
+        if (failure.committedKnown) {
+            auto adopted = std::make_shared<LibraryStore>(*library_);
+            adopted->replacePreferences(failure.committedPreferences);
+            library_ = std::move(adopted);
+        } else {
+            library_ = std::move(candidate);
+        }
+        preferencesUncertain_ = true;
+        preferencesBlockedError_ = out.error;
     }
 }
 
@@ -627,6 +747,22 @@ bool StateWorker::libraryUnavailable(StateResult& out) const {
     return false;
 }
 
+bool StateWorker::preferencesUnavailable(StateResult& out) const {
+    if (preferencesBlocked_) {
+        reject(out, preferencesBlockedStatus_,
+               blockedMessage("preferences", preferencesBlockedStatus_,
+                              preferencesBlockedError_, "reset it"));
+        return true;
+    }
+    if (preferencesUncertain_) {
+        reject(out, StoreStatus::DurabilityUncertain,
+               blockedMessage("preferences", StoreStatus::DurabilityUncertain,
+                              preferencesBlockedError_, "flush or reset it"));
+        return true;
+    }
+    return false;
+}
+
 bool StateWorker::sourcesUnavailable(StateResult& out) const {
     if (sourcesBlocked_) {
         reject(out, sourcesBlockedStatus_,
@@ -669,6 +805,10 @@ std::string StateWorker::blockedMessage(const char* store, StoreStatus status,
 
 std::string StateWorker::libraryPath() const {
     return directory_.path + "/" + kLibraryFile;
+}
+
+std::string StateWorker::preferencesPath() const {
+    return directory_.path + "/" + kPreferencesFile;
 }
 
 std::string StateWorker::sourcesPath() const {

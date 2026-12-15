@@ -107,6 +107,7 @@ public:
     static constexpr int64_t kResultTtlMs = 60'000;
 
     static constexpr const char* kLibraryFile = "library.json";
+    static constexpr const char* kPreferencesFile = "preferences.json";
     static constexpr const char* kSourcesFile = "sources.json";
 
     // `directory` comes from resolveStateDirectory(). durable == false means
@@ -125,9 +126,11 @@ public:
     StateRequestId removeSource(std::string sourceIdOrUri);
     StateRequestId checkpoint(ProgressUpdate update);
     StateRequestId complete(CompletionUpdate update);
-    // One proven track selection (or explicit subtitle Off), persisted on the
-    // same bounded, atomic library path as progress, with the same durability
-    // outcomes. Never submitted for a pending, refused or rolled-back choice.
+    // One proven track selection (or explicit subtitle Off), persisted in its
+    // own versioned sidecar on the same bounded, atomic write path, with the
+    // same durability outcomes. Never submitted for a pending, refused or
+    // rolled-back choice. A corrupt sidecar blocks preference writes without
+    // blocking links/progress.
     StateRequestId savePreference(TrackPreference preference);
     // Re-writes both stores from the committed state. This is the verification
     // step that clears a store left uncertain by a failed save; a store that
@@ -191,18 +194,21 @@ private:
     void executeReset(StateResult& out);
 
     void persistLibrary(std::shared_ptr<LibraryStore> candidate, StateResult& out);
+    void persistPreferences(std::shared_ptr<LibraryStore> candidate, StateResult& out);
     void persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out);
     // Publishes the answer for a request that touched the source list.
     void publishSourceCommit(const StateResult& result);
     void reject(StateResult& out, StoreStatus status, std::string error) const;
     // True when the store cannot be mutated; `out` is already rejected.
     bool libraryUnavailable(StateResult& out) const;
+    bool preferencesUnavailable(StateResult& out) const;
     bool sourcesUnavailable(StateResult& out) const;
     bool isStale(const std::string& id, uint64_t revision, StateResult& out) const;
     std::string validateIdentity(const std::string& id, const char* what) const;
     std::string blockedMessage(const char* store, StoreStatus status, const std::string& why,
                                const char* recovery) const;
     std::string libraryPath() const;
+    std::string preferencesPath() const;
     std::string sourcesPath() const;
     StateResult refusedResult(StateRequestId id, std::string error) const;
     void trimLocked();
@@ -215,16 +221,21 @@ private:
     std::shared_ptr<const LibraryStore> library_;
     std::shared_ptr<const SourcesModel> sources_;
     StoreStatus libraryStatus_ = StoreStatus::Absent;
+    StoreStatus preferencesStatus_ = StoreStatus::Absent;
     StoreStatus sourcesStatus_ = StoreStatus::Absent;
     bool libraryBlocked_ = false;
+    bool preferencesBlocked_ = false;
     bool sourcesBlocked_ = false;
     // A save failed without proving whether the rename landed: the attempted
     // state is committed and the store refuses mutations until flush().
     bool libraryUncertain_ = false;
+    bool preferencesUncertain_ = false;
     bool sourcesUncertain_ = false;
     StoreStatus libraryBlockedStatus_ = StoreStatus::Absent;
+    StoreStatus preferencesBlockedStatus_ = StoreStatus::Absent;
     StoreStatus sourcesBlockedStatus_ = StoreStatus::Absent;
     std::string libraryBlockedError_;
+    std::string preferencesBlockedError_;
     std::string sourcesBlockedError_;
     std::unordered_map<std::string, uint64_t> lastRevision_;
 
