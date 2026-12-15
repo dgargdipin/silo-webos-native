@@ -1343,3 +1343,26 @@ Device work is paused while the owner is watching TV: from here the tree is
 developed and verified on the host suite and the ARM cross build only, and
 `tools/device-batch.sh` is not run. Anything claimed for the TV stays as of the
 last batch (`3bf50af` installed and its QA passed before the pause).
+
+## 2026-12-15: source-review blockers H1 first half and H6 strict reader
+
+- **H1 first half** (`968afec`): `main.cpp` probes state-directory candidates
+  once at startup into a bounded vector and `buildState()` only copies it, so
+  `/state` no longer creates/chmods/writes/unlinks probe files on the frame
+  owner. The frame loop only calls `Application::setLibrary` when the committed
+  `shared_ptr` changes, and `Application::setLibrary` itself returns early for
+  the same pointer. Tests cover unchanged-pointer/no-refresh and repeated
+  `/state` candidate publication. Host suite + ARM cross build green.
+- **H6 strict range policy** (`aa4f555`): `RangeAvio::RangePolicy::Strict`
+  requires a known Content-Range total, a syntactically valid quoted strong
+  ETag, identity Content-Encoding, a pinned effective resource and sends
+  `If-Match` for the pinned validator on every request after the validated
+  initial window. Unquoted/weak/missing ETags are never promoted to Verified
+  even in the standard policy (legacy length-only stays Uncertain). Each
+  transfer now shares one absolute 60 s attempt budget with the retry backoff
+  instead of each request getting its own 60 s timeout. Range tests 44/44
+  passed; full unit run had only the known flaky subtitle-service timing case,
+  which passed on targeted rerun. ARM cross build requested after commit.
+- **Still queued from the source review**: H2/H3 (preference sink + sidecar
+  store), H4 typed refill recovery at the TV boundary, H5 idempotent
+  `PlatformClose`, M1/M2/M3/M4 fixes, then remaining P0 parity items.
