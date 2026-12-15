@@ -73,6 +73,7 @@ struct ResponseMeta {
     std::string contentRange;
     std::string etag;
     std::string lastModified;
+    std::string contentEncoding;
     int64_t contentLength = -1;
 };
 
@@ -166,10 +167,30 @@ std::string urlOriginWithoutUserinfo(const std::string& url) {
     return origin.substr(0, schemeEnd + 3) + origin.substr(at + 1);
 }
 
-// A validator is strong only without the W/ weakness marker: a weak one may
-// change for identical bytes, so it cannot stand in for an unknown length.
+// RFC 9110 8.8.3 entity-tag syntax with no weakness marker. A bare token, a
+// weak tag (W/"..."), surrounding whitespace or any embedded quote is not a
+// strong validator and must never upgrade an attempt to a verified identity.
 bool strongValidator(const std::string& etag) {
-    return !etag.empty() && etag.rfind("W/", 0) != 0;
+    if (etag.size() < 2 || etag.front() != '"' || etag.back() != '"') return false;
+    for (size_t i = 1; i + 1 < etag.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(etag[i]);
+        const bool etagc = c == 0x21 || (c >= 0x23 && c <= 0x7E) || c >= 0x80;
+        if (!etagc) return false;
+    }
+    return true;
+}
+
+// Content-Encoding is identity only when absent or explicitly "identity".
+// Any coding (gzip, br, ...) means the wire bytes are not the media bytes the
+// Content-Range/ETag describe.
+bool identityContentEncoding(const std::string& value) {
+    std::string v;
+    v.reserve(value.size());
+    for (char ch : value) {
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
+            v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return v.empty() || v == "identity";
 }
 
 size_t headerCb(char* p, size_t n, size_t m, void* u) {
@@ -194,6 +215,7 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
     if (low.rfind("content-range:", 0) == 0) hs->contentRange = value("content-range:");
     else if (low.rfind("etag:", 0) == 0) hs->etag = value("etag:");
     else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
+    else if (low.rfind("content-encoding:", 0) == 0) hs->contentEncoding = value("content-encoding:");
     else if (low.rfind("content-length:", 0) == 0) hs->contentLength = parseLength(value("content-length:"));
     return n * m;
 }
@@ -282,6 +304,8 @@ struct RangeImpl {
     // Transport policy of the locator open() was given, fixed there: a later
     // hop can never relax it.
     bool secure = false;
+    // Strict Ether direct-play policy (see RangeAvio::RangePolicy).
+    bool strict = false;
     std::string lastError;
 
     // ONE ATTEMPT-OWNED EASY HANDLE. Every window and every redirect hop
@@ -411,7 +435,6 @@ static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, kMaxRedirects);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
-    curl_easy_setopt(c, CURLOPT_TIMEOUT, 60L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
     // Only plain HTTP(S), and the locator's own scheme is a floor for every hop:
     // an https locator may not be redirected to http at any point of the chain.
@@ -428,7 +451,7 @@ static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
 static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
                           std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
                           std::string& detail, std::string& effective,
-                          const TransferControl& control) {
+                          const TransferControl& control, int64_t timeoutMs) {
     if (control.stop.stop_requested() ||
         (control.abort && control.abort->load())) {
         return FetchOutcome::Cancelled;
@@ -438,6 +461,22 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     if (!c) {
         detail = initDetail;
         return FetchOutcome::TerminalTransport;
+    }
+    // Strict direct-play policy: after the initial window has validated the
+    // pinned validator, every later request must carry it, so an origin cannot
+    // silently serve different bytes under the same range.
+    struct curl_slist* reqHeaders = nullptr;
+    if (im->strict && im->ranged) {
+        if (!strongValidator(im->etag)) {
+            detail = "strict range policy: missing or invalid pinned ETag for If-Match";
+            return FetchOutcome::TerminalTransport;
+        }
+        const std::string header = "If-Match: " + im->etag;
+        reqHeaders = curl_slist_append(nullptr, header.c_str());
+        if (!reqHeaders) {
+            detail = "curl_slist_append failed";
+            return FetchOutcome::TerminalTransport;
+        }
     }
     TransferSink sink;
     sink.meta = &meta;
@@ -456,7 +495,12 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     curl_easy_setopt(c, CURLOPT_HEADERDATA, &meta);
     curl_easy_setopt(c, CURLOPT_XFERINFODATA, &control);
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, reqHeaders);
+    const int64_t boundedMs = timeoutMs < 1 ? 1 : timeoutMs;
+    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)boundedMs);
     const CURLcode rc = curl_easy_perform(c);
+    curl_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist*)nullptr);
+    if (reqHeaders) curl_slist_free_all(reqHeaders);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
     char* effectiveUrl = nullptr;
     curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &effectiveUrl);
@@ -522,16 +566,27 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
     TransferControl control{im->stop, &im->abortTransfer};
     // Retry policy: at most kMaxAttempts attempts for the same byte range. The
     // wait between attempts doubles from 200 ms, capped at 1600 ms, and the
-    // whole retry window stays within kRetryBudgetNs so a dead origin cannot
-    // hang the attempt. A retry reuses the attempt-owned easy handle and the
-    // same Range and re-runs every response validation below.
+    // whole attempt (each transfer plus every backoff wait) stays within
+    // kAttemptBudgetNs so a dead or trickling origin cannot hang playback for
+    // one 60 s timeout per retry. A retry reuses the attempt-owned easy handle
+    // and the same Range and re-runs every response validation below.
     constexpr int kMaxAttempts = 4;
     constexpr int64_t kBackoffBaseMs = 200;
     constexpr int64_t kBackoffCapMs = 1600;
-    constexpr int64_t kRetryBudgetNs = 5 * 1000 * 1000 * 1000LL;
+    constexpr int64_t kAttemptBudgetNs = 60 * 1000 * 1000 * 1000LL;
     const int64_t retryBegan = steadyNs();
+    const int64_t retryDeadline = retryBegan + kAttemptBudgetNs;
     int attempts = 0;
     for (;;) {
+        const int64_t remainingNs = retryDeadline - steadyNs();
+        if (remainingNs <= 0) {
+            std::lock_guard<std::mutex> lk(im->m);
+            im->lastError = "range " + std::to_string(start) + "-" + std::to_string(end) +
+                            " failed after " + std::to_string(attempts) +
+                            " attempts: transfer budget exhausted";
+            error = im->lastError;
+            return AVERROR(EIO);
+        }
         ++attempts;
         std::vector<uint8_t> got;
         long http = 0;
@@ -539,8 +594,9 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
         std::string detail;
         std::string effective;
         const int64_t began = steadyNs();
+        const int64_t timeoutMs = (remainingNs + 999999) / 1000000;
         const FetchOutcome outcome =
-            fetch(im, start, end, got, http, meta, detail, effective, control);
+            fetch(im, start, end, got, http, meta, detail, effective, control, timeoutMs);
         const int64_t elapsed = steadyNs() - began;
 
         bool transient = false;
@@ -602,6 +658,25 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     if (!info.ok) {
                         return failTerminal("malformed Content-Range \"" +
                                             shortField(meta.contentRange) + "\"");
+                    }
+                    if (im->strict) {
+                        if (info.total < 0) {
+                            return failTerminal(
+                                "strict range policy: Content-Range total is unknown");
+                        }
+                        if (!strongValidator(meta.etag)) {
+                            return failTerminal(
+                                "strict range policy: " +
+                                std::string(meta.etag.empty()
+                                                ? std::string("ETag is missing")
+                                                : "ETag is not a quoted strong validator: " +
+                                                      shortField(meta.etag)));
+                        }
+                        if (!identityContentEncoding(meta.contentEncoding)) {
+                            return failTerminal(
+                                "strict range policy: Content-Encoding \"" +
+                                shortField(meta.contentEncoding) + "\" is not identity");
+                        }
                     }
                     if (info.start != start) {
                         return failTerminal("Content-Range start " + std::to_string(info.start) +
@@ -666,6 +741,9 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     const auto show = [](const std::string& url) {
                         return shortField(media::redactUri(url));
                     };
+                    if (im->strict && origin.empty()) {
+                        return failTerminal("strict range policy: effective resource origin is missing");
+                    }
                     if (!origin.empty()) {
                         // Transport policy again, after the transfer: the chain
                         // must never end on a scheme the locator did not
@@ -768,7 +846,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                 im->stats.lastTransientStatus = http > 0 ? (int)http : 0;
                 const int64_t shift = std::min(attempts - 1, 4);
                 delayMs = std::min<int64_t>(kBackoffBaseMs << shift, kBackoffCapMs);
-                const int64_t budgetLeft = kRetryBudgetNs - (steadyNs() - retryBegan);
+                const int64_t budgetLeft = retryDeadline - steadyNs();
                 if (attempts >= kMaxAttempts || budgetLeft <= delayMs * 1000 * 1000LL) {
                     // A 400 on a later window of a stream that was accepted
                     // means the origin stopped honouring this link, which on the
@@ -977,12 +1055,13 @@ RangeAvio::~RangeAvio() { close(); }
 
 void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
 
-bool RangeAvio::open(const std::string& url, std::string& error) {
+bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy policy) {
     close();
     auto* im = impl_.get();
     // The stop token belongs to the attempt and was set before open().
     const std::stop_token stop = im->stop;
     im->url = url;
+    im->strict = policy == RangePolicy::Strict;
     im->window.clear(); im->windowPos = 0; im->pos = 0;
     im->lastError.clear(); im->httpCode = 0; im->size = -1; im->ranged = false;
     im->cancelled = false; im->etag.clear(); im->lastModified.clear();
@@ -1125,7 +1204,7 @@ namespace player {
 RangeAvio::RangeAvio() : impl_(nullptr) {}
 RangeAvio::~RangeAvio() {}
 void RangeAvio::setStopToken(std::stop_token) {}
-bool RangeAvio::open(const std::string&, std::string& error) { error = "range-avio: libcurl not linked"; return false; }
+bool RangeAvio::open(const std::string&, std::string& error, RangePolicy) { error = "range-avio: libcurl not linked"; return false; }
 void RangeAvio::close() {}
 void RangeAvio::releaseContext() {}
 int RangeAvio::httpCode() const { return 0; }

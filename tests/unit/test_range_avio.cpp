@@ -128,11 +128,17 @@ struct Server {
         truncateAlways = true;
     }
 
+    std::vector<std::string> capturedIfMatches() {
+        std::lock_guard<std::mutex> lk(m);
+        return ifMatchHeaders;
+    }
+
     int listenFd = -1;
     uint16_t port = 0;
     std::atomic<bool> stop{false};
     std::thread th;
     std::vector<uint8_t> data;
+    std::vector<std::string> ifMatchHeaders;
     // Keep-alive endpoint /keepalive.mkv: how many TCP connections it served
     // and a simulated handshake cost paid once per connection.
     std::atomic<int> tcpConnections{0};
@@ -169,7 +175,7 @@ private:
             if (n <= 0) return;
             req.append(buf, (size_t)n);
         }
-        std::string path, rangeHdr;
+        std::string path, rangeHdr, ifMatchHdr;
         {
             auto sp1 = req.find(' ');
             auto sp2 = req.find(' ', sp1 + 1);
@@ -182,11 +188,20 @@ private:
                 rangeHdr = req.substr(rp + 7, e - (rp + 7));
                 while (!rangeHdr.empty() && rangeHdr.front() == ' ') rangeHdr.erase(rangeHdr.begin());
             }
+            auto ip = low.find("\nif-match:");
+            if (ip != std::string::npos) {
+                auto e = req.find_first_of("\r\n", ip + 10);
+                if (e == std::string::npos) e = req.size();
+                ifMatchHdr = req.substr(ip + 10, e - (ip + 10));
+                while (!ifMatchHdr.empty() && ifMatchHdr.front() == ' ') ifMatchHdr.erase(ifMatchHdr.begin());
+                while (!ifMatchHdr.empty() && ifMatchHdr.back() == ' ') ifMatchHdr.pop_back();
+            }
         }
         int reqNo = 0;
         {
             std::lock_guard<std::mutex> lk(m);
             reqNo = ++requests;
+            ifMatchHeaders.push_back(ifMatchHdr);
             cv.notify_all();
         }
         const int64_t total = (int64_t)data.size();
@@ -548,6 +563,38 @@ private:
         }
         if (fileLike) {
             serveWindow("", total);
+            return;
+        }
+        if (path == "/strict.mkv") {
+            if (s > 0 && ifMatchHdr != "\"strict-1\"") {
+                sendAll(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            serveWindow("ETag: \"strict-1\"\r\nContent-Encoding: identity\r\n", total);
+            return;
+        }
+        if (path == "/strict412.mkv") {
+            if (s > 0) {
+                sendAll(fd, "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                return;
+            }
+            serveWindow("ETag: \"strict-1\"\r\n", total);
+            return;
+        }
+        if (path == "/strict-unquoted.mkv") {
+            serveWindow("ETag: strict-1\r\n", total);
+            return;
+        }
+        if (path == "/strict-weak.mkv") {
+            serveWindow("ETag: W/\"strict-1\"\r\n", total);
+            return;
+        }
+        if (path == "/strict-gzip.mkv") {
+            serveWindow("ETag: \"strict-1\"\r\nContent-Encoding: gzip\r\n", total);
+            return;
+        }
+        if (path == "/unquoted.mkv") {
+            serveWindow("ETag: strict-1\r\n", total);
             return;
         }
         if (path == "/weak.mkv") {
@@ -1523,6 +1570,109 @@ TEST_CASE("range-avio: cancellation during a backoff wait returns cancelled") {
     CHECK(afterStopMs >= 0);
     CHECK(afterStopMs < 250);
     CHECK(srv.requestCount() == 4);
+}
+
+TEST_CASE("range-avio: strict policy pins a quoted strong ETag and sends If-Match after the first window") {
+    const std::vector<uint8_t> payload = syntheticPayload();
+    Server srv(payload);
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/strict.mkv", err, player::RangeAvio::RangePolicy::Strict));
+    CHECK(avio.ranged());
+    CHECK(avio.identityStrength() == media::IdentityStrength::Verified);
+    CHECK_FALSE(avio.resourceIdentity().empty());
+    auto* pb = avio.context();
+    std::vector<uint8_t> buf(64 * 1024);
+    int64_t need = 2 * kWin + 4096;
+    int64_t off = 0;
+    while (need > 0) {
+        const int want = (int)std::min<int64_t>(need, (int64_t)buf.size());
+        const int got = avio_read(pb, buf.data(), want);
+        REQUIRE(got == want);
+        REQUIRE(std::memcmp(buf.data(), payload.data() + off, (size_t)want) == 0);
+        need -= got;
+        off += got;
+    }
+    const std::vector<std::string> headers = srv.capturedIfMatches();
+    REQUIRE(headers.size() >= 2);
+    CHECK(headers[0].empty());
+    for (size_t i = 1; i < headers.size(); ++i) CHECK(headers[i] == "\"strict-1\"");
+}
+
+TEST_CASE("range-avio: strict policy rejects an origin without quoted strong ETag, identity encoding or known total") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    std::string err;
+    SUBCASE("unquoted ETag") {
+        player::RangeAvio avio;
+        CHECK_FALSE(avio.open(srv.base() + "/strict-unquoted.mkv", err,
+                             player::RangeAvio::RangePolicy::Strict));
+        INFO(err);
+        CHECK(err.find("quoted strong validator") != std::string::npos);
+    }
+    SUBCASE("missing ETag") {
+        player::RangeAvio avio;
+        CHECK_FALSE(avio.open(srv.base() + "/file.mkv", err,
+                             player::RangeAvio::RangePolicy::Strict));
+        INFO(err);
+        CHECK(err.find("ETag is missing") != std::string::npos);
+    }
+    SUBCASE("weak ETag") {
+        player::RangeAvio avio;
+        CHECK_FALSE(avio.open(srv.base() + "/strict-weak.mkv", err,
+                             player::RangeAvio::RangePolicy::Strict));
+        INFO(err);
+        CHECK(err.find("quoted strong validator") != std::string::npos);
+    }
+    SUBCASE("non-identity Content-Encoding") {
+        player::RangeAvio avio;
+        CHECK_FALSE(avio.open(srv.base() + "/strict-gzip.mkv", err,
+                             player::RangeAvio::RangePolicy::Strict));
+        INFO(err);
+        CHECK(err.find("Content-Encoding") != std::string::npos);
+        CHECK(err.find("not identity") != std::string::npos);
+    }
+    SUBCASE("unknown total") {
+        player::RangeAvio avio;
+        CHECK_FALSE(avio.open(srv.base() + "/nostartotal.mkv", err,
+                             player::RangeAvio::RangePolicy::Strict));
+        INFO(err);
+        CHECK(err.find("total is unknown") != std::string::npos);
+    }
+}
+
+TEST_CASE("range-avio: strict policy treats a failed If-Match as terminal without retries") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/strict412.mkv", err, player::RangeAvio::RangePolicy::Strict));
+    auto* pb = avio.context();
+    const int64_t target = 2 * kWin;
+    REQUIRE(avio_seek(pb, target, SEEK_SET) == target);
+    uint8_t buf[1024];
+    CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+    INFO(avio.lastError());
+    CHECK(avio.lastError().find("412") != std::string::npos);
+    const player::RangeAvio::Stats st = avio.stats();
+    CHECK(st.retries == 0);
+    CHECK(st.transientFailures == 0);
+    CHECK(srv.requestCount() == 2);
+}
+
+TEST_CASE("range-avio: standard policy keeps an unquoted ETag unverified, never verified") {
+    Server srv(syntheticPayload());
+    REQUIRE(srv.start());
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(srv.base() + "/unquoted.mkv", err));
+    CHECK(avio.identityStrength() == media::IdentityStrength::Uncertain);
+    CHECK(avio.resourceIdentity().empty());
+    CHECK(avio.uncertainIdentity().size() == 64);
 }
 
 #endif

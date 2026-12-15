@@ -45,6 +45,14 @@ struct RangeImpl;
 // separately; the host tests only cover loopback HTTP.
 class RangeAvio {
 public:
+    // Standard keeps the legacy/manual-link identity rules (a weak or missing
+    // validator with a known total stays "uncertain", never "verified"). Strict
+    // is the Ether direct-play reader policy: every accepted window requires a
+    // known total, a syntactically valid quoted strong ETag and identity
+    // Content-Encoding, and every request after the validated initial window
+    // carries If-Match for the pinned validator. A non-conforming origin fails
+    // closed instead of being promoted to a verified direct-play identity.
+    enum class RangePolicy { Standard, Strict };
     RangeAvio();
     ~RangeAvio();
     RangeAvio(const RangeAvio&) = delete;
@@ -55,7 +63,8 @@ public:
     // which is thread-safe. A token that is already requested keeps every
     // later transfer cancelled (a cancelled attempt cannot be resumed).
     void setStopToken(std::stop_token stop);
-    bool open(const std::string& url, std::string& error);
+    bool open(const std::string& url, std::string& error,
+              RangePolicy policy = RangePolicy::Standard);
     void close();
     void releaseContext(); // AVIOContext ownership transferred (FFmpeg owns/frees it)
     AVIOContext* context() { return ctx_; }
