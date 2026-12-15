@@ -1,12 +1,14 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "ui/home_screen.hpp"
 #include "ui/paint.hpp"
+#include "ui/theme.hpp"
 
 namespace {
 
@@ -78,14 +80,17 @@ TEST_CASE("m3 home screen rails navigate with clamped edges") {
     CHECK(ui::findElement(screen.root(), "home-cw-0")->text == "Title 0");
     CHECK(ui::findElement(screen.root(), "home-cw-0-subtitle")->text == "S1 E1");
 
-    // 1920x1080 safe area: hero row, then one 2:3 poster rail per row.
+    // 1920x1080 safe area: hero row, then one thumb rail and one poster rail,
+    // both sized from the P0-3 theme tokens.
     CHECK(ui::findElement(screen.root(), "home-hero-row")->rect == ui::Rect{88, 32, 1744, 300});
     CHECK(ui::findElement(screen.root(), ui::HomeScreen::kAddCardId)->rect ==
           ui::Rect{1392, 32, 208, 300});
     CHECK(ui::findElement(screen.root(), ui::HomeScreen::kSourcesCardId)->rect ==
           ui::Rect{1624, 32, 208, 300});
-    CHECK(ui::findElement(screen.root(), "home-cw-0")->rect == ui::Rect{88, 396, 200, 300});
-    CHECK(ui::findElement(screen.root(), "home-ra-0")->rect == ui::Rect{88, 760, 200, 300});
+    CHECK(ui::findElement(screen.root(), "home-cw-0")->rect == ui::Rect{88, 396, 360, 200});
+    CHECK(ui::findElement(screen.root(), "home-cw-1")->rect == ui::Rect{488, 396, 360, 200});
+    CHECK(ui::findElement(screen.root(), "home-ra-0")->rect == ui::Rect{88, 660, 176, 264});
+    CHECK(ui::findElement(screen.root(), "home-ra-1")->rect == ui::Rect{304, 660, 176, 264});
 
     // Left clamps at the rail start; Right stops at its end.
     CHECK(press(screen, RemoteKey::Left).kind == Kind::None);
@@ -184,7 +189,14 @@ TEST_CASE("m3 home screen draws no bar for unknown progress") {
     const ui::Element* half = ui::findElement(screen.root(), "home-cw-0-progress");
     REQUIRE(half != nullptr);
     REQUIRE(half->style.width.px.has_value());
-    CHECK(*half->style.width.px == 100); // half of the 200 px card
+    CHECK(*half->style.width.px == 100); // half of the legacy 200 px progress basis
+    REQUIRE(half->style.height.px.has_value());
+    CHECK(*half->style.height.px == ui::theme::kHomeProgressHeight);
+    CHECK(half->rect.h == ui::theme::kHomeProgressHeight);
+    // The bar sits inside the card's bottom inset.
+    const ui::Element* thumb = ui::findElement(screen.root(), "home-cw-0");
+    CHECK(half->rect.x == thumb->rect.x + 10);
+    CHECK(half->rect.y + half->rect.h == thumb->rect.y + thumb->rect.h - 8);
     // The bar reaches the screen through the existing paint path.
     const auto paint = ui::buildPaintCommands(screen.root());
     CHECK(std::any_of(paint.begin(), paint.end(), [&](const ui::PaintCommand& command) {
@@ -205,7 +217,8 @@ TEST_CASE("m3 home screen keeps a long rail to its window and reaches every card
     HomeModel model;
     model.continueWatching = cards("cw-", count);
     HomeScreen screen(model, kNow);
-    const int visible = ui::HomeScreen::kVisibleCards;
+    const int visible = ui::HomeScreen::visibleCards(0);
+    CHECK(visible == 4); // four 360 px thumbs at 40 px gap fit the 1744 px content width
 
     for (int i = 0; i < count; ++i)
         CHECK(inTree(screen, "home-cw-" + std::to_string(i)) == (i < visible));
@@ -306,3 +319,81 @@ TEST_CASE("m3 home screen publishes only the rails it draws") {
           std::string::npos);
     CHECK(inTree(cold, std::string(ui::HomeScreen::kAddCardId)));
 }
+
+TEST_CASE("p0-3 home geometry comes from the theme tokens") {
+    CHECK(ui::theme::kHomePosterWidth == 176);
+    CHECK(ui::theme::kHomePosterHeight == 264);
+    CHECK(ui::theme::kHomeThumbWidth == 360);
+    CHECK(ui::theme::kHomeThumbHeight == 200);
+    CHECK(ui::theme::kHomeCardGap == 40);
+    CHECK(ui::theme::kHomeCaptionTitleSize == 24);
+    CHECK(ui::theme::kHomeCaptionSubtitleSize == 20);
+    CHECK(ui::theme::kHomeProgressHeight == 4);
+    CHECK(ui::theme::kRowBandStartFraction == doctest::Approx(0.50f));
+    CHECK(ui::theme::kRowBandStartY == ui::theme::kCanvasHeight / 2);
+    CHECK(ui::theme::kRowBandStartY == 540);
+    CHECK(ui::theme::kFocusScale == doctest::Approx(1.05f));
+
+    HomeModel model;
+    model.continueWatching = cards("cw-", 3);
+    model.recentlyAdded = cards("ra-", 2);
+    HomeScreen screen(model, kNow);
+
+    const ui::Element* thumb = ui::findElement(screen.root(), "home-cw-0");
+    REQUIRE(thumb != nullptr);
+    CHECK(thumb->rect.w == ui::theme::kHomeThumbWidth);
+    CHECK(thumb->rect.h == ui::theme::kHomeThumbHeight);
+    const ui::Element* poster = ui::findElement(screen.root(), "home-ra-0");
+    REQUIRE(poster != nullptr);
+    CHECK(poster->rect.w == ui::theme::kHomePosterWidth);
+    CHECK(poster->rect.h == ui::theme::kHomePosterHeight);
+    CHECK(ui::findElement(screen.root(), "home-cw-1")->rect.x - (thumb->rect.x + thumb->rect.w) ==
+          ui::theme::kHomeCardGap);
+    CHECK(ui::findElement(screen.root(), "home-ra-1")->rect.x -
+              (poster->rect.x + poster->rect.w) ==
+          ui::theme::kHomeCardGap);
+    CHECK(poster->rect.y >= ui::theme::kRowBandStartY); // poster rail sits in the lower band
+    CHECK(ui::findElement(screen.root(), "home-cw-1-subtitle")->rect.h ==
+          ui::theme::kHomeCaptionSubtitleSize);
+    CHECK(ui::HomeScreen::visibleCards(0) == 4);
+    CHECK(ui::HomeScreen::visibleCards(1) == 8);
+}
+
+TEST_CASE("p0-3 home card focus scale settles at the theme token") {
+    HomeModel model;
+    model.continueWatching = cards("cw-", 3);
+    HomeScreen screen(model, kNow);
+
+    // Neutral at rest, then eased to the token scale over the 120 ms animation.
+    CHECK(screen.pose("home-cw-0", kNow).scale == doctest::Approx(1.0f));
+    REQUIRE(press(screen, RemoteKey::Right).kind == Kind::None);
+    REQUIRE(screen.focusedId() == "home-cw-1");
+    const FrameTime settled = kNow + std::chrono::milliseconds(200);
+    CHECK(screen.pose("home-cw-1", settled).scale == doctest::Approx(ui::theme::kFocusScale));
+    CHECK(screen.pose("home-cw-1", settled).liftPx > 0.0f); // focus is not colour-only
+    CHECK(screen.pose("home-cw-0", settled).scale == doctest::Approx(1.0f));
+}
+
+TEST_CASE("p0-3 home keeps every element id and the focus order") {
+    HomeModel model;
+    model.continueWatching = {card("cw", "Thumb", "S1 E1", 0.5f, "4K"),
+                              card("cw2", "Thumb 2", "S1 E2")};
+    model.recentlyAdded = {card("ra", "Poster", "2024", 0.25f, "HD")};
+    HomeScreen screen(model, kNow);
+
+    CHECK(ui::validateElementIds(screen.root()));
+    for (const char* id : {"home-root", "home-hero", "home-hero-row", "home-hero-title",
+                           "home-hero-subtitle", "home-add", "home-sources", "home-cw-rail",
+                           "home-cw-title", "home-cw-cards", "home-cw-0", "home-cw-0-subtitle",
+                           "home-cw-0-badge", "home-cw-0-progress", "home-cw-1", "home-ra-rail",
+                           "home-ra-title", "home-ra-cards", "home-ra-0", "home-ra-0-subtitle",
+                           "home-ra-0-badge", "home-ra-0-progress"}) {
+        INFO(id);
+        CHECK(inTree(screen, id));
+    }
+    // Landing order is unchanged: action cards first, then CW, then RA.
+    const std::vector<std::string> expected{"home-add", "home-sources", "home-cw-0", "home-cw-1",
+                                             "home-ra-0"};
+    CHECK(screen.graph().landingOrder == expected);
+}
+

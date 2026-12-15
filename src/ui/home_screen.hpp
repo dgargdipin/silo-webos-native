@@ -39,8 +39,9 @@ public:
     // (where links are managed). Neither is a rail.
     static constexpr std::string_view kAddCardId = "home-add";
     static constexpr std::string_view kSourcesCardId = "home-sources";
-    // Cards per rail laid out at once; a longer rail scrolls with focus.
-    static constexpr int kVisibleCards = 7;
+    // Cards per rail that fit the 1744 px content width for that rail's card
+    // token; a longer rail scrolls with focus.
+    static int visibleCards(int railIndex);
 
     struct Result {
         enum class Kind { None, Open, AddSource, Sources, Back };
@@ -58,7 +59,7 @@ public:
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
-    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+    FocusPose pose(std::string_view id, FrameTime now) const;
 
     Result handleKey(RemoteKey key, FrameTime now);
 

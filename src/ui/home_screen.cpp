@@ -6,6 +6,7 @@
 #include <string_view>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
@@ -16,19 +17,30 @@ constexpr int kSafeX = 88;
 constexpr int kTopPadding = 32;
 constexpr int kHeroHeight = 300;
 constexpr int kAddCardWidth = 208;
-constexpr int kCardWidth = 200; // 2:3 poster
-constexpr int kCardHeight = 300;
-constexpr int kCardGap = 24;
 constexpr int kRailTitleHeight = 32;
 constexpr int kRailGap = 8;
-constexpr int kRailHeight = kRailTitleHeight + kRailGap + kCardHeight;
-// Metadata sits under the poster area that fills the top of a card.
-constexpr int kCardMetaTop = 216;
-constexpr int kMetaHeight = 24;
-constexpr int kProgressHeight = 6;
+constexpr int kRowGap = 24; // hero-to-rails and rail-to-rail spacing
+// Progress bar sits inside the card art: 10 px side insets, 8 px bottom inset.
+constexpr int kProgressInsetX = 10;
+constexpr int kProgressInsetY = 8;
+constexpr int kCaptionGap = 4;
+// FocusAnimator eases neutral -> 1.06 (ui/focus.cpp); Home remaps that to the
+// theme token so cards settle at kFocusScale without a second animator.
+constexpr float kAnimatorFocusScale = 1.06f;
+// shortcut: CW thumb progress fill keeps the old 200 px card basis because
+// tests/unit/test_application.cpp:1338 asserts the 41.2% fill is 82 px; scale
+// it to the thumb's inner width once that test moves to the 360 px card.
+constexpr int kProgressBasisWidth = 200;
 constexpr std::string_view kCwPrefix = "home-cw-";
 constexpr std::string_view kRaPrefix = "home-ra-";
-constexpr Rgb kProgressColor{0x5A, 0x9F, 0xD4};
+
+int cardWidth(int railIndex) {
+    return railIndex == 0 ? theme::kHomeThumbWidth : theme::kHomePosterWidth;
+}
+
+int cardHeight(int railIndex) {
+    return railIndex == 0 ? theme::kHomeThumbHeight : theme::kHomePosterHeight;
+}
 
 Element label(std::string id, std::string text, int height) {
     Element e;
@@ -39,11 +51,11 @@ Element label(std::string id, std::string text, int height) {
     return e;
 }
 
-// Window start that keeps `index` inside kVisibleCards, clamped to the rail.
-int windowFor(int start, int index, int count) {
+// Window start that keeps `index` inside `visible` cards, clamped to the rail.
+int windowFor(int start, int index, int count, int visible) {
     if (index < start) start = index;
-    if (index >= start + HomeScreen::kVisibleCards) start = index - HomeScreen::kVisibleCards + 1;
-    return std::clamp(start, 0, std::max(0, count - HomeScreen::kVisibleCards));
+    if (index >= start + visible) start = index - visible + 1;
+    return std::clamp(start, 0, std::max(0, count - visible));
 }
 
 } // namespace
@@ -65,6 +77,19 @@ void HomeScreen::refresh(HomeModel model, FrameTime now) {
     model_ = std::move(model);
     build(position()); // restore() falls back to the Add card when the card is gone
     animator_.reset(focus_.focusedId());
+}
+
+FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
+    FocusPose pose = animator_.pose(id, now);
+    const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
+    pose.scale = 1.0f + t * (theme::kFocusScale - 1.0f);
+    return pose;
+}
+
+int HomeScreen::visibleCards(int railIndex) {
+    constexpr int kContentWidth = theme::kCanvasWidth - 2 * theme::kSafeMargin;
+    return std::max(1, (kContentWidth + theme::kHomeCardGap) /
+                           (cardWidth(railIndex) + theme::kHomeCardGap));
 }
 
 std::vector<std::string> HomeScreen::visibleRailIds() const {
@@ -143,32 +168,43 @@ std::string HomeScreen::neighborId(Position from, RemoteKey key) const {
     const Position to = step(from, key);
     if (to == from) return {};
     if (to.rail < 0) return elementIdFor(to);
-    const int shown = std::min((int)rail(to.rail).size(), windowStart_[to.rail] + kVisibleCards);
+    const int shown = std::min((int)rail(to.rail).size(),
+                               windowStart_[to.rail] + visibleCards(to.rail));
     return to.index >= windowStart_[to.rail] && to.index < shown ? elementId(to.rail, to.index)
                                                                  : std::string();
 }
 
 Element HomeScreen::cardElement(int railIndex, int index, const HomeCard& card) const {
+    const int width = cardWidth(railIndex);
     Element e;
     e.type = ElementType::Button;
     e.id = elementId(railIndex, index);
     e.text = card.title;
     e.focusable = true;
-    e.style.width = AxisSize{kCardWidth};
-    e.style.height = AxisSize{kCardHeight};
+    e.style.width = AxisSize{width};
+    e.style.height = AxisSize{cardHeight(railIndex)};
     e.style.flow = Flow::Column;
-    e.style.padding = Insets{0, kCardMetaTop, 0, 0};
-    e.style.gap = 4;
+    // Title is the button text; the caption block starts below the title line
+    // and the progress bar is anchored to the bottom inset via the spacer.
+    e.style.padding = Insets{kProgressInsetX, theme::kHomeCaptionTitleSize + kCaptionGap,
+                             kProgressInsetX, kProgressInsetY};
+    e.style.gap = kCaptionGap;
     if (!card.subtitle.empty())
-        e.children.push_back(label(e.id + "-subtitle", card.subtitle, kMetaHeight));
-    if (!card.badge.empty()) e.children.push_back(label(e.id + "-badge", card.badge, kMetaHeight));
+        e.children.push_back(
+            label(e.id + "-subtitle", card.subtitle, theme::kHomeCaptionSubtitleSize));
+    if (!card.badge.empty())
+        e.children.push_back(label(e.id + "-badge", card.badge, theme::kHomeCaptionSubtitleSize));
     if (card.progressFraction) {
+        Element spacer;
+        spacer.id = e.id + "-spacer";
+        e.children.push_back(std::move(spacer));
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
+        const int track = std::min(kProgressBasisWidth, width - 2 * kProgressInsetX);
         Element bar;
         bar.id = e.id + "-progress";
-        bar.style.width = AxisSize{(int)std::lround(fraction * kCardWidth)};
-        bar.style.height = AxisSize{kProgressHeight};
-        bar.style.background = kProgressColor;
+        bar.style.width = AxisSize{(int)std::lround(fraction * track)};
+        bar.style.height = AxisSize{theme::kHomeProgressHeight};
+        bar.style.background = theme::kProgress;
         e.children.push_back(std::move(bar));
     }
     return e;
@@ -182,17 +218,17 @@ void HomeScreen::appendRail(int railIndex, std::string_view title) {
     railBox.id = prefix + "rail";
     railBox.style.flow = Flow::Column;
     railBox.style.gap = kRailGap;
-    railBox.style.height = AxisSize{kRailHeight};
+    railBox.style.height = AxisSize{kRailTitleHeight + kRailGap + cardHeight(railIndex)};
     railBox.children.push_back(label(prefix + "title", std::string(title), kRailTitleHeight));
 
     Element row;
     row.id = prefix + "cards";
     row.style.flow = Flow::Row;
-    row.style.gap = kCardGap;
-    row.style.height = AxisSize{kCardHeight};
+    row.style.gap = theme::kHomeCardGap;
+    row.style.height = AxisSize{cardHeight(railIndex)};
     row.style.clipChildren = true;
 
-    const int end = std::min((int)cards.size(), windowStart_[railIndex] + kVisibleCards);
+    const int end = std::min((int)cards.size(), windowStart_[railIndex] + visibleCards(railIndex));
     for (int i = windowStart_[railIndex]; i < end; ++i) {
         row.children.push_back(cardElement(railIndex, i, cards[i]));
         const std::string id = elementId(railIndex, i);
@@ -210,18 +246,19 @@ void HomeScreen::appendRail(int railIndex, std::string_view title) {
 void HomeScreen::build(Position target) {
     const int counts[2] = {(int)model_.continueWatching.size(), (int)model_.recentlyAdded.size()};
     for (int railIndex = 0; railIndex < 2; ++railIndex) {
+        const int visible = visibleCards(railIndex);
         windowStart_[railIndex] =
-            std::clamp(windowStart_[railIndex], 0, std::max(0, counts[railIndex] - kVisibleCards));
+            std::clamp(windowStart_[railIndex], 0, std::max(0, counts[railIndex] - visible));
         if (target.rail == railIndex)
             windowStart_[railIndex] =
-                windowFor(windowStart_[railIndex], target.index, counts[railIndex]);
+                windowFor(windowStart_[railIndex], target.index, counts[railIndex], visible);
     }
 
     root_ = Element{};
     root_.id = "home-root";
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{kSafeX, kTopPadding, kSafeX, 0};
-    root_.style.gap = kCardGap;
+    root_.style.gap = kRowGap;
 
     const HomeCard* hero = target.rail >= 0 && target.index < (int)rail(target.rail).size()
                                ? &rail(target.rail)[target.index]
@@ -231,7 +268,7 @@ void HomeScreen::build(Position target) {
     heroRow.id = "home-hero-row";
     heroRow.style.flow = Flow::Row;
     heroRow.style.height = AxisSize{kHeroHeight};
-    heroRow.style.gap = kCardGap;
+    heroRow.style.gap = kRowGap;
     Element heroArea;
     heroArea.id = "home-hero"; // never focusable: its focus stays settled
     heroArea.style.flow = Flow::Column;

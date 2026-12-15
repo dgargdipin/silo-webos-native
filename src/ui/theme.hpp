@@ -30,6 +30,22 @@ inline constexpr int kTextBody = 28;
 inline constexpr int kTextClock = 32;
 inline constexpr int kTextTitle = 40;
 
+// Home row geometry (Apple parity spec P0-3): dense poster and thumb cards,
+// 40 px rail gap, two caption sizes and the in-art progress bar.
+inline constexpr int kHomePosterWidth = 176;
+inline constexpr int kHomePosterHeight = 264;
+inline constexpr int kHomeThumbWidth = 360;
+inline constexpr int kHomeThumbHeight = 200;
+inline constexpr int kHomeCardGap = 40;
+inline constexpr int kHomeCaptionTitleSize = 24;
+inline constexpr int kHomeCaptionSubtitleSize = 20;
+inline constexpr int kHomeProgressHeight = 4;
+// Row band starts at 50% of the canvas height (spec P0-3).
+inline constexpr float kRowBandStartFraction = 0.50f;
+inline constexpr int kRowBandStartY = static_cast<int>(kCanvasHeight * kRowBandStartFraction);
+// Card focus scale token (ruling 11: focus is scale + lift, not colour alone).
+inline constexpr float kFocusScale = 1.05f;
+
 // Colours. Every surface is opaque; the video plane shows through what a
 // screen never paints.
 inline constexpr Rgb kSurface{18, 18, 22};
