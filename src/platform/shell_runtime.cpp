@@ -10,6 +10,7 @@
 #include "media/redact.hpp"
 #include "platform/diagnostics.hpp"
 #include "ui/element.hpp"
+#include "ui/exit_confirm.hpp"
 #include "ui/layout.hpp"
 #include "ui/theme.hpp"
 
@@ -218,6 +219,7 @@ std::string ShellRuntime::etherProfileScope() const {
 }
 
 const ui::Element& ShellRuntime::activeRoot() const {
+    if (exitConfirm_) return exitConfirm_->root();
     if (route_ == "add-source" && addScreen_) return addScreen_->root();
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
     if (route_ == "search" && searchScreen_) return searchScreen_->root();
@@ -236,6 +238,7 @@ std::string ShellRuntime::homeFocusedId() const {
 }
 
 const std::string& ShellRuntime::activeFocusedId() const {
+    if (exitConfirm_) return exitConfirm_->focusedId();
     if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
@@ -1176,6 +1179,9 @@ const std::string& ShellRuntime::sourceStatus() const { return sourcesScreen_->s
 // The focus pose of the route that owns the screen. The add screen paints its
 // own focus visuals (its TextEntry already marks the caret), so it has none.
 ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
+    if (exitConfirm_) {
+        return [this, now](std::string_view id) { return exitConfirm_->pose(id, now); };
+    }
     if (route_ == "home") {
         return [this, now](std::string_view id) {
             if (id == kHomeSearchFocusedId || id == kHomeEtherSettingsFocusedId ||
@@ -1223,10 +1229,29 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     frame.textError = painter_.textError();
     return frame;
 }
+void ShellRuntime::stopAcceptingCommands() { closing_.store(true); }
+
+void ShellRuntime::requestNetworkStop() {
+    closing_.store(true);
+    if (catalogue_) catalogue_->requestStop();
+}
+
+bool ShellRuntime::shutdownSettled() const {
+    return !catalogue_ || catalogue_->stopped();
+}
+
+bool ShellRuntime::joinShutdownIfStopped() {
+    return !catalogue_ || catalogue_->joinIfStopped();
+}
+
 std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
                                   std::string& error) {
     constexpr std::size_t kMaxUriBytes = 2048;
     constexpr std::size_t kMaxCompletions = 256;
+    if (closing_.load()) {
+        error = "application is closing";
+        return 0;
+    }
     if (uri.size() > kMaxUriBytes) {
         error = "source uri too long";
         SILO_EVENT(EventCode::CommandRejected,
@@ -1351,6 +1376,22 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     }
     switch (cmd.op) {
         case CommandOp::Key: {
+            // The Home Exit confirmation is modal over the landing route.
+            if (exitConfirm_) {
+                switch (exitConfirm_->handleKey(cmd.key, now)) {
+                    case ui::ExitConfirm::Choice::Cancel:
+                        exitConfirm_.reset();
+                        break;
+                    case ui::ExitConfirm::Choice::Confirm:
+                        exitConfirm_.reset();
+                        exitConfirmed_ = true;
+                        break;
+                    case ui::ExitConfirm::Choice::None:
+                        break;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             // The player comes first: while it owns the input, its keys are
             // applied through it instead of the screen underneath. A key it
             // consumed but did not apply reports that with the reason, never a
@@ -1448,9 +1489,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         enterRoute("sources");
                         break;
                     case ui::HomeScreen::Result::Kind::Back:
-                        // Home is the landing route: Back asks the platform
-                        // to exit instead of trapping the viewer on it.
-                        exitRequested_ = true;
+                        // Home is the landing route: Back opens the native
+                        // Exit confirmation instead of trapping the viewer.
+                        if (!exitConfirmed_)
+                            exitConfirm_ = std::make_unique<ui::ExitConfirm>(now);
                         break;
                     case ui::HomeScreen::Result::Kind::None:
                         break;
@@ -1562,6 +1604,7 @@ bool ShellRuntime::enqueue(ui::RemoteKey key) {
 }
 
 void ShellRuntime::step(ui::FrameTime now) {
+    if (closing_.load()) return; // no work is admitted or applied during close
     // A source mutation's result is the store's, not this thread's guess: adopt
     // whatever the worker committed before this frame's commands run.
     adoptSourceCommits(now);

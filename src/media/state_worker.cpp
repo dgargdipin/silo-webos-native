@@ -223,6 +223,12 @@ void StateWorker::requestShutdown() {
     cv_.notify_all();
 }
 
+bool StateWorker::joinIfStopped() {
+    if (!exited_.load()) return false;
+    if (thread_.joinable()) thread_.join();
+    return true;
+}
+
 StateRequestId StateWorker::submit(Request request) {
     request.id = nextRequestId_.fetch_add(1);
     const StateRequestId id = request.id;
@@ -257,7 +263,10 @@ void StateWorker::run() {
     std::unique_lock<std::mutex> lock(mutex_);
     for (;;) {
         cv_.wait(lock, [this] { return !pending_.empty() || shuttingDown_; });
-        if (pending_.empty()) return; // shutdown requested and everything drained
+        if (pending_.empty()) {
+            exited_.store(true);
+            return; // shutdown requested and everything drained
+        }
         Request request = std::move(pending_.front());
         pending_.pop_front();
         cv_.notify_all();

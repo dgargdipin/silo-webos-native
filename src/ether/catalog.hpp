@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -117,6 +118,12 @@ public:
     std::uint64_t requestHome();
     std::uint64_t requestDetail(const std::string& contentId);
     void cancel(std::uint64_t requestId);
+    // Non-blocking network stop: cancels in-flight work and asks the worker to
+    // exit after its current transfer aborts. stopped()/joinIfStopped() are the
+    // bounded-shutdown hooks; the destructor still joins unconditionally.
+    void requestStop();
+    bool stopped() const { return exited_.load(); }
+    bool joinIfStopped();
     // Pops one completed result (newest last). Stale-scope results are dropped
     // by the worker and never appear here.
     std::optional<CatalogueResult> poll();
@@ -160,6 +167,7 @@ private:
     std::stop_source activeStop_;
     bool shuttingDown_ = false;
     std::thread thread_;
+    std::atomic<bool> exited_{false};
 };
 
 } // namespace ether

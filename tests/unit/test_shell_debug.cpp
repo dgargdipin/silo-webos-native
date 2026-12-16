@@ -1903,6 +1903,54 @@ TEST_CASE("m3 Back on the landing Home route requests the exit flow") {
     CHECK(rt.route() == "home");
 }
 
+TEST_CASE("m3 Home Exit confirmation: Cancel restores focus, Confirm proceeds once") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    REQUIRE(rt.route() == "home");
+    const std::string focusBefore = rt.focusedId();
+    REQUIRE_FALSE(rt.exitConfirmationPending());
+    REQUIRE_FALSE(rt.exitConfirmed());
+    REQUIRE_FALSE(rt.exitRequested());
+
+    // Back on Home opens the native confirmation focused on Cancel; the route
+    // and underlying focus are not changed while it is open.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.exitConfirmationPending());
+    CHECK(rt.exitRequested());
+    CHECK_FALSE(rt.exitConfirmed());
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "exit-confirm-cancel");
+    CHECK(rt.snapshot(0, 0).elements.front().id == "exit-confirm-root");
+
+    // Cancel (Back or the Cancel button) returns to the app with focus intact.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK_FALSE(rt.exitConfirmationPending());
+    CHECK_FALSE(rt.exitRequested());
+    CHECK_FALSE(rt.exitConfirmed());
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == focusBefore);
+
+    // Open again, move to Exit and confirm: the decision is reported once.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "exit-confirm-exit");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK_FALSE(rt.exitConfirmationPending());
+    CHECK(rt.exitConfirmed());
+    CHECK(rt.exitRequested());
+    CHECK(rt.route() == "home");
+    // A later Back cannot reopen the prompt after the one-way exit decision.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK_FALSE(rt.exitConfirmationPending());
+    CHECK(rt.exitConfirmed());
+}
+
 TEST_CASE("m3 setLibrary with the same committed pointer refreshes nothing") {
     const ui::FrameTime t0{};
     int evidenceCalls = 0;

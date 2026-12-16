@@ -52,6 +52,7 @@ extern "C" {
 #include "platform/debug_server.hpp"
 #include "platform/frame_metrics.hpp"
 #include "platform/playback_evidence.hpp"
+#include "platform/platform_close.hpp"
 #include "platform/shell_runtime.hpp"
 #include "platform/surface.hpp"
 #include "ui/shell_paint.hpp"
@@ -227,10 +228,20 @@ int main(int argc, char** argv) {
     text += " libass ";
     text += std::to_string(ass_library_version());
 #endif
+    platform::PlatformClose platformClose;
     platform::Surface surface;
+    // Native Close/fatal display loss only record the one-way request here;
+    // the blocking/bounded teardown runs later on the frame thread.
+    surface.setCloseHandler([&platformClose] {
+        platformClose.requestClose(platform::CloseReason::NativeClose);
+    });
+    surface.setFatalDisplayHandler([&platformClose] {
+        platformClose.requestClose(platform::CloseReason::FatalDisplayLoss);
+    });
     if (!surface.init(text)) {
         SILO_EVENT(platform::EventCode::AppSurfaceFailed, {.level = platform::Level::Fatal});
         std::cerr << "silo: surface init failed" << std::endl;
+        surface.close(); // deterministic partial-init cleanup (idempotent)
         return 1;
     }
     // The exported plane is the panel fact the runtime actually got.
@@ -791,6 +802,15 @@ int main(int argc, char** argv) {
     // The last position a checkpoint committed for this attempt: a checkpoint
     // is 15 s of VERIFIED advancing playback, never elapsed wall time.
     int64_t lastCheckpointPositionNs = 0;
+    // Close-path checkpoint dedupe: only the last verified position of an
+    // attempt is written once during shutdown, never an unverified value.
+    std::string lastClosePersistedIdentity;
+    int64_t lastClosePersistedPositionNs = -1;
+    // True while the frame loop is draining teardown for PlatformClose: normal
+    // per-attempt completion persistence is skipped (close persisted only the
+    // last verified checkpoint before starting the bounded wait).
+    bool closingDrain = false;
+    std::atomic<bool> callbacksFenced{false};
     // Resume evidence for a transport resume: the genuine PLAYING callback count
     // this attempt baselined before its Play, and whether the resumed transport
     // is still unobserved.
@@ -861,7 +881,8 @@ int main(int argc, char** argv) {
     // unknown duration retires only on that confirmed end.
     auto saveProgress = [&](const std::string& identity, media::IdentityStrength strength,
                             const media::SessionSnapshot& snap, bool naturalEnd,
-                            const std::string& uri) {
+                            const std::string& uri, const std::string& sourceId,
+                            bool allowRetire) {
         if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         const std::string& id = identity;
         // A refill timeout is a failure: preserve the verified checkpoint but
@@ -869,7 +890,7 @@ int main(int argc, char** argv) {
         const bool refillFailure =
             !naturalEnd && snap.terminalReason == player::TerminalReason::RefillTimeout;
         const bool retire =
-            !refillFailure &&
+            allowRetire && !refillFailure &&
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
                                                         naturalEnd) &&
             (naturalEnd || (snap.hasPosition && snap.positionVerified));
@@ -888,7 +909,7 @@ int main(int argc, char** argv) {
             // stays a redacted delivery path.
             update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
-            update.sourceId = attemptSourceId;
+            update.sourceId = sourceId;
             update.identityStrength = strength;
             update.durationNs = snap.durationNs;
             update.revision = progressRevision;
@@ -899,7 +920,7 @@ int main(int argc, char** argv) {
             update.id = id;
             update.title = media::displayTitle(uri);
             update.sourceUri = media::redactUri(uri);
-            update.sourceId = attemptSourceId;
+            update.sourceId = sourceId;
             update.identityStrength = strength;
             update.positionNs = snap.positionNs;
             update.durationNs = snap.durationNs;
@@ -916,7 +937,38 @@ int main(int argc, char** argv) {
         if (!snap.hasPosition || !snap.positionVerified) return;
         if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
         lastCheckpointPositionNs = snap.positionNs;
-        saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri);
+        saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri,
+                     attemptSourceId, true);
+    };
+    // Shutdown persistence: a verified checkpoint only, never a completion /
+    // watched write. Deduplicated against the last close checkpoint so a
+    // duplicate request or an already-committed position is not written twice.
+    auto persistCloseCheckpoint = [&](const std::string& identity,
+                                      media::IdentityStrength strength,
+                                      const media::SessionSnapshot& snap,
+                                      const std::string& uri, const std::string& sourceId) {
+        if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
+        if (!snap.hasPosition || !snap.positionVerified) return;
+        if (identity == lastClosePersistedIdentity &&
+            snap.positionNs == lastClosePersistedPositionNs)
+            return;
+        lastClosePersistedIdentity = identity;
+        lastClosePersistedPositionNs = snap.positionNs;
+        const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::system_clock::now().time_since_epoch())
+                               .count();
+        ++progressRevision;
+        media::ProgressUpdate update;
+        update.id = identity;
+        update.title = media::displayTitle(uri);
+        update.sourceUri = media::redactUri(uri);
+        update.sourceId = sourceId;
+        update.identityStrength = strength;
+        update.positionNs = snap.positionNs;
+        update.durationNs = snap.durationNs;
+        update.revision = progressRevision;
+        update.observedAtMs = nowMs;
+        stateWorker.checkpoint(std::move(update));
     };
 
     // The per-attempt facts the evidence record is built from. Captured when the
@@ -985,6 +1037,7 @@ int main(int argc, char** argv) {
         std::string status;
         std::uint64_t attemptId = 0;
         std::string uri;
+        std::string sourceId;
         std::string identity;
         media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
         EvidenceContext evidence;
@@ -1002,6 +1055,7 @@ int main(int argc, char** argv) {
         entry.status = status;
         entry.attemptId = currentAttemptId;
         entry.uri = sessionUri;
+        entry.sourceId = attemptSourceId;
         entry.identity = attemptIdentity;
         entry.identityStrength = attemptIdentityStrength;
         entry.evidence.identityStrength = attemptIdentityStrength;
@@ -1045,8 +1099,13 @@ int main(int argc, char** argv) {
             const player::PipelineStats terminalStats = it->session->pipelineStats();
             const bool naturalEnd = it->reason == media::SessionOutcome::NaturalEnd;
             // A teardown that did not happen must not retire the resume point.
-            saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
-                         it->uri);
+            // During PlatformClose the last verified checkpoint was already
+            // persisted before the bounded wait and only that checkpoint is
+            // written (never a watched/completion write from the close path).
+            if (!closingDrain)
+                saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
+                             it->uri, it->sourceId,
+                             stopped && it->reason != media::SessionOutcome::Failed);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,
@@ -1149,8 +1208,10 @@ int main(int argc, char** argv) {
             // overlay, so a seek or "off" never leaves the old cue on screen.
             session->setSubtitleOverlaySink([&surface, &frameSample, &subtitleOverlayVisible,
                                             &subtitleOverlayArea, &hasLastSubtitle,
-                                            &lastSubtitleKey, &lastSubtitleSerial](
+                                            &lastSubtitleKey, &lastSubtitleSerial,
+                                            &callbacksFenced](
                                                const player::SubtitleFrame& frame) {
+                if (callbacksFenced.load()) return;
                 const auto uploadStart = std::chrono::steady_clock::now();
                 surface.setSubtitleFrame(frame);
                 const auto uploadNs =
@@ -1794,7 +1855,8 @@ int main(int argc, char** argv) {
                     .dump();
             });
         }
-        surface.setRemoteKeyHandler([app = application.get()](ui::RemoteKey key) {
+        surface.setRemoteKeyHandler([app = application.get(), &callbacksFenced](ui::RemoteKey key) {
+            if (callbacksFenced.load()) return; // fence late callbacks during close
             // Physical arrival is recorded separately from admission: "the TV
             // never delivered the key" and "the FIFO refused it" are different
             // answers, and the command id links the two.
@@ -1815,6 +1877,198 @@ int main(int argc, char** argv) {
         // (codec-unverified) while the app is still starting.
         server.publishState(buildState());
         server.start(cfg); // a refusal is the server's own debugapi.disabled event
+    }
+    // ---- H5: one idempotent PlatformClose owns the entire shutdown path ----
+    bool frameLoopBreakRequested = false;
+    bool shutdownPathRan = false;
+    bool mediaIoStopRequested = false;
+    bool mediaIoJoined = false;
+    bool stateWorkerJoined = false;
+    platform::CloseHooks closeHooks;
+    closeHooks.stopAcceptingInputAndJobs = [&] {
+        SILO_EVENT(platform::EventCode::AppCloseRequested,
+                   {.a = static_cast<std::int64_t>(platformClose.reason())});
+        surface.setRemoteKeyHandler(nullptr);
+        if (application) application->stopAcceptingInput();
+        server.stop();
+        platform::recorder().setActive(false);
+    };
+    closeHooks.fenceLateCallbacks = [&] {
+        callbacksFenced.store(true);
+        surface.setRemoteKeyHandler(nullptr);
+    };
+    closeHooks.requestMediaStop = [&] {
+        closingDrain = true;
+        // Cancel in-flight network work (Ether catalogue) immediately.
+        if (application) application->requestNetworkStop();
+        // Make sure the current attempt's async teardown is running. Its own
+        // thread owns the bounded media close + pipeline unload, so no platform
+        // callback ever waits on it.
+        if (session) {
+            const media::SessionSnapshot snap = session->snapshot();
+            media::SessionOutcome reason = media::SessionOutcome::UserStop;
+            if (snap.phase == media::SessionPhase::Terminal) {
+                if (snap.outcome == media::SessionOutcome::NaturalEnd ||
+                    snap.outcome == media::SessionOutcome::Cancelled ||
+                    snap.outcome == media::SessionOutcome::Failed)
+                    reason = snap.outcome;
+            }
+            beginEndSession(reason, "Stopped");
+        }
+    };
+    closeHooks.persistVerifiedCheckpoint = [&] {
+        // Persist only the last verified checkpoint of every attempt whose
+        // teardown is being drained (current attempt was just moved to ending).
+        std::vector<const EndingAttempt*> entries;
+        entries.reserve(ending.size() + (session ? 1 : 0));
+        std::vector<platform::CloseCheckpointCandidate> candidates;
+        candidates.reserve(ending.size() + (session ? 1 : 0));
+        auto addCandidate = [&](const EndingAttempt& entry) {
+            if (!entry.session) return;
+            const media::SessionSnapshot snap = entry.session->snapshot();
+            platform::CloseCheckpointCandidate candidate;
+            candidate.identity =
+                entry.identityStrength == media::IdentityStrength::Unknown ? std::string()
+                                                                           : entry.identity;
+            candidate.hasPosition = snap.hasPosition;
+            candidate.positionVerified = snap.positionVerified;
+            candidate.positionNs = snap.positionNs;
+            candidate.durationNs = snap.durationNs;
+            candidate.sourceIndex = entries.size();
+            entries.push_back(&entry);
+            candidates.push_back(std::move(candidate));
+        };
+        for (const EndingAttempt& entry : ending) addCandidate(entry);
+        if (session) {
+            // Snapshot the current attempt's identity fields without moving it.
+            platform::CloseCheckpointCandidate candidate;
+            const media::SessionSnapshot snap = session->snapshot();
+            candidate.identity = attemptIdentityStrength == media::IdentityStrength::Unknown
+                                     ? std::string()
+                                     : attemptIdentity;
+            candidate.hasPosition = snap.hasPosition;
+            candidate.positionVerified = snap.positionVerified;
+            candidate.positionNs = snap.positionNs;
+            candidate.durationNs = snap.durationNs;
+            candidate.sourceIndex = entries.size();
+            entries.push_back(nullptr);
+            candidates.push_back(std::move(candidate));
+        }
+        for (const platform::CloseCheckpoint& selected :
+             platform::selectLastVerifiedCheckpoints(candidates)) {
+            const EndingAttempt* entry = entries[selected.sourceIndex];
+            if (entry) {
+                persistCloseCheckpoint(entry->identity, entry->identityStrength,
+                                       entry->session->snapshot(), entry->uri, entry->sourceId);
+            } else if (session) {
+                persistCloseCheckpoint(attemptIdentity, attemptIdentityStrength,
+                                       session->snapshot(), sessionUri, attemptSourceId);
+            }
+        }
+    };
+    closeHooks.requestOwningThreadsStop = [&] {
+        // StateWorker drains its queued verified checkpoint and exits; its
+        // bounded join is observed in owningThreadsSettled below.
+        stateWorker.requestShutdown();
+    };
+    closeHooks.owningThreadsSettled = [&]() -> bool {
+        const int64_t monoNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        // Adopt/join every completed player teardown thread (closingDrain skips
+        // duplicate per-attempt persistence: close already wrote the verified
+        // checkpoint before this bounded wait).
+        pollEndSession(monoNs);
+        if (!ending.empty() || session) return false;
+        // Sessions have closed their media attempts; now stop the media worker
+        // itself and wait for it to release its demuxer-owned resources.
+        if (!mediaIoStopRequested) {
+            mediaIo.requestStop();
+            mediaIoStopRequested = true;
+        }
+        if (!mediaIo.stopped()) return false;
+        if (!mediaIoJoined) {
+            if (!mediaIo.joinIfStopped()) return false;
+            mediaIoJoined = true;
+        }
+        // Fence/join the Ether catalogue worker (its network request was
+        // cancelled at requestMediaStop) and the state worker drain.
+        if (application) {
+            if (!application->shutdownSettled()) return false;
+            if (!application->joinShutdownIfStopped()) return false;
+        }
+        if (!stateWorker.stopped()) return false;
+        if (!stateWorkerJoined) {
+            if (!stateWorker.joinIfStopped()) return false;
+            stateWorkerJoined = true;
+        }
+        return true;
+    };
+    closeHooks.stopRendering = [&] {
+        surface.stopRendering();
+    };
+    closeHooks.releaseMediaBinding = [&] {
+        // Release the frame-owned spike pipeline (QA mode) and the exported
+        // media/export binding before the surface it depends on is destroyed.
+        if (spike.pipe) {
+            std::string unloadError;
+            (void)spike.pipe->unload(1500, unloadError);
+            spike.pipe.reset();
+        }
+        surface.releaseMediaBinding();
+    };
+    closeHooks.releaseGlResources = [&] { surface.releaseGlResources(); };
+    closeHooks.destroyEglResources = [&] { surface.destroyEglResources(); };
+    closeHooks.destroyWaylandObjects = [&] { surface.destroyWaylandObjects(); };
+    closeHooks.flushDisplay = [&] { surface.flushDisplay(); };
+    closeHooks.disconnectDisplay = [&] { surface.disconnectDisplay(); };
+    closeHooks.releaseHandleState = [&] {
+        // All owning threads are joined; the surface is deterministically
+        // closed. Release application/UI handle state before the loop breaks.
+        if (session) session.reset();
+        ending.clear();
+        if (application) application.reset();
+        shellRuntime.reset();
+        library.reset();
+        appliedLibrary.reset();
+        sessionPlayerJson.clear();
+    };
+    closeHooks.breakFrameLoop = [&] { frameLoopBreakRequested = true; };
+    closeHooks.recordOutcome = [](const platform::CloseOutcome& outcome) {
+        if (outcome.cleanupComplete) {
+            SILO_EVENT(platform::EventCode::AppCloseCompleted,
+                       {.a = 1,
+                        .b = static_cast<std::int64_t>(outcome.elapsedNs / 1000000LL)});
+        } else {
+            SILO_EVENT(platform::EventCode::AppCloseIncomplete,
+                       {.level = platform::Level::Warn,
+                        .a = static_cast<std::int64_t>(outcome.incompleteStage),
+                        .b = static_cast<std::int64_t>(outcome.reason)});
+            std::cerr << "silo: close incomplete at stage "
+                      << platform::closeStageName(outcome.incompleteStage)
+                      << " reason=" << platform::closeReasonName(outcome.reason) << std::endl;
+        }
+    };
+    platformClose.setHooks(std::move(closeHooks));
+    auto runPlatformShutdown = [&] {
+        if (shutdownPathRan) return;
+        shutdownPathRan = true;
+        platformClose.advance();
+        // The coordinator itself bounds owningThreadsSettled via its clock;
+        // this loop only ticks it and never blocks from a platform callback.
+        while (platformClose.state() == platform::CloseState::Closing) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            platformClose.advance();
+        }
+    };
+    if (platformClose.closeRequested()) {
+        runPlatformShutdown();
+        if (platformClose.terminalExitRequired()) {
+            platform::recorder().flush();
+            ::_exit(platformClose.terminalExitCode());
+        }
+        return 0;
     }
     SILO_EVENT(platform::EventCode::AppFrameLoopStarted);
     // Late-progress detection is armed only while the frame loop is running: a
@@ -1856,6 +2110,12 @@ int main(int argc, char** argv) {
         surface.dispatchEvents(spike.nextWaitMs);
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
                                       elapsedNs(dispatchStart));
+        if (surface.displayLost())
+            platformClose.requestClose(platform::CloseReason::FatalDisplayLoss);
+        if (platformClose.state() == platform::CloseState::Closing) {
+            runPlatformShutdown();
+            break; // PlatformClose called breakFrameLoop last, after orderly cleanup
+        }
         if (application) {
             const ui::FrameTime now = std::chrono::steady_clock::now();
             const int64_t monoNs =
@@ -1955,7 +2215,26 @@ int main(int argc, char** argv) {
             platform::recorder().frameHeartbeat(platform::FramePhase::CommandApply, frameIndex);
             const auto commandApplyStart = std::chrono::steady_clock::now();
             application->step(now, window);
-            if (application->exitRequested()) break; // owner ruling 9: Back at Home uses the platform exit flow
+            // Home Exit confirmation and the one-way PlatformClose: Back at
+            // Home asks for confirmation, Cancel returns to the app/focus
+            // intact, Confirm starts the single close exactly once.
+            if (platformClose.state() == platform::CloseState::Running) {
+                if (application->exitConfirmationPending()) {
+                    platformClose.requestHomeExit();
+                } else if (application->exitConfirmed()) {
+                    platformClose.requestHomeExit();
+                    platformClose.confirmHomeExit();
+                }
+            } else if (platformClose.state() == platform::CloseState::AwaitingConfirmation) {
+                if (application->exitConfirmed())
+                    platformClose.confirmHomeExit();
+                else if (!application->exitConfirmationPending())
+                    platformClose.cancelHomeExit();
+            }
+            if (platformClose.state() == platform::CloseState::Closing) {
+                runPlatformShutdown();
+                break; // break only after PlatformClose completed its cleanup
+            }
             platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::CommandApply,
                                           elapsedNs(commandApplyStart));
             // While the player owns the video plane the shell must not paint
@@ -2031,6 +2310,12 @@ int main(int argc, char** argv) {
         surface.presentFrame();
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Swap,
                                       elapsedNs(swapStart));
+        if (surface.displayLost())
+            platformClose.requestClose(platform::CloseReason::FatalDisplayLoss);
+        if (platformClose.state() == platform::CloseState::Closing) {
+            runPlatformShutdown();
+            break; // PlatformClose called breakFrameLoop last, after orderly cleanup
+        }
 #ifdef SILO_HAVE_FFMPEG
         if (spike.active) {
             spike.nextWaitMs = 16;
@@ -2950,6 +3235,16 @@ int main(int argc, char** argv) {
         platform::frameMetrics().record(frameSample);
         if (frameIndex % kFrameBudgetPublishFrames == 0)
             platform::frameMetrics().publish(true);
+    }
+#endif
+#ifdef TARGET_WEBOS
+    if (platformClose.terminalExitRequired()) {
+        // Bounded terminal-exit policy: an owning worker missed the deadline,
+        // so its owned objects must NOT be destroyed by stack unwinding while
+        // it may still touch them. Recorded incomplete cleanup is in the event
+        // history; exit without running those destructors.
+        platform::recorder().flush();
+        ::_exit(platformClose.terminalExitCode());
     }
 #endif
     return 0;

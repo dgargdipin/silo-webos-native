@@ -80,6 +80,9 @@ enum class EventCode : std::uint16_t {
     AppFrameLoopStarted,
     AppFrameProgressLate,    // a = ageMs, framePhase = last observed phase
     AppFrameProgressRecovered, // a = gapMs
+    AppCloseRequested,       // a = close reason (platform::CloseReason)
+    AppCloseCompleted,       // a = cleanup complete, b = elapsedMs
+    AppCloseIncomplete,      // a = missed stage, b = close reason
     DebugApiListening,       // a = port, b = 1 when bound on any interface
     DebugApiDisabled,        // a = enabled, b = token present
     DebugApiBindFailed,      // a = requested port

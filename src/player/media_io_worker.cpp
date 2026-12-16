@@ -249,6 +249,7 @@ struct MediaIoWorker::Impl {
         demuxer.close();
         converter.reset();
         owner.reset();
+        exited.store(true);
     }
 
     void execute(const Command& command, AttemptKey key, std::stop_token stop) {
@@ -844,6 +845,7 @@ struct MediaIoWorker::Impl {
     std::atomic<uint64_t> controlsDropped{0};
     std::atomic<uint64_t> subtitlePacketsPushed{0};
 
+    std::atomic<bool> exited{false};
     // Declared last so it is destroyed first: the thread must be joined before
     // the handoff and the demuxer it touches are gone.
     std::jthread thread;
@@ -1009,6 +1011,30 @@ bool MediaIoWorker::waitClosed(AttemptKey key, std::chrono::milliseconds timeout
 }
 
 bool MediaIoWorker::closed(AttemptKey key) const { return impl_->handoff.closed(key); }
+
+void MediaIoWorker::requestStop() noexcept {
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->stopping && !impl_->thread.joinable()) return;
+        impl_->stopping = true;
+        impl_->commands.clear();
+        for (const std::shared_ptr<Impl::Attempt>& attempt : impl_->attempts) {
+            attempt->cancelled = true;
+            attempt->stop.request_stop();
+        }
+    }
+    impl_->handoff.cancel(impl_->currentKey());
+    impl_->thread.request_stop();
+    impl_->commandCv.notify_all();
+}
+
+bool MediaIoWorker::stopped() const { return impl_->exited.load(); }
+
+bool MediaIoWorker::joinIfStopped() {
+    if (!impl_->exited.load()) return false;
+    if (impl_->thread.joinable()) impl_->thread.join();
+    return true;
+}
 
 MediaIoWorker::Stats MediaIoWorker::stats() const {
     Stats out;

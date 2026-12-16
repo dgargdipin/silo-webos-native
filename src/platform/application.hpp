@@ -295,8 +295,25 @@ public:
     // Physical remote convenience: the same FIFO, false = queue full.
     bool enqueue(ui::RemoteKey key);
     // True once Back on the landing Home route asked the platform to exit;
-    // main reads it after step().
-    bool exitRequested() const { return shell_->exitRequested(); }
+    // main reads it after step(). The confirmation prompt is separate from the
+    // confirmed decision so Cancel can restore focus without closing.
+    bool exitRequested() const { return shell_ && shell_->exitRequested(); }
+    bool exitConfirmationPending() const {
+        return shell_ && shell_->exitConfirmationPending();
+    }
+    bool exitConfirmed() const { return shell_ && shell_->exitConfirmed(); }
+    // Close coordinator hooks: stop admitting commands, cancel catalogue
+    // network work, and observe/join its owning worker.
+    void stopAcceptingInput() {
+        if (shell_) shell_->stopAcceptingCommands();
+    }
+    void requestNetworkStop() {
+        if (shell_) shell_->requestNetworkStop();
+    }
+    bool shutdownSettled() const { return !shell_ || shell_->shutdownSettled(); }
+    bool joinShutdownIfStopped() {
+        return !shell_ || shell_->joinShutdownIfStopped();
+    }
     CommandResult completion(std::uint64_t id) const;
     // Applies at most ShellRuntime::kMaxCommandsPerFrame commands, advances the
     // pending-open lifecycle and refreshes snapshot().

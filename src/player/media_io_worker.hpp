@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -126,6 +127,13 @@ public:
 
     void cancel(AttemptKey key) noexcept override;
     void close(AttemptKey key) noexcept override;
+    // Bounded shutdown: request stop/cancel every attempt and wake the thread
+    // without joining. stopped() becomes true after the worker has released its
+    // demuxer/attempts; joinIfStopped() joins that finished thread and returns
+    // false while the worker is still live (never destroy beneath a live worker).
+    void requestStop() noexcept;
+    bool stopped() const;
+    bool joinIfStopped();
 
     // Bounded proof that the worker released the attempt's resources, and that
     // close() was acknowledged exactly once for that session.

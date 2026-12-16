@@ -85,6 +85,7 @@ inline bool subtitleUploadNeeded(const player::SubtitleKey& uploadedKey, uint64_
 // header stays EGL-free so host code can include it.
 class Surface {
 public:
+    ~Surface();
     bool init(const std::string& versionText);
     void drawFrame(); // clear + version text quad + swap
     // Split render/present so capture can run before swap (Task 5).
@@ -112,6 +113,31 @@ public:
     void setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler);
     void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId = 0);
     void resetRemoteInput();
+    // Native webOS shell Close callback. Invoked from Wayland dispatch on the
+    // frame thread with the same non-blocking contract as a platform callback:
+    // the handler records the close request and returns; it never joins
+    // workers or destroys GL/Wayland objects in the callback.
+    void setCloseHandler(std::function<void()> handler);
+    // Fatal display loss (EGL context/surface loss or Wayland connection
+    // failure): same callback contract. Atomic/once; pollable via displayLost().
+    void setFatalDisplayHandler(std::function<void()> handler);
+    bool displayLost() const { return displayLost_.load(); }
+    bool renderingStopped() const { return renderingStopped_.load(); }
+    bool closed() const { return closed_; }
+    // Deterministic, idempotent destruction/close. Stages are exposed so
+    // PlatformClose can order them after the media/export binding: stop
+    // rendering, release media/export binding, GL while current, EGL, Wayland
+    // objects, best-effort flush, disconnect. Safe after partial init.
+    void close();
+    void stopRendering();
+    void releaseMediaBinding();
+    void releaseGlResources();
+    void destroyEglResources();
+    void destroyWaylandObjects();
+    void flushDisplay();
+    void disconnectDisplay();
+    // Wayland callback entry (also usable by the dispatch listener).
+    void onNativeClose();
     // Diagnostics for /state: what the compositor actually delivered.
     void onKeyboardEnter(void* wlSurface);
     void onKeyboardLeave(void* wlSurface);
@@ -163,6 +189,7 @@ public:
     void onExportedWindowId(const char* windowId, uint32_t exportedType);
 
 private:
+    void handleFatalDisplay(const char* where);
     bool render(); // clear + text quad + overlay, no swap
     GlesShellPainter* shellPainter(); // lazily created device painter
     void drawGlyphs(std::span<const ui::GlyphQuad> glyphs); // textured text
@@ -191,6 +218,14 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> codeCounts_;
     std::mutex keyMutex_;
     std::function<void(ui::RemoteKey)> remoteKeyHandler_;
+    mutable std::mutex handlerMutex_;
+    std::function<void()> closeHandler_;
+    std::function<void()> fatalDisplayHandler_;
+    std::atomic<bool> renderingStopped_{false};
+    std::atomic<bool> displayLost_{false};
+    bool closed_ = false;
+    bool readPrepared_ = false;
+    unsigned int presentErrorRun_ = 0;
 
     // Opaque impl handles (wl_display* etc.) kept as void* so the
     // header needs no Wayland/EGL headers.
@@ -201,6 +236,9 @@ private:
     void* eglWindow_ = nullptr;
     void* wlSurface_ = nullptr;
     void* compositor_ = nullptr;
+    void* webosShell_ = nullptr;
+    void* webosShellSurface_ = nullptr;
+    void* shellSurface_ = nullptr;
     void* exported_ = nullptr;
     void* shellPainter_ = nullptr; // GlesShellPainter* (device only)
     void* textPainter_ = nullptr; // GlesTextPainter* (device only)

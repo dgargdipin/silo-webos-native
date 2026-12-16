@@ -153,6 +153,12 @@ public:
     std::shared_ptr<const SourcesModel> sourcesSnapshot() const;
     // Processes everything already queued, then stops. Results stay pollable.
     void requestShutdown();
+    // Bounded-shutdown observation: true once the worker thread has exited its
+    // run loop. joinIfStopped() joins that already-finished thread and returns
+    // false while the worker is still live (callers must not destroy the
+    // object beneath a still-running worker).
+    bool stopped() const { return exited_.load(); }
+    bool joinIfStopped();
 
 private:
     enum class Kind {
@@ -247,6 +253,7 @@ private:
     // The committed source list as the frame thread may read it.
     std::shared_ptr<const SourcesModel> sourcesCommitted_;
     bool shuttingDown_ = false;
+    std::atomic<bool> exited_{false};
     std::atomic<StateRequestId> nextRequestId_{1};
     std::thread thread_;
 };

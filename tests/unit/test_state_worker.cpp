@@ -566,6 +566,29 @@ TEST_CASE("m3 state worker drains queued writes on shutdown and reports them") {
     CHECK(reopened.find("media-2") == nullptr);
 }
 
+TEST_CASE("m3 state worker bounded shutdown observes exit and joins") {
+    TempDir tmp;
+    const media::StateDirectory dir = durableDir(tmp);
+    REQUIRE(dir.durable);
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    CHECK_FALSE(worker.stopped());
+    CHECK_FALSE(worker.joinIfStopped()); // never claim a live worker is joined
+
+    worker.requestShutdown();
+    for (int attempt = 0; attempt < 5000 && !worker.stopped(); ++attempt)
+        std::this_thread::sleep_for(1ms);
+    REQUIRE(worker.stopped());
+    CHECK(worker.joinIfStopped());
+    // A queued shutdown request is refused after the drain, never executed.
+    worker.checkpoint(progress("after-shutdown", 1, 10, 100, 1000));
+    const auto refused = waitResult(worker);
+    REQUIRE(refused.has_value());
+    CHECK(refused->outcome == media::StateOutcome::Rejected);
+}
+
 TEST_CASE("m3 state worker bounds retained results and expires them by age") {
     TestClock clock;
     // A small retained bound keeps the drop-oldest behaviour observable.

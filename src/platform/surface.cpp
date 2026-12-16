@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cerrno>
 #include <fstream>
 #include <poll.h>
 #include <unordered_map>
@@ -216,7 +217,10 @@ void onStateChanged(void*, wl_webos_shell_surface*, uint32_t state) {
 void onPositionChanged(void*, wl_webos_shell_surface*, int32_t x, int32_t y) {
     std::fprintf(stderr, "silo-surface: exposed at %d,%d\n", x, y);
 }
-void onClose(void*, wl_webos_shell_surface*) { std::fprintf(stderr, "silo-surface: close requested\n"); }
+void onClose(void* data, wl_webos_shell_surface*) {
+    std::fprintf(stderr, "silo-surface: close requested\n");
+    if (data) static_cast<Surface*>(data)->onNativeClose();
+}
 void onExposed(void*, wl_webos_shell_surface*, wl_array* rects) {
     std::fprintf(stderr, "silo-surface: exposed (%zu bytes)\n", (size_t)rects->size);
 }
@@ -227,7 +231,54 @@ void onWindowIdAssigned(void* data, wl_webos_exported*, const char* window_id, u
     if (data) static_cast<Surface*>(data)->onExportedWindowId(window_id, exported_type);
 }
 
+bool fatalEglError(EGLint error) {
+    switch (error) {
+        case EGL_NOT_INITIALIZED:
+        case EGL_BAD_DISPLAY:
+        case EGL_BAD_SURFACE:
+        case EGL_BAD_CONTEXT:
+        case EGL_CONTEXT_LOST:
+            return true;
+        default:
+            return false;
+    }
+}
+
 } // namespace
+
+Surface::~Surface() { close(); }
+
+void Surface::setCloseHandler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lock(handlerMutex_);
+    closeHandler_ = std::move(handler);
+}
+
+void Surface::setFatalDisplayHandler(std::function<void()> handler) {
+    std::lock_guard<std::mutex> lock(handlerMutex_);
+    fatalDisplayHandler_ = std::move(handler);
+}
+
+void Surface::onNativeClose() {
+    if (closed_) return;
+    std::function<void()> handler;
+    {
+        std::lock_guard<std::mutex> lock(handlerMutex_);
+        handler = closeHandler_;
+    }
+    if (handler) handler();
+}
+
+void Surface::handleFatalDisplay(const char* where) {
+    bool expected = false;
+    if (!displayLost_.compare_exchange_strong(expected, true)) return;
+    std::fprintf(stderr, "silo-surface: fatal display loss (%s)\n", where ? where : "unknown");
+    std::function<void()> handler;
+    {
+        std::lock_guard<std::mutex> lock(handlerMutex_);
+        handler = fatalDisplayHandler_;
+    }
+    if (handler) handler();
+}
 
 std::string Surface::exportedWindowId() const {
     std::lock_guard<std::mutex> lock(exportedMutex_);
@@ -235,6 +286,7 @@ std::string Surface::exportedWindowId() const {
 }
 
 void Surface::onExportedWindowId(const char* windowId, uint32_t exportedType) {
+    if (renderingStopped_.load() || closed_) return;
     {
         std::lock_guard<std::mutex> lock(exportedMutex_);
         exportedWindowId_ = windowId ? windowId : "";
@@ -261,6 +313,11 @@ void Surface::onExportedWindowId(const char* windowId, uint32_t exportedType) {
 }
 
 bool Surface::init(const std::string& versionText) {
+    closed_ = false;
+    renderingStopped_.store(false);
+    displayLost_.store(false);
+    readPrepared_ = false;
+    presentErrorRun_ = 0;
     const char* wd = std::getenv("WAYLAND_DISPLAY");
     const char* xrd = std::getenv("XDG_RUNTIME_DIR");
     std::fprintf(stderr, "silo-surface: WAYLAND_DISPLAY=%s XDG_RUNTIME_DIR=%s APPID=%s\n",
@@ -275,9 +332,15 @@ bool Surface::init(const std::string& versionText) {
     wl_registry* reg = wl_display_get_registry(disp);
     static const wl_registry_listener regListener{registryHandler, registryRemover};
     wl_registry_add_listener(reg, &regListener, &globals);
-    wl_display_roundtrip(disp);
+    const int registryResult = wl_display_roundtrip(disp);
     wl_registry_destroy(reg);
-    if (!globals.compositor) { std::fprintf(stderr, "silo-surface: no wl_compositor\n"); return false; }
+    if (registryResult < 0 || !globals.compositor) {
+        std::fprintf(stderr, "silo-surface: %s\n",
+                     registryResult < 0 ? "registry roundtrip failed" : "no wl_compositor");
+        close();
+        return false;
+    }
+    webosShell_ = globals.webosShell;
 
     wl_surface* surf = wl_compositor_create_surface(globals.compositor);
     wlSurface_ = surf;
@@ -290,7 +353,8 @@ bool Surface::init(const std::string& versionText) {
         wl_webos_shell_surface* ws = wl_webos_shell_get_shell_surface(globals.webosShell, surf);
         static const wl_webos_shell_surface_listener l{
             onStateChanged, onPositionChanged, onClose, onExposed, onStateAbout, onAddonStatus};
-        wl_webos_shell_surface_add_listener(ws, &l, nullptr);
+        wl_webos_shell_surface_add_listener(ws, &l, this);
+        webosShellSurface_ = ws;
         const char* appId = std::getenv("APPID");
         if (!appId || !*appId) appId = kAppId;
         const char* dispId = std::getenv("DISPLAY_ID");
@@ -327,6 +391,7 @@ bool Surface::init(const std::string& versionText) {
         wl_webos_shell_surface_set_state(ws, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
     } else if (globals.shell) {
         wl_shell_surface* sh = wl_shell_get_shell_surface(globals.shell, surf);
+        shellSurface_ = sh;
         wl_shell_surface_set_class(sh, kAppId);
         wl_shell_surface_set_title(sh, "Silo");
         wl_shell_surface_set_toplevel(sh);
@@ -350,8 +415,12 @@ bool Surface::init(const std::string& versionText) {
     auto getPlatform = (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     if (getPlatform) edisp = getPlatform(EGL_PLATFORM_WAYLAND_EXT, disp, nullptr);
     if (edisp == EGL_NO_DISPLAY) edisp = eglGetDisplay((EGLNativeDisplayType)disp);
-    if (edisp == EGL_NO_DISPLAY) { logEgl("getDisplay"); return false; }
-    if (!eglInitialize(edisp, nullptr, nullptr) || eglGetError() != EGL_SUCCESS) { logEgl("initialize"); return false; }
+    if (edisp == EGL_NO_DISPLAY) { logEgl("getDisplay"); close(); return false; }
+    if (!eglInitialize(edisp, nullptr, nullptr) || eglGetError() != EGL_SUCCESS) {
+        logEgl("initialize");
+        close();
+        return false;
+    }
     eglDisplay_ = edisp;
     const char* exts = eglQueryString(edisp, EGL_EXTENSIONS);
     std::fprintf(stderr, "silo-surface: EGL extensions: %s\n", exts ? exts : "(null)");
@@ -360,14 +429,27 @@ bool Surface::init(const std::string& versionText) {
                          EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
                          EGL_NONE};
     EGLConfig cfg; EGLint ncfg = 0;
-    if (!eglChooseConfig(edisp, cfgAttrs, &cfg, 1, &ncfg) || ncfg < 1) { logEgl("chooseConfig"); return false; }
+    if (!eglChooseConfig(edisp, cfgAttrs, &cfg, 1, &ncfg) || ncfg < 1) {
+        logEgl("chooseConfig");
+        close();
+        return false;
+    }
     EGLint ctxAttrs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     EGLContext ctx = eglCreateContext(edisp, cfg, EGL_NO_CONTEXT, ctxAttrs);
-    if (ctx == EGL_NO_CONTEXT) { logEgl("createContext"); return false; }
+    if (ctx == EGL_NO_CONTEXT) { logEgl("createContext"); close(); return false; }
     EGLSurface esurf = eglCreateWindowSurface(edisp, cfg, (EGLNativeWindowType)eglWin, nullptr);
-    if (esurf == EGL_NO_SURFACE) { logEgl("createWindowSurface"); return false; }
+    if (esurf == EGL_NO_SURFACE) {
+        eglDestroyContext(edisp, ctx);
+        logEgl("createWindowSurface");
+        close();
+        return false;
+    }
     eglSurface_ = esurf; eglContext_ = ctx;
-    if (!eglMakeCurrent(edisp, esurf, esurf, ctx)) { logEgl("makeCurrent"); return false; }
+    if (!eglMakeCurrent(edisp, esurf, esurf, ctx)) {
+        logEgl("makeCurrent");
+        close();
+        return false;
+    }
 
     // Text texture + quad program.
     int tw, th;
@@ -382,13 +464,23 @@ bool Surface::init(const std::string& versionText) {
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, textPixels_.data());
 
     program_ = glCreateProgram();
-    glAttachShader(program_, buildShader(GL_VERTEX_SHADER, kVert));
-    glAttachShader(program_, buildShader(GL_FRAGMENT_SHADER, kFrag));
+    const unsigned vs = buildShader(GL_VERTEX_SHADER, kVert);
+    const unsigned fs = buildShader(GL_FRAGMENT_SHADER, kFrag);
+    glAttachShader(program_, vs);
+    glAttachShader(program_, fs);
     glBindAttribLocation(program_, 0, "pos");
     glBindAttribLocation(program_, 1, "uv");
     glLinkProgram(program_);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
     GLint linked = 0; glGetProgramiv(program_, GL_LINK_STATUS, &linked);
-    if (!linked) { char buf[512]; glGetProgramInfoLog(program_, sizeof(buf), nullptr, buf); std::fprintf(stderr, "silo-surface: program log: %s\n", buf); return false; }
+    if (!linked) {
+        char buf[512];
+        glGetProgramInfoLog(program_, sizeof(buf), nullptr, buf);
+        std::fprintf(stderr, "silo-surface: program log: %s\n", buf);
+        close();
+        return false;
+    }
 
     wl_surface_commit(surf);
     wl_display_roundtrip(disp);
@@ -396,7 +488,199 @@ bool Surface::init(const std::string& versionText) {
     return true;
 }
 
+void Surface::stopRendering() {
+    renderingStopped_.store(true);
+    {
+        std::lock_guard<std::mutex> lock(overlayMutex_);
+        overlayPresent_ = false;
+        overlayPixels_.clear();
+    }
+    {
+        std::lock_guard<std::mutex> lock(subtitleMutex_);
+        subtitlePresent_ = false;
+        subtitlePixels_.clear();
+    }
+    glyphAtlas_ = nullptr;
+}
+
+void Surface::releaseMediaBinding() {
+    // The exported video plane binding must go before the surface it depends
+    // on. The pipeline that loaded into it has already been unloaded/stopped by
+    // the owning session before this runs.
+    if (exported_) {
+        wl_webos_exported_destroy((wl_webos_exported*)exported_);
+        exported_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lock(exportedMutex_);
+        exportedWindowId_.clear();
+    }
+    exportedReady_.store(false);
+}
+
+void Surface::releaseGlResources() {
+    auto* edisp = (EGLDisplay)eglDisplay_;
+    auto* esurf = (EGLSurface)eglSurface_;
+    auto* ctx = (EGLContext)eglContext_;
+    if (edisp == nullptr || edisp == EGL_NO_DISPLAY || esurf == nullptr ||
+        esurf == EGL_NO_SURFACE || ctx == nullptr || ctx == EGL_NO_CONTEXT)
+        return;
+    if (eglGetCurrentContext() != ctx) {
+        if (!eglMakeCurrent(edisp, esurf, esurf, ctx)) {
+            logEgl("cleanup makeCurrent");
+            return;
+        }
+    }
+    if (eglGetCurrentContext() == ctx) {
+        // Destroy the C++ painters first: their destructors delete the owned
+        // programs/textures while this context is current.
+        if (shellPainter_) {
+            delete static_cast<GlesShellPainter*>(shellPainter_);
+            shellPainter_ = nullptr;
+        }
+        if (textPainter_) {
+            delete static_cast<GlesTextPainter*>(textPainter_);
+            textPainter_ = nullptr;
+        }
+        if (textTexture_) {
+            glDeleteTextures(1, &textTexture_);
+            textTexture_ = 0;
+        }
+        if (overlayTexture_) {
+            glDeleteTextures(1, &overlayTexture_);
+            overlayTexture_ = 0;
+        }
+        if (subtitleTexture_) {
+            glDeleteTextures(1, &subtitleTexture_);
+            subtitleTexture_ = 0;
+        }
+        if (program_) {
+            glDeleteProgram(program_);
+            program_ = 0;
+        }
+        glUseProgram(0);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        glActiveTexture(GL_TEXTURE0);
+        eglMakeCurrent(edisp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    }
+}
+
+void Surface::destroyEglResources() {
+    auto* edisp = (EGLDisplay)eglDisplay_;
+    auto* esurf = (EGLSurface)eglSurface_;
+    auto* ctx = (EGLContext)eglContext_;
+    if (edisp != nullptr && edisp != EGL_NO_DISPLAY) {
+        eglMakeCurrent(edisp, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        if (esurf != nullptr && esurf != EGL_NO_SURFACE) eglDestroySurface(edisp, esurf);
+        if (ctx != nullptr && ctx != EGL_NO_CONTEXT) eglDestroyContext(edisp, ctx);
+        eglTerminate(edisp);
+    }
+    eglSurface_ = nullptr;
+    eglContext_ = nullptr;
+    eglDisplay_ = nullptr;
+}
+
+void Surface::destroyWaylandObjects() {
+    auto* disp = (wl_display*)display_;
+    if (readPrepared_ && disp) {
+        wl_display_cancel_read(disp);
+        readPrepared_ = false;
+    }
+    if (exported_) {
+        wl_webos_exported_destroy((wl_webos_exported*)exported_);
+        exported_ = nullptr;
+    }
+    if (webosShellSurface_) {
+        wl_webos_shell_surface_destroy((wl_webos_shell_surface*)webosShellSurface_);
+        webosShellSurface_ = nullptr;
+    }
+    if (shellSurface_) {
+        wl_shell_surface_destroy((wl_shell_surface*)shellSurface_);
+        shellSurface_ = nullptr;
+    }
+    // The EGL window surface is already destroyed; only now tear down the
+    // Wayland EGL window and the surface it depends on.
+    if (eglWindow_) {
+        wl_egl_window_destroy((wl_egl_window*)eglWindow_);
+        eglWindow_ = nullptr;
+    }
+    if (wlSurface_) {
+        wl_surface_destroy((wl_surface*)wlSurface_);
+        wlSurface_ = nullptr;
+    }
+    Globals& globals = *sharedGlobals();
+    if (globals.owner == this) globals.owner = nullptr;
+    for (SeatState* st : globals.seats) {
+        if (!st) continue;
+        if (st->keyboard) {
+            if (wl_keyboard_get_version(st->keyboard) >= WL_KEYBOARD_RELEASE_SINCE_VERSION)
+                wl_keyboard_release(st->keyboard);
+            else
+                wl_keyboard_destroy(st->keyboard);
+            st->keyboard = nullptr;
+        }
+        if (st->seat && !st->removed) {
+            if (wl_seat_get_version(st->seat) >= WL_SEAT_RELEASE_SINCE_VERSION)
+                wl_seat_release(st->seat);
+            else
+                wl_seat_destroy(st->seat);
+            st->seat = nullptr;
+        }
+        delete st;
+    }
+    globals.seats.clear();
+    if (globals.webosForeign) {
+        wl_webos_foreign_destroy((wl_webos_foreign*)globals.webosForeign);
+        globals.webosForeign = nullptr;
+    }
+    if (globals.webosShell) {
+        wl_webos_shell_destroy((wl_webos_shell*)globals.webosShell);
+        globals.webosShell = nullptr;
+    }
+    if (globals.shell) {
+        wl_shell_destroy((wl_shell*)globals.shell);
+        globals.shell = nullptr;
+    }
+    if (globals.compositor) {
+        wl_compositor_destroy((wl_compositor*)globals.compositor);
+        globals.compositor = nullptr;
+    }
+    compositor_ = nullptr;
+    webosShell_ = nullptr;
+}
+
+void Surface::flushDisplay() {
+    auto* disp = (wl_display*)display_;
+    if (!disp) return;
+    // Best effort, no roundtrip and no spin: flush once and disconnect.
+    (void)wl_display_flush(disp);
+}
+
+void Surface::disconnectDisplay() {
+    auto* disp = (wl_display*)display_;
+    if (disp) wl_display_disconnect(disp);
+    display_ = nullptr;
+}
+
+void Surface::close() {
+    if (closed_) return;
+    stopRendering();
+    releaseMediaBinding();
+    releaseGlResources();
+    destroyEglResources();
+    destroyWaylandObjects();
+    flushDisplay();
+    disconnectDisplay();
+    {
+        std::lock_guard<std::mutex> lock(handlerMutex_);
+        closeHandler_ = nullptr;
+        fatalDisplayHandler_ = nullptr;
+    }
+    closed_ = true;
+}
+
 bool Surface::render() {
+    if (renderingStopped_.load() || closed_) return false;
     frameSource_ = FrameSource::Hello;
     lastPaint_.clear();
     // Transparent clear: the exported video plane is composited BELOW this
@@ -492,6 +776,7 @@ void Surface::drawGlyphs(std::span<const ui::GlyphQuad> glyphs) {
 
 bool Surface::renderFramePlayback(std::span<const ui::PaintRect> paint,
                                   std::span<const ui::GlyphQuad> glyphs) {
+    if (renderingStopped_.load() || closed_) return false;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     frameSource_ = FrameSource::Playback;
@@ -525,6 +810,7 @@ bool Surface::renderFrame(std::span<const ui::PaintRect> paint) {
 
 bool Surface::renderFrame(std::span<const ui::PaintRect> paint,
                           std::span<const ui::GlyphQuad> glyphs) {
+    if (renderingStopped_.load() || closed_) return false;
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     frameSource_ = FrameSource::Shell;
@@ -557,15 +843,28 @@ GlesShellPainter* Surface::shellPainter() {
 }
 
 void Surface::presentFrame() {
+    if (renderingStopped_.load() || closed_) return;
+    if (!eglDisplay_ || !eglSurface_) {
+        handleFatalDisplay("present without a display surface");
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     const auto swapStart = Clock::now();
+    bool ok = false;
+    EGLint eglError = EGL_SUCCESS;
     if (eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_)) {
         ++frames_;
+        ok = true;
+        presentErrorRun_ = 0;
     } else {
         ++presentErrors_;
+        ++presentErrorRun_;
+        eglError = eglGetError();
         if (presentErrors_ == 1) logEgl("eglSwapBuffers failed");
     }
     swapTiming_.add(std::chrono::duration<double, std::milli>(Clock::now() - swapStart).count());
+    if (!ok && (fatalEglError(eglError) || presentErrorRun_ >= 3))
+        handleFatalDisplay("eglSwapBuffers failed");
 }
 
 void Surface::drawFrame() {
@@ -574,6 +873,7 @@ void Surface::drawFrame() {
 }
 
 void Surface::setOverlay(const std::vector<uint8_t>& rgba, int w, int h, int xPx, int yPx) {
+    if (renderingStopped_.load() || closed_) return;
     std::lock_guard<std::mutex> lock(overlayMutex_);
     overlayPixels_ = rgba;
     overlayW_ = w;
@@ -590,6 +890,7 @@ void Surface::clearOverlay() {
 }
 
 void Surface::setSubtitleFrame(const player::SubtitleFrame& frame) {
+    if (renderingStopped_.load() || closed_) return;
     std::lock_guard<std::mutex> lock(subtitleMutex_);
     subtitleKey_ = frame.key;
     subtitleSerial_ = frame.renderSerial;
@@ -661,7 +962,7 @@ void Surface::drawSubtitleQuad() {
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {
-    if (!eglDisplay_) return false;
+    if (!eglDisplay_ || renderingStopped_.load() || closed_) return false;
     // Playback is read from the frame already in the back buffer: main captures
     // between render and present. Redrawing here would put the shell paint or
     // the version texture back over the video plane.
@@ -734,15 +1035,43 @@ void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, ui
 void Surface::resetRemoteInput() { remoteInput_.reset(); }
 
 void Surface::dispatchEvents(int timeoutMs) {
+    if (renderingStopped_.load() || closed_) return;
     auto* disp = (wl_display*)display_;
     if (!disp) return;
-    if (wl_display_prepare_read(disp) != 0) { wl_display_dispatch_pending(disp); return; }
-    wl_display_flush(disp);
+    if (displayLost_.load()) return;
+    if (wl_display_get_error(disp) != 0) {
+        handleFatalDisplay("wayland display error");
+        return;
+    }
+    if (wl_display_prepare_read(disp) != 0) {
+        if (wl_display_dispatch_pending(disp) < 0) handleFatalDisplay("wayland dispatch failed");
+        return;
+    }
+    readPrepared_ = true;
+    if (wl_display_flush(disp) < 0 && errno != EAGAIN) {
+        wl_display_cancel_read(disp);
+        readPrepared_ = false;
+        handleFatalDisplay("wayland flush failed");
+        return;
+    }
     struct pollfd pfd{wl_display_get_fd(disp), POLLIN, 0};
-    int r = poll(&pfd, 1, timeoutMs);
-    if (r > 0 && (pfd.revents & POLLIN)) wl_display_read_events(disp);
-    else wl_display_cancel_read(disp);
-    wl_display_dispatch_pending(disp); // run the events just read
+    const int r = poll(&pfd, 1, timeoutMs);
+    if (r > 0 && (pfd.revents & POLLIN)) {
+        if (wl_display_read_events(disp) < 0) {
+            readPrepared_ = false;
+            handleFatalDisplay("wayland read failed");
+            return;
+        }
+        readPrepared_ = false;
+    } else {
+        wl_display_cancel_read(disp);
+        readPrepared_ = false;
+    }
+    if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+        handleFatalDisplay("wayland connection lost");
+        return;
+    }
+    if (wl_display_dispatch_pending(disp) < 0) handleFatalDisplay("wayland dispatch failed");
 }
 
 } // namespace platform

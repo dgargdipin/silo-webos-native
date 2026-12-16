@@ -21,6 +21,7 @@
 #include "media/state_worker.hpp"
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
+#include "ui/exit_confirm.hpp"
 #include "ui/ether_settings_screen.hpp"
 #include "ui/home_screen.hpp"
 #include "ui/search_screen.hpp"
@@ -232,10 +233,21 @@ public:
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.
     bool commitSearchText(std::string_view text, std::string& error);
-    // True once Back on the landing Home route requested the platform exit
-    // flow. main reads it after step() instead of trapping Back on "already
-    // at home".
-    bool exitRequested() const { return exitRequested_; }
+    // Home Exit flow: Back on the landing route opens the native confirmation.
+    // `exitConfirmationPending` is true while the prompt is up; Cancel clears it
+    // and leaves the route/focus untouched. `exitConfirmed` becomes true only
+    // when the viewer chooses Exit; main routes both into PlatformClose.
+    // `exitRequested` remains true for either state (a Back requested the
+    // platform exit flow), so existing diagnostics remain meaningful.
+    bool exitConfirmationPending() const { return exitConfirm_ != nullptr; }
+    bool exitConfirmed() const { return exitConfirmed_; }
+    bool exitRequested() const { return exitConfirm_ != nullptr || exitConfirmed_; }
+    // Close coordinator wiring: stop accepting commands, cancel in-flight
+    // network catalogue work, and report/join the catalogue worker.
+    void stopAcceptingCommands();
+    void requestNetworkStop();
+    bool shutdownSettled() const;
+    bool joinShutdownIfStopped();
     // Playback failures/status surface on the screens' own status line.
     void setSourceStatus(const std::string& text);
     const std::string& sourceStatus() const;
@@ -245,6 +257,9 @@ public:
 
 private:
     std::string route_ = "home";
+    std::unique_ptr<ui::ExitConfirm> exitConfirm_;
+    bool exitConfirmed_ = false;
+    std::atomic<bool> closing_{false};
     std::string sourcesPath_;
     media::SourcesModel sourcesModel_;
     std::shared_ptr<const media::LibraryStore> library_;
@@ -389,7 +404,6 @@ private:
     SourceOutcome lastSourceOutcome_ = SourceOutcome::Rejected;
     std::string lastSourceError_;
     bool reportedSourceOutcome_ = false;
-    bool exitRequested_ = false;
     // Read by submitting threads, bumped by the frame thread on route change.
     std::atomic<std::uint64_t> routeGeneration_{1};
     std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> playerInput_;

@@ -92,6 +92,11 @@ CatalogueService::CatalogueService() : thread_([this] { run(); }) {
 }
 
 CatalogueService::~CatalogueService() {
+    requestStop();
+    if (thread_.joinable()) thread_.join();
+}
+
+void CatalogueService::requestStop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         shuttingDown_ = true;
@@ -99,7 +104,12 @@ CatalogueService::~CatalogueService() {
         pending_.clear();
     }
     cv_.notify_all();
+}
+
+bool CatalogueService::joinIfStopped() {
+    if (!exited_.load()) return false;
     if (thread_.joinable()) thread_.join();
+    return true;
 }
 
 void CatalogueService::applySession(EtherSession session) {
@@ -360,7 +370,11 @@ void CatalogueService::run() {
         {
             std::unique_lock<std::mutex> lock(mutex_);
             cv_.wait(lock, [this] { return shuttingDown_ || !pending_.empty(); });
-            if (pending_.empty()) return; // shutting down and drained
+            if (pending_.empty()) {
+                // Shutting down and drained: publish completion before exiting.
+                exited_.store(true);
+                return;
+            }
             request = std::move(pending_.front());
             pending_.pop_front();
             if (shuttingDown_ || request.generation != generation_ ||
