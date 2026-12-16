@@ -3,6 +3,8 @@
 #include <utility>
 
 #include "ui/layout.hpp"
+#include "ui/strings.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
@@ -12,6 +14,9 @@ const std::string kTokenId = "ether-settings-token";
 const std::string kErrorId = "ether-settings-error";
 const std::string kSaveId = "ether-settings-save";
 const std::string kCancelId = "ether-settings-cancel";
+const std::string kTextSizeRowId = std::string(EtherSettingsScreen::kTextSizeId);
+const std::string kContrastRowId = std::string(EtherSettingsScreen::kContrastId);
+const std::string kReduceMotionRowId = std::string(EtherSettingsScreen::kReduceMotionId);
 constexpr std::string_view kUrlHint = "https://host:8090 or https://host:8090/silo";
 constexpr std::string_view kTokenHint = "access token from the Ether server";
 
@@ -60,19 +65,33 @@ Element actionButton(std::string_view id, std::string_view text) {
 } // namespace
 
 EtherSettingsScreen::EtherSettingsScreen(ether::EtherSettings initial)
-    : url_(std::move(initial.baseUrl)), token_(std::move(initial.token)) {
+    : url_(std::move(initial.baseUrl)),
+      token_(std::move(initial.token)),
+      originalDisplay_(theme::displaySettings()),
+      display_(theme::displaySettings()) {
     url_.setHint(std::string(kUrlHint));
     token_.setHint(std::string(kTokenHint));
     token_.setMasked(true);
 
-    graph_.landingOrder = {kUrlId, kTokenId, kSaveId, kCancelId};
+    graph_.landingOrder = {kUrlId, kTokenId, kSaveId, kCancelId, kTextSizeRowId, kContrastRowId,
+                           kReduceMotionRowId};
     graph_.neighbors[kUrlId].down = kTokenId;
     graph_.neighbors[kTokenId].up = kUrlId;
     graph_.neighbors[kTokenId].down = kSaveId;
     graph_.neighbors[kSaveId].up = kTokenId;
     graph_.neighbors[kSaveId].right = kCancelId;
+    graph_.neighbors[kSaveId].down = kTextSizeRowId;
     graph_.neighbors[kCancelId].up = kTokenId;
     graph_.neighbors[kCancelId].left = kSaveId;
+    graph_.neighbors[kCancelId].down = kTextSizeRowId;
+    graph_.neighbors[kTextSizeRowId].up = kSaveId;
+    graph_.neighbors[kTextSizeRowId].left = kCancelId;
+    graph_.neighbors[kTextSizeRowId].right = kContrastRowId;
+    graph_.neighbors[kContrastRowId].up = kSaveId;
+    graph_.neighbors[kContrastRowId].left = kTextSizeRowId;
+    graph_.neighbors[kContrastRowId].right = kReduceMotionRowId;
+    graph_.neighbors[kReduceMotionRowId].up = kSaveId;
+    graph_.neighbors[kReduceMotionRowId].left = kContrastRowId;
     rebuild();
 }
 
@@ -113,7 +132,7 @@ EtherSettingsScreen::Result EtherSettingsScreen::submit() {
         settings.token.clear();
         error_.clear();
         rebuild();
-        return Result{Result::Kind::Submit, settings};
+        return Result{Result::Kind::Submit, settings, display_};
     }
     const ether::SettingsCheck check = ether::checkSettings(settings);
     if (!check.ok) {
@@ -125,13 +144,17 @@ EtherSettingsScreen::Result EtherSettingsScreen::submit() {
     }
     error_.clear();
     rebuild();
-    return Result{Result::Kind::Submit, settings};
+    return Result{Result::Kind::Submit, settings, display_};
 }
 
 EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameTime now) {
     // Back leaves the route from any area, including inside a grid, and never
-    // submits.
-    if (key == RemoteKey::Back) return Result{Result::Kind::Cancel, {}};
+    // submits. A previewed display change is reverted with the draft.
+    if (key == RemoteKey::Back) {
+        theme::setDisplaySettings(originalDisplay_);
+        display_ = originalDisplay_;
+        return Result{Result::Kind::Cancel, {}};
+    }
 
     if (area_ == Area::Editing) {
         TextEntry& entry = editingToken_ ? token_ : url_;
@@ -151,7 +174,33 @@ EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameT
         case RemoteKey::Enter: {
             const std::string id = focus_.focusedId();
             if (id == kSaveId) return submit();
-            if (id == kCancelId) return Result{Result::Kind::Cancel, {}};
+            if (id == kCancelId) {
+                theme::setDisplaySettings(originalDisplay_);
+                display_ = originalDisplay_;
+                return Result{Result::Kind::Cancel, {}};
+            }
+            if (id == kTextSizeRowId) {
+                display_.textSize = display_.textSize == theme::TextSizePreset::Normal
+                                        ? theme::TextSizePreset::Large
+                                        : theme::TextSizePreset::Normal;
+                theme::setDisplaySettings(display_);
+                rebuild();
+                return {};
+            }
+            if (id == kContrastRowId) {
+                display_.contrast = display_.contrast == theme::ContrastPreset::Normal
+                                        ? theme::ContrastPreset::High
+                                        : theme::ContrastPreset::Normal;
+                theme::setDisplaySettings(display_);
+                rebuild();
+                return {};
+            }
+            if (id == kReduceMotionRowId) {
+                display_.reducedMotion = !display_.reducedMotion;
+                theme::setDisplaySettings(display_);
+                rebuild();
+                return {};
+            }
             editingToken_ = id == kTokenId;
             area_ = Area::Editing;
             rebuild();
@@ -163,7 +212,10 @@ EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameT
         case RemoteKey::Right: {
             if (!focus_.move(root_, graph_, directionOf(key))) return {};
             const std::string& id = focus_.focusedId();
-            area_ = id == kSaveId || id == kCancelId ? Area::Actions : Area::Fields;
+            area_ = id == kSaveId || id == kCancelId || id == kTextSizeRowId || id == kContrastRowId ||
+                            id == kReduceMotionRowId
+                        ? Area::Actions
+                        : Area::Fields;
             return {};
         }
         default:
@@ -209,6 +261,37 @@ void EtherSettingsScreen::rebuild() {
     actions.children.push_back(actionButton(kSaveId, "Save"));
     actions.children.push_back(actionButton(kCancelId, "Cancel"));
     root_.children.push_back(std::move(actions));
+
+    Element display;
+    display.id = "ether-settings-display";
+    display.style.flow = Flow::Column;
+    display.style.gap = 8;
+    display.children.push_back(label("ether-settings-display-title", "Display", 32));
+    auto displayButton = [](std::string_view id, std::string text) {
+        Element e;
+        e.type = ElementType::Button;
+        e.id = std::string(id);
+        e.text = std::move(text);
+        e.focusable = true;
+        e.style.width = AxisSize{420};
+        e.style.height = AxisSize{56};
+        return e;
+    };
+    display.children.push_back(displayButton(
+        kTextSizeRowId,
+        std::string(strings::kDisplayTextSize) + ": " +
+            std::string(display_.textSize == theme::TextSizePreset::Large ? strings::kPresetLarge
+                                                                          : strings::kPresetNormal)));
+    display.children.push_back(displayButton(
+        kContrastRowId,
+        std::string(strings::kDisplayContrast) + ": " +
+            std::string(display_.contrast == theme::ContrastPreset::High ? strings::kPresetHigh
+                                                                        : strings::kPresetNormal)));
+    display.children.push_back(displayButton(
+        kReduceMotionRowId,
+        std::string(strings::kDisplayReduceMotion) + ": " +
+            std::string(display_.reducedMotion ? strings::kPresetOn : strings::kPresetOff)));
+    root_.children.push_back(std::move(display));
 
     solveLayout(root_, LayoutConstraints{1920, 1080});
     focus_.reconcile(root_, graph_);

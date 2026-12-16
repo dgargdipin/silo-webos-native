@@ -26,7 +26,8 @@ public:
     // shrinks by one while the recovery actions occupy the last slot.
     static constexpr int kVisibleRows = 8;
 
-    explicit SourcesScreen(media::SourcesModel& model, FrameTime now);
+    explicit SourcesScreen(media::SourcesModel& model, FrameTime now,
+                           bool reserveTopBar = false);
 
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
@@ -67,6 +68,7 @@ private:
     FocusAnimator animator_;
     int windowStart_ = 0;
     int recoveryIndex_ = -1;
+    bool reserveTopBar_ = false;
 };
 
 } // namespace ui

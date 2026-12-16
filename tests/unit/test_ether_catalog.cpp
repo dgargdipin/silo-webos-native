@@ -45,8 +45,20 @@ std::string fixture(const char* name) {
     return {};
 }
 
-std::string homeWithTitle(const std::string& contentId, const std::string& title) {
+// The captured fixture's only section is a server continue_watching row,
+// which P0-4/ruling 12 drops from Home. Tests that need visible Ether Home rows
+// retitle that section as an ordinary catalogue row; the contract fixture
+// itself stays unchanged.
+std::string normalHomeBody() {
     json doc = json::parse(fixture("home-sections.json"));
+    doc["sections"][0]["id"] = "recently_added";
+    doc["sections"][0]["title"] = "Recently Added";
+    doc["sections"][0]["section_type"] = "recently_added";
+    return doc.dump();
+}
+
+std::string homeWithTitle(const std::string& contentId, const std::string& title) {
+    json doc = json::parse(normalHomeBody());
     json card = doc["sections"][0]["items"][0];
     card["content_id"] = contentId;
     card["play_content_id"] = contentId;
@@ -79,7 +91,7 @@ std::string detailWithEditions(const std::string& contentId, const std::string& 
 // recorded for assertions about retries, headers and who called.
 struct FixtureServer {
     FixtureServer() {
-        homeBody = fixture("home-sections.json");
+        homeBody = normalHomeBody();
         detailBody = fixture("item-detail.json");
         srv.set_logger([](const httplib::Request&, const httplib::Response&) {});
         srv.Get("/api/v2/home/sections", [this](const httplib::Request& req, httplib::Response& res) {
@@ -252,22 +264,24 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     // Immediately after handing the session over, the state is loading and no
     // blocking request has run on this thread.
     CHECK(elementText(rt, "home-ether-status") == "Ether: loading");
+    CHECK(elementText(rt, "topbar-ether-status") == "loading");
     REQUIRE(waitFor(rt, [&] {
         return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
     }));
+    CHECK(elementText(rt, "topbar-ether-status") == "loaded");
 
     const debugapi::State homeState = rt.snapshot(0, 0);
-    CHECK(homeState.rails == std::vector<std::string>{"home-ether-rail"});
-    REQUIRE(stateElement(homeState, "home-ether-0") != nullptr);
-    CHECK(stateElement(homeState, "home-ether-0")->text == "Sanitized Movie");
-    CHECK(stateElement(homeState, "home-ether-1")->text == "Sanitized Series");
+    CHECK(homeState.rails == std::vector<std::string>{"home-ether-rail-recently_added"});
+    REQUIRE(stateElement(homeState, "home-ether-0-0") != nullptr);
+    CHECK(stateElement(homeState, "home-ether-0-0")->text == "Sanitized Movie");
+    CHECK(stateElement(homeState, "home-ether-0-1")->text == "Sanitized Series");
+    CHECK(stateElement(homeState, "home-ether-title-recently_added")->text == "Recently Added");
     CHECK(catalogueState(rt)["state"] == "loaded");
     CHECK(catalogueState(rt)["count"] == 2);
 
     // Walk from the empty Home action card into the Ether rail and open the
     // first catalogue title through the ordinary Open route.
-    press(rt, ui::RemoteKey::Down);
-    REQUIRE(rt.focusedId() == "home-ether-0");
+    CHECK(rt.focusedId() == "home-ether-0-0");
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
 
@@ -284,9 +298,10 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     CHECK(row.find("19044761600 bytes") != std::string::npos);
     CHECK(row.find("18000 kbps") != std::string::npos);
     CHECK(row.find("Sanitized.Movie.2019.2160p.mkv") != std::string::npos);
-    // A single exact edition is labelled available to try, yet there is no
-    // Play action in this build and the reason code is explicit.
-    CHECK(row.find("available to try") != std::string::npos);
+    // A single exact edition is metadata only, never advertised as playable,
+    // and there is no Play action in this build.
+    CHECK(row.find("available to try") == std::string::npos);
+    CHECK(row.find("Metadata only") != std::string::npos);
     CHECK(row.find(ether::kCataloguePlayReasonCode) != std::string::npos);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
     const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
@@ -325,6 +340,7 @@ TEST_CASE("ether-catalog: Ether down leaves Home and manually added links usable
         }));
         const std::string status = elementText(rt, "home-ether-status");
         CHECK(status.find("transport") != std::string::npos);
+        CHECK(elementText(rt, "topbar-ether-status") == "offline");
         CHECK(catalogueState(rt)["state"] == "offline");
         CHECK(catalogueState(rt)["reasonCode"] == "transport");
 
@@ -357,6 +373,7 @@ TEST_CASE("ether-catalog: unauthorized names the reason and never retries in a s
         return elementText(rt, "home-ether-status").find("unauthorized") != std::string::npos;
     }));
     CHECK(elementText(rt, "home-ether-status") == "Ether: unauthorized (http_401)");
+    CHECK(elementText(rt, "topbar-ether-status") == "unauthorized");
     CHECK(catalogueState(rt)["state"] == "unauthorized");
     CHECK(catalogueState(rt)["reasonCode"] == "http_401");
 
@@ -428,7 +445,7 @@ TEST_CASE("ether-catalog: a profile switch cancels in-flight work and drops the 
         return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
     }));
     CHECK(sawCancelOnA.load());
-    CHECK(elementText(rt, "home-ether-0") == "Profile B Title");
+    CHECK(elementText(rt, "home-ether-0-0") == "Profile B Title");
     CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Profile A Title"));
     CHECK(catalogueState(rt)["scopeKey"].get<std::string>().find("profile-b") !=
           std::string::npos);
@@ -550,8 +567,7 @@ TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") 
     REQUIRE(waitFor(rt, [&] {
         return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
     }));
-    press(rt, ui::RemoteKey::Down);
-    REQUIRE(rt.focusedId() == "home-ether-0");
+    CHECK(rt.focusedId() == "home-ether-0-0");
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
@@ -576,5 +592,98 @@ TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") 
     }
     CHECK_FALSE(rt.takePendingOpen().has_value());
 }
+
+TEST_CASE("p0-4 ether rows preserve section order, labels, cap and per-row dedupe") {
+    FixtureServer server;
+    json doc = json::parse(normalHomeBody());
+    const json baseSection = doc["sections"][0];
+    const json baseCard = baseSection["items"][0];
+    auto makeCard = [&](const std::string& id, const std::string& title) {
+        json card = baseCard;
+        card["content_id"] = id;
+        card["play_content_id"] = id;
+        card["title"] = title;
+        return card;
+    };
+    auto makeSection = [&](const std::string& id, const std::string& title,
+                           const std::string& type, json items) {
+        json section = baseSection;
+        section["id"] = id;
+        section["title"] = title;
+        section["section_type"] = type;
+        section["items"] = std::move(items);
+        section["total_count"] = static_cast<int>(section["items"].size());
+        return section;
+    };
+    json movies = json::array();
+    for (int i = 0; i < 22; ++i)
+        movies.push_back(makeCard("movie-" + std::to_string(i), "Movie " + std::to_string(i)));
+    movies.push_back(makeCard("movie-0", "Duplicate Movie 0"));
+    json shows = json::array({makeCard("show-0", "Show 0"), makeCard("show-1", "Show 1")});
+    json dropped = json::array({makeCard("server-cw", "Server Continue")});
+    doc["sections"] = json::array({
+        makeSection("continue", "Continue Watching", "continue_watching", dropped),
+        makeSection("movies", "Movies", "movies", movies),
+        makeSection("returning", "Returning Shows", "returning_shows", dropped),
+        makeSection("shows", "Shows", "shows", shows),
+    });
+    server.homeBody = doc.dump();
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status").find("loaded") != std::string::npos;
+    }));
+    const debugapi::State state = rt.snapshot(0, 0);
+    CHECK(state.rails ==
+          std::vector<std::string>{"home-ether-rail-movies", "home-ether-rail-shows"});
+    CHECK(stateElement(state, "home-ether-rail-continue") == nullptr);
+    CHECK(stateElement(state, "home-ether-rail-returning") == nullptr);
+    CHECK_FALSE(anyElementTextContains(state, "Continue Watching"));
+    CHECK_FALSE(anyElementTextContains(state, "RETURNING SHOWS"));
+    REQUIRE(stateElement(state, "home-ether-0-0") != nullptr);
+    CHECK(stateElement(state, "home-ether-0-0")->text == "Movie 0");
+    CHECK(stateElement(state, "home-ether-title-movies")->text == "Movies");
+    CHECK(rt.focusedId() == "home-ether-0-0");
+    // 22 unique + duplicate cap at 20 cards in row 0; duplicate dropped.
+    for (int i = 1; i < 20; ++i) press(rt, ui::RemoteKey::Right);
+    CHECK(rt.focusedId() == "home-ether-0-19");
+    press(rt, ui::RemoteKey::Right);
+    CHECK(rt.focusedId() == "home-ether-0-19");
+    press(rt, ui::RemoteKey::Down);
+    CHECK(rt.focusedId() == "home-ether-1-1");
+    CHECK(elementText(rt, "home-ether-title-shows") == "Shows");
+    press(rt, ui::RemoteKey::Up);
+    CHECK(rt.focusedId() == "home-ether-0-19"); // remembered item in Movies
+    CHECK(ui::validateElementIds(rt.root()));
+}
+
+TEST_CASE("p0-10 search includes cached Ether titles and opens their Detail") {
+    FixtureServer server;
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+    }));
+    REQUIRE(rt.openSearch());
+    std::string error;
+    REQUIRE(rt.commitSearchText("Sanitized", error));
+    CHECK(error.empty());
+    CHECK(anyElementTextContains(rt.snapshot(0, 0), "Ether catalogue - cached (remote)"));
+    // Focus the Results action, enter the first result, and open its Detail.
+    for (int i = 0; i < 4; ++i) press(rt, ui::RemoteKey::Down);
+    for (int i = 0; i < 3; ++i) press(rt, ui::RemoteKey::Right);
+    REQUIRE(rt.focusedId() == "search-results");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.focusedId().rfind("search-result-", 0) == 0);
+    press(rt, ui::RemoteKey::Enter);
+    CHECK(rt.route() == "detail");
+    CHECK(elementText(rt, "detail-title") == "Sanitized Movie");
+    press(rt, ui::RemoteKey::Back);
+    CHECK(rt.route() == "search");
+    CHECK(elementText(rt, "search-query").find("Sanitized") != std::string::npos);
+}
+
 
 #endif // SILO_HAVE_LIBCURL

@@ -7,6 +7,7 @@
 #include "ui/focus.hpp"
 #include "ui/input.hpp"
 #include "ui/text_entry.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 
@@ -22,11 +23,17 @@ namespace ui {
 // While editing, the field's TextEntry grid is embedded and owns the keys.
 class EtherSettingsScreen {
 public:
+    static constexpr std::string_view kTextSizeId = "ether-settings-text-size";
+    static constexpr std::string_view kContrastId = "ether-settings-contrast";
+    static constexpr std::string_view kReduceMotionId = "ether-settings-reduce-motion";
+
     struct Result {
         enum class Kind { None, Submit, Cancel };
         Kind kind = Kind::None;
         // Set only on Submit, with the values exactly as the owner typed them.
         ether::EtherSettings settings;
+        // Local display preset draft (applied on preview; no network call).
+        theme::DisplaySettings display;
     };
 
     // initial: prefilled settings (default for a first setup). The token is
@@ -38,6 +45,7 @@ public:
     // One line for the status bar, e.g. "Ether https://host:8090 (not
     // connected)"; built from redacted values, so it never holds the token.
     std::string description() const;
+    const theme::DisplaySettings& display() const { return display_; }
 
     Result handleKey(RemoteKey key, FrameTime now);
 
@@ -55,6 +63,8 @@ private:
     Area area_ = Area::Fields;
     bool editingToken_ = false; // which entry the embedded grid edits
     std::string error_;
+    theme::DisplaySettings originalDisplay_;
+    theme::DisplaySettings display_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

@@ -295,17 +295,40 @@ void awaitStartDecision(StubPlayer& player) {
     player.pollState = PlayerBinding::OpenState::AwaitingStartDecision;
 }
 
-// Home is the landing route: the source list is reached from its Sources
-// card. A test that opens a source first walks this exact path.
+// Home is the landing route: the source list is the Sources tab in the root
+// top bar. A test that opens a source first walks this exact path, then steps
+// Down from the bar into the list content.
 void openSources(Application& app) {
-    if (app.snapshot().state.route == "sources") return;
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
-    app.step(kStart, kReady); // rail card -> action cards
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
-    app.step(kStart, kReady); // Add -> Sources
+    if (app.snapshot().state.route == "sources") {
+        if (app.snapshot().state.focusedElement.rfind("topbar-", 0) == 0) {
+            REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+            app.step(kStart, kReady);
+        }
+        return;
+    }
+    REQUIRE(app.snapshot().state.route == "home");
+    for (int i = 0; i < 8 && app.snapshot().state.focusedElement.rfind("topbar-", 0) != 0; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+        app.step(kStart, kReady);
+    }
+    const char* order[] = {"topbar-search", "topbar-home", "topbar-sources", "topbar-ether"};
+    for (int i = 0; i < 8 && app.snapshot().state.focusedElement != "topbar-sources"; ++i) {
+        int current = 0, target = 2;
+        for (int j = 0; j < 4; ++j) {
+            if (app.snapshot().state.focusedElement == order[j]) current = j;
+        }
+        REQUIRE(app.submit({AppCommand::Kind::Key,
+                            current < target ? ui::RemoteKey::Right : ui::RemoteKey::Left,
+                            {}})
+                    .accepted);
+        app.step(kStart, kReady);
+    }
+    REQUIRE(app.snapshot().state.focusedElement == "topbar-sources");
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart, kReady);
     REQUIRE(app.snapshot().state.route == "sources");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart, kReady);
 }
 
 // Opens the selected source and drives it to the start decision.
@@ -399,18 +422,18 @@ TEST_CASE("physical and debug keys share one command order") {
     StubPlayer player;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     openAttempt(app, player);
-    // The physical remote enters the FIFO at id 2, the debug API at id 3: one
+    // The physical remote enters the FIFO at id 6, the debug API at id 7: one
     // sequence, one application order, one pollable id per key.
     REQUIRE(app.enqueue(ui::RemoteKey::Enter)); // physical: pause
     const platform::CommandAck debug = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
     REQUIRE(debug.accepted); // debug: resume
-    CHECK(debug.id == 6); // three navigation keys, the open, then these two
+    CHECK(debug.id == 7); // four navigation keys, the open, then these two
     // Admitted, not executed: both are pending until the frame thread runs.
-    CHECK(app.completion(5).state == ShellRuntime::CommandResult::State::Pending);
     CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Pending);
+    CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::Pending);
     app.step(kStart, kReady);
-    CHECK(app.completion(5).state == ShellRuntime::CommandResult::State::Applied);
     CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::Applied);
     // Application order is admission order: Enter then Enter is pause, resume.
     REQUIRE(player.calls.size() == 3);
     CHECK(player.calls[0] == "open");
@@ -1302,11 +1325,14 @@ TEST_CASE("home lands on Continue Watching and Recently Added") {
     CHECK(element(snap, "home-cw-0")->text == "Film");
     CHECK(element(snap, "home-cw-title")->text == "Continue Watching");
     CHECK(element(snap, "home-ra-title")->text == "Recently Added");
-    CHECK(element(snap, "home-ra-0") != nullptr);
-    REQUIRE(element(snap, "home-add") != nullptr); // the add entry is on Home
-    CHECK(element(snap, "home-add")->text == "+ Add source");
-    // Both action cards are reachable, the source list included.
-    CHECK(element(snap, "home-sources") != nullptr);
+    CHECK(element(snap, "home-marquee-title")->text == "Film");
+    // Root chrome carries the actions; the old hero action cards are gone.
+    CHECK(element(snap, "home-add") == nullptr);
+    CHECK(element(snap, "home-sources") == nullptr);
+    CHECK(element(snap, "topbar-home") != nullptr);
+    CHECK(element(snap, "topbar-sources") != nullptr);
+    CHECK(element(snap, "topbar-search") != nullptr);
+    CHECK(element(snap, "topbar-ether") != nullptr);
     removeSources(list);
 }
 
@@ -1333,11 +1359,12 @@ TEST_CASE("continue watching shows the resume position and progress") {
     CHECK(element(snap, "home-cw-0")->text == "Newest");
     CHECK(element(snap, "home-cw-1")->text == "Older");
     CHECK(element(snap, "home-cw-2") == nullptr); // zero position and watched both absent
-    // The resume position is a timestamp, the progress a real fraction bar.
-    CHECK(element(snap, "home-cw-0-subtitle")->text == "41:12");
-    CHECK(element(snap, "home-cw-1-subtitle")->text == "10:00");
+    // The caption is an honest time-left string and the progress bar uses the
+    // thumb's usable width (360 - 2 * 10 = 340 px).
+    CHECK(element(snap, "home-cw-0-subtitle")->text == "59m left");
+    CHECK(element(snap, "home-cw-1-subtitle")->text == "40m left");
     REQUIRE(element(snap, "home-cw-0-progress") != nullptr);
-    CHECK(element(snap, "home-cw-0-progress")->w == 82); // 41.2% of the 200 px card
+    CHECK(element(snap, "home-cw-0-progress")->w == 140); // 41.2% of 340 px
     removeSources(list);
 }
 
@@ -1347,9 +1374,10 @@ TEST_CASE("an empty library shows an honest empty state and an add entry") {
     CHECK(app.snapshot().state.route == "home");
     CHECK(app.snapshot().state.rails.empty()); // no rail built from nothing
     CHECK(app.snapshot().state.focusedElement == "home-add");
-    const std::string* empty = elementText(app.snapshot(), "home-hero-subtitle");
+    const std::string* empty = elementText(app.snapshot(), "home-marquee-synopsis");
     REQUIRE(empty != nullptr);
-    CHECK(empty->find("No titles yet. Add a source to get started.") != std::string::npos);
+    CHECK(*empty == "No titles yet. Add a source to get started.");
+    CHECK(element(app.snapshot(), "home-marquee-title")->text.empty());
     REQUIRE(element(app.snapshot(), "home-add") != nullptr);
     // The add entry works from Home, and Back returns to the empty home.
     app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
@@ -1558,7 +1586,7 @@ TEST_CASE("continue watching resumes through the existing offer") {
     REQUIRE(app.snapshot().state.route == "detail");
     CHECK(element(app.snapshot(), "detail-resume")->text == "Resume from 41:12");
     REQUIRE(element(app.snapshot(), "detail-play") != nullptr);
-    CHECK(element(app.snapshot(), "detail-play")->text == "Resume");
+    CHECK(element(app.snapshot(), "detail-play")->text == "Resume 0:41:12");
     press(app, ui::RemoteKey::Enter, 16ms); // Resume
     app.step(kStart + 32ms, kReady);        // the probe reports; the offer is decided
     REQUIRE(app.resumePrompt() != nullptr);

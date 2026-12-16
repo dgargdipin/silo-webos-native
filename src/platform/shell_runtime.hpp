@@ -27,6 +27,7 @@
 #include "ui/sources_screen.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/text_engine.hpp"
+#include "ui/top_bar.hpp"
 
 namespace platform {
 
@@ -268,11 +269,20 @@ private:
     std::function<void(const ether::EtherSettings&)> etherSettingsSink_;
     std::unique_ptr<ui::EtherSettingsScreen> etherSettingsScreen_;
     std::string etherSettingsReturnRoute_ = "home";
-    std::vector<ui::HomeCard> homeEtherCards_;
-    bool homeEtherFocused_ = false;
-    int homeEtherIndex_ = 0;
-    bool homeEtherSettingsFocused_ = false;
+    bool etherSettingsReturnViaBar_ = true;
+    std::string etherSettingsBarFocusId_ = std::string(ui::kTopBarEtherId);
     std::uint64_t lastCatalogueRevision_ = 0;
+    // Root-only Skyline top bar state (P0-1). Focus lives either in the bar or
+    // in the root's content; the screen retains its content bookmark.
+    bool topBarFocused_ = false;
+    std::string topBarFocusId_ = std::string(ui::kTopBarHomeId);
+    bool homeBookmarkTopBar_ = false;
+    std::string homeBookmarkTopBarId_ = std::string(ui::kTopBarHomeId);
+    std::string addReturnFocusId_;
+    bool searchReturnViaBar_ = false;
+    std::string searchReturnBarFocusId_;
+    mutable ui::Element chromeRoot_;
+    mutable bool chromeValid_ = false;
     // The catalogue Detail currently on screen and its fetch state.
     std::string etherDetailContentId_;
     ether::CatalogueState etherDetailState_ = ether::CatalogueState::Unconfigured;
@@ -285,8 +295,14 @@ private:
     void refreshCatalogueViews(ui::FrameTime now);
     std::string catalogueStatusText() const;
     bool isCatalogueItem(const std::string& itemId) const;
-    bool isCatalogueFocused() const;
-    std::string homeFocusedId() const;
+    bool isRootRoute() const { return route_ == "home" || route_ == "sources"; }
+    std::string selectedTabId() const;
+    ui::TopBarState topBarState() const;
+    void ensureChrome() const;
+    void invalidateChrome() const { chromeValid_ = false; }
+    bool handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now);
+    void focusTopBar();
+    void backToHomeBookmark();
     ProbeSummary probeSummary_;
     std::optional<media::MediaSource> pendingOpen_;
 
@@ -301,15 +317,9 @@ private:
 
     ui::HomeModel homeModel() const;
     void refreshHome(ui::FrameTime now);
-    // Home's display tree adds the stable Search action card to the screen's
-    // own tree; the screen itself stays the owner of rail focus.
-    void rebuildHomeRoot();
-    bool handleHomeKey(ui::RemoteKey key, ui::FrameTime now, ui::HomeScreen::Result& out);
     std::vector<ui::SearchItem> searchItems() const;
     void refreshSearch();
     bool openSearchResult(const std::string& key, ui::FrameTime now);
-    ui::Element homeRoot_;
-    bool homeSearchFocused_ = false;
     // Detail for a library identity or a saved source URI; false when neither
     // the library nor the saved list knows that item.
     bool openDetail(const std::string& itemId, ui::FrameTime now);
