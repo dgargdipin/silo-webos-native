@@ -1681,6 +1681,13 @@ void Application::openDecision(ui::FrameTime now) {
         showStartDecision(now);
         return;
     }
+    if (intent == media::PlayIntent::StartAtChapter) {
+        decisionStartNs_ = checkpoint.value_or(0);
+        resumeOfferPending_ = false;
+        resume_.decision = "chapter";
+        showStartDecision(now);
+        return;
+    }
     if (intent == media::PlayIntent::ResumeExact) {
         const bool validated =
             identityKnown && probe_.identityStrength != media::IdentityStrength::Unknown &&
