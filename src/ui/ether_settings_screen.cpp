@@ -29,12 +29,15 @@ Direction directionOf(RemoteKey key) {
     }
 }
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -46,8 +49,9 @@ Element field(const std::string& id, std::string_view name, std::string value) {
     e.style.flow = Flow::Column;
     e.style.gap = 4;
     e.focusable = true;
-    e.children.push_back(label(id + "-label", std::string(name), 32));
-    e.children.push_back(label(id + "-value", std::move(value), 40));
+    e.style.text = theme::roleStyle(TextRole::Control, 26);
+    e.children.push_back(label(id + "-label", std::string(name), 28, TextRole::Caption));
+    e.children.push_back(label(id + "-value", std::move(value), 36, TextRole::Body));
     return e;
 }
 
@@ -59,6 +63,7 @@ Element actionButton(std::string_view id, std::string_view text) {
     e.focusable = true;
     e.style.width = AxisSize{160};
     e.style.height = AxisSize{56};
+    e.style.text = theme::roleStyle(TextRole::Control, 24);
     return e;
 }
 
@@ -230,7 +235,7 @@ void EtherSettingsScreen::rebuild() {
     root_.style.padding = Insets{88, 88, 88, 0};
     root_.style.gap = 24;
 
-    root_.children.push_back(label("ether-settings-title", "Ether server", 48));
+    root_.children.push_back(label("ether-settings-title", "Ether server", 48, TextRole::Heading));
 
     Element fields;
     fields.id = "ether-settings-fields";
@@ -243,7 +248,9 @@ void EtherSettingsScreen::rebuild() {
         field(kTokenId, "Access token", shownValue(token_, editing && editingToken_)));
     root_.children.push_back(std::move(fields));
 
-    root_.children.push_back(label(kErrorId, error_, 32));
+    Element errorLabel = label(kErrorId, error_, 28, TextRole::Body);
+    errorLabel.style.text.color = theme::textMuted();
+    root_.children.push_back(std::move(errorLabel));
 
     if (editing) {
         // The grid owns its own layout; clear its outer padding so it lines up
@@ -266,7 +273,7 @@ void EtherSettingsScreen::rebuild() {
     display.id = "ether-settings-display";
     display.style.flow = Flow::Column;
     display.style.gap = 8;
-    display.children.push_back(label("ether-settings-display-title", "Display", 32));
+    display.children.push_back(label("ether-settings-display-title", "Display", 28, TextRole::Heading));
     auto displayButton = [](std::string_view id, std::string text) {
         Element e;
         e.type = ElementType::Button;
@@ -275,6 +282,7 @@ void EtherSettingsScreen::rebuild() {
         e.focusable = true;
         e.style.width = AxisSize{420};
         e.style.height = AxisSize{56};
+        e.style.text = theme::roleStyle(TextRole::Control, 22);
         return e;
     };
     display.children.push_back(displayButton(

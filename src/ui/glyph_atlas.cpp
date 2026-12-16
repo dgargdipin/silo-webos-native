@@ -30,18 +30,29 @@ GlyphAtlas::GlyphAtlas() {
     sheet_.height = 0;
 }
 
+void GlyphAtlas::beginFrame() {
+    frameActive_ = true;
+    ++frame_;
+}
+
+void GlyphAtlas::endFrame() { frameActive_ = false; }
+
 const GlyphCell* GlyphAtlas::find(const GlyphKey& key) {
     const auto it = index_.find(key);
     if (it == index_.end()) return nullptr;
     Entry& entry = cells_[(std::size_t)it->second];
     entry.used = ++tick_;
+    if (frameActive_) entry.frame = frame_;
     return &entry.cell;
 }
 
 int GlyphAtlas::leastRecentlyUsed() const {
-    int slot = 0;
-    for (int i = 1; i < (int)cells_.size(); ++i)
-        if (cells_[(std::size_t)i].used < cells_[(std::size_t)slot].used) slot = i;
+    int slot = -1;
+    for (int i = 0; i < (int)cells_.size(); ++i) {
+        const Entry& entry = cells_[(std::size_t)i];
+        if (frameActive_ && entry.frame == frame_) continue; // pinned by this frame
+        if (slot < 0 || entry.used < cells_[(std::size_t)slot].used) slot = i;
+    }
     return slot;
 }
 
@@ -61,12 +72,14 @@ int GlyphAtlas::acquireSlot(const GlyphKey& key) {
         slot = (int)cells_.size();
         cells_.push_back(Entry{});
     } else {
-        // Full: the least recently used cell is the one nothing looks at, so
-        // reusing it costs at most one later rasterization.
+        // Full: the least recently used unpinned cell is the one nothing looks
+        // at, so reusing it costs at most one later rasterization.
         slot = leastRecentlyUsed();
+        if (slot < 0) return -1; // every cell is pinned by the open frame
         index_.erase(cells_[(std::size_t)slot].key);
     }
     cells_[(std::size_t)slot].key = key;
+    cells_[(std::size_t)slot].frame = frameActive_ ? frame_ : 0;
     index_[key] = slot;
     growSheet(slot / kColumns + 1);
     return slot;
@@ -78,6 +91,7 @@ const GlyphCell* GlyphAtlas::insert(const GlyphKey& key, int w, int h, int beari
     if (w > 0 && h > 0 && pixels == nullptr) return nullptr;
 
     const int slot = acquireSlot(key);
+    if (slot < 0) return nullptr;
     Entry& entry = cells_[(std::size_t)slot];
     const int cellX = (slot % kColumns) * kCellSize;
     const int cellY = (slot / kColumns) * kCellSize;
@@ -88,6 +102,7 @@ const GlyphCell* GlyphAtlas::insert(const GlyphKey& key, int w, int h, int beari
     }
     entry.cell = GlyphCell{cellX, cellY, w, h, bearingX, bearingY, advance};
     entry.used = ++tick_;
+    if (frameActive_) entry.frame = frame_;
     ++revision_;
     return &entry.cell;
 }
@@ -98,6 +113,7 @@ void GlyphAtlas::clear() {
     sheet_.height = 0;
     sheet_.pixels.clear();
     tick_ = 0;
+    frameActive_ = false;
     ++revision_;
 }
 

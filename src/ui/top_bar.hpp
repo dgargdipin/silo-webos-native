@@ -73,11 +73,14 @@ inline Element buildTopBar(const TopBarState& state) {
     wordmark.focusable = false;
     wordmark.style.width = AxisSize{theme::kTopBarWordmarkWidth};
     wordmark.style.height = AxisSize{50};
+    wordmark.style.text = theme::roleStyle(TextRole::Heading, 24);
     bar.children.push_back(std::move(wordmark));
 
+    // Search carries its label, so it gets room for the word rather than the
+    // icon-width slot that previously let its glyphs overrun the neighbour.
     bar.children.push_back(makeTopBarButton(
         std::string(kTopBarSearchId), std::string(strings::kTopBarSearch), state,
-        theme::kTopBarIconSize, theme::kTopBarIconSize, false));
+        104, theme::kTopBarIconSize, false));
 
     bar.children.push_back(makeTopBarButton(
         std::string(kTopBarHomeId), std::string(strings::kTopBarHome), state, 136,
@@ -94,15 +97,18 @@ inline Element buildTopBar(const TopBarState& state) {
     Element ether = makeTopBarButton(std::string(kTopBarEtherId),
                                      std::string(strings::kTopBarEther), state, 148,
                                      theme::kTopBarHeight, false);
-    // The trailing Ether action carries its catalogue state as readable text
-    // and as a status colour, never colour alone.
+    // Technical connection state sits in its own quiet line beneath the label
+    // (never painted into the label's glyph box) and keeps the status colour
+    // as its ink, passed through contrast-safe paint.
+    ether.style.padding = Insets{8, 34, 8, 0};
     Element status;
     status.type = ElementType::Label;
     status.id = std::string(kTopBarEtherStatusId);
     status.text = state.etherState;
     status.focusable = false;
-    status.style.height = AxisSize{20};
-    status.style.background = state.etherStateColor;
+    status.style.height = AxisSize{22};
+    status.style.text = theme::roleStyle(TextRole::Caption, 14);
+    status.style.text.color = state.etherStateColor;
     ether.children.push_back(std::move(status));
     bar.children.push_back(std::move(ether));
     return bar;

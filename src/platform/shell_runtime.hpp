@@ -166,6 +166,11 @@ public:
     // An empty path means session-only persistence (the change applies in
     // memory and the durability warning is visible).
     void setEtherSettingsPersistence(std::string path);
+    // Durable appearance sidecar path (empty = session-only). Applied through
+    // the small versioned display store; never touches library/preferences.
+    void setDisplaySettingsPersistence(std::string path) {
+        displaySettingsPath_ = std::move(path);
+    }
     EtherSettingsSaveStatus etherSettingsSaveStatus() const;
     // Stable profile scope for the catalogue/track records: local-only while
     // Ether is unconfigured, otherwise {server, account, profile}.
@@ -307,6 +312,7 @@ private:
     bool exitConfirmed_ = false;
     std::atomic<bool> closing_{false};
     std::string sourcesPath_;
+    std::string displaySettingsPath_;
     media::SourcesModel sourcesModel_;
     std::shared_ptr<const media::LibraryStore> library_;
     // The landing screen and the managed list both stay alive while another

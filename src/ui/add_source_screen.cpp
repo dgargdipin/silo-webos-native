@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
@@ -45,6 +46,7 @@ Element actionButton(std::string_view id, std::string_view text) {
     e.focusable = true;
     e.style.width = AxisSize{160};
     e.style.height = AxisSize{56};
+    e.style.text = theme::roleStyle(TextRole::Control, 24);
     return e;
 }
 
@@ -129,6 +131,7 @@ void AddSourceScreen::rebuild() {
     title.id = "add-source-title";
     title.text = "Add source";
     title.style.height = AxisSize{48};
+    title.style.text = theme::roleStyle(TextRole::Heading, 48);
     root_.children.push_back(std::move(title));
 
     // The grid owns its own subtree and layout; embed it with its outer

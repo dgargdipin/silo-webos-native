@@ -1,5 +1,6 @@
 #pragma once
 
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -111,8 +112,22 @@ private:
         int rowIndex = -1;
         int cardIndex = -1;
     };
+    // Per-shelf viewport memory: the stable ID of the first materialized card
+    // and its slot offset, plus the last focused/remembered item. Refresh
+    // reconciles by these IDs (never by a bare index) so updating metadata or
+    // progress does not slide the viewer's current card.
+    struct ShelfAnchor {
+        std::string anchorId;
+        int anchorSlot = 0;
+        int windowStart = 0;
+        std::string lastItemId;
+        int focusSlot = 0;
+    };
 
     void rebuildRows();
+    void recordShelfAnchor(int rowIndex);
+    void reconcileShelfWindows(const std::vector<std::vector<std::string>>& oldCardOrder,
+                               const std::vector<std::string>& oldRowKeys);
     void reconcileAfterRefresh(const FocusSnapshot& before,
                                const std::vector<std::vector<std::string>>& oldCardOrder);
     Position position() const;
@@ -140,6 +155,7 @@ private:
     FocusAnimator animator_;
     std::vector<int> windowStart_;
     std::vector<std::string> rememberedCardId_;
+    std::map<std::string, ShelfAnchor> shelfAnchors_;
     bool focusAdd_ = true;
     std::string focusRowId_;
     std::string focusCardId_;

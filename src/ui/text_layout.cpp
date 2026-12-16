@@ -120,52 +120,51 @@ int textAdvance(int scale) { return (kBitmapGlyphW + 1) * std::max(scale, 1); }
 
 int textLineHeight(int scale) { return (kBitmapGlyphH + 2) * std::max(scale, 1); }
 
+char32_t nextUtf8(std::string_view text, std::size_t& i) {
+    if (i >= text.size()) return 0;
+    const auto lead = static_cast<unsigned char>(text[i]);
+    if (lead < 0x80) {
+        ++i;
+        return lead;
+    }
+    int len = 0;
+    char32_t cp = 0;
+    if ((lead & 0xE0) == 0xC0) {
+        len = 2;
+        cp = lead & 0x1Fu;
+    } else if ((lead & 0xF0) == 0xE0) {
+        len = 3;
+        cp = lead & 0x0Fu;
+    } else if ((lead & 0xF8) == 0xF0) {
+        len = 4;
+        cp = lead & 0x07u;
+    }
+    bool valid = len != 0 && i + (std::size_t)len <= text.size();
+    for (int k = 1; valid && k < len; ++k) {
+        const auto cont = static_cast<unsigned char>(text[i + (std::size_t)k]);
+        if ((cont & 0xC0) != 0x80) {
+            valid = false;
+            break;
+        }
+        cp = (cp << 6) | (cont & 0x3Fu);
+    }
+    if (valid && ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+                  (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
+                  (cp >= 0xD800 && cp <= 0xDFFF)))
+        valid = false;
+    if (valid) {
+        i += (std::size_t)len;
+        return cp;
+    }
+    ++i;
+    return kReplacement;
+}
+
 std::vector<char32_t> decodeUtf8(std::string_view text) {
     std::vector<char32_t> out;
     out.reserve(text.size());
     std::size_t i = 0;
-    while (i < text.size()) {
-        const auto lead = (unsigned char)text[i];
-        if (lead < 0x80) {
-            out.push_back(lead);
-            ++i;
-            continue;
-        }
-        int len = 0;
-        char32_t cp = 0;
-        if ((lead & 0xE0) == 0xC0) {
-            len = 2;
-            cp = lead & 0x1Fu;
-        } else if ((lead & 0xF0) == 0xE0) {
-            len = 3;
-            cp = lead & 0x0Fu;
-        } else if ((lead & 0xF8) == 0xF0) {
-            len = 4;
-            cp = lead & 0x07u;
-        }
-        bool valid = len != 0 && i + (std::size_t)len <= text.size();
-        for (int k = 1; valid && k < len; ++k) {
-            const auto cont = (unsigned char)text[i + (std::size_t)k];
-            if ((cont & 0xC0) != 0x80) {
-                valid = false;
-                break;
-            }
-            cp = (cp << 6) | (cont & 0x3Fu);
-        }
-        // Overlong forms, UTF-16 surrogates and out-of-range values are not
-        // valid code points; each such sequence is one U+FFFD.
-        if (valid && ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
-                      (len == 4 && (cp < 0x10000 || cp > 0x10FFFF)) ||
-                      (cp >= 0xD800 && cp <= 0xDFFF)))
-            valid = false;
-        if (valid) {
-            out.push_back(cp);
-            i += (std::size_t)len;
-        } else {
-            out.push_back(kReplacement);
-            ++i;
-        }
-    }
+    while (i < text.size()) out.push_back(nextUtf8(text, i));
     return out;
 }
 
@@ -221,27 +220,29 @@ std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, R
     return rects;
 }
 
-int measureTextWidth(const TextEngine& engine, std::string_view text) {
+int measureTextWidth(const TextEngine& engine, std::string_view text, int px) {
     int widest = 0;
     std::size_t start = 0;
     for (;;) {
         const std::size_t end = text.find('\n', start);
         int width = 0;
         for (char32_t cp : decodeUtf8(text.substr(start, end - start)))
-            width += engine.glyphAdvance(cp);
+            width += engine.glyphAdvance(cp, px);
         widest = std::max(widest, width);
         if (end == std::string_view::npos) return widest;
         start = end + 1;
     }
 }
 
-std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth) {
-    return wrapByAdvance(text, maxWidth, [&engine](char32_t cp) { return engine.glyphAdvance(cp); });
+std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth,
+                                  int px) {
+    return wrapByAdvance(text, maxWidth,
+                         [&engine, px](char32_t cp) { return engine.glyphAdvance(cp, px); });
 }
 
-std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth) {
-    return ellipsizeByAdvance(text, maxWidth,
-                              [&engine](char32_t cp) { return engine.glyphAdvance(cp); });
+std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth, int px) {
+    return ellipsizeByAdvance(
+        text, maxWidth, [&engine, px](char32_t cp) { return engine.glyphAdvance(cp, px); });
 }
 
 } // namespace ui

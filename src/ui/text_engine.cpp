@@ -125,7 +125,8 @@ bool TextEngine::loadFace(const std::string& path) {
         return false;
     }
     fontPath_ = path;
-    if (!applySize()) {
+    activePixelSize_ = 0;
+    if (!applySize(pixelSize_)) {
         unload();
         return false;
     }
@@ -134,53 +135,70 @@ bool TextEngine::loadFace(const std::string& path) {
     return true;
 }
 
-bool TextEngine::applySize() {
+bool TextEngine::applySize(int px) const {
     if (face_ == nullptr) return false;
-    if (FT_Set_Char_Size(face_, 0, (FT_F26Dot6)pixelSize_ * 64, (FT_UInt)dpi_, (FT_UInt)dpi_) != 0) {
-        fail("FT_Set_Char_Size failed at " + std::to_string(pixelSize_) + "px/" +
-             std::to_string(dpi_) + "dpi");
+    const int target = std::max(px, 1);
+    if (activePixelSize_ == target) return true;
+    if (FT_Set_Char_Size(face_, 0, (FT_F26Dot6)target * 64, (FT_UInt)dpi_,
+                         (FT_UInt)dpi_) != 0) {
+        const_cast<TextEngine*>(this)->fail("FT_Set_Char_Size failed at " +
+                                            std::to_string(target) + "px/" +
+                                            std::to_string(dpi_) + "dpi");
         return false;
     }
+    activePixelSize_ = target;
     return true;
 }
+
+bool TextEngine::ensureSize(int px) const { return applySize(resolveSize(px)); }
 
 void TextEngine::setPixelSize(int px) {
     pixelSize_ = std::max(px, 1);
     if (face_ == nullptr) return;
-    if (!applySize()) {
+    if (!applySize(pixelSize_)) {
         unload();
-        return;
     }
-    resetCache();
 }
 
 void TextEngine::setDpi(int dpi) {
     dpi_ = std::max(dpi, 1);
     if (face_ == nullptr) return;
-    if (!applySize()) {
+    activePixelSize_ = 0;
+    if (!applySize(pixelSize_)) {
         unload();
         return;
     }
+    // DPI is part of the rasterization, not the key; a rare change still drops
+    // only the cells rasterized under the old DPI.
     resetCache();
 }
 
 void TextEngine::resetCache() {
-    // Cells rasterized at another size, or from another face, are unusable:
-    // drop them and put the common UI alphabet back in.
+    // Cells rasterized from another face (or DPI) are unusable: drop them and
+    // put the common UI alphabet back in at the current size.
     atlas_.clear();
-    if (face_ != nullptr) prewarm(kPrewarmCharacters);
+    activePixelSize_ = 0;
+    if (face_ != nullptr) {
+        applySize(pixelSize_);
+        prewarm(kPrewarmCharacters);
+    }
 }
 
 void TextEngine::prewarm(std::string_view text) {
-    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint);
+    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint, 0);
 }
 
-TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint) const {
+TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px) const {
     GlyphLookup lookup;
     if (face_ == nullptr) return lookup;
+    const int size = resolveSize(px);
+    if (!ensureSize(size)) {
+        lookup.error = error_.empty() ? "cannot set font size" : error_;
+        return lookup;
+    }
     const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
     lookup.missing = index == 0;
-    const GlyphKey key{face_, pixelSize_, index};
+    const GlyphKey key{face_, size, index};
     if (const GlyphCell* cached = atlas_.find(key)) {
         lookup.cell = cached;
         return lookup;
@@ -209,20 +227,25 @@ TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint) const {
     return lookup;
 }
 
-const GlyphCell* TextEngine::glyph(char32_t codepoint) const { return lookupGlyph(codepoint).cell; }
+const GlyphCell* TextEngine::glyph(char32_t codepoint, int px) const {
+    return lookupGlyph(codepoint, px).cell;
+}
 
-int TextEngine::glyphAdvance(char32_t codepoint) const {
+int TextEngine::glyphAdvance(char32_t codepoint, int px) const {
     if (face_ == nullptr) return 0;
+    const int size = resolveSize(px);
+    if (!ensureSize(size)) return 0;
     const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
-    if (const GlyphCell* cached = atlas_.find(GlyphKey{face_, pixelSize_, index}))
+    if (const GlyphCell* cached = atlas_.find(GlyphKey{face_, size, index}))
         return cached->advance;
     if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) return 0;
     return wholePixels(face_->glyph->advance.x);
 }
 
-TextMetrics TextEngine::metrics() const {
+TextMetrics TextEngine::metrics(int px) const {
     TextMetrics m;
     if (face_ == nullptr || face_->size == nullptr) return m;
+    if (!ensureSize(px)) return m;
     const FT_Size_Metrics& size = face_->size->metrics;
     m.ascent = roundUpPixels(size.ascender);
     m.descent = roundUpPixels(-size.descender);
@@ -230,37 +253,44 @@ TextMetrics TextEngine::metrics() const {
     return m;
 }
 
-TextMetrics TextEngine::measureUtf8(std::string_view text) const {
+TextMetrics TextEngine::measureUtf8(std::string_view text, int px) const {
     if (face_ == nullptr) return {};
+    const int size = resolveSize(px);
+    if (!ensureSize(size)) return {};
     std::vector<std::string> lines = splitLines(text);
-    TextMetrics m = metrics();
+    TextMetrics m = metrics(size);
     for (const std::string& line : lines) {
         int width = 0;
-        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp);
+        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp, size);
         m.width = std::max(m.width, width);
     }
     m.height = (int)lines.size() * m.lineHeight;
     return m;
 }
 
-RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderFlags flags) const {
+RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderFlags flags,
+                                    int px) const {
     RenderedText out;
     if (face_ == nullptr) {
         out.error = error_.empty() ? "no font loaded" : error_;
         return out;
     }
-    std::vector<std::string> lines = (flags.wrap && maxWidth > 0)
-                                         ? wrapText(*this, text, maxWidth)
-                                         : splitLines(text);
+    const int size = resolveSize(px);
+    if (!ensureSize(size)) {
+        out.error = error_.empty() ? "cannot set font size" : error_;
+        return out;
+    }
+    std::vector<std::string> lines =
+        (flags.wrap && maxWidth > 0) ? wrapText(*this, text, maxWidth, size) : splitLines(text);
     if (flags.ellipsis && maxWidth > 0)
-        for (std::string& line : lines) line = ellipsizeText(*this, line, maxWidth);
+        for (std::string& line : lines) line = ellipsizeText(*this, line, maxWidth, size);
 
-    const TextMetrics m = metrics();
+    const TextMetrics m = metrics(size);
     std::vector<int> widths;
     widths.reserve(lines.size());
     for (const std::string& line : lines) {
         int width = 0;
-        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp);
+        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp, size);
         widths.push_back(width);
     }
     int width = 0;
@@ -279,7 +309,7 @@ RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderF
         const int baseline = (int)line * m.lineHeight + m.ascent;
         int penX = 0;
         for (char32_t cp : decodeUtf8(lines[line])) {
-            const GlyphLookup lookup = lookupGlyph(cp);
+            const GlyphLookup lookup = lookupGlyph(cp, size);
             if (lookup.cell == nullptr) {
                 out.ok = false;
                 out.error = lookup.error;

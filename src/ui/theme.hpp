@@ -1,5 +1,9 @@
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 #include "ui/element.hpp"
 
 namespace ui::theme {
@@ -29,6 +33,28 @@ inline constexpr int kTextCaption = 20;
 inline constexpr int kTextBody = 28;
 inline constexpr int kTextClock = 32;
 inline constexpr int kTextTitle = 40;
+
+// Role defaults for paint when an element does not name an explicit base size.
+inline constexpr int roleDefaultSize(TextRole role) {
+    switch (role) {
+        case TextRole::Title: return 84;
+        case TextRole::Heading: return 48;
+        case TextRole::Body: return kTextBody;
+        case TextRole::Caption: return kTextCaption;
+        case TextRole::Control: return 26;
+    }
+    return kTextBody;
+}
+
+inline TextStyle roleStyle(TextRole role, int basePx = 0, bool wrap = false, int maxLines = 1) {
+    TextStyle style;
+    style.role = role;
+    style.basePx = basePx;
+    style.wrap = wrap;
+    style.maxLines = maxLines;
+    style.ellipsis = true;
+    return style;
+}
 
 // Home row geometry (Apple parity spec P0-3): dense poster and thumb cards,
 // 40 px rail gap, two caption sizes and the in-art progress bar.
@@ -142,6 +168,38 @@ inline Rgb textPrimary() { return highContrast() ? Rgb{255, 255, 255} : kTextPri
 inline Rgb textMuted() { return highContrast() ? Rgb{224, 224, 224} : kTextMuted; }
 inline Rgb progress() { return highContrast() ? Rgb{255, 214, 64} : kProgress; }
 inline Rgb refusedRow() { return highContrast() ? Rgb{82, 20, 28} : kRefusedRow; }
+
+// WCAG relative luminance and contrast ratio for opaque tokens. Used by tests
+// and by paint to pick a readable ink for bright/high-contrast fills.
+inline double relativeLuminance(Rgb c) {
+    const auto channel = [](std::uint8_t v) {
+        const double s = static_cast<double>(v) / 255.0;
+        return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * channel(c.r) + 0.7152 * channel(c.g) + 0.0722 * channel(c.b);
+}
+
+inline double contrastRatio(Rgb a, Rgb b) {
+    const double la = relativeLuminance(a);
+    const double lb = relativeLuminance(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+inline constexpr Rgb kTextOnLight{0x0E, 0x0E, 0x12};
+inline constexpr Rgb kTextOnDark{0xFF, 0xFF, 0xFF};
+
+// Returns a readable ink for `background`: `preferred` when it already meets
+// 4.5:1, otherwise whichever of dark ink or white has the stronger contrast.
+inline Rgb readableOn(Rgb background, Rgb preferred) {
+    if (contrastRatio(preferred, background) >= 4.5) return preferred;
+    const Rgb light = highContrast() ? kTextOnDark : textPrimary();
+    return contrastRatio(light, background) >= contrastRatio(kTextOnLight, background)
+               ? light
+               : kTextOnLight;
+}
+
+inline Rgb focusedText() { return highContrast() ? kTextOnLight : kTextPrimary; }
+inline Rgb focusedInk() { return highContrast() ? kTextOnLight : kTextPrimary; }
 
 inline Rgb topBarRest() { return highContrast() ? Rgb{24, 24, 24} : kTopBarRest; }
 inline Rgb topBarSelected() { return highContrast() ? Rgb{72, 72, 84} : kTopBarSelected; }

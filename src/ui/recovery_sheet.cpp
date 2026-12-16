@@ -12,12 +12,15 @@ constexpr int kPanelWidth = 820;
 constexpr int kPanelHeight = 460;
 constexpr int kButtonHeight = 68;
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -28,6 +31,7 @@ Element button(std::string id, std::string text) {
     e.text = std::move(text);
     e.focusable = true;
     e.style.height = AxisSize{kButtonHeight};
+    e.style.text = theme::roleStyle(TextRole::Control, 26);
     return e;
 }
 
@@ -67,9 +71,11 @@ void RecoverySheet::build() {
     panel.style.padding =
         Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
     panel.style.background = theme::kSurfaceRaised;
-    panel.children.push_back(label(std::string(kTitleId), title_, 52));
-    panel.children.push_back(label(std::string(kReasonId), reason_, 40));
-    panel.children.push_back(label(std::string(kReasonCodeId), reasonCode_, 28));
+    panel.children.push_back(label(std::string(kTitleId), title_, 52, TextRole::Heading, true, 2));
+    panel.children.push_back(label(std::string(kReasonId), reason_, 32, TextRole::Body, true, 3, 120));
+    Element codeLabel = label(std::string(kReasonCodeId), reasonCode_, 22, TextRole::Caption);
+    codeLabel.style.text.color = theme::textMuted();
+    panel.children.push_back(std::move(codeLabel));
     if (actions_.retry) panel.children.push_back(button(std::string(kRetryId), "Retry"));
     if (actions_.versions) panel.children.push_back(button(std::string(kVersionsId), "Versions"));
     if (actions_.back) panel.children.push_back(button(std::string(kBackId), "Back"));

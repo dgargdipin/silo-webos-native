@@ -58,6 +58,7 @@ extern "C" {
 #include "platform/surface.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/text_engine.hpp"
+#include "ui/display_store.hpp"
 #include "ui/theme.hpp"
 #ifdef SILO_HAVE_FFMPEG
 #include "media/library_store.hpp"
@@ -711,6 +712,17 @@ int main(int argc, char** argv) {
     // verified directory the app runs session-only and says so, instead of
     // quietly writing into the shared QA staging dir.
     const media::StateDirectory stateDir = media::resolveStateDirectory();
+    // Local appearance presets live in their own small versioned sidecar. Load
+    // them before the first screen is built so Large/High/Reduced Motion apply
+    // from the first painted frame; a corrupt file only falls back to defaults
+    // and never blocks the library/preferences/Ether stores.
+    const std::string displaySettingsPath =
+        stateDir.durable ? stateDir.path + "/" + ui::display_store::kFileName : std::string();
+    if (!displaySettingsPath.empty()) {
+        const ui::display_store::Loaded display = ui::display_store::load(displaySettingsPath);
+        ui::theme::setDisplaySettings(display.settings);
+        if (!display.ok) std::cerr << "silo: display settings not loaded" << std::endl;
+    }
     // Durable or session-only, and whether the directory was verified. The path
     // itself stays out of the recorder (privacy: it names an account's storage).
     SILO_EVENT(platform::EventCode::StateDirResolved,
@@ -798,6 +810,7 @@ int main(int argc, char** argv) {
         // frame thread only enqueues and shows pending/failure status. Profile
         // scope moves only after a successful application.
         shellRuntime->setEtherSettingsPersistence(etherSettingsPath);
+        shellRuntime->setDisplaySettingsPersistence(displaySettingsPath);
         shellRuntime->setEtherRenewalResultSink(
             [&](uint64_t attempt, uint64_t oldGeneration,
                 const media::DirectPlayBinding* renewed, const std::string& reasonCode,
@@ -2432,7 +2445,7 @@ int main(int argc, char** argv) {
             } else {
                 const auto layoutStart = std::chrono::steady_clock::now();
                 const platform::ShellRuntime::RouteFrame frame =
-                    application->paintFrame(now, ui::Rgb{0x12, 0x34, 0x56});
+                    application->paintFrame(now, ui::theme::surface());
                 platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::HudLayout,
                                               elapsedNs(layoutStart));
                 drawRects += frame.rectangles.size();

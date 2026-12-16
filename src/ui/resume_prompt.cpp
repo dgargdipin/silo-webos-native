@@ -15,12 +15,15 @@ constexpr int kPanelHeight = 360;
 constexpr int kPanelHeightWithAudio = 432;
 constexpr int kButtonHeight = 72;
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -31,6 +34,7 @@ Element answer(std::string id, std::string text) {
     e.text = std::move(text);
     e.focusable = true;
     e.style.height = AxisSize{kButtonHeight};
+    e.style.text = theme::roleStyle(TextRole::Control, 26);
     return e;
 }
 
@@ -82,7 +86,7 @@ void ResumePrompt::build() {
     panel.style.gap = theme::kSpaceSm;
     panel.style.background = theme::kSurfaceRaised;
     panel.style.padding = Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
-    panel.children.push_back(label(std::string(kTitleId), "Continue watching", 48));
+    panel.children.push_back(label(std::string(kTitleId), "Continue watching", 48, TextRole::Heading));
     // The answer says what the offer is worth: a weak identity names the
     // position it remembers and admits the link was not verified.
     std::string resume = "Resume from " + resumeTimestampLabel(positionNs_);

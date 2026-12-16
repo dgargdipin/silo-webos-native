@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <iostream>
 #include <set>
 #include <string>
 
@@ -17,6 +18,7 @@
 #include "ui/strings.hpp"
 #include "ui/theme.hpp"
 #include "ui/top_bar.hpp"
+#include "ui/display_store.hpp"
 
 namespace debugapi {
 
@@ -1987,7 +1989,7 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (isRootRoute()) {
         return [this, now](std::string_view id) {
             if (id.rfind("topbar-", 0) == 0) {
-                if (topBarFocused_ && id == topBarFocusId_)
+                if (topBarFocused_ && id == topBarFocusId_ && !ui::theme::reducedMotion())
                     return ui::FocusPose{ui::theme::kFocusScale, 4.0f, 4.0f};
                 return ui::FocusPose{};
             }
@@ -2023,6 +2025,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     context.focusedId = focusedId();
     context.engine = textEngine_;
     context.text = ui::theme::textPrimary();
+    context.background = clear;
     const ui::PoseSource pose = poseFor(now);
     context.pose = &pose;
     painter_.beginFrame();
@@ -2234,12 +2237,24 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 if (r.kind == ui::EtherSettingsScreen::Result::Kind::Submit) {
                     etherSettingsScreen_.reset();
                     ui::theme::setDisplaySettings(r.display);
+                    if (!displaySettingsPath_.empty()) {
+                        std::string displayError;
+                        if (!ui::display_store::save(displaySettingsPath_, r.display,
+                                                     displayError))
+                            std::cerr << "silo: display settings not saved: " << displayError
+                                      << std::endl;
+                    }
                     applyEtherSettings(r.settings);
                     enterRoute(etherSettingsReturnRoute_);
                     if (isRootRoute() && etherSettingsReturnViaBar_) {
                         topBarFocused_ = true;
                         topBarFocusId_ = etherSettingsBarFocusId_;
                     }
+                    const ui::FrameTime displayNow = std::chrono::steady_clock::now();
+                    refreshHome(displayNow);
+                    if (sourcesScreen_) sourcesScreen_->refresh(displayNow);
+                    refreshSearch();
+                    if (detailScreen_) refreshDetail(displayNow);
                     invalidateChrome();
                 } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::Cancel) {
                     etherSettingsScreen_.reset();

@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "ui/theme.hpp"
+
 namespace ui {
 namespace {
 
@@ -64,6 +66,9 @@ void FocusController::restore(const Element& root, const FocusGraph& graph,
 }
 
 FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
+    // Reduced motion removes lift/zoom everywhere, not just on Home: focus is
+    // still visible through fill/outline contrast, but its pose is static.
+    if (theme::reducedMotion()) return kNeutral;
     const auto it = transitions_.find(std::string(id));
     if (it == transitions_.end()) return kNeutral;
     const Transition& tr = it->second;
@@ -75,6 +80,11 @@ FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
 
 void FocusAnimator::retarget(std::string_view id, FrameTime now) {
     const std::string target(id);
+    if (theme::reducedMotion()) {
+        transitions_.erase(target);
+        targetId_ = target;
+        return;
+    }
     // The previous target (if any) eases back to neutral from its sampled
     // pose, so reversing mid-transition is continuous on both nodes.
     if (!targetId_.empty() && targetId_ != target) {

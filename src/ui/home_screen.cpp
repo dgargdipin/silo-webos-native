@@ -113,12 +113,15 @@ int windowFor(int start, int index, int count, int visible) {
     return std::clamp(start, 0, std::max(0, count - visible));
 }
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -192,9 +195,29 @@ void HomeScreen::rebuildRows() {
         }
         if (!row.cards.empty()) rows_.push_back(std::move(row));
     }
+    // Keep each surviving shelf's viewport anchor and remembered item by its
+    // stable row key; only shelves with no prior state start at the origin.
     windowStart_.assign(rows_.size(), 0);
     rememberedCardId_.assign(rows_.size(), {});
 }
+
+void HomeScreen::recordShelfAnchor(int rowIndex) {
+    if (rowIndex < 0 || rowIndex >= (int)rows_.size()) return;
+    const HomeRow& row = rows_[rowIndex];
+    if (row.cards.empty()) return;
+    const int start = std::clamp(windowStart_[rowIndex], 0, (int)row.cards.size() - 1);
+    ShelfAnchor& anchor = shelfAnchors_[focusRowKey(rowIndex)];
+    anchor.anchorId = row.cards[start].id;
+    anchor.windowStart = start;
+    anchor.lastItemId =
+        (focusedRowIndex_ == rowIndex && !focusCardId_.empty())
+            ? focusCardId_
+            : (start < (int)row.cards.size() ? row.cards[start].id : std::string());
+    anchor.focusSlot = focusedRowIndex_ == rowIndex
+                           ? focusedCardIndex_ - start
+                           : 0;
+}
+
 
 void HomeScreen::seedPreviewFromFocus() {
     if (focusAdd_ || focusedRowIndex_ < 0 || focusedRowIndex_ >= (int)rows_.size()) return;
@@ -209,15 +232,19 @@ void HomeScreen::refresh(HomeModel model, FrameTime now) {
     (void)now;
     const FocusSnapshot before = snapshotFocus();
     std::vector<std::vector<std::string>> oldOrder;
+    std::vector<std::string> oldRowKeys;
     oldOrder.reserve(rows_.size());
-    for (const HomeRow& row : rows_) {
+    oldRowKeys.reserve(rows_.size());
+    for (int r = 0; r < (int)rows_.size(); ++r) {
         std::vector<std::string> ids;
-        for (const HomeCard& card : row.cards) ids.push_back(card.id);
+        for (const HomeCard& card : rows_[r].cards) ids.push_back(card.id);
         oldOrder.push_back(std::move(ids));
+        oldRowKeys.push_back(focusRowKey(r));
     }
     model_ = std::move(model);
     rebuildRows();
     reconcileAfterRefresh(before, oldOrder);
+    reconcileShelfWindows(oldOrder, oldRowKeys);
     seedPreviewFromFocus();
     build();
     animator_.reset(focus_.focusedId());
@@ -305,6 +332,87 @@ void HomeScreen::reconcileAfterRefresh(
     focusedElementId_ = cardElementId(focusedRowIndex_, focusedCardIndex_);
 }
 
+void HomeScreen::reconcileShelfWindows(
+    const std::vector<std::vector<std::string>>& oldCardOrder,
+    const std::vector<std::string>& oldRowKeys) {
+    for (int r = 0; r < (int)rows_.size(); ++r) {
+        const HomeRow& row = rows_[r];
+        if (row.cards.empty()) continue;
+        const std::string key = focusRowKey(r);
+        const auto anchorIt = shelfAnchors_.find(key);
+        const int visible = visibleCardsFor(row.thumbnail);
+        auto findNew = [&](const std::string& id) {
+            if (id.empty()) return -1;
+            for (int c = 0; c < (int)row.cards.size(); ++c)
+                if (row.cards[c].id == id) return c;
+            return -1;
+        };
+        int start = 0;
+        if (anchorIt != shelfAnchors_.end()) {
+            const ShelfAnchor& anchor = anchorIt->second;
+            const int anchorIndex = findNew(anchor.anchorId);
+            if (anchorIndex >= 0) {
+                start = anchorIndex - anchor.anchorSlot;
+            } else {
+                // The anchor itself vanished: walk the shelf's prior order from
+                // the old anchor position to the nearest surviving item, then
+                // anchor the new viewport on that stable ID.
+                int oldRow = -1;
+                for (int i = 0; i < (int)oldRowKeys.size(); ++i)
+                    if (oldRowKeys[i] == key) {
+                        oldRow = i;
+                        break;
+                    }
+                bool found = false;
+                if (oldRow >= 0 && oldRow < (int)oldCardOrder.size()) {
+                    const std::vector<std::string>& prior = oldCardOrder[oldRow];
+                    int oldAnchor = -1;
+                    for (int i = 0; i < (int)prior.size(); ++i)
+                        if (prior[i] == anchor.anchorId) {
+                            oldAnchor = i;
+                            break;
+                        }
+                    if (oldAnchor < 0)
+                        oldAnchor = std::clamp(anchor.windowStart, 0,
+                                               std::max(0, (int)prior.size() - 1));
+                    for (int i = oldAnchor; i < (int)prior.size() && !found; ++i) {
+                        const int next = findNew(prior[i]);
+                        if (next >= 0) {
+                            start = next;
+                            found = true;
+                        }
+                    }
+                    for (int i = oldAnchor - 1; i >= 0 && !found; --i) {
+                        const int next = findNew(prior[i]);
+                        if (next >= 0) {
+                            start = next;
+                            found = true;
+                        }
+                    }
+                }
+                if (!found)
+                    start = std::clamp(anchor.windowStart, 0,
+                                       std::max(0, (int)row.cards.size() - 1));
+            }
+            // Restore the remembered card for vertical navigation by identity.
+            if (!anchor.lastItemId.empty() && findNew(anchor.lastItemId) >= 0)
+                rememberedCardId_[r] = anchor.lastItemId;
+        }
+        windowStart_[r] = std::clamp(start, 0, std::max(0, (int)row.cards.size() - visible));
+    }
+    // The reconciled focus is authoritative; make sure its card is presented
+    // inside that shelf's restored window without jumping an unchanged shelf.
+    if (!focusAdd_ && focusedRowIndex_ >= 0 && focusedRowIndex_ < (int)rows_.size()) {
+        const HomeRow& row = rows_[focusedRowIndex_];
+        const int visible = visibleCardsFor(row.thumbnail);
+        int start = windowStart_[focusedRowIndex_];
+        if (focusedCardIndex_ < start) start = focusedCardIndex_;
+        if (focusedCardIndex_ >= start + visible) start = focusedCardIndex_ - visible + 1;
+        windowStart_[focusedRowIndex_] =
+            std::clamp(start, 0, std::max(0, (int)row.cards.size() - visible));
+    }
+}
+
 std::vector<std::string> HomeScreen::visibleRailIds() const {
     std::vector<std::string> rails;
     rails.reserve(rows_.size());
@@ -327,11 +435,7 @@ std::string HomeScreen::previewRowTitle() const {
 }
 
 FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
-    if (theme::reducedMotion()) {
-        return FocusPose{id == focusedElementId_ ? theme::kFocusScale : 1.0f,
-                         id == focusedElementId_ ? 8.0f : 0.0f,
-                         id == focusedElementId_ ? 8.0f : 0.0f};
-    }
+    if (theme::reducedMotion()) return FocusPose{};
     FocusPose pose = animator_.pose(id, now);
     constexpr float kAnimatorFocusScale = 1.06f;
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
@@ -494,17 +598,23 @@ Element HomeScreen::marqueeElement() const {
     marquee.style.height = AxisSize{kMarqueeHeight};
     marquee.style.padding = Insets{0, 0, 0, 56};
     marquee.style.gap = 0;
+    marquee.style.clipChildren = true;
     marquee.style.background = theme::surface();
 
+    // Technical connection state is a quiet, muted line separate from the
+    // editorial title/meta hierarchy (never competing with the hero copy).
     if (!model_.etherStatus.empty()) {
-        Element status = label("home-ether-status", model_.etherStatus, theme::typeScale(24));
+        Element status = label("home-ether-status", model_.etherStatus, 16, TextRole::Caption,
+                               false, 1, 20);
         status.style.width = AxisSize{theme::kMarqueeContentWidth};
+        status.style.text.color = theme::textMuted();
         marquee.children.push_back(std::move(status));
     }
     if (!model_.etherSaveStatus.empty()) {
-        Element saveStatus =
-            label("home-ether-save-status", model_.etherSaveStatus, theme::typeScale(20));
+        Element saveStatus = label("home-ether-save-status", model_.etherSaveStatus, 14,
+                                   TextRole::Caption, false, 1, 18);
         saveStatus.style.width = AxisSize{theme::kMarqueeContentWidth};
+        saveStatus.style.text.color = theme::textMuted();
         marquee.children.push_back(std::move(saveStatus));
     }
 
@@ -526,24 +636,26 @@ Element HomeScreen::marqueeElement() const {
     const std::string meta = card ? marqueeMeta(*card, second) : std::string();
 
     Element eyebrowLabel = label("home-marquee-eyebrow", eyebrow,
-                                 theme::typeScale(theme::kMarqueeEyebrowSize));
+                                 theme::kMarqueeEyebrowSize, TextRole::Caption);
     eyebrowLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(eyebrowLabel));
 
     Element title = label("home-marquee-title", card ? card->title : std::string(),
-                          theme::typeScale(theme::kMarqueeTitleSize));
+                          theme::kMarqueeTitleSize, TextRole::Title);
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 
-    Element metaLabel = label("home-marquee-meta", meta, theme::typeScale(theme::kMarqueeMetaSize));
+    Element metaLabel =
+        label("home-marquee-meta", meta, theme::kMarqueeMetaSize, TextRole::Caption);
     metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(metaLabel));
 
     const std::string synopsis =
         card ? card->overview
              : (rows_.empty() ? std::string(strings::kHomeEmpty) : std::string());
-    Element synopsisLabel =
-        label("home-marquee-synopsis", synopsis, theme::typeScale(theme::kMarqueeSynopsisSize * 2));
+    Element synopsisLabel = label("home-marquee-synopsis", synopsis,
+                                  theme::kMarqueeSynopsisSize, TextRole::Body, true, 2,
+                                  theme::kMarqueeSynopsisSize * 2 + 8);
     synopsisLabel.style.width = AxisSize{theme::kMarqueeSynopsisMaxWidth};
     marquee.children.push_back(std::move(synopsisLabel));
     return marquee;
@@ -566,9 +678,13 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     slot.style.padding = Insets{kProgressInsetX, 0, kProgressInsetX, kProgressInsetY};
     slot.style.gap = 0;
     slot.style.background = theme::surfaceRaised();
+    // The title is already drawn once in the caption below; a no-art card must
+    // not repeat it over the empty poster-surface placeholder.
+    slot.style.text = theme::roleStyle(TextRole::Caption, theme::kTextCaption);
+    slot.style.text.hidden = true;
 
     if (!card.badge.empty()) {
-        Element badge = label(id + "-badge", card.badge, theme::typeScale(theme::kTextCaption));
+        Element badge = label(id + "-badge", card.badge, 18, TextRole::Caption);
         slot.children.push_back(std::move(badge));
     }
     if (card.progressFraction) {
@@ -599,10 +715,12 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     caption.style.height = AxisSize{captionHeight()};
     caption.style.padding = Insets{0, theme::kHomeCaptionGap, 0, 0};
     caption.style.gap = theme::kHomeCaptionLineGap;
-    caption.children.push_back(label(id + "-title", card.title, theme::typeScale(theme::kHomeCaptionTitleSize)));
+    caption.children.push_back(
+        label(id + "-title", card.title, theme::kHomeCaptionTitleSize, TextRole::Caption));
     const std::string second = cardSecondLine(card);
     if (!second.empty()) {
-        Element sub = label(id + "-subtitle", second, theme::typeScale(theme::kHomeCaptionSubtitleSize));
+        Element sub =
+            label(id + "-subtitle", second, theme::kHomeCaptionSubtitleSize, TextRole::Caption);
         sub.style.background.reset();
         caption.children.push_back(std::move(sub));
     }
@@ -644,6 +762,7 @@ void HomeScreen::build() {
         add.style.width = AxisSize{260};
         add.style.height = AxisSize{64};
         add.style.background = theme::surfaceRaised();
+        add.style.text = theme::roleStyle(TextRole::Control, 26);
         rows.children.push_back(std::move(add));
         graph_.landingOrder.push_back(std::string(kAddCardId));
     } else {
@@ -664,8 +783,8 @@ void HomeScreen::build() {
         rowBox.style.gap = theme::kHomeHeaderGap;
         rowBox.style.height = AxisSize{rowHeightFor(row)};
 
-        Element title = label(titleId(focusedRow), row.title,
-                              theme::typeScale(theme::kHomeHeaderHeight));
+        Element title = label(titleId(focusedRow), row.title, theme::kHomeHeaderHeight,
+                              TextRole::Heading);
         rowBox.children.push_back(std::move(title));
 
         Element strip;
@@ -697,13 +816,16 @@ void HomeScreen::build() {
             peek.style.flow = Flow::Column;
             peek.style.height = AxisSize{theme::typeScale(theme::kHomeHeaderHeight)};
             peek.children.push_back(
-                label(titleId(r), rows_[r].title, theme::typeScale(theme::kHomeHeaderHeight)));
+                label(titleId(r), rows_[r].title, theme::kHomeHeaderHeight, TextRole::Heading));
             rows.children.push_back(std::move(peek));
             break;
         }
     }
 
     root_.children.push_back(std::move(rows));
+    if (!rows_.empty() && !focusAdd_ && focusedRowIndex_ >= 0 &&
+        focusedRowIndex_ < (int)rows_.size())
+        recordShelfAnchor(focusedRowIndex_);
     solveLayout(root_, LayoutConstraints{1920, 1080});
     focus_.restore(root_, graph_, focusedElementId_);
 }

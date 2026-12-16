@@ -36,6 +36,26 @@ struct AxisSize {
 enum class Flow { Row, Column };
 enum class ElementType { Container, Label, Button };
 
+// Visual text roles. The role is a render input, not a layout side effect:
+// paint resolves the role (and an optional unscaled base size) against the
+// theme's current display scale, then asks the text engine for that exact size.
+enum class TextRole { Title, Heading, Body, Caption, Control };
+
+// Per-element text presentation. `basePx` 0 means the role's theme default;
+// when set it is the unscaled pixel size (display text scale is applied in
+// paint). `ellipsis`/`wrap`/`maxLines` are measured within the element's own
+// clip, so one long label cannot run into its neighbours.
+struct TextStyle {
+    TextRole role = TextRole::Body;
+    int basePx = 0;
+    bool wrap = false;
+    bool ellipsis = true;
+    int maxLines = 1;
+    bool hidden = false;
+    std::optional<Rgb> color;
+    bool operator==(const TextStyle&) const = default;
+};
+
 struct Style {
     Flow flow = Flow::Column;
     AxisSize width, height;
@@ -44,6 +64,7 @@ struct Style {
     bool visible = true;
     bool clipChildren = false;
     std::optional<Rgb> background;
+    TextStyle text;
 };
 
 // Retained element. IDs are stable across frames and unique per route;

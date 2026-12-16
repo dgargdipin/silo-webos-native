@@ -21,12 +21,15 @@ constexpr int kProgressHeight = 8;
 constexpr int kActionHeight = 64;
 constexpr std::string_view kVersionTitleId = "detail-versions-title";
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -124,7 +127,7 @@ void DetailScreen::build(std::string_view focusId) {
     root_.style.padding = Insets{kSafeX, kTopPadding, kSafeX, 0};
     root_.style.gap = kSectionGap;
 
-    root_.children.push_back(label("detail-title", model_.title, theme::typeScale(kTitleHeight)));
+    root_.children.push_back(label("detail-title", model_.title, kTitleHeight, TextRole::Title, true, 2));
 
     // Resume state: the stored point when there is one, otherwise the fact
     // that nothing is stored. Neither is presented as "not started".
@@ -140,7 +143,7 @@ void DetailScreen::build(std::string_view focusId) {
             : model_.resumeLabel.empty() ? std::string(strings::kNoResumePoint)
                                          : model_.resumeLabel;
     progress.children.push_back(
-        label("detail-resume", resumeText, theme::typeScale(kLineHeight)));
+        label("detail-resume", resumeText, kLineHeight, TextRole::Body));
     if (model_.progressFraction) {
         const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
         Element bar;
@@ -168,6 +171,7 @@ void DetailScreen::build(std::string_view focusId) {
         play.focusable = true;
         play.style.width = AxisSize{280};
         play.style.height = AxisSize{kActionHeight};
+        play.style.text = theme::roleStyle(TextRole::Control, 28);
         actions.children.push_back(std::move(play));
         graph_.landingOrder.push_back(std::string(kPlayId));
     }
@@ -179,6 +183,7 @@ void DetailScreen::build(std::string_view focusId) {
         startOver.focusable = true;
         startOver.style.width = AxisSize{220};
         startOver.style.height = AxisSize{kActionHeight};
+        startOver.style.text = theme::roleStyle(TextRole::Control, 28);
         actions.children.push_back(std::move(startOver));
         graph_.landingOrder.push_back(std::string(kStartOverId));
     }
@@ -221,7 +226,8 @@ void DetailScreen::build(std::string_view focusId) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
     } else {
-        versions.children.push_back(label(std::string(kVersionTitleId), "Versions", kLineHeight));
+        versions.children.push_back(
+            label(std::string(kVersionTitleId), "Versions", 28, TextRole::Heading));
         for (int i = 0; i < static_cast<int>(picker_.rows().size()); ++i) {
             const std::string id = VersionPicker::rowId(i);
             if (picker_.rows()[i].available) {
@@ -238,7 +244,9 @@ void DetailScreen::build(std::string_view focusId) {
         }
     }
     root_.children.push_back(std::move(versions));
-    root_.children.push_back(label("detail-status", status_, kLineHeight));
+    Element statusLabel = label("detail-status", status_, kLineHeight, TextRole::Body);
+    statusLabel.style.text.color = theme::textMuted();
+    root_.children.push_back(std::move(statusLabel));
 
     // The action row sits above the list; Down from either action walks the
     // list in the picker's order.

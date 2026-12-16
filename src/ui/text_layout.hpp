@@ -20,6 +20,8 @@ int textLineHeight(int scale);  // vertical pen step per line
 // UTF-8 decode. Every byte that cannot start or continue a sequence becomes
 // one U+FFFD, so no sequence is ever split mid-way.
 std::vector<char32_t> decodeUtf8(std::string_view text);
+// Decode one code point at `i` and advance `i`; allocation-free for paint.
+char32_t nextUtf8(std::string_view text, std::size_t& i);
 
 // Width in pixels of one unwrapped line.
 int measureTextWidth(std::string_view text, int scale);
@@ -41,8 +43,10 @@ std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, R
 // Same layout rules over a real face: advances come from ui::TextEngine in
 // whole pixels, so a wrapped line never exceeds maxWidth (a single code point
 // wider than maxWidth gets its own line; clipping stays the painter's call).
-int measureTextWidth(const TextEngine& engine, std::string_view text);
-std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth);
-std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth);
+int measureTextWidth(const TextEngine& engine, std::string_view text, int px = 0);
+std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth,
+                                  int px = 0);
+std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth,
+                          int px = 0);
 
 } // namespace ui

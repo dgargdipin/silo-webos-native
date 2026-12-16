@@ -27,12 +27,15 @@ constexpr std::string_view kCommentaryLabel = "Commentary";
 constexpr std::string_view kForcedLabel = "Forced";
 constexpr std::string_view kHzLabel = "Hearing impaired";
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -220,7 +223,7 @@ void TrackMenu::build(int focusRow) {
     panel.children.push_back(
         label(std::string(kTitleId),
               model_.kind == TrackMenuModel::Kind::Audio ? "Audio tracks" : "Subtitles",
-              theme::kTextTitle));
+              theme::kTextTitle, TextRole::Heading));
 
     Element list;
     list.id = std::string(kListId);
@@ -240,6 +243,7 @@ void TrackMenu::build(int focusRow) {
         row.focusable = entry.choosable;
         row.enabled = entry.choosable;
         row.style.height = AxisSize{kRowHeight};
+        row.style.text = theme::roleStyle(TextRole::Control, 24);
         // A row that is not a button paints its own fill, which is what makes a
         // refused row readable next to the choosable ones.
         if (!entry.choosable) row.style.background = theme::kRefusedRow;
