@@ -284,7 +284,8 @@ bool Demuxer::open(const std::string& path, std::string& error, CancelCheck canc
 
 bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel,
                       std::stop_source stop, RangeAvio::RangePolicy policy,
-                      const RangeAvio::GrantExpectations* grant) {
+                      const RangeAvio::GrantExpectations* grant,
+                      const RangeAvio::TransportConfig* transport) {
     const std::string normalized = normalizeScheme(url);
     beginOpen(std::move(cancel), std::move(stop));
     source_ = normalized;
@@ -293,6 +294,7 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
     impl_->avio->setStopToken(impl_->stop.get_token());
+    if (transport != nullptr) impl_->avio->configureTransport(*transport);
     std::string aerr;
     if (!impl_->avio->open(normalized, aerr, policy, grant)) {
         grantFailure_ = impl_->avio->grantFailureReason();
@@ -329,6 +331,7 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
 #else
     (void)policy;
     (void)grant;
+    (void)transport;
     return failOpen(DemuxError::Open, "openUrl: libcurl not linked (SILO_HAVE_LIBCURL)", error);
 #endif
 }

@@ -221,6 +221,60 @@ TEST_CASE("m3 evidence publishes the attempt's transport throughput") {
     CHECK(empty["io"]["windows"] == 0);
 }
 
+TEST_CASE("m3 evidence publishes adaptive transport mode and safe parallel diagnostics") {
+    media::SessionSnapshot session;
+    player::RangeAvio::Stats transport;
+    transport.transportMode = "auto";
+    transport.lane2State = "parallel";
+    transport.parallelReadActive = true;
+    transport.parallelReadLabel = "Parallel read active";
+    transport.observedBytesPerSecond = 12.5 * 1024 * 1024;
+    transport.singleLaneSampleBytesPerSecond = 8.0 * 1024 * 1024;
+    transport.dualLaneSampleBytesPerSecond = 12.5 * 1024 * 1024;
+    transport.singleLaneSamples = 2;
+    transport.dualLaneSamples = 2;
+    transport.cleanSequentialWindows = 3;
+    transport.lane2Opens = 1;
+    transport.lane2Keeps = 1;
+    transport.lane2Locks = 0;
+    transport.lane2Parks = 0;
+    transport.lastSampleResult = "kept";
+    transport.cacheUsedBytes = 8 * 1024 * 1024;
+    transport.cacheCeilingBytes = 120LL * 1024 * 1024;
+    transport.contiguousValidatedBytes = 16 * 1024 * 1024;
+    session.io = transport;
+    platform::EvidenceDiagnostics diag;
+    diag.transportMode = "auto";
+    const json j = parseEvidence(platform::playbackEvidenceJson(
+        session, player::RoutePlan{}, player::PipelineStats{}, diag));
+    CHECK(j["run"]["transportMode"] == "auto");
+    CHECK(j["io"]["transportMode"] == "auto");
+    CHECK(j["io"]["lane2State"] == "parallel");
+    CHECK(j["io"]["parallelReadActive"] == true);
+    CHECK(j["io"]["parallelReadLabel"] == "Parallel read active");
+    CHECK(j["io"]["observedBytesPerSecond"] == doctest::Approx(12.5 * 1024 * 1024));
+    CHECK(j["io"]["lane2"]["opens"] == 1);
+    CHECK(j["io"]["lane2"]["keeps"] == 1);
+    CHECK(j["io"]["lane2"]["samples"]["single"] == 2);
+    CHECK(j["io"]["lane2"]["samples"]["dual"] == 2);
+    CHECK(j["io"]["cacheCeilingBytes"] == 120LL * 1024 * 1024);
+    const std::string text = j.dump();
+    for (const char* forbidden : {"2x faster", "2x", "100% of bandwidth", "guaranteed",
+                                  "smooth playback"})
+        CHECK(text.find(forbidden) == std::string::npos);
+    diag.transportMode = "single";
+    transport.parallelReadActive = false;
+    transport.parallelReadLabel.clear();
+    transport.lane2State = "single";
+    transport.transportMode = "single";
+    session.io = transport;
+    const json s = parseEvidence(platform::playbackEvidenceJson(
+        session, player::RoutePlan{}, player::PipelineStats{}, diag));
+    CHECK(s["run"]["transportMode"] == "single");
+    CHECK(s["io"]["parallelReadLabel"].is_null());
+    CHECK(s["io"]["parallelReadActive"] == false);
+}
+
 TEST_CASE("m3 evidence keeps a retained terminal record after cleanup") {
     media::SessionSnapshot session;
     session.phase = media::SessionPhase::Terminal;

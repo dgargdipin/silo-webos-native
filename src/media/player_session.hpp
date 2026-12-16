@@ -107,6 +107,9 @@ struct SessionConfig {
     // the production path posts the request to the grant service.
     std::function<void(uint64_t attempt, uint64_t oldGeneration)>
         onDirectPlayRenewalRequested;
+    // Adaptive two-lane Auto transport (default Auto; Single override). The
+    // RangeAvio strict identity guard still keeps legacy/manual links single.
+    player::TransportMode transportMode = player::TransportMode::Auto;
 };
 
 struct SessionSnapshot {
@@ -330,6 +333,9 @@ private:
     // attempt's producer, retained cues and callback registration, and nothing
     // that belongs to a newer attempt.
     void runTeardown();
+    // Publish typed playback demand / pause / seek / near-EOF / retained-cache
+    // facts to the adaptive transport; no URLs or validators cross this seam.
+    void updateAdaptiveActivity();
 
     player::MediaIo& io_;
     player::AttemptKey key_;
@@ -357,6 +363,7 @@ private:
     // Created on the first subtitle selection, so an attempt that never uses
     // subtitles pays for nothing.
     std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> directPlayControl_;
+    std::shared_ptr<player::RangeAvio::PlaybackTransportControl> adaptiveControl_;
     bool refillDeadlineActive_ = false;
     std::unique_ptr<player::SubtitleService> subtitle_;
     std::function<void(const player::SubtitleFrame&)> subtitleOverlaySink_;

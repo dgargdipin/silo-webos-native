@@ -292,13 +292,25 @@ struct MediaIoWorker::Impl {
             return live->cancelled.load() || live->closing.load() || live->interruptRead.load();
         };
         std::string error;
+        RangeAvio::TransportConfig transport = openOptions.transport;
+        if (cfg.transport.mode == TransportMode::Single) transport.mode = TransportMode::Single;
+        if (!transport.control && cfg.transport.control)
+            transport.control = cfg.transport.control;
+        if (transport.sharedCacheCeilingBytes <= 0)
+            transport.sharedCacheCeilingBytes = cfg.transport.sharedCacheCeilingBytes;
+        if (transport.lowWaterBytes < 0) transport.lowWaterBytes = cfg.transport.lowWaterBytes;
+        if (!transport.clockNs && cfg.transport.clockNs) transport.clockNs = cfg.transport.clockNs;
+        if (transport.estimatedForwardDemandBytesPerSecond <= 0.0)
+            transport.estimatedForwardDemandBytesPerSecond =
+                cfg.transport.estimatedForwardDemandBytesPerSecond;
         const bool opened =
             isHttpResource(resource)
                 ? demuxer.openUrl(resource, error, cancelled, attempt->stop,
                                   openOptions.grant
                                       ? RangeAvio::RangePolicy::Strict
                                       : openOptions.rangePolicy,
-                                  openOptions.grant ? &*openOptions.grant : nullptr)
+                                  openOptions.grant ? &*openOptions.grant : nullptr,
+                                  &transport)
                 : demuxer.open(resource, error, cancelled, attempt->stop);
         refreshIoStats();
         if (!opened) {

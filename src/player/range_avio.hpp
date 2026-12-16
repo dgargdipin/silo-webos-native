@@ -13,6 +13,7 @@
 
 #include "media/direct_play_binding.hpp" // media::DirectPlayBinding
 #include "media/media_source.hpp"        // media::IdentityStrength
+#include "player/adaptive_transport.hpp" // TransportMode, AdaptiveTransportPolicy
 struct AVIOContext;
 namespace player {
 
@@ -61,6 +62,46 @@ public:
     // carries If-Match for the pinned validator. A non-conforming origin fails
     // closed instead of being promoted to a verified direct-play identity.
     enum class RangePolicy { Standard, Strict };
+
+    // Thread-safe playback-demand view shared by PlayerSession and RangeAvio.
+    // Only typed activity/counters cross it; no URL/validator/token ever does.
+    class PlaybackTransportControl {
+    public:
+        struct Activity {
+            bool readDemandActive = false;
+            bool paused = false;
+            bool seeking = false;
+            bool nearEof = false;
+            bool cacheFull = false;
+            double estimatedForwardDemandBytesPerSecond = 0.0;
+            uint64_t externalRetainedBytes = 0;
+            uint64_t rebufferCount = 0;
+        };
+        void setActivity(const Activity& activity) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            activity_ = activity;
+        }
+        Activity activity() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return activity_;
+        }
+
+    private:
+        mutable std::mutex mutex_;
+        Activity activity_;
+    };
+
+    // Adaptive transport configuration (Auto default; Single override). The
+    // shared ceiling counts in-flight reservations, out-of-order and retained
+    // RAM bytes together; there is no flash spill.
+    struct TransportConfig {
+        TransportMode mode = TransportMode::Auto;
+        int64_t sharedCacheCeilingBytes = kAdaptiveSharedCacheCeilingBytes;
+        int64_t lowWaterBytes = kAdaptiveLowWaterBytes;
+        double estimatedForwardDemandBytesPerSecond = 0.0;
+        std::shared_ptr<PlaybackTransportControl> control;
+        std::function<int64_t()> clockNs; // injectable monotonic clock (tests)
+    };
     // Thread-safe bridge between the live RangeAvio prefetch loop, the
     // PlayerSession frame loop and the production grant-service callback path.
     // It carries only private in-memory renewal requests/candidates and safe
@@ -243,6 +284,10 @@ public:
     bool open(const std::string& url, std::string& error,
               RangePolicy policy = RangePolicy::Standard,
               const GrantExpectations* grant = nullptr);
+    // Configures the adaptive two-lane transport for the next/current open.
+    // Applies to Strict/grant attempts only; Standard/legacy links stay on one
+    // lane even in Auto because they lack the pinned strict identity guard.
+    void configureTransport(const TransportConfig& config);
     // True only after the first real 206 range validated against every grant
     // expectation. Never set in Standard/no-grant mode.
     bool grantVerified() const;
@@ -300,6 +345,33 @@ public:
         uint64_t transientFailures = 0;
         int lastTransientStatus = 0;
         int consecutiveFailures = 0;
+        // Adaptive two-lane transport evidence (safe; no URL/validator/token).
+        // Every attempt starts single-lane. `parallelReadLabel` is only ever
+        // "Parallel read active" while lane 2 is actually active; no faster-x
+        // or guaranteed-smooth claim is derived here.
+        std::string transportMode = "auto";
+        std::string lane2State = "single";
+        bool parallelReadActive = false;
+        std::string parallelReadLabel;
+        double observedBytesPerSecond = 0;
+        double singleLaneSampleBytesPerSecond = 0;
+        double dualLaneSampleBytesPerSecond = 0;
+        uint64_t singleLaneSamples = 0;
+        uint64_t dualLaneSamples = 0;
+        uint64_t cleanSequentialWindows = 0;
+        uint64_t lane2Opens = 0;
+        uint64_t lane2Keeps = 0;
+        uint64_t lane2Locks = 0;
+        uint64_t lane2Parks = 0;
+        std::string lastLane2Reason;
+        std::string lastSampleResult = "none";
+        uint64_t cacheUsedBytes = 0;
+        uint64_t cacheCeilingBytes = 0;
+        uint64_t contiguousValidatedBytes = 0;
+        uint64_t lane2Windows = 0;
+        uint64_t lane2BytesTransferred = 0;
+        int lastAuxiliaryStatus = 0;
+        int64_t totalBytes = -1;
     };
     Stats stats() const;
     // Live grant renewal evidence (safe; no URL/validator/handle). Empty/0

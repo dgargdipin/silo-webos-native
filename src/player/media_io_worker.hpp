@@ -74,6 +74,9 @@ public:
         // be produced from them. Set only by the test that pins "a failed
         // conversion is Failed, never a pass-through".
         bool failConversion = false;
+        // Adaptive transport defaults/override for opens that do not supply
+        // explicit per-attempt options. Default Auto; Single force-disables lane 2.
+        RangeAvio::TransportConfig transport;
     };
 
     // Honest accounting for one worker. packetsRead == packetsPushed +

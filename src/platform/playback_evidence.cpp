@@ -212,6 +212,7 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     if (!run.is_object()) run = json::object();
     run["gitSha"] = std::string(silo::version());
     run["mode"] = nullString(diagnostics.mode);
+    run["transportMode"] = nullString(diagnostics.transportMode);
     run["firmware"] = nullptr; // never observed by the player
     run["elapsedMs"] = diagnostics.elapsedMs < 0 ? json(nullptr) : json(diagnostics.elapsedMs);
     run["snapshotSeq"] = diagnostics.snapshotSeq;
@@ -422,7 +423,48 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                                       ? json(transport.averageBytesPerSecond)
                                                       : json(nullptr)},
                   {"rollingWindows", transport.rollingWindows},
-                  {"windowBytes", transport.windowBytes}};
+                  {"windowBytes", transport.windowBytes},
+                  {"transportMode", nullString(transport.transportMode)},
+                  {"lane2State", nullString(transport.lane2State)},
+                  {"parallelReadActive", transport.parallelReadActive},
+                  // The only permitted active label; no "2x faster" or
+                  // guaranteed-smooth claim is ever derived.
+                  {"parallelReadLabel", nullString(transport.parallelReadLabel)},
+                  {"observedBytesPerSecond",
+                   transport.singleLaneSamples + transport.dualLaneSamples > 0 ||
+                           transport.observedBytesPerSecond > 0
+                       ? json(transport.observedBytesPerSecond)
+                       : json(nullptr)},
+                  {"singleLaneSampleBytesPerSecond",
+                   transport.singleLaneSamples > 0
+                       ? json(transport.singleLaneSampleBytesPerSecond)
+                       : json(nullptr)},
+                  {"dualLaneSampleBytesPerSecond",
+                   transport.dualLaneSamples > 0
+                       ? json(transport.dualLaneSampleBytesPerSecond)
+                       : json(nullptr)},
+                  {"cleanSequentialWindows", transport.cleanSequentialWindows},
+                  {"lane2",
+                   {{"opens", transport.lane2Opens},
+                    {"keeps", transport.lane2Keeps},
+                    {"locks", transport.lane2Locks},
+                    {"parks", transport.lane2Parks},
+                    {"samples",
+                     {{"single", transport.singleLaneSamples},
+                      {"dual", transport.dualLaneSamples}}},
+                    {"lastReason", nullString(transport.lastLane2Reason)},
+                    {"lastSampleResult", nullString(transport.lastSampleResult)},
+                    {"windows", transport.lane2Windows},
+                    {"bytesTransferred", transport.lane2BytesTransferred},
+                    {"lastAuxiliaryStatus",
+                     transport.lastAuxiliaryStatus > 0
+                         ? json(transport.lastAuxiliaryStatus)
+                         : json(nullptr)}}},
+                  {"cacheUsedBytes", transport.cacheUsedBytes},
+                  {"cacheCeilingBytes", transport.cacheCeilingBytes > 0
+                                            ? json(transport.cacheCeilingBytes)
+                                            : json(nullptr)},
+                  {"contiguousValidatedBytes", transport.contiguousValidatedBytes}};
     }
     pj["io"] = std::move(io);
 

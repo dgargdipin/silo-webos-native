@@ -289,7 +289,8 @@ public:
     bool openUrl(const std::string& url, std::string& error, CancelCheck cancel = {},
                  std::stop_source stop = {},
                  RangeAvio::RangePolicy policy = RangeAvio::RangePolicy::Standard,
-                 const RangeAvio::GrantExpectations* grant = nullptr);
+                 const RangeAvio::GrantExpectations* grant = nullptr,
+                 const RangeAvio::TransportConfig* transport = nullptr);
     // True only when openUrl() used a grant-bound Strict reader and the first
     // real range validated every pinned expectation.
     bool grantVerified() const { return grantVerified_; }

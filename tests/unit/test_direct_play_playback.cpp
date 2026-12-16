@@ -114,6 +114,10 @@ TEST_CASE("direct-play playback: selected -> bytes verified evidence with strict
     CHECK(io.lastOpenOptions->grant->strongEtag == b.strongEtag);
     CHECK(io.lastOpenOptions->grant->byteLength == b.byteLength);
     CHECK(io.lastOpenOptions->grant->contentEncoding == "identity");
+    // Default adaptive transport mode is Auto; the Single override is exposed
+    // through SessionConfig/options and reaches the private reader config.
+    CHECK(io.lastOpenOptions->transport.mode == player::TransportMode::Auto);
+    CHECK(io.lastOpenOptions->transport.control != nullptr);
 
     const auto selectedJson = nlohmann::json::parse(platform::playbackEvidenceJson(
         session.snapshot(), session.route(), session.pipelineStats(),
@@ -141,6 +145,26 @@ TEST_CASE("direct-play playback: selected -> bytes verified evidence with strict
     CHECK(verifiedJson["directPlay"]["byteLength"] == 4096);
     CHECK(verifiedJson["directPlay"]["etagFingerprint"] == "0123456789abcdef");
     checkNoSecrets(verifiedJson.dump());
+    std::string stopError;
+    session.stop(stopError);
+}
+
+TEST_CASE("direct-play playback: Single transport override reaches strict open options") {
+    testsupport::ScriptedMediaIo io;
+    io.inventory = inventory(true);
+    testsupport::VirtualClock clock;
+    auto pipeline = std::make_unique<testsupport::ScriptedPipeline>(
+        clock, testsupport::ScriptedPipelineBehavior{});
+    media::SessionConfig cfg;
+    cfg.transportMode = player::TransportMode::Single;
+    cfg.awaitStartDecision = true;
+    media::PlayerSession session(io, std::move(pipeline), cfg);
+    std::string error;
+    REQUIRE(session.open(requestFor(binding()), error));
+    REQUIRE(io.lastOpenOptions.has_value());
+    CHECK(io.lastOpenOptions->rangePolicy == player::RangeAvio::RangePolicy::Strict);
+    CHECK(io.lastOpenOptions->transport.mode == player::TransportMode::Single);
+    session.tick(0);
     std::string stopError;
     session.stop(stopError);
 }

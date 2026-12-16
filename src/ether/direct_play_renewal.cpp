@@ -184,7 +184,7 @@ DirectPlayRenewalDecision DirectPlayRenewalCoordinator::stopFailure(
     renewalActive_ = false;
     renewalCandidate_.reset();
     probeDispatched_ = false;
-    haveActiveRequest_ = false;
+    activeRequests_.clear();
     lastFailureReason_ = reasonCode.empty() ? std::string("DIRECT_PLAY_UNAVAILABLE") : reasonCode;
     DirectPlayRenewalDecision out = decision(DirectPlayRenewalAction::StopFailure, oldGeneration);
     out.reasonCode = lastFailureReason_;
@@ -220,11 +220,7 @@ void DirectPlayRenewalCoordinator::beginAttempt(uint64_t attempt,
         grant.grantGeneration == 0 ? 1 : grant.grantGeneration;
     firstMissingByte_ = firstMissingByte < 0 ? 0 : firstMissingByte;
     seekEpoch_ = 1;
-    haveActiveRequest_ = false;
-    requestedStart_ = 0;
-    requestedEnd_ = 0;
-    requestedSeekEpoch_ = 0;
-    requestedGeneration_ = 0;
+    activeRequests_.clear();
     renewalActive_ = false;
     renewalOldGeneration_ = 0;
     renewalCandidate_.reset();
@@ -244,8 +240,16 @@ void DirectPlayRenewalCoordinator::endAttempt() {
     renewalActive_ = false;
     renewalCandidate_.reset();
     probeDispatched_ = false;
-    haveActiveRequest_ = false;
+    activeRequests_.clear();
     deadline_.reset();
+}
+
+void DirectPlayRenewalCoordinator::advanceFirstMissingByte(int64_t nextByte) {
+    if (!active_ || stopped_) return;
+    if (nextByte < 0) return;
+    if (activeGrant_.byteLength > 0 && nextByte > activeGrant_.byteLength)
+        nextByte = activeGrant_.byteLength;
+    if (nextByte > firstMissingByte_) firstMissingByte_ = nextByte;
 }
 
 std::string DirectPlayRenewalCoordinator::safeSummary() const {
@@ -264,11 +268,16 @@ bool DirectPlayRenewalCoordinator::beginRangeRequest(int64_t requestedStart,
                                                      int64_t requestedEnd) {
     if (!active_ || stopped_ || renewalActive_) return false;
     if (requestedStart < firstMissingByte_ || requestedEnd < requestedStart) return false;
-    haveActiveRequest_ = true;
-    requestedStart_ = requestedStart;
-    requestedEnd_ = requestedEnd;
-    requestedSeekEpoch_ = seekEpoch_;
-    requestedGeneration_ = activeGrant_.grantGeneration;
+    // At most two lanes; duplicate identical ranges are refused rather than
+    // silently substituting for another lane's completion.
+    if (activeRequests_.size() >= 4) return false;
+    for (const ActiveRange& r : activeRequests_) {
+        if (r.start == requestedStart && r.end == requestedEnd &&
+            r.seekEpoch == seekEpoch_ && r.generation == activeGrant_.grantGeneration)
+            return false;
+    }
+    activeRequests_.push_back(
+        ActiveRange{requestedStart, requestedEnd, seekEpoch_, activeGrant_.grantGeneration});
     return true;
 }
 
@@ -279,14 +288,22 @@ DirectPlayRenewalDecision DirectPlayRenewalCoordinator::onRangeComplete(
     if (deadline_.active() && nowNs >= deadline_.deadlineNs()) return deadlineDecision(nowNs);
     if (renewalActive_) return decision(DirectPlayRenewalAction::StaleIgnored);
     if (attempt != attempt_ || seekEpoch != seekEpoch_ ||
-        grantGeneration != activeGrant_.grantGeneration || !haveActiveRequest_ ||
-        requestedStart != requestedStart_ || requestedEnd != requestedEnd_ ||
-        requestedSeekEpoch_ != seekEpoch || requestedGeneration_ != grantGeneration) {
+        grantGeneration != activeGrant_.grantGeneration) {
         return decision(DirectPlayRenewalAction::StaleIgnored);
     }
+    auto it = activeRequests_.end();
+    for (auto i = activeRequests_.begin(); i != activeRequests_.end(); ++i) {
+        if (i->start == requestedStart && i->end == requestedEnd &&
+            i->seekEpoch == seekEpoch && i->generation == grantGeneration) {
+            it = i;
+            break;
+        }
+    }
+    if (it == activeRequests_.end())
+        return decision(DirectPlayRenewalAction::StaleIgnored);
     if (validation.requestedStart != requestedStart || validation.requestedEnd != requestedEnd)
         return decision(DirectPlayRenewalAction::StaleIgnored);
-    haveActiveRequest_ = false;
+    activeRequests_.erase(it);
     if (!validation.ok) {
         return stopFailure(strictReason(validation.reasonCode, "RANGE_UNSUPPORTED"),
                            validation.reasonCode.empty() ? std::string("range was refused")
@@ -341,8 +358,9 @@ DirectPlayRenewalDecision DirectPlayRenewalCoordinator::beginRenewal(uint64_t at
     renewalCandidateSeekEpoch_ = 0;
     renewalCandidateOffset_ = 0;
     probeDispatched_ = false;
-    // No new old-generation reads may be dispatched once renewal begins.
-    haveActiveRequest_ = false;
+    // No new old-generation reads may be dispatched once renewal begins; both
+    // lanes' active completions are fenced as stale.
+    activeRequests_.clear();
     DirectPlayRenewalDecision out =
         decision(DirectPlayRenewalAction::RequestRenewal, renewalOldGeneration_);
     return out;
@@ -354,7 +372,7 @@ DirectPlayRenewalDecision DirectPlayRenewalCoordinator::onSeek(int64_t newFirstM
     if (deadline_.active() && nowNs >= deadline_.deadlineNs()) return deadlineDecision(nowNs);
     ++seekEpoch_;
     firstMissingByte_ = newFirstMissingByte < 0 ? 0 : newFirstMissingByte;
-    haveActiveRequest_ = false;
+    activeRequests_.clear();
     if (renewalActive_ && renewalCandidate_) {
         // A seek during renewal never cancels it: it invalidates any probe in
         // flight and re-probes the new URL at the new first missing byte.
@@ -494,7 +512,7 @@ DirectPlayRenewalDecision DirectPlayRenewalCoordinator::validateProbeAt(
     renewalActive_ = false;
     renewalOldGeneration_ = 0;
     probeDispatched_ = false;
-    haveActiveRequest_ = false;
+    activeRequests_.clear();
     ++renewalsCompleted_;
     ++laneRestarts_;
     ++seekEpoch_;
