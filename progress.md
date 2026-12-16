@@ -1464,3 +1464,48 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   pending hardware/network availability. Ether server work is on
   `ether-strict` branch `lane/direct-play-grants`; production fork `ether-src`
   was deliberately left untouched per Astra's ruling.
+
+## 2026-12-17 — Astra implementation-review fix wave (2693aeb review)
+
+- **Integrated review fixes** (`900be42`, merges `1810489`/`05019ca`/`30c4233`,
+  follow-ups `286e79d`, `bcc21f8`, `dddde03`):
+  - **H1–H4/M1**: stable version-row IDs/activation fencing against queued
+    stale OK/Back and overlay swaps; immutable exact Retry request (local
+    identity and Ether pin) with mismatch staying in recovery; monotonic
+    `PlayIntent` generation fencing grant results, staged opens and player
+    ownership; typed Ether Continue Watching selector resolution from cold
+    Home with exact-pin revalidation/profile-mismatch reasons; typed Detail
+    checkpoint vs status and explicit `PlayDefault`/`ResumeExact`/
+    `StartOver`/`StartAtChapter`/`RetryExact` intents.
+  - **M2/M5**: explicit timeline scrub preview/commit (no traversal seeks),
+    paused/scrub/modal auto-hide suppression, HUD top-layer ownership and
+    suppressed underlying focus, passive notice Back handling; stable source
+    IDs across async recovery/removal/add-form outcomes with draft retention
+    and Home invoker status.
+  - **M3/M4**: Home shelf/item anchors preserved across refreshes; real
+    role-based FreeType typography/size buckets/measured ellipsis/clip,
+    readable High Contrast focus/backgrounds, durable `display.json`
+    sidecar, consistent Reduce Motion, Surface-token clear background.
+  - **M6/M7**: debug projection skipped when disabled, immutable published
+    snapshots away from frame lock, bounded non-blocking diagnostics close;
+    adaptive Auto uses verified contiguous union (incl. ready successor),
+    genuine schedulable demand/headroom at both widths, matched
+    depth/window shapes, sustained-deficit/falling-runway triggers.
+- **Host gate (final commit)**: `tools/host-build.sh` build + ctest **3/3
+  passed** (`unit` **1088 passed, 0 failed, 1 skipped**, 78.72 s;
+  `m2_shell_qa` 2.72 s; `m2_shell_goldens` 3.08 s). Inventory OK
+  (**76 src sources, 75 unit tests registered**). Shell QA clear probe and
+  two typography-affected goldens updated for the M4 Surface/type changes.
+- **Opt-in adversarial QA target**: restored compilation/link
+  (`-DSILO_QA_TESTS=ON`, `build-qa/qa_tests`) by updating stale
+  `qa_audio_decisions`/`qa_pending_open`/`qa_remote`/`qa_sources_restart`
+  adapters and the shared production source list.
+- **ARM cross build**: SDK GCC 16.2.0 build green, linked `build/silo`
+  (ELF 32-bit ARM EABI5). IPK packaged as
+  `dev.ether.silowebos.native_0.1.0_arm.ipk`, SHA-256
+  `e26b97780e845a8d0ef7ee2c605dab4e50edaef8da58701ff5a9e1f5da2c7518`
+  (includes `DejaVuSans.ttf` + licence).
+- **Blocked on network/hardware**: TV `192.168.1.13` and desktop jump host
+  `100.74.93.2:22` both time out (local TV LAN ping down), so physical LG
+  qualification, crash/exit logs, downgrade-IPK round trip and final Astra
+  post-fix review remain pending reachable hardware.
