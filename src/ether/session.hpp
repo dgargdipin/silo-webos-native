@@ -1,9 +1,16 @@
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <map>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -84,6 +91,58 @@ SettingsLoad settingsFromJson(const nlohmann::json& document);
 SettingsLoad loadSettingsFile(const std::string& path, const EtherSettings& defaults);
 bool saveSettingsFile(const std::string& path, const EtherSettings& settings,
                       std::string& error);
+
+// What one asynchronous settings save did. SessionOnly means the settings are
+// accepted for this running session only; DurabilityUncertain means the file
+// may already hold the document but its directory barrier failed.
+enum class SettingsWriteOutcome { Applied, SessionOnly, DurabilityUncertain, Failed };
+const char* settingsWriteOutcomeName(SettingsWriteOutcome outcome);
+
+struct SettingsWriteResult {
+    std::uint64_t id = 0;
+    SettingsWriteOutcome outcome = SettingsWriteOutcome::Failed;
+    std::string error;
+};
+
+// Bounded off-frame settings writer. `save()` enqueues one write and never
+// touches the disk from the calling thread; the worker refuses to overwrite an
+// existing corrupt/unreadable settings document (the load failure stays
+// visible instead of being silently replaced), writes through the same atomic
+// 0600 JSON store and publishes one immutable result per request.
+class SettingsWriter {
+public:
+    static constexpr std::size_t kMaxPending = 16;
+    static constexpr std::size_t kMaxRetainedResults = 32;
+
+    explicit SettingsWriter(std::string path);
+    ~SettingsWriter();
+    SettingsWriter(const SettingsWriter&) = delete;
+    SettingsWriter& operator=(const SettingsWriter&) = delete;
+
+    // Returns 0 when the bounded queue is full or the writer is stopping.
+    std::uint64_t save(const EtherSettings& settings);
+    std::optional<SettingsWriteResult> poll();
+    void requestStop();
+    bool stopped() const { return exited_.load(); }
+    bool joinIfStopped();
+
+private:
+    struct Request {
+        std::uint64_t id = 0;
+        EtherSettings settings;
+    };
+    void run();
+
+    const std::string path_;
+    mutable std::mutex mutex_;
+    std::condition_variable cv_;
+    std::deque<Request> pending_;
+    std::deque<SettingsWriteResult> results_;
+    std::uint64_t nextId_ = 1;
+    bool shuttingDown_ = false;
+    std::atomic<bool> exited_{false};
+    std::thread thread_;
+};
 
 class EtherSession {
 public:

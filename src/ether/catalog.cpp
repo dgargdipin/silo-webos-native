@@ -2,13 +2,15 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <memory>
 #include <utility>
 
 namespace ether {
 namespace {
 
-constexpr const char* kHomeSectionsPath = "/api/v2/home/sections"; // api.md §5.2
-constexpr const char* kItemDetailPrefix = "/api/v2/catalog/items/"; // api.md §5.3
+constexpr const char* kHomeSectionsPath = "/api/v2/home/sections";       // api.md §5.2
+constexpr const char* kHomeCapabilitiesPath = "/api/v2/home/capabilities"; // api.md §5.1
+constexpr const char* kItemDetailPrefix = "/api/v2/catalog/items/";     // api.md §5.3
 
 std::string pathSegment(const std::string& value) {
     std::string out;
@@ -47,6 +49,20 @@ std::size_t countHomeTitles(const HomePage& page) {
         }
     }
     return unique.empty() ? total : unique.size();
+}
+
+bool containsToken(const std::string& haystack, const char* needle) {
+    return haystack.find(needle) != std::string::npos;
+}
+
+bool unsupportedItemLimit(const HttpResponse& response) {
+    if (response.status != 422) return false;
+    const std::string& body = response.body;
+    const std::string& detail = response.detail;
+    return containsToken(body, "query.item_limit") ||
+           containsToken(body, "unknown_parameter") ||
+           containsToken(detail, "query.item_limit") ||
+           containsToken(detail, "unknown_parameter");
 }
 
 } // namespace
@@ -102,6 +118,7 @@ void CatalogueService::requestStop() {
         shuttingDown_ = true;
         activeStop_.request_stop();
         pending_.clear();
+        results_.clear();
     }
     cv_.notify_all();
 }
@@ -119,11 +136,14 @@ void CatalogueService::applySession(EtherSession session) {
         const CatalogueScope nextScope = catalogueScopeFor(session.settings());
         const bool sameScope = nextScope.key() == scope_.key();
         ++generation_;
+        // Every scope or credential change fences queued work, the active
+        // transfer and any unpublished result from the previous generation.
         activeStop_.request_stop();
         activeStop_ = std::stop_source{};
         activeRequestId_ = 0;
         pending_.clear();
         cancelled_.clear();
+        results_.clear();
         session_ = std::move(session);
         scope_ = nextScope;
         // A same-scope settings change (e.g. a new token) discards what the old
@@ -137,12 +157,12 @@ void CatalogueService::applySession(EtherSession session) {
                             "no bearer token: the catalogue route needs a viewer credential", 0);
         } else {
             const auto cache = caches_.find(scope_.key());
-            const bool cached = cache != caches_.end() && cache->second.haveHome;
+            const bool cached = cache != caches_.end() && cache->second && cache->second->haveHome;
             setStatusLocked(CatalogueState::Unconfigured, "unconfigured", "catalogue not loaded",
-                            cached ? cache->second.homeCount : 0);
+                            cached ? cache->second->homeCount : 0);
             enqueueLocked(CatalogueRequestKind::Home, {});
         }
-        ++revision_;
+        revision_.fetch_add(1);
     }
     cv_.notify_all();
 }
@@ -167,19 +187,27 @@ CatalogueStatus CatalogueService::status() const {
 }
 
 std::optional<HomePage> CatalogueService::cachedHome() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = caches_.find(scope_.key());
-    if (it == caches_.end() || !it->second.haveHome) return std::nullopt;
-    return it->second.home;
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache || !cache->haveHome) return std::nullopt;
+    return cache->home; // copied outside the lock
 }
 
 std::optional<ItemDetail> CatalogueService::cachedDetail(const std::string& contentId) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto scopeIt = caches_.find(scope_.key());
-    if (scopeIt == caches_.end()) return std::nullopt;
-    const auto it = scopeIt->second.details.find(contentId);
-    if (it == scopeIt->second.details.end()) return std::nullopt;
-    return it->second;
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache) return std::nullopt;
+    const auto it = cache->details.find(contentId);
+    if (it == cache->details.end()) return std::nullopt;
+    return it->second; // copied outside the lock
 }
 
 EtherSettings CatalogueService::settings() const {
@@ -197,9 +225,11 @@ std::string CatalogueService::description() const {
     return session_.description();
 }
 
-std::uint64_t CatalogueService::revision() const {
+std::uint64_t CatalogueService::revision() const { return revision_.load(); }
+
+std::uint64_t CatalogueService::generation() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return revision_;
+    return generation_;
 }
 
 void CatalogueService::setStatusLocked(CatalogueState state, std::string reasonCode,
@@ -215,7 +245,7 @@ std::uint64_t CatalogueService::enqueueLocked(CatalogueRequestKind kind, std::st
     if (pending_.size() >= kMaxPending) {
         setStatusLocked(CatalogueState::Offline, "queue_full",
                         "catalogue request queue is full", 0);
-        ++revision_;
+        revision_.fetch_add(1);
         return 0;
     }
     Request request;
@@ -228,9 +258,11 @@ std::uint64_t CatalogueService::enqueueLocked(CatalogueRequestKind kind, std::st
     if (kind == CatalogueRequestKind::Home) {
         const auto cache = caches_.find(scope_.key());
         const std::size_t count =
-            cache != caches_.end() && cache->second.haveHome ? cache->second.homeCount : 0;
+            cache != caches_.end() && cache->second && cache->second->haveHome
+                ? cache->second->homeCount
+                : 0;
         setStatusLocked(CatalogueState::Loading, "loading", {}, count);
-        ++revision_;
+        revision_.fetch_add(1);
     }
     return request.id;
 }
@@ -242,13 +274,13 @@ std::uint64_t CatalogueService::requestHome() {
         const SettingsCheck check = checkSettings(session_.settings());
         if (!check.ok) {
             setStatusLocked(CatalogueState::Unconfigured, "unconfigured", check.reason, 0);
-            ++revision_;
+            revision_.fetch_add(1);
             return 0;
         }
         if (session_.settings().token.empty()) {
             setStatusLocked(CatalogueState::Unconfigured, "unconfigured",
                             "no bearer token: the catalogue route needs a viewer credential", 0);
-            ++revision_;
+            revision_.fetch_add(1);
             return 0;
         }
         id = enqueueLocked(CatalogueRequestKind::Home, {});
@@ -279,6 +311,11 @@ void CatalogueService::cancel(std::uint64_t requestId) {
                                           return request.id == requestId;
                                       }),
                        pending_.end());
+        results_.erase(std::remove_if(results_.begin(), results_.end(),
+                                      [requestId](const CatalogueResult& result) {
+                                          return result.requestId == requestId;
+                                      }),
+                       results_.end());
         if (activeRequestId_ == requestId) {
             cancelled_.insert(requestId);
             activeStop_.request_stop();
@@ -388,37 +425,141 @@ void CatalogueService::run() {
             session = session_;
         }
 
-        const std::string path = request.kind == CatalogueRequestKind::Home
-                                     ? std::string(kHomeSectionsPath)
-                                     : std::string(kItemDetailPrefix) + pathSegment(request.contentId);
-        const HttpResponse response = session.getJson(path, {}, cancel);
+        const auto isStale = [&]() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const bool stale = shuttingDown_ || request.generation != generation_ ||
+                               request.scopeKey != scope_.key() ||
+                               cancelled_.count(request.id) != 0;
+            if (stale) {
+                if (activeRequestId_ == request.id) activeRequestId_ = 0;
+                cancelled_.erase(request.id);
+            }
+            return stale;
+        };
+        const auto snapshotCache = [&]() -> std::shared_ptr<const ScopeCache> {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const auto it = caches_.find(request.scopeKey);
+            return it == caches_.end() ? nullptr : it->second;
+        };
+        // Installs a copy-on-write cache snapshot only if this request is still
+        // the current generation/scope and was not cancelled.
+        const auto installCache = [&](std::shared_ptr<const ScopeCache> next) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                if (activeRequestId_ == request.id) activeRequestId_ = 0;
+                cancelled_.erase(request.id);
+                return false;
+            }
+            caches_[request.scopeKey] = std::move(next);
+            return true;
+        };
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        activeRequestId_ = 0;
-        if (shuttingDown_ || request.generation != generation_ ||
-            request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
-            cancelled_.erase(request.id);
-            continue;
+        HttpResponse response;
+        if (request.kind == CatalogueRequestKind::Home) {
+            bool capsKnown = false;
+            HomeCapabilities caps;
+            bool limitUnsupported = false;
+            if (const auto cache = snapshotCache()) {
+                capsKnown = cache->capabilitiesKnown;
+                caps = cache->capabilities;
+                limitUnsupported = cache->sectionItemLimitUnsupported;
+            }
+            if (!capsKnown) {
+                HttpResponse capResponse =
+                    session.getJson(kHomeCapabilitiesPath, {}, cancel);
+                if (isStale()) continue;
+                if (capResponse.status == 401 || capResponse.status == 403) {
+                    // Authentication was refused before any row request; classify
+                    // this as the Home result without retrying or caching.
+                    response = std::move(capResponse);
+                    goto finalize_response;
+                }
+                HomeCapabilities parsedCaps;
+                bool parsedOk = false;
+                if (capResponse.error == HttpError::Ok && capResponse.status == 200) {
+                    const Parsed<HomeCapabilities> parsed =
+                        parseHomeCapabilities(capResponse.body);
+                    if (parsed.ok()) {
+                        parsedCaps = parsed.value;
+                        parsedOk = true;
+                    }
+                }
+                if (parsedOk) caps = parsedCaps;
+                // Remember one capability answer per scope once a server
+                // answered. A transport failure/status-0 is not cached so a
+                // later explicit refresh may probe again.
+                if (capResponse.status > 0) {
+                    const auto old = snapshotCache();
+                    auto next = std::make_shared<ScopeCache>(old ? *old : ScopeCache{});
+                    next->capabilitiesKnown = true;
+                    next->capabilities = parsedOk ? parsedCaps : HomeCapabilities{};
+                    if (!installCache(std::move(next))) continue;
+                    capsKnown = true;
+                }
+            }
+            const bool useLimit = capsKnown && caps.sectionItemLimitMax >= 20 && !limitUnsupported;
+            const std::string sectionsPath =
+                useLimit ? std::string(kHomeSectionsPath) + "?item_limit=20"
+                         : std::string(kHomeSectionsPath);
+            response = session.getJson(sectionsPath, {}, cancel);
+            if (isStale()) continue;
+            if (useLimit && unsupportedItemLimit(response)) {
+                // Apple's 422 fallback: remember the refusal and retry exactly
+                // once without item_limit.
+                const auto old = snapshotCache();
+                auto next = std::make_shared<ScopeCache>(old ? *old : ScopeCache{});
+                next->sectionItemLimitUnsupported = true;
+                if (!installCache(std::move(next))) continue;
+                response = session.getJson(kHomeSectionsPath, {}, cancel);
+                if (isStale()) continue;
+            }
+        } else {
+            const std::string path = std::string(kItemDetailPrefix) + pathSegment(request.contentId);
+            response = session.getJson(path, {}, cancel);
+            if (isStale()) continue;
         }
+    finalize_response:
+        if (isStale()) continue;
+        // JSON parsing and classification happen here, outside mutex_, so the
+        // frame thread's status/cache reads never wait on a document parse.
         CatalogueResult result = classify(request, response, session);
+
+        const auto old = snapshotCache();
+        auto next = std::make_shared<ScopeCache>(old ? *old : ScopeCache{});
+        bool homeLoaded = false;
+        bool homeFailed = false;
+        std::size_t failureCount = 0;
         if (result.state == CatalogueState::Loaded) {
-            ScopeCache& cache = caches_[request.scopeKey];
             if (request.kind == CatalogueRequestKind::Home) {
-                cache.home = result.home;
-                cache.haveHome = true;
-                cache.homeCount = result.count;
-                setStatusLocked(CatalogueState::Loaded, "loaded", {}, result.count);
+                next->home = result.home;
+                next->haveHome = true;
+                next->homeCount = result.count;
+                homeLoaded = true;
             } else {
-                cache.details[request.contentId] = result.detail;
+                next->details[request.contentId] = result.detail;
             }
         } else if (request.kind == CatalogueRequestKind::Home) {
-            const auto cache = caches_.find(request.scopeKey);
-            const std::size_t count =
-                cache != caches_.end() && cache->second.haveHome ? cache->second.homeCount : 0;
-            setStatusLocked(result.state, result.reasonCode, result.reason, count);
+            homeFailed = true;
+            failureCount = next->haveHome ? next->homeCount : 0;
         }
-        ++revision_;
-        results_.push_back(std::move(result));
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            activeRequestId_ = 0;
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                cancelled_.erase(request.id);
+                continue;
+            }
+            caches_[request.scopeKey] = std::move(next);
+            if (homeLoaded) {
+                setStatusLocked(CatalogueState::Loaded, "loaded", {}, result.count);
+            } else if (homeFailed) {
+                setStatusLocked(result.state, result.reasonCode, result.reason, failureCount);
+            }
+            revision_.fetch_add(1);
+            results_.push_back(std::move(result));
+        }
     }
 }
 

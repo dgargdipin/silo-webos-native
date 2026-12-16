@@ -93,11 +93,27 @@ struct FixtureServer {
     FixtureServer() {
         homeBody = normalHomeBody();
         detailBody = fixture("item-detail.json");
+        capBody = R"({"state":"available","allowed":true,"section_item_limit_max":100,)"
+                  R"("row_item_limit_max":100,"include_items_max":4,"collection_rows":true})";
         srv.set_logger([](const httplib::Request&, const httplib::Response&) {});
+        srv.Get("/api/v2/home/capabilities",
+                [this](const httplib::Request& req, httplib::Response& res) {
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        ++capHits;
+                        capTargets.push_back(req.target);
+                    }
+                    if (onCapabilities) {
+                        onCapabilities(req, res);
+                        return;
+                    }
+                    res.set_content(capBody, "application/json");
+                });
         srv.Get("/api/v2/home/sections", [this](const httplib::Request& req, httplib::Response& res) {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 paths.push_back(req.path);
+                sectionTargets.push_back(req.target);
                 auths.push_back(req.get_header_value("Authorization"));
                 profiles.push_back(req.get_header_value("X-Profile-Id"));
                 ++homeHits;
@@ -113,6 +129,7 @@ struct FixtureServer {
                      {
                          std::lock_guard<std::mutex> lock(mutex);
                          paths.push_back(req.path);
+                         detailTargets.push_back(req.target);
                          ++detailHits;
                      }
                      if (onDetail) {
@@ -141,14 +158,20 @@ struct FixtureServer {
     int port = -1;
     std::mutex mutex;
     std::vector<std::string> paths;
+    std::vector<std::string> sectionTargets;
+    std::vector<std::string> capTargets;
+    std::vector<std::string> detailTargets;
     std::vector<std::string> auths;
     std::vector<std::string> profiles;
     int homeHits = 0;
     int detailHits = 0;
+    int capHits = 0;
     std::string homeBody;
     std::string detailBody;
+    std::string capBody;
     std::function<void(const httplib::Request&, httplib::Response&)> onHome;
     std::function<void(const httplib::Request&, httplib::Response&)> onDetail;
+    std::function<void(const httplib::Request&, httplib::Response&)> onCapabilities;
 };
 
 ether::EtherSettings settingsFor(const std::string& baseUrl, const std::string& profileId) {
@@ -685,5 +708,390 @@ TEST_CASE("p0-10 search includes cached Ether titles and opens their Detail") {
     CHECK(elementText(rt, "search-query").find("Sanitized") != std::string::npos);
 }
 
+
+
+TEST_CASE("p0-4 capabilities gate item_limit and retry once on unsupported 422") {
+    SUBCASE("section_item_limit_max >= 20 requests item_limit=20") {
+        FixtureServer server;
+        REQUIRE(server.start());
+        platform::ShellRuntime rt(ui::FrameTime{});
+        rt.setEtherSession(sessionFor(server, "profile-a"));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+        }));
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            REQUIRE(server.capHits == 1);
+            CHECK(server.capTargets[0] == "/api/v2/home/capabilities");
+            REQUIRE(server.sectionTargets.size() == 1);
+            CHECK(server.sectionTargets[0] == "/api/v2/home/sections?item_limit=20");
+        }
+    }
+
+    SUBCASE("section_item_limit_max < 20 omits item_limit") {
+        FixtureServer server;
+        server.capBody = R"({"state":"available","allowed":true,"section_item_limit_max":10,)"
+                         R"("row_item_limit_max":10,"include_items_max":4,"collection_rows":false})";
+        REQUIRE(server.start());
+        platform::ShellRuntime rt(ui::FrameTime{});
+        rt.setEtherSession(sessionFor(server, "profile-a"));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+        }));
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 1);
+        REQUIRE(server.sectionTargets.size() == 1);
+        CHECK(server.sectionTargets[0] == "/api/v2/home/sections");
+    }
+
+    SUBCASE("missing capabilities endpoint still loads Home without item_limit") {
+        FixtureServer server;
+        server.onCapabilities = [](const httplib::Request&, httplib::Response& res) {
+            res.status = 404;
+            res.set_content(R"({"title":"Not Found","status":404})", "application/problem+json");
+        };
+        REQUIRE(server.start());
+        platform::ShellRuntime rt(ui::FrameTime{});
+        rt.setEtherSession(sessionFor(server, "profile-a"));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status") == "Ether: loaded(2)";
+        }));
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 1);
+        REQUIRE(server.sectionTargets.size() == 1);
+        CHECK(server.sectionTargets[0] == "/api/v2/home/sections");
+    }
+
+    for (const char* needle : {"query.item_limit", "unknown_parameter"}) {
+        CAPTURE(needle);
+        FixtureServer server;
+        std::atomic<int> sectionCalls{0};
+        server.onHome = [&](const httplib::Request& req, httplib::Response& res) {
+            sectionCalls.fetch_add(1);
+            if (req.target.find("item_limit") != std::string::npos) {
+                res.status = 422;
+                res.set_content(
+                    json{{"type", "https://siloserver.org/docs/api/v2/problems/validation_failed"},
+                         {"title", "Validation failed"},
+                         {"status", 422},
+                         {"detail", std::string("unknown_parameter: ") + needle}}
+                        .dump(),
+                    "application/problem+json");
+                return;
+            }
+            res.set_content(homeWithTitle("plain-home", "Plain Home"), "application/json");
+        };
+        REQUIRE(server.start());
+        platform::ShellRuntime rt(ui::FrameTime{});
+        rt.setEtherSession(sessionFor(server, "profile-a"));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+        }));
+        CHECK(elementText(rt, "home-ether-0-0") == "Plain Home");
+        for (int i = 0; i < 10; ++i) {
+            rt.step(ui::FrameTime{});
+            std::this_thread::sleep_for(2ms);
+        }
+        CHECK(sectionCalls.load() == 2);
+        const debugapi::State state = rt.snapshot(0, 0);
+        CHECK(stateElement(state, "home-ether-0-0")->text == "Plain Home");
+        {
+            std::lock_guard<std::mutex> lock(server.mutex);
+            CHECK(server.capHits == 1);
+            REQUIRE(server.sectionTargets.size() == 2);
+            CHECK(server.sectionTargets[0].
+                  find("/api/v2/home/sections?item_limit=20") != std::string::npos);
+            CHECK(server.sectionTargets[1] == "/api/v2/home/sections");
+        }
+    }
+}
+
+TEST_CASE("p0-4 home capabilities are probed once per scope and cached") {
+    FixtureServer server;
+    REQUIRE(server.start());
+    ether::CatalogueService catalogue;
+    auto waitHomeResult = [&](std::size_t expectedIndex) -> ether::CatalogueResult {
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (std::optional<ether::CatalogueResult> result = catalogue.poll()) {
+                if (result->kind == ether::CatalogueRequestKind::Home) return *result;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        FAIL("catalogue Home result did not arrive");
+        return {};
+    };
+    catalogue.applySession(sessionFor(server, "profile-a"));
+    ether::CatalogueResult result = waitHomeResult(0);
+    REQUIRE(result.ok());
+    CHECK(result.generation == catalogue.generation());
+    CHECK(result.requestId != 0);
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 1);
+    }
+    REQUIRE(catalogue.requestHome() != 0);
+    REQUIRE(waitHomeResult(1).ok());
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 1);
+        CHECK(server.sectionTargets.size() == 2);
+    }
+    catalogue.applySession(sessionFor(server, "profile-b"));
+    REQUIRE(waitHomeResult(2).ok());
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 2); // a new profile scope probes once
+    }
+    // Returning to a cached scope keeps its remembered capability answer.
+    catalogue.applySession(sessionFor(server, "profile-a"));
+    REQUIRE(waitHomeResult(3).ok());
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.capHits == 2);
+        CHECK(server.sectionTargets.size() == 4);
+    }
+}
+
+TEST_CASE("m4 same-scope credential replacement clears cached results and fences late Home") {
+    FixtureServer server;
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool releaseOld = false;
+    std::atomic<bool> startedOld{false};
+    server.onHome = [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.get_header_value("Authorization") == "Bearer OLD-TOKEN") {
+            startedOld.store(true);
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait_for(lock, 5s, [&] { return releaseOld; });
+            res.set_content(homeWithTitle("content-old", "Old Credential Home"), "application/json");
+            return;
+        }
+        res.set_content(homeWithTitle("content-new", "New Credential Home"), "application/json");
+    };
+    REQUIRE(server.start());
+    auto transport = [&](const ether::HttpRequest& request) {
+        // Ignore cancellation on purpose: the late answer must be discarded by
+        // the generation/scope/request-id fence, not by luck of transport stop.
+        return ether::perform(request, ether::HttpLimits{}, std::stop_token{});
+    };
+
+    ether::EtherSettings oldSettings = settingsFor(server.baseUrl(), "profile-a");
+    oldSettings.token = "OLD-TOKEN";
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(ether::EtherSession(transport, oldSettings));
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!startedOld.load() && std::chrono::steady_clock::now() < deadline) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(startedOld.load());
+
+    ether::EtherSettings newSettings = oldSettings;
+    newSettings.token = "NEW-TOKEN";
+    rt.setEtherSession(ether::EtherSession(transport, newSettings));
+    CHECK(rt.etherProfileScope() == ether::catalogueScopeFor(oldSettings).key());
+    // The old in-flight request is released late; the new session's Home
+    // result must be the only one that lands.
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        releaseOld = true;
+    }
+    gateCv.notify_all();
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    CHECK(elementText(rt, "home-ether-0-0") == "New Credential Home");
+    for (int i = 0; i < 10; ++i) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(2ms);
+    }
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Old Credential Home"));
+
+    SUBCASE("a result already published but unpolled is cleared by credential change") {
+        FixtureServer fast;
+        fast.onHome = [&](const httplib::Request& req, httplib::Response& res) {
+            if (req.get_header_value("Authorization") == "Bearer OLD-TOKEN")
+                res.set_content(homeWithTitle("old-cached", "Old Published"), "application/json");
+            else
+                res.set_content(homeWithTitle("new-cached", "New Published"), "application/json");
+        };
+        REQUIRE(fast.start());
+        std::atomic<bool> oldReturned{false};
+        auto trackingTransport = [&](const ether::HttpRequest& request) {
+            const ether::HttpResponse response =
+                ether::perform(request, ether::HttpLimits{}, std::stop_token{});
+            if (request.identity.bearerToken == "OLD-TOKEN" &&
+                request.url.find("/api/v2/home/sections") != std::string::npos)
+                oldReturned.store(true);
+            return response;
+        };
+        ether::EtherSettings first = settingsFor(fast.baseUrl(), "profile-a");
+        first.token = "OLD-TOKEN";
+        platform::ShellRuntime freshRt(ui::FrameTime{});
+        freshRt.setEtherSession(ether::EtherSession(trackingTransport, first));
+        const auto returnedDeadline = std::chrono::steady_clock::now() + 3s;
+        while (!oldReturned.load() && std::chrono::steady_clock::now() < returnedDeadline)
+            std::this_thread::sleep_for(2ms);
+        REQUIRE(oldReturned.load());
+        // Let the worker finish publishing into its result queue, but do not
+        // step the frame thread yet, then replace the same-scope credential.
+        std::this_thread::sleep_for(20ms);
+        ether::EtherSettings second = first;
+        second.token = "NEW-TOKEN";
+        freshRt.setEtherSession(ether::EtherSession(trackingTransport, second));
+        REQUIRE(waitFor(freshRt, [&] {
+            return elementText(freshRt, "home-ether-status") == "Ether: loaded(1)";
+        }));
+        CHECK(elementText(freshRt, "home-ether-0-0") == "New Published");
+        CHECK_FALSE(anyElementTextContains(freshRt.snapshot(0, 0), "Old Published"));
+    }
+}
+
+TEST_CASE("m4 scope change cancels pending Detail and clears stale Detail tracking") {
+    FixtureServer server;
+    server.homeBody = homeWithTitle("content-d", "Detail Movie");
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool releaseDetail = false;
+    std::atomic<bool> startedDetail{false};
+    std::atomic<int> detailCalls{0};
+    server.onDetail = [&](const httplib::Request&, httplib::Response& res) {
+        const int call = detailCalls.fetch_add(1) + 1;
+        if (call == 1) {
+            startedDetail.store(true);
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait_for(lock, 5s, [&] { return releaseDetail; });
+            res.set_content(detailWithEditions("content-d", "Old Detail Title", {{"8001", "2160p"}}),
+                            "application/json");
+            return;
+        }
+        res.set_content(detailWithEditions("content-d", "Fresh Detail Title", {{"8001", "2160p"}}),
+                        "application/json");
+    };
+    server.onHome = [&](const httplib::Request& req, httplib::Response& res) {
+        if (req.get_header_value("X-Profile-Id") == "profile-b")
+            res.set_content(homeWithTitle("content-b", "Profile B Home"), "application/json");
+        else
+            res.set_content(homeWithTitle("content-d", "Detail Movie"), "application/json");
+    };
+    REQUIRE(server.start());
+    auto transport = [&](const ether::HttpRequest& request) {
+        return ether::perform(request, ether::HttpLimits{}, std::stop_token{});
+    };
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-a")));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-ether-0-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!startedDetail.load() && std::chrono::steady_clock::now() < deadline) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(startedDetail.load());
+
+    // Switch profile while the Detail request is in flight: the old scope's
+    // Detail is cleared and the screen leaves the stale item.
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-b")));
+    CHECK(rt.route() == "home");
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Detail Movie"));
+    CHECK_FALSE(catalogueState(rt).contains("detail"));
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        releaseDetail = true;
+    }
+    gateCv.notify_all();
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    CHECK(elementText(rt, "home-ether-0-0") == "Profile B Home");
+    for (int i = 0; i < 10; ++i) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(2ms);
+    }
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Old Detail Title"));
+    {
+        std::lock_guard<std::mutex> lock(server.mutex);
+        CHECK(server.detailHits == 1);
+    }
+}
+
+TEST_CASE("m4 Back cancels pending Detail and a late result cannot land") {
+    FixtureServer server;
+    server.homeBody = homeWithTitle("content-back", "Back Movie");
+    std::mutex gateMutex;
+    std::condition_variable gateCv;
+    bool releaseDetail = false;
+    std::atomic<bool> startedDetail{false};
+    std::atomic<bool> sawCancel{false};
+    std::atomic<int> detailCalls{0};
+    server.onDetail = [&](const httplib::Request&, httplib::Response& res) {
+        const int call = detailCalls.fetch_add(1) + 1;
+        if (call == 1) {
+            startedDetail.store(true);
+            std::unique_lock<std::mutex> lock(gateMutex);
+            gateCv.wait_for(lock, 5s, [&] { return releaseDetail; });
+            res.set_content(detailWithEditions("content-back", "Old Back Detail", {{"8101", "1080p"}}),
+                            "application/json");
+            return;
+        }
+        res.set_content(detailWithEditions("content-back", "Fresh Back Detail", {{"8101", "1080p"}}),
+                        "application/json");
+    };
+    REQUIRE(server.start());
+    auto transport = [&](const ether::HttpRequest& request) {
+        const ether::HttpResponse response =
+            ether::perform(request, ether::HttpLimits{}, std::stop_token{});
+        if (request.url.find("/api/v2/catalog/items/") != std::string::npos &&
+            request.identity.bearerToken == "FIXTURE-TOKEN-abc")
+            sawCancel.store(request.cancel.stop_requested());
+        return response;
+    };
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(ether::EtherSession(transport, settingsFor(server.baseUrl(), "profile-a")));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-ether-0-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!startedDetail.load() && std::chrono::steady_clock::now() < deadline) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    REQUIRE(startedDetail.load());
+
+    press(rt, ui::RemoteKey::Back);
+    CHECK(rt.route() == "home");
+    {
+        std::lock_guard<std::mutex> lock(gateMutex);
+        releaseDetail = true;
+    }
+    gateCv.notify_all();
+    for (int i = 0; i < 20; ++i) {
+        rt.step(ui::FrameTime{});
+        std::this_thread::sleep_for(5ms);
+    }
+    CHECK(sawCancel.load());
+    CHECK_FALSE(anyElementTextContains(rt.snapshot(0, 0), "Old Back Detail"));
+    CHECK_FALSE(catalogueState(rt).contains("detail"));
+
+    // Reopening Detail gets a fresh request id and the old late result cannot
+    // satisfy it.
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "detail-title") == "Fresh Back Detail" &&
+               elementText(rt, "version-row-0").find("1080p") != std::string::npos;
+    }));
+    CHECK(detailCalls.load() == 2);
+}
 
 #endif // SILO_HAVE_LIBCURL

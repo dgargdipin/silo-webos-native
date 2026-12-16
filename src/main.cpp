@@ -765,13 +765,12 @@ int main(int argc, char** argv) {
         }
     }
     if (shellRuntime) {
+        // Settings persistence runs on the bounded off-frame atomic writer: the
+        // frame thread only enqueues and shows pending/failure status. Profile
+        // scope moves only after a successful application.
+        shellRuntime->setEtherSettingsPersistence(etherSettingsPath);
         shellRuntime->setEtherSettingsSink(
-            [&application, etherSettingsPath](const ether::EtherSettings& settings) {
-                if (!etherSettingsPath.empty()) {
-                    std::string error;
-                    if (!ether::saveSettingsFile(etherSettingsPath, settings, error))
-                        std::cerr << "silo: ether settings not saved" << std::endl;
-                }
+            [&application](const ether::EtherSettings& settings) {
                 if (application)
                     application->setProfileScope(ether::catalogueScopeFor(settings).key());
             });

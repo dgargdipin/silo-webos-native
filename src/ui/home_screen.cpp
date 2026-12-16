@@ -501,6 +501,12 @@ Element HomeScreen::marqueeElement() const {
         status.style.width = AxisSize{theme::kMarqueeContentWidth};
         marquee.children.push_back(std::move(status));
     }
+    if (!model_.etherSaveStatus.empty()) {
+        Element saveStatus =
+            label("home-ether-save-status", model_.etherSaveStatus, theme::typeScale(20));
+        saveStatus.style.width = AxisSize{theme::kMarqueeContentWidth};
+        marquee.children.push_back(std::move(saveStatus));
+    }
 
     Element spacer;
     spacer.id = std::string(kMarqueeEmptySpacerId);

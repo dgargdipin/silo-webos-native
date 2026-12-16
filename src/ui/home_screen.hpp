@@ -55,6 +55,7 @@ struct HomeModel {
     std::vector<HomeCard> recentlyAdded;
     std::vector<HomeRow> etherSections;
     std::string etherStatus; // optional catalogue status line ("home-ether-status")
+    std::string etherSaveStatus; // optional async settings save status ("home-ether-save-status")
 };
 
 // Home route: a passive focus marquee over a vertically virtualized row band.

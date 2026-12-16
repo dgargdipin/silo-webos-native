@@ -7,6 +7,7 @@
 #include <fstream>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1916,6 +1917,195 @@ TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session
     CHECK(savedSettings.baseUrl == "http://127.0.0.1:1");
     CHECK(savedSettings.token == "route-token");
     CHECK(rt.etherProfileScope().find("http://127.0.0.1:1") != std::string::npos);
+}
+
+TEST_CASE("m4 Ether settings save runs off-frame with visible pending then applies") {
+    namespace fs = std::filesystem;
+    static int counter = 0;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("silo-ether-save-" + std::to_string(::getpid()) + "-" +
+                          std::to_string(++counter));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "ether.json";
+    const ui::FrameTime t0{};
+
+    platform::ShellRuntime rt(t0);
+    rt.setEtherSettingsPersistence(file.string());
+    bool applied = false;
+    ether::EtherSettings appliedSettings;
+    rt.setEtherSettingsSink([&](const ether::EtherSettings& settings) {
+        applied = true;
+        appliedSettings = settings;
+    });
+    ether::EtherSettings initial;
+    initial.baseUrl = "http://127.0.0.1:1";
+    initial.token = "route-token";
+    rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
+    focusTopBarItem(rt, "topbar-ether", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "ether-settings");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // token
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // save
+    REQUIRE(rt.focusedId() == "ether-settings-save");
+
+    {
+        StoreFaultGuard slow(media::WriteFault::SlowBarrier, 200);
+        const auto started = std::chrono::steady_clock::now();
+        REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        CHECK(elapsed < 150ms); // the 400 ms disk write is on the writer thread
+        CHECK(rt.route() == "home");
+        CHECK(rt.etherSettingsSaveStatus().state ==
+              platform::EtherSettingsSaveState::Saving);
+        CHECK(elementTextIn(rt, "home-ether-save-status").find("Saving") != std::string::npos);
+        CHECK_FALSE(applied);
+        CHECK_FALSE(fs::exists(file));
+
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (rt.etherSettingsSaveStatus().state ==
+                   platform::EtherSettingsSaveState::Saving &&
+               std::chrono::steady_clock::now() < deadline) {
+            rt.step(t0);
+            std::this_thread::sleep_for(5ms);
+        }
+    }
+    CHECK(rt.etherSettingsSaveStatus().state ==
+          platform::EtherSettingsSaveState::Saved);
+    CHECK(elementTextIn(rt, "home-ether-save-status") == "Ether settings saved");
+    CHECK(applied);
+    CHECK(appliedSettings.baseUrl == "http://127.0.0.1:1");
+    CHECK(appliedSettings.token == "route-token");
+    CHECK(rt.etherProfileScope().find("http://127.0.0.1:1") != std::string::npos);
+    ether::EtherSettings defaults;
+    const ether::SettingsLoad loaded = ether::loadSettingsFile(file.string(), defaults);
+    REQUIRE(loaded.ok);
+    CHECK(loaded.present);
+    CHECK(loaded.settings.baseUrl == "http://127.0.0.1:1");
+    CHECK(loaded.settings.token == "route-token");
+    fs::remove_all(dir, ec);
+}
+
+TEST_CASE("m4 failed Ether settings save is visible and does not apply or overwrite") {
+    namespace fs = std::filesystem;
+    static int counter = 0;
+    const fs::path dir = fs::temp_directory_path() /
+                         ("silo-ether-fail-" + std::to_string(::getpid()) + "-" +
+                          std::to_string(++counter));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    fs::create_directories(dir, ec);
+    const fs::path file = dir / "ether.json";
+    const ui::FrameTime t0{};
+
+    auto saveThroughUi = [&](platform::ShellRuntime& rt) {
+        focusTopBarItem(rt, "topbar-ether", t0);
+        REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        REQUIRE(rt.route() == "ether-settings");
+        REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        REQUIRE(rt.focusedId() == "ether-settings-save");
+        REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        CHECK(rt.route() == "home");
+    };
+    auto waitSettled = [&](platform::ShellRuntime& rt) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (rt.etherSettingsSaveStatus().state ==
+                   platform::EtherSettingsSaveState::Saving &&
+               std::chrono::steady_clock::now() < deadline) {
+            rt.step(t0);
+            std::this_thread::sleep_for(5ms);
+        }
+    };
+
+    SUBCASE("write failure keeps the old settings and surfaces the error") {
+        platform::ShellRuntime rt(t0);
+        rt.setEtherSettingsPersistence(file.string());
+        bool applied = false;
+        rt.setEtherSettingsSink([&](const ether::EtherSettings&) { applied = true; });
+        ether::EtherSettings initial;
+        initial.baseUrl = "http://127.0.0.1:1";
+        initial.token = "old-token";
+        rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
+        const std::string oldScope = rt.etherProfileScope();
+
+        StoreFaultGuard fault(media::WriteFault::BeforeRename);
+        saveThroughUi(rt);
+        CHECK(rt.etherSettingsSaveStatus().state ==
+              platform::EtherSettingsSaveState::Saving);
+        waitSettled(rt);
+        CHECK(rt.etherSettingsSaveStatus().state ==
+              platform::EtherSettingsSaveState::Failed);
+        CHECK_FALSE(rt.etherSettingsSaveStatus().error.empty());
+        const std::string text = elementTextIn(rt, "home-ether-save-status");
+        CHECK(text.find("not saved") != std::string::npos);
+        CHECK(text.find("old-token") == std::string::npos);
+        CHECK_FALSE(applied);
+        CHECK(rt.etherProfileScope() == oldScope);
+        CHECK_FALSE(fs::exists(file));
+    }
+
+    SUBCASE("corrupt existing settings file is never overwritten") {
+        const std::string corrupt = "{ this is not valid json";
+        {
+            std::ofstream out(file);
+            out << corrupt;
+        }
+        platform::ShellRuntime rt(t0);
+        rt.setEtherSettingsPersistence(file.string());
+        bool applied = false;
+        rt.setEtherSettingsSink([&](const ether::EtherSettings&) { applied = true; });
+        ether::EtherSettings initial;
+        initial.baseUrl = "http://127.0.0.1:1";
+        initial.token = "old-token";
+        rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
+        const std::string oldScope = rt.etherProfileScope();
+
+        saveThroughUi(rt);
+        waitSettled(rt);
+        CHECK(rt.etherSettingsSaveStatus().state ==
+              platform::EtherSettingsSaveState::Failed);
+        CHECK(rt.etherSettingsSaveStatus().error.find("refusing to overwrite") !=
+              std::string::npos);
+        CHECK(elementTextIn(rt, "home-ether-save-status").find("not saved") !=
+              std::string::npos);
+        CHECK_FALSE(applied);
+        CHECK(rt.etherProfileScope() == oldScope);
+        std::ostringstream body;
+        body << std::ifstream(file).rdbuf();
+        CHECK(body.str() == corrupt);
+    }
+
+    SUBCASE("no durable state directory applies in memory and shows a session-only warning") {
+        platform::ShellRuntime rt(t0);
+        rt.setEtherSettingsPersistence("");
+        bool applied = false;
+        rt.setEtherSettingsSink([&](const ether::EtherSettings&) { applied = true; });
+        ether::EtherSettings initial;
+        initial.baseUrl = "http://127.0.0.1:1";
+        initial.token = "old-token";
+        rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
+
+        saveThroughUi(rt);
+        waitSettled(rt);
+        CHECK(rt.etherSettingsSaveStatus().state ==
+              platform::EtherSettingsSaveState::SessionOnly);
+        CHECK(applied);
+        const std::string text = elementTextIn(rt, "home-ether-save-status");
+        CHECK(text.find("session only") != std::string::npos);
+        CHECK(text.find("not saved") != std::string::npos);
+    }
+
+    fs::remove_all(dir, ec);
 }
 
 TEST_CASE("m3 Back on the landing Home route requests the exit flow") {

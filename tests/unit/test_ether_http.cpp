@@ -6,6 +6,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include <httplib/httplib.h>
 
@@ -257,6 +258,161 @@ TEST_CASE("ether-http: only the documented headers go out, and the token is in n
     REQUIRE(problem.ok());
     CHECK(problem.value.status == 401);
     CHECK(problem.value.type.find("unauthorized") != std::string::npos);
+}
+
+TEST_CASE("ether-http: URL and redirect policy refuses unsafe or malformed targets") {
+    ether::ParsedHttpUrl from;
+    std::string error;
+    REQUIRE(ether::parseHttpUrl("http://example.test:80/a", from, error));
+    CHECK(from.scheme == "http");
+    CHECK(from.host == "example.test");
+    CHECK(from.port == 80);
+    CHECK(error.empty());
+
+    ether::ParsedHttpUrl httpsDefault;
+    REQUIRE(ether::parseHttpUrl("https://example.test/path", httpsDefault, error));
+    CHECK(httpsDefault.port == 443);
+
+    for (const char* bad : {"", "not a url", "example.test/x", "ftp://example.test/x",
+                            "file:///etc/passwd", "https://user:pass@example.test/x",
+                            "https:///missing-host", "http://host:port/x",
+                            "http://host:70000/x", "https://host/a b"}) {
+        CAPTURE(bad);
+        ether::ParsedHttpUrl parsed;
+        std::string why;
+        CHECK_FALSE(ether::parseHttpUrl(bad, parsed, why));
+        CHECK_FALSE(why.empty());
+    }
+
+    // HTTP -> HTTPS upgrade to the same host is the one allowed scheme hop.
+    ether::ParsedHttpUrl upgraded;
+    REQUIRE(ether::parseHttpUrl("https://example.test/b", upgraded, error));
+    CHECK(ether::redirectTargetAllowed(from, upgraded, error));
+    CHECK(error.empty());
+
+    // HTTPS never downgrades to HTTP.
+    ether::ParsedHttpUrl httpTarget;
+    REQUIRE(ether::parseHttpUrl("http://example.test/b", httpTarget, error));
+    CHECK_FALSE(ether::redirectTargetAllowed(httpsDefault, httpTarget, error));
+    CHECK(error.find("downgrade") != std::string::npos);
+
+    // Cross-origin host or port is never trusted.
+    ether::ParsedHttpUrl otherHost;
+    REQUIRE(ether::parseHttpUrl("https://other.test/b", otherHost, error));
+    CHECK_FALSE(ether::redirectTargetAllowed(httpsDefault, otherHost, error));
+    CHECK(error.find("cross-origin") != std::string::npos);
+    ether::ParsedHttpUrl otherPort;
+    REQUIRE(ether::parseHttpUrl("https://example.test:8443/b", otherPort, error));
+    CHECK_FALSE(ether::redirectTargetAllowed(httpsDefault, otherPort, error));
+    ether::ParsedHttpUrl sameOrigin;
+    REQUIRE(ether::parseHttpUrl("https://example.test/other", sameOrigin, error));
+    CHECK(ether::redirectTargetAllowed(httpsDefault, sameOrigin, error));
+    ether::ParsedHttpUrl httpOtherPort;
+    REQUIRE(ether::parseHttpUrl("http://example.test:8080/b", httpOtherPort, error));
+    CHECK_FALSE(ether::redirectTargetAllowed(from, httpOtherPort, error));
+}
+
+TEST_CASE("ether-http: malformed request URLs are refused before any transfer") {
+    for (const char* bad : {"ftp://127.0.0.1/x", "http://user:pass@127.0.0.1/x",
+                            "https:///missing", "not-a-url"}) {
+        CAPTURE(bad);
+        ether::HttpResponse res =
+            ether::perform({.method = "GET", .url = bad});
+        CHECK(res.error == ether::HttpError::InvalidUrl);
+        CHECK_FALSE(res.detail.empty());
+        CHECK(res.status == 0);
+    }
+}
+
+TEST_CASE("ether-http: same-origin redirect is followed with credentials intact") {
+    struct Seen {
+        std::mutex mutex;
+        std::string authorization;
+        std::string trace;
+    };
+    auto seen = std::make_shared<Seen>();
+    Loopback server;
+    server.srv.Get("/api/v2/start", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "/api/v2/final");
+    });
+    server.srv.Get("/api/v2/final", [seen](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        seen->authorization = req.get_header_value("Authorization");
+        seen->trace = req.get_header_value("X-Trace");
+        res.set_content(R"({"ok":true})", "application/json");
+    });
+    REQUIRE(server.start());
+
+    ether::HttpRequest request;
+    request.url = server.url("/api/v2/start");
+    request.identity.bearerToken = kToken;
+    request.extraHeaders["X-Trace"] = "trace-1";
+    const ether::HttpResponse res = ether::perform(request);
+    CHECK(res.ok());
+    CHECK(res.status == 200);
+    CHECK(res.body == R"({"ok":true})");
+    {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        CHECK(seen->authorization == std::string("Bearer ") + kToken);
+        CHECK(seen->trace == "trace-1");
+    }
+}
+
+TEST_CASE("ether-http: cross-origin redirect is refused and never receives credentials") {
+    struct SeenB {
+        std::mutex mutex;
+        int hits = 0;
+        std::string authorization;
+    };
+    auto seen = std::make_shared<SeenB>();
+    Loopback a;
+    Loopback b;
+    REQUIRE(b.start());
+    b.srv.Get("/target", [seen](const httplib::Request& req, httplib::Response& res) {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        ++seen->hits;
+        seen->authorization = req.get_header_value("Authorization");
+        res.set_content("{}", "application/json");
+    });
+    a.srv.Get("/start", [&b](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", b.url("/target"));
+    });
+    REQUIRE(a.start());
+
+    ether::HttpRequest request;
+    request.url = a.url("/start");
+    request.identity.bearerToken = kToken;
+    request.extraHeaders["X-Trace"] = "secret-trace";
+    const ether::HttpResponse res = ether::perform(request);
+    CHECK(res.error == ether::HttpError::UnsafeRedirect);
+    CHECK(res.detail.find("cross-origin") != std::string::npos);
+    {
+        std::lock_guard<std::mutex> lock(seen->mutex);
+        CHECK(seen->hits == 0);
+        CHECK(seen->authorization.empty());
+    }
+}
+
+TEST_CASE("ether-http: malformed or unsafe redirect Location is refused") {
+    Loopback server;
+    server.srv.Get("/userinfo", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "https://alice:secret@example.test/x");
+    });
+    server.srv.Get("/scheme", [](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "ftp://example.test/x");
+    });
+    REQUIRE(server.start());
+
+    for (const char* path : {"/userinfo", "/scheme"}) {
+        CAPTURE(path);
+        ether::HttpResponse res = ether::perform({.method = "GET", .url = server.url(path)});
+        CHECK(res.error == ether::HttpError::UnsafeRedirect);
+        CHECK_FALSE(res.detail.empty());
+    }
 }
 
 #endif // SILO_HAVE_LIBCURL
