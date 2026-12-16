@@ -1394,3 +1394,38 @@ last batch (`3bf50af` installed and its QA passed before the pause).
 - **Still queued from the source review**: H5 idempotent `PlatformClose`,
   M1/M2/M3/M4 fixes, Ether grant implementation/integration, remaining P0
   parity items and physical LG release gates.
+
+## 2026-12-16: subagent-driven end-to-end push
+
+- **H5 PlatformClose** (`8553033`): one-way idempotent coordinator for Home
+  Exit/native Close/fatal display loss with ordered bounded shutdown, native
+  ExitConfirm modal, Surface deterministic teardown (render stop, media/export
+  release, GL while current, EGL/Wayland teardown/flush/disconnect), bounded
+  worker joins and incomplete-cleanup terminal policy; 11 coordinator tests +
+  full host gate (3/3) and ARM build green.
+- **P0 Home/navigation slice** (`04c1455`, merged `60c8aa2`): root-only Skyline
+  top bar and bar focus/restore/Back chain; passive text-first marquee; unified
+  Home geometry/focus identity/keyed restoration, honest CW captions/progress;
+  server-ordered Ether shelves with stable per-section ids; metadata-only labels;
+  Detail `Resume` labels/Start Over; cached Ether search; display presets/strings
+  table; non-colour-only focus.
+- **Playback controls + M2/M1** (`c76a654`): HUD -10s/+10s skip controls with
+  clamping, focus order, chapter ticks, 5 s auto-hide; subtitle options overlay
+  with delay/size/offset/background/reset wired to SubtitleService/Compositor
+  where provable (authored ASS/bitmap style controls disabled with reason) and
+  sidecar persistence; P7+EL shared refusal with real Versions/Back recovery
+  sheet and no retained plane; Probing Back layer order, held-Back repeat
+  suppression and focus cancellation tests.
+- **M4 catalogue/settings hardening + Ether client contract** (`237b433`,
+  `b236ceb`, merged `d3db80e`): per-scope Home capabilities and `item_limit=20`
+  query with 422 fallback, P0-5 optional metadata, off-lock parsing and
+  generation/request fencing, trusted redirect/credential isolation, async
+  settings persistence with visible status, strict frozen grant v1 request,
+  response, problem and expiry-deadline contract layer.
+- **Ether server grants** in `/home/dgargdipin/repos/ether-strict` branch
+  `lane/direct-play-grants` (`7b055c51a4`): frozen capability feature/revision,
+  `POST /api/v2/direct-play/grants` and `/grants/renew`, sessionless source
+  resolution, immutable binding, origin Range 0-0 qualification, replay-safe
+  rotation, typed frozen failures and zero managed playback side effects.
+- Merged main host unit run: **997 passed, 0 failed, 1 skipped**. Production
+  Ether grant wiring into Silo playback is the remaining integration lane.
