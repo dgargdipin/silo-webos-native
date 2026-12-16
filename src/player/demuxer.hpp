@@ -287,7 +287,13 @@ public:
     // even before FFmpeg's interrupt callback exists. The predicate is the
     // second path and also requests the same source.
     bool openUrl(const std::string& url, std::string& error, CancelCheck cancel = {},
-                 std::stop_source stop = {});
+                 std::stop_source stop = {},
+                 RangeAvio::RangePolicy policy = RangeAvio::RangePolicy::Standard,
+                 const RangeAvio::GrantExpectations* grant = nullptr);
+    // True only when openUrl() used a grant-bound Strict reader and the first
+    // real range validated every pinned expectation.
+    bool grantVerified() const { return grantVerified_; }
+    std::string grantFailureReason() const { return grantFailure_; }
     void close();
     bool isOpen() const;
     // The exact path/URL handed to FFmpeg by open()/openUrl(). Kept for
@@ -394,6 +400,8 @@ private:
     std::string resourceIdentity_;
     std::string uncertainIdentity_;
     media::IdentityStrength identityStrength_ = media::IdentityStrength::Unknown;
+    bool grantVerified_ = false;
+    std::string grantFailure_;
     // Decode-order read cursor of the last returned packet, per video track
     // (a cursor from another track says nothing about the re-read one).
     struct VideoCursor {

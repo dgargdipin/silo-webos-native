@@ -33,6 +33,14 @@ struct AttemptKey {
     bool operator==(const AttemptKey&) const = default;
 };
 
+// Private per-attempt open policy/expectations supplied by PlayerSession from
+// a resolved Ether direct-play grant. A grant-bound open ALWAYS selects the
+// Strict RangeAvio policy; Standard is never a fallback for a grant.
+struct MediaOpenOptions {
+    RangeAvio::RangePolicy rangePolicy = RangeAvio::RangePolicy::Standard;
+    std::optional<RangeAvio::GrantExpectations> grant;
+};
+
 // Probe result. Published as immutable inventory before any selected-stream
 // packet is produced, so a source can offer its tracks (audio/subtitle
 // choice) without loading or preparing the playback pipeline.
@@ -46,6 +54,9 @@ struct OpenedMedia {
     std::string resourceIdentity;
     std::string uncertainIdentity;
     media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
+    // True only when the opened attempt was grant-bound and the first real
+    // range validated every pinned grant expectation before bytes published.
+    bool directPlayBytesVerified = false;
     std::vector<StreamInfo> streams;
     std::vector<Chapter> chapters;
     int64_t durationNs = 0;
@@ -145,6 +156,13 @@ public:
     virtual ~MediaIo() = default;
 
     virtual bool open(AttemptKey key, std::string resource) = 0;
+    // Production grant path opens with private strict expectations. Existing
+    // producers that do not know about direct play keep working via open().
+    virtual bool openWithOptions(AttemptKey key, std::string resource,
+                                 const MediaOpenOptions& options) {
+        (void)options;
+        return open(key, std::move(resource));
+    }
     virtual bool prepare(AttemptKey key, IoSelection selection) = 0;
     // Must carry the attempt's new segment; a repeated or older key is refused
     // rather than retargeted at the old one.

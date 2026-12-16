@@ -791,6 +791,9 @@ int main(int argc, char** argv) {
     // The only media I/O owner: one thread, one demuxer, per attempt.
     player::MediaIoWorker mediaIo;
     std::string sessionUri;
+    // Active grant-bound direct-play identity (private capabilities): never
+    // logged, never put in /state or library records.
+    std::optional<media::DirectPlayBinding> attemptDirectPlay;
     // The saved link the current attempt was opened from, by its opaque id: a
     // saved position belongs to a link, and two links can render identically.
     std::string attemptSourceId;
@@ -1152,6 +1155,7 @@ int main(int argc, char** argv) {
                 lastSessionPhase.reset();
                 attemptStartedNs = -1;
                 sessionUri.clear();
+                attemptDirectPlay.reset();
                 attemptIdentity.clear();
                 attemptIdentityStrength = media::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
@@ -1179,9 +1183,9 @@ int main(int argc, char** argv) {
     uint64_t lastSubtitleSerial = 0;
     platform::PlayerBinding playbackBinding;
     if (shellRuntime) {
-        playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
-                                   std::string& error)
-            -> platform::PlayerBinding::OpenState {
+        auto beginOpen = [&](const std::string& uri, const std::string& windowId,
+                             const media::DirectPlayBinding* directPlay,
+                             std::string& error) -> platform::PlayerBinding::OpenState {
             media::SessionConfig sessionConfig;
             // The attempt identity is allocated here, once per open.
             sessionConfig.attemptId = nextPlaybackAttempt++;
@@ -1241,6 +1245,16 @@ int main(int argc, char** argv) {
             // not obliged to accept that spelling, so it is normalised here,
             // once, before the attempt and its stored identity are created.
             req.source.uri = media::SourceResolver::normalizeScheme(uri);
+            if (directPlay != nullptr) {
+                // The grant is the only media path: strict expectations travel
+                // privately into PlayerSession/MediaIo/RangeAvio. No fallback.
+                req.source.uri = directPlay->mediaUrl;
+                req.source.type = media::SourceType::Http;
+                req.source.available = true;
+                req.source.versionId = directPlay->displayLabel();
+                req.source.sourceId = directPlay->identityKey();
+                req.source.directPlay = *directPlay;
+            }
             req.windowId = windowId;
             attemptStartedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                    std::chrono::steady_clock::now().time_since_epoch())
@@ -1251,7 +1265,12 @@ int main(int argc, char** argv) {
             lastTerminalError.clear();
             lastVerifiedPositionNs.reset();
             if (session->open(req, error)) {
-                sessionUri = req.source.uri;
+                // For direct play the signed media URL stays out of stored/
+                // displayed fields: the safe stable label is used instead.
+                sessionUri = directPlay ? directPlay->displayLabel() : req.source.uri;
+                attemptDirectPlay =
+                    directPlay ? std::optional<media::DirectPlayBinding>(*directPlay)
+                               : std::nullopt;
                 attemptSourceId = req.source.sourceId;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
@@ -1263,7 +1282,9 @@ int main(int argc, char** argv) {
                 // only: a signed link never enters the recorder.
                 SILO_EVENT(platform::EventCode::SessionOpenRequested,
                            {.attempt = currentAttemptId,
-                            .a = static_cast<std::int64_t>(sourceCategoryOf(req.source.type))});
+                            .a = static_cast<std::int64_t>(
+                                directPlay ? platform::SourceCategory::Ether
+                                           : sourceCategoryOf(req.source.type))});
                 return platform::PlayerBinding::OpenState::Probing;
             }
             // A refused open is a terminal attempt like any other: its evidence
@@ -1272,9 +1293,20 @@ int main(int argc, char** argv) {
             SILO_EVENT(platform::EventCode::SessionOpenFailed,
                        {.level = platform::Level::Warn,
                         .attempt = currentAttemptId,
-                        .a = static_cast<std::int64_t>(sourceCategoryOf(req.source.type))});
+                        .a = static_cast<std::int64_t>(
+                            directPlay ? platform::SourceCategory::Ether
+                                       : sourceCategoryOf(req.source.type))});
             beginEndSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
+        };
+        playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
+                                   std::string& error) {
+            return beginOpen(uri, windowId, nullptr, error);
+        };
+        playbackBinding.openGrant = [&](const std::string& uri, const std::string& windowId,
+                                        const media::DirectPlayBinding& binding,
+                                        std::string& error) {
+            return beginOpen(uri, windowId, &binding, error);
         };
         // The probe reports only what the session observed: the inventory is
         // published (awaiting the start decision), still opening, or terminal.
@@ -1323,11 +1355,21 @@ int main(int argc, char** argv) {
             // never claimed verified, because the viewer answers it before
             // anything plays. Withholding it instead would drop every server
             // that sends no validator, which is the case this fix is for.
-            attemptIdentity = media::mediaIdentity(sessionUri, digest);
+             attemptIdentity = media::mediaIdentity(sessionUri, digest);
             attemptIdentityStrength =
                 attemptIdentity.empty() ? media::IdentityStrength::Unknown
                 : digest.empty()        ? media::IdentityStrength::Verified
                                         : strength;
+            if (attemptDirectPlay) {
+                // Stable resume identity: scope + item + edition + representation,
+                // never the rotating media URL or renewal credential. The pinned
+                // validator was already revalidated by the strict reader.
+                attemptIdentity = attemptDirectPlay->identityKey();
+                const bool verified = inventory && inventory->directPlayBytesVerified;
+                attemptIdentityStrength =
+                    verified ? media::IdentityStrength::Verified
+                             : media::IdentityStrength::Unknown;
+            }
             facts.resourceIdentity = attemptIdentity;
             facts.identityStrength = attemptIdentityStrength;
             // The probe's own start decision: the route refused the preferred
@@ -1419,7 +1461,8 @@ int main(int argc, char** argv) {
             ui::PlayerHudModel model;
             // The viewer's label, never the transport value: the signed query
             // is a capability and stays in the redacted status/evidence text.
-            model.title = media::displayTitle(sessionUri);
+            model.title = attemptDirectPlay ? std::string("Ether direct play")
+                                            : media::displayTitle(sessionUri);
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;

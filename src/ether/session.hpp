@@ -158,7 +158,8 @@ public:
     // GET <base>/api/v2/playback/capabilities (§4), the documented handshake.
     // Authenticated only when the document parses, is allowed and offers
     // original_http; 401 is Expired and is never retried with an empty token.
-    bool refreshCapabilities();
+    // `cancel` aborts the in-flight transfer when the owning worker stops.
+    bool refreshCapabilities(std::stop_token cancel = {});
     const PlaybackCapabilities& capabilities() const { return capabilities_; }
 
     // One documented GET through the injected transport. The path must be

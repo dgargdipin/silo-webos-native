@@ -169,6 +169,10 @@ struct SessionSnapshot {
     // This attempt's HTTP transport evidence (bytes, windows, rolling
     // throughput, wait vs copy time, window size); null for a local source.
     std::optional<player::RangeAvio::Stats> io;
+    // Ether direct-play evidence: Selected -> Bytes verified -> Playing, with
+    // only redacted/safe fields. Never contains media URL, raw validator,
+    // renewal handle or bearer credential.
+    media::DirectPlayEvidence directPlay;
 };
 
 // Owns one playback attempt: source resolution, the media producer's probe

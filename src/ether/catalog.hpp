@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "ether/contract.hpp"
+#include "ether/direct_play.hpp"
 #include "ether/session.hpp"
 
 // Read-only catalogue for the documented Silo listing endpoints
@@ -67,9 +68,14 @@ struct CatalogueStatus {
     std::string reason;     // redacted detail; empty when not an error
     std::size_t count = 0;  // titles for Home; versions for Detail
     CatalogueScope scope;
+    // Negotiated playback capabilities for the current session generation.
+    // False for legacy/missing/unknown grant capabilities: catalogue only.
+    bool capabilitiesKnown = false;
+    bool directPlaySupported = false;
+    std::string directPlayFeature; // reserved, redacted diagnostics only
 };
 
-enum class CatalogueRequestKind { None, Home, Detail };
+enum class CatalogueRequestKind { None, Home, Detail, DirectPlay };
 
 // One immutable worker answer. `reason` is redacted before it leaves here.
 struct CatalogueResult {
@@ -85,7 +91,35 @@ struct CatalogueResult {
     ItemDetail detail;
     std::size_t count = 0;
 
+    // Direct-play grant answer (kind == DirectPlay). `directPlayGrant` is an
+    // in-memory capability: its URL/validator/renewal handle must never be
+    // logged, serialized into /state or persisted as identity. The scalar
+    // fields are already redacted/safe.
+    bool directPlayOk = false;
+    DirectPlayErrorKind directPlayError = DirectPlayErrorKind::None;
+    DirectPlayReason directPlayReason = DirectPlayReason::Unknown;
+    DirectPlayParseError directPlayParseError = DirectPlayParseError::Ok;
+    long directPlayHttpStatus = 0;
+    bool directPlayRetryable = false;
+    std::string directPlayReasonCode; // frozen wire reason or local code
+    std::string directPlayDetail;     // redacted
+    std::string directPlaySelection;  // auto / explicit
+    std::string directPlayItemId;
+    std::string directPlayEditionId;
+    std::string directPlayRepresentationId;
+    int64_t directPlayByteLength = 0;
+    std::string directPlayEtagFingerprint;
+    std::string directPlayContentEncoding;
+    uint64_t directPlayGrantGeneration = 0;
+    uint64_t directPlayAttempt = 0;
+    uint64_t directPlayOldGeneration = 0;
+    DirectPlayDeadline directPlayDeadline;
+    std::shared_ptr<const DirectPlayGrant> directPlayGrant;
+
     bool ok() const { return state == CatalogueState::Loaded; }
+    // Safe JSON for diagnostics; never includes media URL, raw validator,
+    // renewal handle, bearer token or grant id.
+    std::string directPlaySafeJson() const;
 };
 
 class CatalogueService {
@@ -122,6 +156,27 @@ public:
     // queue is full; the status then says why.
     std::uint64_t requestHome();
     std::uint64_t requestDetail(const std::string& contentId);
+    // Direct-play grants run on the same bounded worker so profile/scope/
+    // generation/request-id fencing and cancellation apply uniformly. Returns
+    // 0 when unconfigured, queue full or the request selector is invalid.
+    std::uint64_t requestDirectPlayAuto(const std::string& itemId);
+    std::uint64_t requestDirectPlayExplicit(const std::string& itemId,
+                                            const std::string& fileId);
+    std::uint64_t requestDirectPlayExactPinned(const std::string& itemId,
+                                               const std::string& editionId,
+                                               const std::string& representationId,
+                                               int64_t byteLength,
+                                               const std::string& strongEtag);
+    // Single-flight renewal keyed by (attempt, oldGrantGeneration). A duplicate
+    // request while the same key is outstanding returns the same request id and
+    // never issues a second transport call.
+    std::uint64_t requestDirectPlayRenew(uint64_t attempt, uint64_t oldGrantGeneration,
+                                         const DirectPlayGrant& grant);
+    // Negotiated capability state for the current session generation (safe
+    // snapshot; no credentials).
+    bool capabilitiesKnown() const;
+    bool directPlaySupported() const;
+    std::optional<PlaybackCapabilities> capabilities() const;
     void cancel(std::uint64_t requestId);
     // Non-blocking network stop: cancels in-flight work and asks the worker to
     // exit after its current transfer aborts. stopped()/joinIfStopped() are the
@@ -140,6 +195,17 @@ private:
         CatalogueRequestKind kind = CatalogueRequestKind::None;
         std::string scopeKey;
         std::string contentId;
+        enum class GrantKind { None, Auto, Explicit, ExactPinned, Renew };
+        GrantKind grantKind = GrantKind::None;
+        std::string itemId;
+        std::string fileId;
+        std::string editionId;
+        std::string representationId;
+        int64_t byteLength = 0;
+        std::string strongEtag;
+        uint64_t attempt = 0;
+        uint64_t oldGrantGeneration = 0;
+        std::shared_ptr<const DirectPlayGrant> renewBase;
     };
 
     struct ScopeCache {
@@ -154,8 +220,11 @@ private:
 
     void run();
     std::uint64_t enqueueLocked(CatalogueRequestKind kind, std::string contentId);
+    std::uint64_t enqueueGrantLocked(Request request);
     CatalogueResult classify(const Request& request, const HttpResponse& response,
                              const EtherSession& session) const;
+    CatalogueResult directPlayResult(const Request& request, const DirectPlayResult& result,
+                                     const EtherSession& session, uint64_t generation) const;
     void setStatusLocked(CatalogueState state, std::string reasonCode, std::string reason,
                          std::size_t count);
 
@@ -170,6 +239,11 @@ private:
     EtherSession session_;
     CatalogueScope scope_ = CatalogueScope::localOnlyScope();
     CatalogueStatus status_;
+    // Shared immutable capability snapshot for the current generation.
+    std::shared_ptr<const PlaybackCapabilities> capabilities_;
+    bool capabilitiesKnown_ = false;
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t> activeRenewals_;
+    std::uint64_t grantGenerationSeq_ = 0;
     std::uint64_t generation_ = 1;
     std::uint64_t nextRequestId_ = 1;
     std::atomic<std::uint64_t> revision_{0};

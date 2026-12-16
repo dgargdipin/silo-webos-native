@@ -505,6 +505,42 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
 
     pj["notice"] = noticeJson(diagnostics.notice);
 
+    // Ether direct-play evidence: three separate stages. Only Playing permits
+    // the "Direct Play - Original file" claim; no DV P7 reconstruction or
+    // zero-transformation claim is ever derived here. Fields are the safe pin
+    // and redacted failure/detail only; never a media URL, raw validator,
+    // renewal handle or bearer credential.
+    {
+        const media::DirectPlayEvidence& dp = session.directPlay;
+        json direct = nullptr;
+        if (dp.active) {
+            const char* stage = "selected";
+            if (dp.playing)
+                stage = "playing";
+            else if (dp.bytesVerified)
+                stage = "bytesVerified";
+            if (!dp.failureReason.empty()) stage = "failed";
+            direct = json{
+                {"stage", stage},
+                {"selected", dp.selected},
+                {"bytesVerified", dp.bytesVerified},
+                {"playing", dp.playing},
+                {"selection", nullString(dp.selection)},
+                {"itemId", nullString(dp.itemId)},
+                {"editionId", nullString(dp.editionId)},
+                {"representationId", nullString(dp.representationId)},
+                {"byteLength", dp.byteLength > 0 ? json(dp.byteLength) : json(nullptr)},
+                {"etagFingerprint", nullString(dp.etagFingerprint)},
+                {"renewals", dp.renewals},
+                {"grantGeneration", dp.grantGeneration},
+                {"reasonCode", nullString(dp.reasonCode)},
+                {"failureReason", nullText(dp.failureReason)},
+                {"claim", dp.originalFileClaim && dp.playing ? json(dp.claim) : json(nullptr)},
+            };
+        }
+        pj["directPlay"] = std::move(direct);
+    }
+
     // Callback text and error text are untrusted: replace invalid UTF-8
     // instead of throwing on the frame thread.
     return pj.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);

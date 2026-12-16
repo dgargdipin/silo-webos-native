@@ -116,6 +116,13 @@ struct PlayerBinding {
     std::function<OpenState(const std::string& uri, const std::string& windowId,
                             std::string& error)>
         open;
+    // Grant-bound Ether attempt: the resolved direct-play binding carries the
+    // strict expectations privately into PlayerSession. When set, this path is
+    // used for a source with a directPlay binding and Standard open is never a
+    // fallback.
+    std::function<OpenState(const std::string& uri, const std::string& windowId,
+                            const media::DirectPlayBinding& binding, std::string& error)>
+        openGrant;
     // While open() reported Probing: this frame's answer. A late Opened for an
     // abandoned attempt must be stopped by the binding, never revived here.
     std::function<OpenState(std::string& error)> poll;
@@ -219,6 +226,7 @@ enum class PlaybackNoticeReason : std::uint8_t {
     PreferenceRestored,
     DolbyVisionProfile7Unverified,
     RefillTimeout,
+    DirectPlayUnavailable,
 };
 
 const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept;
@@ -454,6 +462,11 @@ private:
     // source and retryStartNs_ for the fresh attempt; Back and Versions take
     // the ordinary leave-playback paths.
     void enterRecovery(player::TerminalReason reason, ui::FrameTime now);
+    // Direct-play contract/identity failures stop with named reason and
+    // Retry/Versions/Back; Retry reissues the exact pinned selector.
+    bool directPlayFailure(std::string& reasonCode, std::string& detail) const;
+    void enterDirectPlayRecovery(const std::string& reasonCode, const std::string& detail,
+                                 ui::FrameTime now);
     void applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now);
     void clearRecovery();
 
@@ -464,6 +477,7 @@ private:
     std::string profileScope_ = media::kLocalProfileScope;
     const ui::TextEngine* textEngine_ = nullptr;
     Phase phase_ = Phase::Idle;
+    std::optional<media::DirectPlayBinding> pendingDirectPlay_;
     std::string pendingUri_;
     std::string pendingSourceId_;
     ui::FrameTime pendingAt_{};

@@ -183,6 +183,7 @@ ether::EtherSettings settingsFor(const std::string& baseUrl, const std::string& 
     settings.accountId = "account-fixture";
     settings.clientName = "silo-webos-native";
     settings.clientVersion = "0.1.0";
+    settings.deviceId = "fixture-tv";
     settings.devicePlatform = "webos";
     return settings;
 }
@@ -1092,6 +1093,416 @@ TEST_CASE("m4 Back cancels pending Detail and a late result cannot land") {
                elementText(rt, "version-row-0").find("1080p") != std::string::npos;
     }));
     CHECK(detailCalls.load() == 2);
+}
+
+namespace {
+
+std::string directPlayCaps(int revision = 1) {
+    return json{{"revision", "ether-playback-v3"},
+                {"state", "available"},
+                {"allowed", true},
+                {"installation_id", "install-1"},
+                {"protocol_versions", {3}},
+                {"features", {"ether_direct_delivery_only_v1", "ether_direct_play_grants_v1"}},
+                {"deliveries", {"original_http"}},
+                {"direct_play_grants", {{"revision", revision}}}}
+        .dump();
+}
+
+std::string legacyDirectCaps() {
+    return json{{"revision", "ether-playback-v3"},
+                {"state", "available"},
+                {"allowed", true},
+                {"installation_id", "install-1"},
+                {"protocol_versions", {3}},
+                {"features", {"ether_direct_delivery_only_v1"}},
+                {"deliveries", {"original_http"}}}
+        .dump();
+}
+
+json directPlayGrantJson(const std::string& itemId, const std::string& fileIdEdition,
+                         const std::string& editionId, const std::string& repId,
+                         const std::string& mediaUrl, const std::string& grantId = "g_1",
+                         const std::string& handle = "rh_9f3c1A7b5D2e4F6a8B0c") {
+    (void)fileIdEdition;
+    return json{{"revision", 1},
+                {"grant_id", grantId},
+                {"kind", "direct_original"},
+                {"selection", "explicit"},
+                {"item_id", itemId},
+                {"edition_id", editionId},
+                {"representation_id", repId},
+                {"byte_length", int64_t{19044761600LL}},
+                {"strong_etag", "\"ed-etag-1\""},
+                {"content_encoding", "identity"},
+                {"media_url", mediaUrl},
+                {"expires_at", "2026-12-15T20:15:00Z"},
+                {"server_time", "2026-12-15T20:00:00Z"},
+                {"renewal_handle", handle}};
+}
+
+struct WatchedRequests {
+    std::mutex m;
+    std::vector<std::string> lines;
+    void install(FixtureServer& server) {
+        server.srv.set_logger([this](const httplib::Request& req, const httplib::Response&) {
+            std::lock_guard<std::mutex> lock(m);
+            lines.push_back(req.method + " " + req.path);
+        });
+    }
+    bool sawManaged() {
+        std::lock_guard<std::mutex> lock(m);
+        for (const std::string& line : lines) {
+            if (line.find("/api/v2/playback/start") != std::string::npos ||
+                line.find("/api/v2/playback/stop") != std::string::npos ||
+                line.find("/api/v2/stream/") != std::string::npos ||
+                line.find("/progress") != std::string::npos ||
+                line.find("/cleanup") != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+    int grants() {
+        std::lock_guard<std::mutex> lock(m);
+        int n = 0;
+        for (const std::string& line : lines)
+            if (line.find("/api/v2/direct-play/grants") != std::string::npos) ++n;
+        return n;
+    }
+};
+
+} // namespace
+
+TEST_CASE("direct-play UI: legacy capability keeps Ether catalogue-only") {
+    FixtureServer server;
+    server.homeBody = homeWithTitle("content-legacy", "Legacy Movie");
+    server.detailBody = detailWithEditions("content-legacy", "Legacy Movie", {{"9001", "2160p"}});
+    std::atomic<int> grants{0};
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(legacyDirectCaps(), "application/json");
+    });
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        grants.fetch_add(1);
+        res.status = 500;
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-ether-0-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-0").find("2160p") != std::string::npos;
+    }));
+    const std::string row = elementText(rt, "version-row-0");
+    CHECK(row.find("Metadata only") != std::string::npos);
+    CHECK(row.find(ether::kCataloguePlayReasonCode) != std::string::npos);
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    REQUIRE(versionRow != nullptr);
+    CHECK_FALSE(versionRow->focusable);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    CHECK(grants.load() == 0);
+    const json snapshot = json::parse(rt.snapshot(0, 0).player);
+    CHECK(snapshot["catalogue"]["capabilities"]["directPlaySupported"] == false);
+}
+
+TEST_CASE("direct-play UI: concrete Ether version grants, pending, exact pinned retry and typed refusal") {
+    FixtureServer server;
+    const std::string itemId = "content-direct";
+    const std::string mediaUrl =
+        "https://media.example/signed-resource?sig=MEDIA-SIG-SECRET";
+    server.homeBody = homeWithTitle(itemId, "Direct Movie");
+    server.detailBody = detailWithEditions(itemId, "Direct Movie", {{"9001", "2160p"}});
+    WatchedRequests watched;
+    watched.install(server);
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex grantMutex;
+    std::condition_variable grantCv;
+    bool holdGrant = true;
+    bool releaseGrant = false;
+    bool grantStarted = false;
+    std::vector<json> grantBodies;
+    std::vector<std::string> grantAuth;
+    std::vector<std::string> grantProfiles;
+    std::vector<std::string> grantContentTypes;
+    bool refuseGrant = false;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        {
+            std::unique_lock<std::mutex> lock(grantMutex);
+            grantBodies.push_back(json::parse(req.body));
+            grantAuth.push_back(req.get_header_value("Authorization"));
+            grantProfiles.push_back(req.get_header_value("X-Profile-Id"));
+            grantContentTypes.push_back(req.get_header_value("Content-Type"));
+            grantStarted = true;
+            grantCv.notify_all();
+            if (holdGrant) grantCv.wait_for(lock, 5s, [&] { return releaseGrant; });
+            if (refuseGrant) {
+                res.status = 409;
+                res.set_content(
+                    json{{"type", "/problems/direct_play/edition_changed"},
+                         {"title", "Direct play unavailable"},
+                         {"status", 409},
+                         {"reason", "EDITION_CHANGED"},
+                         {"retryable", false},
+                         {"detail", "upstream https://provider.example/x?sig=LEAK-SECRET"}}
+                        .dump(),
+                    "application/problem+json");
+                return;
+            }
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-1", "rep-1", mediaUrl).dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-ether-0-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-0").find("2160p") != std::string::npos &&
+               ui::findElement(rt.root(), "detail-play") != nullptr;
+    }));
+    const std::string row = elementText(rt, "version-row-0");
+    CHECK(row.find("Metadata only") == std::string::npos);
+    CHECK(row.find(ether::kCataloguePlayReasonCode) == std::string::npos);
+    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    REQUIRE(versionRow != nullptr);
+    CHECK(versionRow->focusable);
+    REQUIRE(rt.focusedId() == "detail-play");
+
+    // Play resolves a grant off-frame and shows pending honestly.
+    press(rt, ui::RemoteKey::Enter);
+    {
+        std::unique_lock<std::mutex> lock(grantMutex);
+        REQUIRE(grantCv.wait_for(lock, 3s, [&] { return grantStarted; }));
+        REQUIRE(grantBodies.size() == 1);
+        CHECK(grantBodies[0]["selection"] == "explicit");
+        CHECK(grantBodies[0]["item_id"] == itemId);
+        CHECK(grantBodies[0]["file_id"] == "9001");
+        CHECK(!grantBodies[0].contains("edition_id"));
+        CHECK(grantAuth[0] == "Bearer FIXTURE-TOKEN-abc");
+        CHECK(grantProfiles[0] == "profile-a");
+        CHECK(grantContentTypes[0].find("application/json") != std::string::npos);
+    }
+    rt.step(ui::FrameTime{});
+    CHECK(elementText(rt, "detail-status").find("Resolving Ether direct play") != std::string::npos);
+    CHECK(rt.snapshot(0, 0).route == "detail");
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    const json pendingPlayer = json::parse(rt.snapshot(0, 0).player);
+    CHECK(pendingPlayer["catalogue"]["directPlay"]["state"] == "pending");
+
+    {
+        std::lock_guard<std::mutex> lock(grantMutex);
+        releaseGrant = true;
+    }
+    grantCv.notify_all();
+    std::optional<media::MediaSource> opened;
+    REQUIRE(waitFor(rt, [&] {
+        rt.step(ui::FrameTime{});
+        if (auto candidate = rt.takePendingOpen()) {
+            opened = candidate;
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(opened.has_value());
+    CHECK(opened->uri == mediaUrl);
+    REQUIRE(opened->directPlay.has_value());
+    CHECK(opened->directPlay->pinned());
+    CHECK(opened->directPlay->editionId == "ed-1");
+    CHECK(opened->directPlay->representationId == "rep-1");
+    CHECK(opened->sourceId == opened->directPlay->identityKey());
+    CHECK(opened->sourceId.find("http") == std::string::npos);
+    CHECK(opened->sourceId.find("ed-etag") == std::string::npos);
+    const std::string snapshotText = rt.snapshot(0, 0).player;
+    CHECK(snapshotText.find("MEDIA-SIG-SECRET") == std::string::npos);
+    CHECK(snapshotText.find("LEAK-SECRET") == std::string::npos);
+    CHECK(snapshotText.find("rh_9f3c1A7b5D2e4F6a8B0c") == std::string::npos);
+    CHECK(snapshotText.find("FIXTURE-TOKEN") == std::string::npos);
+    CHECK(snapshotText.find("ed-etag-1") == std::string::npos);
+
+    // Exact Retry/Resume: next Play uses the pinned selector (edition /
+    // representation / byte_length / strong_etag), never file_id.
+    {
+        std::lock_guard<std::mutex> lock(grantMutex);
+        holdGrant = false;
+    }
+    REQUIRE(rt.focusedId() == "detail-play");
+    press(rt, ui::RemoteKey::Enter);
+    std::optional<media::MediaSource> second;
+    REQUIRE(waitFor(rt, [&] {
+        rt.step(ui::FrameTime{});
+        if (auto candidate = rt.takePendingOpen()) {
+            second = candidate;
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(second.has_value());
+    {
+        std::lock_guard<std::mutex> lock(grantMutex);
+        REQUIRE(grantBodies.size() == 2);
+        const json& body = grantBodies[1];
+        CHECK(body["selection"] == "explicit");
+        CHECK(body["item_id"] == itemId);
+        CHECK(body["edition_id"] == "ed-1");
+        CHECK(body["representation_id"] == "rep-1");
+        CHECK(body["byte_length"] == int64_t{19044761600LL});
+        CHECK(body["strong_etag"] == "\"ed-etag-1\"");
+        CHECK(!body.contains("file_id"));
+    }
+
+    // Refusal keeps the screen honest: named typed reason, no pending open.
+    {
+        std::lock_guard<std::mutex> lock(grantMutex);
+        refuseGrant = true;
+    }
+    REQUIRE(rt.focusedId() == "detail-play");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "detail-status").find("EDITION_CHANGED") != std::string::npos;
+    }));
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    const std::string refusalText = elementText(rt, "detail-status");
+    CHECK(refusalText.find("Direct play unavailable: EDITION_CHANGED") != std::string::npos);
+    CHECK(refusalText.find("LEAK-SECRET") == std::string::npos);
+    const json refusedPlayer = json::parse(rt.snapshot(0, 0).player);
+    CHECK(refusedPlayer["catalogue"]["directPlay"]["state"] == "refused");
+    CHECK(refusedPlayer["catalogue"]["directPlay"]["reasonCode"] == "EDITION_CHANGED");
+    CHECK_FALSE(watched.sawManaged());
+    CHECK(watched.grants() >= 3); // explicit + exact pinned + refused exact pinned (no renew)
+}
+
+TEST_CASE("direct-play UI: Auto/placeholder offers are rejected as explicit editions") {
+    FixtureServer server;
+    server.homeBody = homeWithTitle("content-auto", "Placeholder Movie");
+    server.detailBody =
+        detailWithEditions("content-auto", "Placeholder Movie", {{"auto", "2160p"},
+                                                                  {"placeholder", "1080p"}});
+    WatchedRequests watched;
+    watched.install(server);
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        res.status = 500;
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-ether-0-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-1").find("1080p") != std::string::npos;
+    }));
+    CHECK(elementText(rt, "version-row-0").find("ether_auto_placeholder_rejected") !=
+          std::string::npos);
+    CHECK(elementText(rt, "version-row-1").find("ether_auto_placeholder_rejected") !=
+          std::string::npos);
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    for (const char* id : {"version-row-0", "version-row-1"}) {
+        const ui::Element* row = ui::findElement(rt.root(), id);
+        REQUIRE(row != nullptr);
+        CHECK_FALSE(row->focusable);
+    }
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    CHECK(watched.grants() == 0);
+}
+
+TEST_CASE("direct-play UI: profile switch cancels an in-flight grant and drops its late answer") {
+    FixtureServer server;
+    const std::string itemId = "content-cancel";
+    server.homeBody = homeWithTitle(itemId, "Cancel Movie");
+    server.detailBody = detailWithEditions(itemId, "Cancel Movie", {{"9001", "2160p"}});
+    std::mutex grantMutex;
+    std::condition_variable grantCv;
+    bool releaseGrant = false;
+    bool grantStarted = false;
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request& req,
+                                                        httplib::Response& res) {
+        res.set_content(req.get_header_value("X-Profile-Id") == "profile-a" ? directPlayCaps()
+                                                                              : directPlayCaps(),
+                        "application/json");
+    });
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        {
+            std::unique_lock<std::mutex> lock(grantMutex);
+            grantStarted = true;
+            grantCv.notify_all();
+            grantCv.wait_for(lock, 5s, [&] { return releaseGrant; });
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-1", "rep-1",
+                                            "https://media.example/old?sig=OLD-SECRET")
+                            .dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr;
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    {
+        std::unique_lock<std::mutex> lock(grantMutex);
+        REQUIRE(grantCv.wait_for(lock, 3s, [&] { return grantStarted; }));
+    }
+    // Profile/scope change cancels the pending grant and leaves Detail.
+    rt.setEtherSession(sessionFor(server, "profile-b"));
+    {
+        std::lock_guard<std::mutex> lock(grantMutex);
+        releaseGrant = true;
+    }
+    grantCv.notify_all();
+    for (int i = 0; i < 50; ++i) {
+        rt.step(ui::FrameTime{});
+        if (rt.route() == "home" && !rt.takePendingOpen().has_value()) {
+            const json player = json::parse(rt.snapshot(0, 0).player, nullptr, false);
+            if (player.is_object()) {
+                bool pending = false;
+                const auto cat = player.find("catalogue");
+                if (cat != player.end() && cat->is_object()) {
+                    const auto dp = cat->find("directPlay");
+                    if (dp != cat->end() && dp->is_object())
+                        pending = dp->contains("requestId") && dp->value("state", "") == "pending";
+                }
+                CHECK_FALSE(pending);
+            }
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    CHECK(rt.route() == "home");
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    CHECK(rt.snapshot(0, 0).player.find("OLD-SECRET") == std::string::npos);
 }
 
 #endif // SILO_HAVE_LIBCURL

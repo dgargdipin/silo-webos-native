@@ -72,6 +72,7 @@ struct MediaIoWorker::Impl {
         // wrong segment/revision, so it is dropped instead of executed.
         AttemptKey key;
         std::string resource;
+        MediaOpenOptions openOptions;
         IoSelection selection;
         int64_t targetNs = 0;
     };
@@ -257,7 +258,9 @@ struct MediaIoWorker::Impl {
         // A dead attempt does no more work; settle()/the failure owns the evidence.
         if (attempt.cancelled || attempt.closing || attempt.failed) return;
         switch (command.kind) {
-        case Command::Kind::Open: openAttempt(key, command.resource, command.attempt); break;
+        case Command::Kind::Open:
+            openAttempt(key, command.resource, command.openOptions, command.attempt);
+            break;
         case Command::Kind::Prepare: prepareAttempt(key, command.selection, attempt, stop); break;
         case Command::Kind::Seek: seekAttempt(key, command.targetNs, attempt, stop); break;
         case Command::Kind::Select: selectAttempt(key, command.selection, attempt, stop); break;
@@ -268,6 +271,7 @@ struct MediaIoWorker::Impl {
     }
 
     void openAttempt(AttemptKey key, const std::string& resource,
+                     const MediaOpenOptions& openOptions,
                      const std::shared_ptr<Attempt>& attempt) {
         // Whatever attempt opened the demuxer, its resources are released here
         // by the next producer: one attempt at a time owns the source.
@@ -288,18 +292,32 @@ struct MediaIoWorker::Impl {
             return live->cancelled.load() || live->closing.load() || live->interruptRead.load();
         };
         std::string error;
-        const bool opened = isHttpResource(resource)
-                                ? demuxer.openUrl(resource, error, cancelled, attempt->stop)
-                                : demuxer.open(resource, error, cancelled, attempt->stop);
+        const bool opened =
+            isHttpResource(resource)
+                ? demuxer.openUrl(resource, error, cancelled, attempt->stop,
+                                  openOptions.grant
+                                      ? RangeAvio::RangePolicy::Strict
+                                      : openOptions.rangePolicy,
+                                  openOptions.grant ? &*openOptions.grant : nullptr)
+                : demuxer.open(resource, error, cancelled, attempt->stop);
         refreshIoStats();
         if (!opened) {
             if (attempt->cancelled || attempt->closing) return;
             // The demuxer names the failure and never the resource: URLs can
             // carry signatures, so nothing here echoes the resource either.
+            if (openOptions.grant) {
+                const std::string reason = demuxer.grantFailureReason();
+                if (!reason.empty()) {
+                    publishFailed(key, *attempt, "open failed: " + reason);
+                    return;
+                }
+            }
             publishFailed(key, *attempt, "open failed: " + error);
             return;
         }
         auto inventory = std::make_shared<OpenedMedia>();
+        inventory->directPlayBytesVerified =
+            openOptions.grant.has_value() && demuxer.grantVerified();
         inventory->resourceIdentity = demuxer.resourceIdentity();
         inventory->uncertainIdentity = demuxer.uncertainIdentity();
         inventory->identityStrength = demuxer.identityStrength();
@@ -858,6 +876,11 @@ MediaIoWorker::MediaIoWorker(Config config) : impl_(std::make_unique<Impl>(std::
 MediaIoWorker::~MediaIoWorker() = default;
 
 bool MediaIoWorker::open(AttemptKey key, std::string resource) {
+    return openWithOptions(key, std::move(resource), MediaOpenOptions{});
+}
+
+bool MediaIoWorker::openWithOptions(AttemptKey key, std::string resource,
+                                    const MediaOpenOptions& options) {
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->stopping) return false;
@@ -887,6 +910,7 @@ bool MediaIoWorker::open(AttemptKey key, std::string resource) {
         command.attempt = attempt;
         command.key = key;
         command.resource = std::move(resource);
+        command.openOptions = options;
         impl_->commands.push_back(std::move(command));
         impl_->handoff.beginAttempt(key);
     }

@@ -107,6 +107,8 @@ public:
     // new session id, because the handoff cannot reset a cancellation for a key
     // it already holds.
     bool open(AttemptKey key, std::string resource) override;
+    bool openWithOptions(AttemptKey key, std::string resource,
+                         const MediaOpenOptions& options) override;
     // Applies the selection, initializes conversion and positions at
     // selection.startNs before reading begins.
     bool prepare(AttemptKey key, IoSelection selection) override;

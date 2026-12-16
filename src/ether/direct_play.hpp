@@ -3,11 +3,13 @@
 #include <chrono>
 #include <cstdint>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <string_view>
 
 #include "ether/contract.hpp"
 #include "ether/session.hpp"
+#include "media/direct_play_binding.hpp"
 
 // Frozen Ether direct-play grant v1 contract (endtoend-rulings.md §1):
 //
@@ -78,6 +80,15 @@ DirectPlayRequestBody buildExactPinnedGrantRequest(const std::string& installati
                                                    const std::string& representationId,
                                                    int64_t byteLength,
                                                    const std::string& strongEtag);
+
+// True for an Auto/placeholder slot that must never be presented or sent as a
+// concrete explicit file offer (empty, "auto", "automatic", "placeholder" and
+// "auto:*"/"auto-*" sentinels). Case-insensitive, surrounding whitespace ignored.
+bool isAutoPlaceholderFileId(std::string_view fileId);
+// True only for a concrete explicit selector: non-empty and not a placeholder.
+inline bool isExplicitFileOffer(std::string_view fileId) {
+    return !fileId.empty() && !isAutoPlaceholderFileId(fileId);
+}
 
 // --- Grant response ---------------------------------------------------------
 
@@ -230,6 +241,15 @@ std::string directPlayGrantSummary(const DirectPlayGrant& grant);
 
 // --- Client -----------------------------------------------------------------
 
+// Converts a validated grant response into the in-memory playback binding.
+// The binding carries private transport capabilities that must never be
+// logged/serialized; `scopeKey` is the stable {server,account,profile} scope.
+// Fails when the grant is not a complete revision-1 pinned binding.
+bool directPlayBindingFromGrant(const DirectPlayGrant& grant, const std::string& scopeKey,
+                                const std::string& fileId, uint64_t grantGeneration,
+                                media::DirectPlayBinding& out);
+std::string directPlayEtagFingerprint(std::string_view strongEtag);
+
 enum class DirectPlayErrorKind {
     None,
     CapabilitiesUnsupported, // legacy/missing/unknown capability: catalogue only
@@ -267,14 +287,18 @@ class DirectPlayClient {
 public:
     DirectPlayClient(Transport transport, const EtherSession& session);
 
-    DirectPlayResult issueAuto(const std::string& itemId) const;
-    DirectPlayResult issueExplicit(const std::string& itemId, const std::string& fileId) const;
+    DirectPlayResult issueAuto(const std::string& itemId,
+                               std::stop_token cancel = {}) const;
+    DirectPlayResult issueExplicit(const std::string& itemId, const std::string& fileId,
+                                   std::stop_token cancel = {}) const;
     DirectPlayResult issueExactPinned(const std::string& itemId,
                                       const std::string& editionId,
                                       const std::string& representationId,
                                       int64_t byteLength,
-                                      const std::string& strongEtag) const;
-    DirectPlayResult renew(const DirectPlayGrant& grant) const;
+                                      const std::string& strongEtag,
+                                      std::stop_token cancel = {}) const;
+    DirectPlayResult renew(const DirectPlayGrant& grant,
+                           std::stop_token cancel = {}) const;
 
 private:
     Transport transport_;

@@ -31,6 +31,7 @@ extern "C" {
 #include <vector>
 
 #include "player/demuxer.hpp"
+#include "player/media_io_worker.hpp"
 #include "player/range_avio.hpp"
 
 #ifndef SILO_FIXTURE_DIR
@@ -579,6 +580,16 @@ private:
                 return;
             }
             serveWindow("ETag: \"strict-1\"\r\n", total);
+            return;
+        }
+        if (path == "/grant-badrange.mkv") {
+            const std::string h = "HTTP/1.1 206 Partial Content\r\nContent-Type: application/octet-stream\r\n"
+                                  "Content-Length: 4\r\nContent-Range: bytes 5-8/" +
+                                  std::to_string(total) +
+                                  "\r\nETag: \"strict-1\"\r\nContent-Encoding: identity\r\n"
+                                  "Connection: close\r\n\r\n";
+            sendAll(fd, h);
+            sendAll(fd, std::string((const char*)data.data() + 5, 4));
             return;
         }
         if (path == "/strict-unquoted.mkv") {
@@ -1673,6 +1684,221 @@ TEST_CASE("range-avio: standard policy keeps an unquoted ETag unverified, never 
     CHECK(avio.identityStrength() == media::IdentityStrength::Uncertain);
     CHECK(avio.resourceIdentity().empty());
     CHECK(avio.uncertainIdentity().size() == 64);
+}
+
+TEST_CASE("range-avio: grant-bound strict policy verifies first range against grant expectations") {
+    const std::vector<uint8_t> payload = syntheticPayload();
+    Server srv(payload);
+    REQUIRE(srv.start());
+    const std::string url = srv.base() + "/strict.mkv";
+    player::RangeAvio::GrantExpectations expect;
+    expect.mediaUrl = url;
+    expect.strongEtag = "\"strict-1\"";
+    expect.byteLength = static_cast<int64_t>(payload.size());
+    expect.contentEncoding = "identity";
+    expect.editionId = "ed_test";
+    expect.representationId = "rep_test";
+
+    player::RangeAvio avio;
+    std::string err;
+    INFO(err);
+    REQUIRE(avio.open(url, err, player::RangeAvio::RangePolicy::Standard, &expect));
+    // Grant expectations force Strict even if a caller passed Standard.
+    CHECK(avio.grantVerified());
+    CHECK(avio.identityStrength() == media::IdentityStrength::Verified);
+    CHECK_FALSE(avio.ranged() == false);
+    auto* pb = avio.context();
+    std::vector<uint8_t> buf(64 * 1024);
+    int64_t need = 2 * kWin + 4096;
+    int64_t off = 0;
+    while (need > 0) {
+        const int want = (int)std::min<int64_t>(need, (int64_t)buf.size());
+        const int got = avio_read(pb, buf.data(), want);
+        REQUIRE(got == want);
+        REQUIRE(std::memcmp(buf.data(), payload.data() + off, (size_t)want) == 0);
+        need -= got;
+        off += got;
+    }
+    const std::vector<std::string> headers = srv.capturedIfMatches();
+    REQUIRE(headers.size() >= 2);
+    CHECK(headers[0].empty());
+    for (size_t i = 1; i < headers.size(); ++i) CHECK(headers[i] == "\"strict-1\"");
+    CHECK(avio.grantFailureReason().empty());
+    // Diagnostics never echo the signed URL path/query or raw validator.
+    CHECK(avio.lastError().empty());
+}
+
+TEST_CASE("range-avio: grant-bound strict policy refuses mismatched length, validator, encoding, redirect and range") {
+    const std::vector<uint8_t> payload = syntheticPayload();
+    Server srv(payload);
+    REQUIRE(srv.start());
+    const auto baseExpect = [&](const std::string& path, const std::string& etag = "\"strict-1\"") {
+        player::RangeAvio::GrantExpectations expect;
+        expect.mediaUrl = srv.base() + path;
+        expect.strongEtag = etag;
+        expect.byteLength = static_cast<int64_t>(payload.size());
+        expect.contentEncoding = "identity";
+        return expect;
+    };
+    SUBCASE("grant byte_length mismatch") {
+        auto expect = baseExpect("/strict.mkv");
+        expect.byteLength += 1;
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_LENGTH_MISMATCH") != std::string::npos);
+        CHECK_FALSE(avio.grantVerified());
+    }
+    SUBCASE("grant strong_etag mismatch") {
+        auto expect = baseExpect("/strict.mkv", "\"other-etag\"");
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_ETAG_MISMATCH") != std::string::npos);
+        CHECK(err.find("other-etag") == std::string::npos);
+        CHECK(err.find("strict-1") == std::string::npos);
+    }
+    SUBCASE("grant malformed or weak expectation refused before transfer") {
+        auto expect = baseExpect("/strict.mkv", "W/\"weak\"");
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_ETAG_MISMATCH") != std::string::npos);
+        CHECK(srv.requestCount() == 0);
+    }
+    SUBCASE("origin non-identity encoding") {
+        auto expect = baseExpect("/strict-gzip.mkv");
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_ENCODING_MISMATCH") != std::string::npos);
+        CHECK_FALSE(avio.grantVerified());
+    }
+    SUBCASE("untrusted redirect to a different resource path") {
+        auto expect = baseExpect("/redirsameetag", "\"same\"");
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_UNTRUSTED_REDIRECT") != std::string::npos);
+        CHECK(err.find("cdn-a") == std::string::npos);
+        CHECK_FALSE(avio.grantVerified());
+    }
+    SUBCASE("origin returns a wrong range") {
+        auto expect = baseExpect("/grant-badrange.mkv");
+        player::RangeAvio avio;
+        std::string err;
+        CHECK_FALSE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict,
+                             &expect));
+        CHECK(err.find("STRICT_GRANT_RANGE_REFUSED") != std::string::npos);
+        CHECK_FALSE(avio.grantVerified());
+    }
+    SUBCASE("If-Match 412 is terminal without retries and names the failure") {
+        auto expect = baseExpect("/strict412.mkv");
+        player::RangeAvio avio;
+        std::string err;
+        REQUIRE(avio.open(expect.mediaUrl, err, player::RangeAvio::RangePolicy::Strict, &expect));
+        CHECK(avio.grantVerified());
+        auto* pb = avio.context();
+        const int64_t target = 2 * kWin;
+        REQUIRE(avio_seek(pb, target, SEEK_SET) == target);
+        uint8_t buf[1024];
+        CHECK(avio_read(pb, buf, sizeof(buf)) == AVERROR(EIO));
+        CHECK(avio.grantFailureReason().find("STRICT_GRANT_HTTP_412") != std::string::npos);
+        CHECK(avio.stats().retries == 0);
+        CHECK(avio.stats().transientFailures == 0);
+    }
+}
+
+TEST_CASE("range-avio: production demuxer/MediaIo grant path selects Strict and reports bytes verified") {
+    const std::vector<uint8_t> payload = fixturePayload("spike-clear.mkv");
+    REQUIRE_FALSE(payload.empty());
+    Server srv(payload);
+    REQUIRE(srv.start());
+    const std::string url = srv.base() + "/strict.mkv";
+    player::RangeAvio::GrantExpectations expect;
+    expect.mediaUrl = url;
+    expect.strongEtag = "\"strict-1\"";
+    expect.byteLength = static_cast<int64_t>(payload.size());
+    expect.contentEncoding = "identity";
+
+    SUBCASE("demuxer with strict grant verifies the real range") {
+        player::Demuxer demuxer;
+        std::string err;
+        REQUIRE(demuxer.openUrl(url, err, {}, {}, player::RangeAvio::RangePolicy::Strict,
+                                &expect));
+        CHECK(demuxer.grantVerified());
+        CHECK(demuxer.identityStrength() == media::IdentityStrength::Verified);
+        checkInventory(demuxer);
+        CHECK(readAllMonotonic(demuxer) > 0);
+    }
+    SUBCASE("MediaIoWorker openWithOptions forces Strict and marks verified inventory") {
+        player::MediaIoWorker worker;
+        player::MediaOpenOptions options;
+        options.rangePolicy = player::RangeAvio::RangePolicy::Standard; // worker must force Strict
+        options.grant = expect;
+        const player::AttemptKey key{77, 1, 0};
+        REQUIRE(worker.openWithOptions(key, url, options));
+        bool opened = false;
+        bool failed = false;
+        std::string error;
+        for (int i = 0; i < 5000 && !opened && !failed; ++i) {
+            if (auto event = worker.pollControl()) {
+                if (event->kind == player::IoEvent::Kind::Opened) {
+                    opened = true;
+                    REQUIRE(event->inventory != nullptr);
+                    CHECK(event->inventory->directPlayBytesVerified);
+                    CHECK(event->inventory->identityStrength == media::IdentityStrength::Verified);
+                } else if (event->kind == player::IoEvent::Kind::Failed) {
+                    failed = true;
+                    error = event->error;
+                }
+            }
+            if (!opened && !failed) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        INFO(error);
+        CHECK(opened);
+        CHECK_FALSE(failed);
+        worker.cancel(key);
+        worker.requestStop();
+        while (!worker.stopped()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        worker.joinIfStopped();
+    }
+    SUBCASE("MediaIoWorker refuses a mismatched grant length with named reason") {
+        player::RangeAvio::GrantExpectations bad = expect;
+        bad.byteLength += 1;
+        player::MediaIoWorker worker;
+        player::MediaOpenOptions options;
+        options.grant = bad;
+        const player::AttemptKey key{78, 1, 0};
+        REQUIRE(worker.openWithOptions(key, url, options));
+        bool failed = false;
+        std::string error;
+        for (int i = 0; i < 5000 && !failed; ++i) {
+            if (auto event = worker.pollControl()) {
+                if (event->kind == player::IoEvent::Kind::Failed) {
+                    failed = true;
+                    error = event->error;
+                } else if (event->kind == player::IoEvent::Kind::Opened) {
+                    FAIL("grant mismatch must never publish an inventory");
+                }
+            }
+            if (!failed) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        INFO(error);
+        CHECK(failed);
+        CHECK(error.find("STRICT_GRANT_LENGTH_MISMATCH") != std::string::npos);
+        CHECK(error.find("http://") == std::string::npos);
+        CHECK(error.find("\"strict-1\"") == std::string::npos);
+        worker.cancel(key);
+        worker.requestStop();
+        while (!worker.stopped()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        worker.joinIfStopped();
+    }
 }
 
 #endif

@@ -306,6 +306,16 @@ struct RangeImpl {
     bool secure = false;
     // Strict Ether direct-play policy (see RangeAvio::RangePolicy).
     bool strict = false;
+    // Grant-bound strict expectations (empty unless open() was given one).
+    bool hasGrant = false;
+    std::string grantMediaUrl;
+    std::string grantOrigin;
+    std::string grantContentKey;
+    std::string grantEtag;
+    int64_t grantLength = 0;
+    std::string grantEncoding;
+    bool grantVerified = false;
+    std::string grantFailure;
     std::string lastError;
 
     // ONE ATTEMPT-OWNED EASY HANDLE. Every window and every redirect hop
@@ -511,7 +521,9 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
         return FetchOutcome::Cancelled;
     }
     if (meta.status == 200 || http == 200) {
-        detail = "server ignored the Range request (HTTP 200): refusing an unbounded download";
+        detail = im->hasGrant
+                     ? "STRICT_GRANT_RANGE_REFUSED: server ignored the Range request (HTTP 200)"
+                     : "server ignored the Range request (HTTP 200): refusing an unbounded download";
         return FetchOutcome::Refused;
     }
     if (sink.overflow) {
@@ -613,8 +625,16 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             }
             const auto failTerminal = [&](const std::string& message) {
                 im->lastError = message;
+                if (im->hasGrant &&
+                    message.rfind("STRICT_GRANT_", 0) == 0)
+                    im->grantFailure = message;
                 error = im->lastError;
                 return AVERROR(EIO);
+            };
+            const auto rangeFail = [&](const std::string& message) {
+                return failTerminal(im->hasGrant
+                                        ? "STRICT_GRANT_RANGE_REFUSED: " + message
+                                        : message);
             };
             switch (outcome) {
                 case FetchOutcome::Cancelled:
@@ -649,6 +669,20 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             transientReason = "HTTP " + std::to_string(http);
                             break;
                         }
+                        if (im->hasGrant) {
+                            if (http == 412)
+                                return failTerminal(
+                                    "STRICT_GRANT_HTTP_412: origin rejected If-Match or "
+                                    "validator changed");
+                            if (http == 401 || http == 403)
+                                return failTerminal(
+                                    "STRICT_GRANT_MEDIA_AUTH_REFUSED: origin refused HTTP " +
+                                    std::to_string(http));
+                            return failTerminal(
+                                "STRICT_GRANT_RANGE_REFUSED: HTTP " + std::to_string(http) +
+                                " for range " + std::to_string(start) + "-" +
+                                std::to_string(end));
+                        }
                         return failTerminal("HTTP " + std::to_string(http) + " for range " +
                                             std::to_string(start) + "-" + std::to_string(end));
                     }
@@ -656,54 +690,83 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     // that lies about offsets would silently corrupt playback.
                     const RangeInfo info = parseContentRange(meta.contentRange);
                     if (!info.ok) {
-                        return failTerminal("malformed Content-Range \"" +
-                                            shortField(meta.contentRange) + "\"");
+                        return rangeFail("malformed Content-Range \"" +
+                                         shortField(meta.contentRange) + "\"");
                     }
                     if (im->strict) {
                         if (info.total < 0) {
                             return failTerminal(
-                                "strict range policy: Content-Range total is unknown");
+                                im->hasGrant
+                                    ? "STRICT_GRANT_LENGTH_MISMATCH: Content-Range total is "
+                                      "unknown"
+                                    : "strict range policy: Content-Range total is unknown");
                         }
                         if (!strongValidator(meta.etag)) {
                             return failTerminal(
-                                "strict range policy: " +
-                                std::string(meta.etag.empty()
-                                                ? std::string("ETag is missing")
-                                                : "ETag is not a quoted strong validator: " +
-                                                      shortField(meta.etag)));
+                                im->hasGrant
+                                    ? std::string("STRICT_GRANT_ETAG_MISMATCH: ") +
+                                          (meta.etag.empty()
+                                               ? std::string("ETag is missing")
+                                               : "ETag is not a quoted strong validator")
+                                    : "strict range policy: " +
+                                          std::string(meta.etag.empty()
+                                                          ? std::string("ETag is missing")
+                                                          : "ETag is not a quoted strong validator: " +
+                                                                shortField(meta.etag)));
                         }
                         if (!identityContentEncoding(meta.contentEncoding)) {
                             return failTerminal(
-                                "strict range policy: Content-Encoding \"" +
-                                shortField(meta.contentEncoding) + "\" is not identity");
+                                im->hasGrant
+                                    ? "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not "
+                                      "identity"
+                                    : "strict range policy: Content-Encoding \"" +
+                                          shortField(meta.contentEncoding) + "\" is not identity");
+                        }
+                    }
+                    if (im->hasGrant) {
+                        if (info.total != im->grantLength) {
+                            return failTerminal(
+                                "STRICT_GRANT_LENGTH_MISMATCH: granted byte_length " +
+                                std::to_string(im->grantLength) +
+                                " != Content-Range total " + std::to_string(info.total));
+                        }
+                        if (meta.etag != im->grantEtag) {
+                            // Never echo the raw pinned or observed validator.
+                            return failTerminal(
+                                "STRICT_GRANT_ETAG_MISMATCH: observed validator does not match "
+                                "the pinned grant validator");
+                        }
+                        if (!identityContentEncoding(meta.contentEncoding)) {
+                            return failTerminal(
+                                "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not identity");
                         }
                     }
                     if (info.start != start) {
-                        return failTerminal("Content-Range start " + std::to_string(info.start) +
-                                            " != requested " + std::to_string(start));
+                        return rangeFail("Content-Range start " + std::to_string(info.start) +
+                                         " != requested " + std::to_string(start));
                     }
                     if (info.end > end) {
-                        return failTerminal("Content-Range end " + std::to_string(info.end) +
-                                            " beyond requested window end " + std::to_string(end));
+                        return rangeFail("Content-Range end " + std::to_string(info.end) +
+                                         " beyond requested window end " + std::to_string(end));
                     }
                     if (info.total >= 0) {
                         if (info.end >= info.total) {
-                            return failTerminal("Content-Range end " + std::to_string(info.end) +
-                                                " past total " + std::to_string(info.total));
+                            return rangeFail("Content-Range end " + std::to_string(info.end) +
+                                             " past total " + std::to_string(info.total));
                         }
                         if (im->size >= 0 && info.total != im->size) {
-                            return failTerminal("resource total changed mid-stream (" +
-                                                std::to_string(im->size) + " -> " +
-                                                std::to_string(info.total) + ")");
+                            return rangeFail("resource total changed mid-stream (" +
+                                             std::to_string(im->size) + " -> " +
+                                             std::to_string(info.total) + ")");
                         }
                     }
                     // A server may only shorten the window at EOF, never arbitrarily.
                     const int64_t windowEnd =
                         (info.total >= 0 && end >= info.total) ? info.total - 1 : end;
                     if (info.end != windowEnd) {
-                        return failTerminal("Content-Range end " + std::to_string(info.end) +
-                                            " != requested window end " +
-                                            std::to_string(windowEnd));
+                        return rangeFail("Content-Range end " + std::to_string(info.end) +
+                                         " != requested window end " +
+                                         std::to_string(windowEnd));
                     }
                     const int64_t rangeLen = info.end - info.start + 1;
                     if ((int64_t)got.size() != rangeLen) {
@@ -717,13 +780,13 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             transientReason = message;
                             break;
                         }
-                        return failTerminal(message);
+                        return rangeFail(message);
                     }
                     if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
-                        return failTerminal("Content-Length " +
-                                            std::to_string(meta.contentLength) +
-                                            " != Content-Range length " +
-                                            std::to_string(rangeLen));
+                        return rangeFail("Content-Length " +
+                                         std::to_string(meta.contentLength) +
+                                         " != Content-Range length " +
+                                         std::to_string(rangeLen));
                     }
                     // LOCATOR CONTINUITY, checked before any validator from this
                     // response is adopted: every window must resolve to the
@@ -743,6 +806,16 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     };
                     if (im->strict && origin.empty()) {
                         return failTerminal("strict range policy: effective resource origin is missing");
+                    }
+                    if (im->hasGrant) {
+                        const std::string key = urlContentKey(effective);
+                        if (origin.empty() || key != im->grantContentKey ||
+                            origin != im->grantOrigin ||
+                            !RangeAvio::redirectHopAllowed(im->secure, effective)) {
+                            return failTerminal(
+                                "STRICT_GRANT_UNTRUSTED_REDIRECT: effective media resource does "
+                                "not match the granted media URL");
+                        }
                     }
                     if (!origin.empty()) {
                         // Transport policy again, after the transfer: the chain
@@ -798,6 +871,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     }
 
                     im->ranged = true;
+                    if (im->hasGrant) im->grantVerified = true;
                     if (info.total >= 0) im->size = info.total;
                     if (!im->pinned) {
                         im->pinned = true;
@@ -1055,13 +1129,60 @@ RangeAvio::~RangeAvio() { close(); }
 
 void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
 
-bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy policy) {
+bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy policy,
+                     const GrantExpectations* grant) {
     close();
     auto* im = impl_.get();
     // The stop token belongs to the attempt and was set before open().
     const std::stop_token stop = im->stop;
     im->url = url;
     im->strict = policy == RangePolicy::Strict;
+    if (grant != nullptr) {
+        // A grant-bound attempt is always strict; Standard is never a fallback.
+        im->strict = true;
+        if (grant->mediaUrl.empty() || grant->mediaUrl != url) {
+            error = "STRICT_GRANT_MEDIA_URL_MISMATCH: expected granted media URL";
+            return false;
+        }
+        if (!strongValidator(grant->strongEtag)) {
+            error = "STRICT_GRANT_ETAG_MISMATCH: grant strong_etag is missing or not a quoted "
+                    "strong validator";
+            return false;
+        }
+        if (grant->byteLength <= 0) {
+            error = "STRICT_GRANT_LENGTH_MISMATCH: grant byte_length is not positive";
+            return false;
+        }
+        if (grant->contentEncoding != "identity") {
+            error = "STRICT_GRANT_ENCODING_MISMATCH: grant content_encoding is not identity";
+            return false;
+        }
+        const std::string gOrigin = urlOrigin(grant->mediaUrl);
+        const std::string gKey = urlContentKey(grant->mediaUrl);
+        if (gOrigin.empty() || gKey.empty()) {
+            error = "STRICT_GRANT_UNTRUSTED_REDIRECT: granted media URL has no usable origin";
+            return false;
+        }
+        im->hasGrant = true;
+        im->grantMediaUrl = grant->mediaUrl;
+        im->grantOrigin = gOrigin;
+        im->grantContentKey = gKey;
+        im->grantEtag = grant->strongEtag;
+        im->grantLength = grant->byteLength;
+        im->grantEncoding = grant->contentEncoding;
+        im->grantVerified = false;
+        im->grantFailure.clear();
+    } else {
+        im->hasGrant = false;
+        im->grantMediaUrl.clear();
+        im->grantOrigin.clear();
+        im->grantContentKey.clear();
+        im->grantEtag.clear();
+        im->grantLength = 0;
+        im->grantEncoding.clear();
+        im->grantVerified = false;
+        im->grantFailure.clear();
+    }
     im->window.clear(); im->windowPos = 0; im->pos = 0;
     im->lastError.clear(); im->httpCode = 0; im->size = -1; im->ranged = false;
     im->cancelled = false; im->etag.clear(); im->lastModified.clear();
@@ -1117,6 +1238,16 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
 
 int RangeAvio::httpCode() const { return impl_ ? impl_->httpCode : 0; }
 const std::string& RangeAvio::lastError() const { static const std::string kEmpty; return impl_ ? impl_->lastError : kEmpty; }
+bool RangeAvio::grantVerified() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->grantVerified;
+}
+std::string RangeAvio::grantFailureReason() const {
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->grantFailure;
+}
 bool RangeAvio::ranged() const {
     if (!impl_) return false;
     std::lock_guard<std::mutex> lk(impl_->m);
@@ -1204,7 +1335,10 @@ namespace player {
 RangeAvio::RangeAvio() : impl_(nullptr) {}
 RangeAvio::~RangeAvio() {}
 void RangeAvio::setStopToken(std::stop_token) {}
-bool RangeAvio::open(const std::string&, std::string& error, RangePolicy) { error = "range-avio: libcurl not linked"; return false; }
+bool RangeAvio::open(const std::string&, std::string& error, RangePolicy,
+                     const GrantExpectations*) { error = "range-avio: libcurl not linked"; return false; }
+bool RangeAvio::grantVerified() const { return false; }
+std::string RangeAvio::grantFailureReason() const { return {}; }
 void RangeAvio::close() {}
 void RangeAvio::releaseContext() {}
 int RangeAvio::httpCode() const { return 0; }

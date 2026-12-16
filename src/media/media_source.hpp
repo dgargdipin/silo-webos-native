@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "media/redact.hpp"
+#include "media/direct_play_binding.hpp"
 
 namespace media {
 
@@ -165,6 +166,10 @@ struct MediaSource {
     // position resolves to the release that was actually watched. Derived from
     // the full URI, never displayed, never a substitute for byte identity.
     std::string sourceId;
+    // Present only for an Ether direct-play grant resolved for this attempt.
+    // Its private transport fields (media URL, validator, renewal handle) are
+    // in-memory capabilities: never display, log, persist or publish them.
+    std::optional<DirectPlayBinding> directPlay;
     bool operator==(const MediaSource&) const = default;
 };
 

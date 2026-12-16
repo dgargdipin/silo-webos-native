@@ -53,6 +53,17 @@ public:
     // carries If-Match for the pinned validator. A non-conforming origin fails
     // closed instead of being promoted to a verified direct-play identity.
     enum class RangePolicy { Standard, Strict };
+    // Expectations from a resolved Ether direct-play grant. When supplied,
+    // Strict policy is mandatory and the very first real range response is
+    // compared with every pinned expectation before any byte is published.
+    struct GrantExpectations {
+        std::string mediaUrl;       // expected authorized media URL
+        std::string strongEtag;     // exact quoted strong entity-tag
+        int64_t byteLength = 0;     // positive signed byte count
+        std::string contentEncoding = "identity";
+        std::string editionId;      // safe identity context for diagnostics
+        std::string representationId;
+    };
     RangeAvio();
     ~RangeAvio();
     RangeAvio(const RangeAvio&) = delete;
@@ -64,7 +75,14 @@ public:
     // later transfer cancelled (a cancelled attempt cannot be resumed).
     void setStopToken(std::stop_token stop);
     bool open(const std::string& url, std::string& error,
-              RangePolicy policy = RangePolicy::Standard);
+              RangePolicy policy = RangePolicy::Standard,
+              const GrantExpectations* grant = nullptr);
+    // True only after the first real 206 range validated against every grant
+    // expectation. Never set in Standard/no-grant mode.
+    bool grantVerified() const;
+    // Typed named failure from the grant-bound reader (STRICT_GRANT_*), empty
+    // when no grant violation occurred. Server header values/URLs never leak.
+    std::string grantFailureReason() const;
     void close();
     void releaseContext(); // AVIOContext ownership transferred (FFmpeg owns/frees it)
     AVIOContext* context() { return ctx_; }

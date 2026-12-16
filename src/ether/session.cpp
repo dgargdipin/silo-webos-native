@@ -325,7 +325,7 @@ void EtherSession::applySettings(const EtherSettings& settings) {
     setStatus(SessionState::Configured);
 }
 
-bool EtherSession::refreshCapabilities() {
+bool EtherSession::refreshCapabilities(std::stop_token cancel) {
     capabilities_ = {};
     if (base_.empty()) {
         // Keep the settings refusal as the reason; it is the actual cause.
@@ -337,7 +337,7 @@ bool EtherSession::refreshCapabilities() {
                   "no bearer token: the capabilities route needs a viewer credential");
         return false;
     }
-    const HttpResponse response = getJson(kCapabilitiesPath);
+    const HttpResponse response = getJson(kCapabilitiesPath, {}, cancel);
     // Astra 2026-12-13 P1: the real client reports a non-2xx as
     // HttpError::Status with the status still set, so 401 has to be classified
     // before the generic transport branch or Expired is missed.
@@ -345,6 +345,10 @@ bool EtherSession::refreshCapabilities() {
         setStatus(SessionState::Expired,
                   "capabilities answered HTTP 401 (credential rejected, or the viewer has no "
                   "wire profile id); sign in again");
+        return false;
+    }
+    if (response.error == HttpError::Cancelled) {
+        setStatus(SessionState::Failed, "capabilities request cancelled");
         return false;
     }
     if (response.error != HttpError::Ok) {
