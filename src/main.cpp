@@ -1,4 +1,5 @@
 #include <chrono>
+#include <cctype>
 #include <cstdlib>
 #include <unistd.h>
 #include <filesystem>
@@ -89,6 +90,21 @@ ether::EtherSettings defaultEtherSettings() {
     settings.devicePlatform = "webos";
     settings.language = "en-US";
     return settings;
+}
+
+// Adaptive transport override (default Auto). Single is exposed through
+// options/config and published in run/io evidence and diagnostics.
+player::TransportMode configuredTransportMode() {
+    const char* raw = std::getenv("SILO_PARALLEL_READ");
+    if (!raw || !*raw) raw = std::getenv("SILO_TRANSPORT_MODE");
+    if (raw) {
+        std::string value(raw);
+        for (char& c : value)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (value == "single" || value == "1" || value == "off")
+            return player::TransportMode::Single;
+    }
+    return player::TransportMode::Auto;
 }
 
 // The recorder keeps a source CATEGORY, never a link: what kind of source this
@@ -822,7 +838,10 @@ int main(int argc, char** argv) {
     // attempt" is not why nothing played.
     std::string probeRefusal;
     // The only media I/O owner: one thread, one demuxer, per attempt.
-    player::MediaIoWorker mediaIo;
+    const player::TransportMode configuredMode = configuredTransportMode();
+    player::MediaIoWorker::Config mediaIoConfig;
+    mediaIoConfig.transport.mode = configuredMode;
+    player::MediaIoWorker mediaIo(std::move(mediaIoConfig));
     std::string sessionUri;
     // Active grant-bound direct-play identity (private capabilities): never
     // logged, never put in /state or library records.
@@ -870,6 +889,7 @@ int main(int argc, char** argv) {
     // Real per-frame samples for the evidence timing groups; a group with no
     // sample stays null. swap/demux/feed are not separable at this layer.
     platform::EvidenceDiagnostics evidenceDiag;
+    evidenceDiag.transportMode = player::transportModeName(configuredMode);
     uint64_t evidenceSeq = 0;
 
     // In-memory mirror of the committed library, refreshed from worker results
@@ -1253,6 +1273,7 @@ int main(int argc, char** argv) {
             // the panel.
             sessionConfig.displayWidth = surface.width();
             sessionConfig.displayHeight = surface.height();
+            sessionConfig.transportMode = configuredMode;
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
             // Bound once per attempt: the session hands over each newly composed

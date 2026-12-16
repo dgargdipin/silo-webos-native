@@ -113,6 +113,12 @@ public:
     uint64_t grantGeneration() const { return activeGrant_.grantGeneration; }
     int64_t seekEpoch() const { return seekEpoch_; }
     int64_t firstMissingByte() const { return firstMissingByte_; }
+    // Advance the committed contiguous boundary without changing the seek
+    // epoch (out-of-order two-lane completions drain in order through the
+    // reader). Never moves backwards or past the active grant length.
+    void advanceFirstMissingByte(int64_t nextByte);
+    // Number of currently admitted in-flight range requests (max two lanes).
+    size_t activeRangeCount() const { return activeRequests_.size(); }
     bool renewalInFlight() const { return renewalActive_; }
     // Live refill episode control: the one 20-second deadline belongs to the
     // involuntary rebuffer episode, not to the attempt's whole lifetime.
@@ -181,6 +187,16 @@ private:
     bool rangeAdmissible(int64_t start, int64_t end) const;
     static std::string validationReason(const DirectPlayRangeValidation& validation);
 
+    // Two lanes share one attempt/seekEpoch/grantGeneration and are fenced by
+    // their own requested range. The renewal owner clears all of them at once
+    // and rejects old-generation completions.
+    struct ActiveRange {
+        int64_t start = 0;
+        int64_t end = 0;
+        int64_t seekEpoch = 0;
+        uint64_t generation = 0;
+    };
+
     bool active_ = false;
     bool stopped_ = false;
     uint64_t attempt_ = 0;
@@ -188,11 +204,7 @@ private:
     int64_t firstMissingByte_ = 0;
     int64_t seekEpoch_ = 0;
     DirectPlayRefillDeadline deadline_;
-    bool haveActiveRequest_ = false;
-    int64_t requestedStart_ = 0;
-    int64_t requestedEnd_ = 0;
-    int64_t requestedSeekEpoch_ = 0;
-    uint64_t requestedGeneration_ = 0;
+    std::vector<ActiveRange> activeRequests_;
 
     bool renewalActive_ = false;
     uint64_t renewalOldGeneration_ = 0;

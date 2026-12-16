@@ -75,6 +75,9 @@ struct NoticeEvidence {
 struct EvidenceDiagnostics {
     player::RunIdentity run;
     std::string mode;
+    // Configured adaptive transport mode ("auto" | "single"). Published in
+    // run evidence so a Single override is diagnosable without secrets.
+    std::string transportMode;
     int64_t elapsedMs = -1;
     uint64_t snapshotSeq = 0;
     std::optional<bool> exportedReady;

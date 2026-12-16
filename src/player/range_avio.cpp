@@ -43,6 +43,8 @@ extern "C" {
 #define ENOSUP ENOTSUP
 #endif
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -75,6 +77,7 @@ struct ResponseMeta {
     std::string etag;
     std::string lastModified;
     std::string contentEncoding;
+    std::string retryAfter;
     int64_t contentLength = -1;
 };
 
@@ -131,6 +134,18 @@ int64_t parseLength(const std::string& v) {
         n = n * 10 + (ch - '0');
     }
     return n;
+}
+
+// Retry-After delta-seconds (RFC 9110 10.2.3). Returns milliseconds, 0 when
+// absent or not a plain non-negative integer within a bounded range. (HTTP-date
+// Retry-After is not interpreted here; callers still honor the refill deadline
+// and never extend it.)
+int64_t retryAfterMs(const std::string& value) {
+    if (value.empty()) return 0;
+    const int64_t seconds = parseLength(value);
+    if (seconds <= 0) return 0;
+    const int64_t capped = seconds > 300 ? 300 : seconds;
+    return capped * 1000LL;
 }
 
 // Checked int64 addition; false when a + b would overflow.
@@ -217,6 +232,7 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
     else if (low.rfind("etag:", 0) == 0) hs->etag = value("etag:");
     else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
     else if (low.rfind("content-encoding:", 0) == 0) hs->contentEncoding = value("content-encoding:");
+    else if (low.rfind("retry-after:", 0) == 0) hs->retryAfter = value("retry-after:");
     else if (low.rfind("content-length:", 0) == 0) hs->contentLength = parseLength(value("content-length:"));
     return n * m;
 }
@@ -338,6 +354,73 @@ struct RangeImpl {
     int64_t renewalDueAtNs = 0;
     bool refillMirrored = false;
 
+    // ---- Adaptive two-lane transport state (all guarded by `m`) ----
+    RangeAvio::TransportConfig transportConfig;
+    AdaptiveTransportPolicy policy;
+    bool pinnedIdentityEncoding = false;
+    // Qualification windows start after the probe/open window.
+    int64_t expectedSequentialStart = -1;
+    bool transportTerminal = false;
+    std::string transportTerminalError;
+    uint64_t readEpoch = 1;
+
+    // Once lane 2 has opened, the prefetch path switches to an ordered ahead
+    // queue with at most two lanes in flight and bounded lookahead inside the
+    // shared cache ceiling. Single-lane attempts never enter this mode.
+    bool parallelQueue = false;
+    struct QueuedWindow {
+        int64_t start = 0;
+        std::vector<uint8_t> body;
+    };
+    std::deque<QueuedWindow> ahead;
+    std::map<int64_t, std::vector<uint8_t>> pendingWindows;
+    struct ReservedRange {
+        int64_t start = 0;
+        int64_t end = 0;
+        bool auxiliary = false;
+        uint64_t jobId = 0;
+    };
+    std::map<int64_t, ReservedRange> reservedRanges;
+    uint64_t nextJobId = 0;
+
+    // Secondary lane thread: owns its own easy handle and only receives
+    // immutable job snapshots. Completion is validated under `m` and fenced by
+    // token/epoch/generation/requested range before entering pendingWindows.
+    struct AuxJob {
+        bool valid = false;
+        uint64_t jobId = 0;
+        int64_t start = 0;
+        int64_t end = 0;
+        uint64_t token = 0;
+        uint64_t epoch = 0;
+        uint64_t generation = 0;
+        std::string url;
+        bool secure = false;
+        bool strict = false;
+        bool ranged = false;
+        bool hasGrant = false;
+        std::string pinnedEtag;
+        std::shared_ptr<std::atomic<bool>> abort;
+    };
+    CURL* easy2 = nullptr;
+    std::thread lane2Thread;
+    bool lane2ThreadStarted = false;
+    bool lane2Stop = false;
+    bool auxJobReady = false;
+    bool auxInFlight = false;
+    AuxJob auxRequest;
+    uint64_t auxActiveJobId = 0;
+    int lastAuxiliaryStatus = 0;
+    // Policy observation cursors (updated under `m`).
+    int64_t policyLastNowNs = 0;
+    uint64_t policyLastContiguousBytes = 0;
+    uint64_t policyLastWaitNs = 0;
+    uint64_t policyLastRebuffers = 0;
+    uint64_t contiguousValidatedBytes = 0;
+    // Actual first-hole wait (time blocked waiting for the earliest missing
+    // bytes), separate from tiny copy/adopt overhead in stats.waitNs.
+    uint64_t firstHoleWaitNs = 0;
+
     // ONE ATTEMPT-OWNED EASY HANDLE. Every window and every redirect hop
     // reuses this one, so curl keeps its connection, DNS and TLS caches for
     // the attempt. It is only touched by open() and the worker below, never
@@ -449,16 +532,18 @@ int64_t steadyNs() {
         .count();
 }
 
-// The attempt's one easy handle. Stable options are set here; per-transfer data
-// (Range, sink, metadata, error buffer, cancellation) is set by fetch().
-static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
-    if (im->easy) return im->easy;
+// The attempt's one easy handle (or the secondary lane's own handle). Stable
+// options are set here; per-transfer data (Range, sink, metadata, error
+// buffer, cancellation) is set by fetch().
+static CURL* ensureHandle(CURL*& slot, const std::string& url, bool secure,
+                          std::string& detail) {
+    if (slot) return slot;
     CURL* c = curl_easy_init();
     if (!c) {
         detail = "curl_easy_init failed";
         return nullptr;
     }
-    curl_easy_setopt(c, CURLOPT_URL, im->url.c_str());
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, xferinfoCb);
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
@@ -471,25 +556,35 @@ static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
     // curl then refuses the hop before it issues the request.
     curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS,
-                     im->secure ? (long)CURLPROTO_HTTPS : (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
-    im->easy = c;
+                     secure ? (long)CURLPROTO_HTTPS : (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    slot = c;
     return c;
 }
 
-// One Range GET into `body` on the attempt's handle. Returns the classified
-// outcome; `detail` names the transport failure for a non-Ok result.
-static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
+struct FetchOptions {
+    bool strict = false;
+    bool ranged = false;
+    bool hasGrant = false;
+    bool secure = false;
+    std::string pinnedEtag;
+    std::string ifMatchOverride;
+    bool hasIfMatchOverride = false;
+};
+
+// One Range GET into `body` on the supplied attempt handle. Returns the
+// classified outcome; `detail` names the transport failure for a non-Ok result.
+static FetchOutcome fetch(CURL*& handle, const FetchOptions& opts,
+                          const std::string& requestUrl,
                           int64_t start, int64_t end,
                           std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
                           std::string& detail, std::string& effective,
-                          const TransferControl& control, int64_t timeoutMs,
-                          const std::string* ifMatchOverride = nullptr) {
+                          const TransferControl& control, int64_t timeoutMs) {
     if (control.stop.stop_requested() ||
         (control.abort && control.abort->load())) {
         return FetchOutcome::Cancelled;
     }
     std::string initDetail;
-    CURL* c = ensureHandle(im, initDetail);
+    CURL* c = ensureHandle(handle, requestUrl, opts.secure, initDetail);
     if (!c) {
         detail = initDetail;
         return FetchOutcome::TerminalTransport;
@@ -498,9 +593,9 @@ static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
     // pinned validator, every later request must carry it, so an origin cannot
     // silently serve different bytes under the same range.
     struct curl_slist* reqHeaders = nullptr;
-    if (im->strict && (im->ranged || ifMatchOverride != nullptr)) {
+    if (opts.strict && (opts.ranged || opts.hasIfMatchOverride)) {
         const std::string& pinnedEtag =
-            ifMatchOverride != nullptr ? *ifMatchOverride : im->etag;
+            opts.hasIfMatchOverride ? opts.ifMatchOverride : opts.pinnedEtag;
         if (!strongValidator(pinnedEtag)) {
             detail = "strict range policy: missing or invalid pinned ETag for If-Match";
             return FetchOutcome::TerminalTransport;
@@ -552,7 +647,7 @@ static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
         return FetchOutcome::Cancelled;
     }
     if (meta.status == 200 || http == 200) {
-        detail = im->hasGrant
+        detail = opts.hasGrant
                      ? "STRICT_GRANT_RANGE_REFUSED: server ignored the Range request (HTTP 200)"
                      : "server ignored the Range request (HTTP 200): refusing an unbounded download";
         return FetchOutcome::Refused;
@@ -562,7 +657,7 @@ static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
         return FetchOutcome::Overflow;
     }
     if (rc != CURLE_OK) {
-        if (rc == CURLE_UNSUPPORTED_PROTOCOL && im->secure) {
+        if (rc == CURLE_UNSUPPORTED_PROTOCOL && opts.secure) {
             // curl refused a hop rather than downgrade the locator's transport.
             detail = "redirect refused: an https locator may not continue over http";
             return FetchOutcome::TerminalTransport;
@@ -580,9 +675,26 @@ static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
 }
 
 constexpr int kRenewalDeferred = -1234567;
+constexpr int kAuxiliaryParked = -1234568;
+
+// Immutable snapshot for one fetch attempt. Primary fetches rebuild it under
+// the lock before each retry; the auxiliary lane keeps the snapshot taken when
+// its job was dispatched, so a renewal rotation cannot alter an old-gen read.
+struct FetchSnapshot {
+    std::string url;
+    bool secure = false;
+    bool strict = false;
+    bool ranged = false;
+    bool hasGrant = false;
+    std::string pinnedEtag;
+    uint64_t generation = 0;
+    bool forceIfMatch = false;
+    std::string ifMatchEtag;
+};
 
 int64_t liveNowNs(RangeImpl* im) {
     if (im->activeExpectations.clockNs) return im->activeExpectations.clockNs();
+    if (im->transportConfig.clockNs) return im->transportConfig.clockNs();
     if (im->control && im->control->hasClock()) return im->control->nowNs();
     return steadyNs();
 }
@@ -681,6 +793,13 @@ void setLiveTerminalLocked(RangeImpl* im, const std::string& reason,
     im->wantStart = -1;
     im->wantToken = im->windowToken;
     im->probeAbort.store(true);
+    if (im->auxRequest.abort) im->auxRequest.abort->store(true);
+    im->auxActiveJobId = 0;
+    im->auxRequest.valid = false;
+    im->auxJobReady = false;
+    im->reservedRanges.clear();
+    im->ahead.clear();
+    im->pendingWindows.clear();
     publishLiveStatusLocked(im, false, im->grantFailure, detail);
     im->cv.notify_all();
 }
@@ -750,11 +869,22 @@ void configureExpiryFromExpectations(RangeImpl* im, const RangeAvio::GrantExpect
 // been advanced; placement (current window or read-ahead slot) is up to the
 // caller. The caller must not hold `im->m`.
 static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
-                            std::vector<uint8_t>& body, std::string& error) {
+                            std::vector<uint8_t>& body, std::string& error,
+                            bool countQualification = true,
+                            bool auxiliary = false,
+                            uint64_t jobEpoch = 0,
+                            CURL** handleOverride = nullptr,
+                            const std::atomic<bool>* abortFlagOverride = nullptr,
+                            const FetchSnapshot* fixedSnapshot = nullptr,
+                            int64_t* retryAfterOut = nullptr,
+                            int* auxStatusOut = nullptr) {
     int64_t end = 0;
     int64_t liveSeekEpoch = 0;
     uint64_t liveGeneration = 0;
     uint64_t liveAttempt = 0;
+    CURL*& easyHandle = handleOverride != nullptr ? *handleOverride : im->easy;
+    const std::atomic<bool>* abortFlag =
+        abortFlagOverride != nullptr ? abortFlagOverride : &im->abortTransfer;
     {
         std::lock_guard<std::mutex> lk(im->m);
         if (im->stop.stop_requested()) {
@@ -763,10 +893,13 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             error = im->lastError;
             return AVERROR_EXIT;
         }
-        if (im->grantTerminal) {
+        if (im->grantTerminal || im->transportTerminal) {
             error = im->lastError;
             return AVERROR(EIO);
         }
+        if (auxiliary && token != im->windowToken) return AVERROR_EXIT;
+        if (auxiliary && jobEpoch != 0 && jobEpoch != im->readEpoch)
+            return AVERROR_EXIT;
         if (!addChecked(start, kWindow - 1, end)) {
             // A wrapped end would look like EOF and be reported as a clean end.
             im->lastError = "range window overflows at offset " + std::to_string(start);
@@ -783,6 +916,9 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             }
             if (im->renewal->renewalInFlight() || renewalDueLocked(im, now))
                 return kRenewalDeferred;
+            if (fixedSnapshot && fixedSnapshot->generation != 0 &&
+                fixedSnapshot->generation != im->renewal->grantGeneration())
+                return AVERROR_EXIT;
             if (!im->renewal->beginRangeRequest(start, end)) {
                 if (im->renewal->stopped() || im->grantTerminal) {
                     error = im->lastError;
@@ -794,15 +930,20 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             liveGeneration = im->renewal->grantGeneration();
             liveAttempt = im->renewal->attempt();
         }
+        if (auxiliary && token != im->windowToken) return AVERROR_EXIT;
+        if (auxiliary && jobEpoch != 0 && jobEpoch != im->readEpoch)
+            return AVERROR_EXIT;
     }
 
-    TransferControl control{im->stop, &im->abortTransfer};
+    TransferControl control{im->stop, abortFlag};
     // Retry policy: at most kMaxAttempts attempts for the same byte range. The
     // wait between attempts doubles from 200 ms, capped at 1600 ms, and the
     // whole attempt (each transfer plus every backoff wait) stays within
     // kAttemptBudgetNs so a dead or trickling origin cannot hang playback for
     // one 60 s timeout per retry. A retry reuses the attempt-owned easy handle
     // and the same Range and re-runs every response validation below.
+    // The auxiliary lane makes one attempt per job and reports throttling /
+    // transient failure to the adaptive policy for a bounded backoff.
     constexpr int kMaxAttempts = 4;
     constexpr int64_t kBackoffBaseMs = 200;
     constexpr int64_t kBackoffCapMs = 1600;
@@ -810,9 +951,14 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
     const int64_t retryBegan = steadyNs();
     const int64_t retryDeadline = retryBegan + kAttemptBudgetNs;
     int attempts = 0;
+    bool hadTransient = false;
     for (;;) {
         const int64_t remainingNs = retryDeadline - steadyNs();
         if (remainingNs <= 0) {
+            if (auxiliary) {
+                if (auxStatusOut) *auxStatusOut = 0;
+                return kAuxiliaryParked;
+            }
             std::lock_guard<std::mutex> lk(im->m);
             im->lastError = "range " + std::to_string(start) + "-" + std::to_string(end) +
                             " failed after " + std::to_string(attempts) +
@@ -821,9 +967,25 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             return AVERROR(EIO);
         }
         int64_t timeoutBudgetMs = (remainingNs + 999999) / 1000000;
+        FetchSnapshot snapshot;
+        if (fixedSnapshot != nullptr) {
+            snapshot = *fixedSnapshot;
+            if (auxiliary) timeoutBudgetMs = std::min<int64_t>(timeoutBudgetMs, 10000);
+        } else {
+            std::lock_guard<std::mutex> lk(im->m);
+            snapshot.url = im->url;
+            snapshot.secure = RangeAvio::secureLocator(im->url);
+            snapshot.strict = im->strict;
+            snapshot.ranged = im->ranged;
+            snapshot.hasGrant = im->hasGrant;
+            snapshot.pinnedEtag = im->etag;
+            snapshot.generation = (im->liveRenewal && im->renewal)
+                                      ? im->renewal->grantGeneration()
+                                      : 0;
+        }
         if (im->liveRenewal && im->renewal) {
             std::lock_guard<std::mutex> lk(im->m);
-            if (im->grantTerminal) {
+            if (im->grantTerminal || im->transportTerminal) {
                 error = im->lastError;
                 return AVERROR(EIO);
             }
@@ -849,9 +1011,19 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
         std::string effective;
         const int64_t began = steadyNs();
         const int64_t timeoutMs = timeoutBudgetMs < 1 ? 1 : timeoutBudgetMs;
+        FetchOptions fetchOpts;
+        fetchOpts.strict = snapshot.strict;
+        fetchOpts.ranged = snapshot.ranged;
+        fetchOpts.hasGrant = snapshot.hasGrant;
+        fetchOpts.secure = snapshot.secure;
+        fetchOpts.pinnedEtag = snapshot.pinnedEtag;
+        if (snapshot.forceIfMatch) {
+            fetchOpts.hasIfMatchOverride = true;
+            fetchOpts.ifMatchOverride = snapshot.ifMatchEtag;
+        }
         const FetchOutcome outcome =
-            fetch(im, im->url, start, end, got, http, meta, detail, effective, control,
-                  timeoutMs);
+            fetch(easyHandle, fetchOpts, snapshot.url, start, end, got, http, meta, detail,
+                  effective, control, timeoutMs);
         const int64_t elapsed = steadyNs() - began;
 
         bool transient = false;
@@ -859,39 +1031,87 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
         int64_t delayMs = 0;
         {
             std::lock_guard<std::mutex> lk(im->m);
-            im->httpCode = (int)http;
+            if (!auxiliary) im->httpCode = (int)http;
             if (token != im->windowToken) {
                 // A seek superseded this transfer: its position belongs to a
                 // window the reader no longer wants, so nothing from it may be
                 // published.
                 return AVERROR_EXIT;
             }
-            const auto failTerminal = [&](const std::string& message) {
-                im->lastError = message;
-                if (im->hasGrant &&
-                    message.rfind("STRICT_GRANT_", 0) == 0)
-                    im->grantFailure = message;
+            if (auxiliary && jobEpoch != 0 && jobEpoch != im->readEpoch)
+                return AVERROR_EXIT;
+            if (auxiliary && fixedSnapshot && fixedSnapshot->generation != 0 &&
+                im->liveRenewal && im->renewal &&
+                fixedSnapshot->generation != im->renewal->grantGeneration())
+                return AVERROR_EXIT;
+            if (im->grantTerminal || im->transportTerminal) {
                 error = im->lastError;
                 return AVERROR(EIO);
+            }
+            const auto markTerminal = [&](const std::string& message) {
+                im->lastError = message;
+                if (im->hasGrant && message.rfind("STRICT_GRANT_", 0) == 0)
+                    im->grantFailure = message;
+                if (auxiliary) {
+                    im->transportTerminal = true;
+                    im->transportTerminalError = message;
+                    if (im->hasGrant) im->grantTerminal = true;
+                    im->ahead.clear();
+                    im->pendingWindows.clear();
+                    if (im->control)
+                        publishLiveStatusLocked(im, false, im->grantFailure, message);
+                    im->cv.notify_all();
+                }
+                error = im->lastError;
+                return AVERROR(EIO);
+            };
+            const auto failTerminal = [&](const std::string& message) {
+                return markTerminal(message);
             };
             const auto rangeFail = [&](const std::string& message) {
                 return failTerminal(im->hasGrant
                                         ? "STRICT_GRANT_RANGE_REFUSED: " + message
                                         : message);
             };
+            const auto auxPark = [&](int status, const std::string& why) {
+                im->lastAuxiliaryStatus = status;
+                if (retryAfterOut) *retryAfterOut = retryAfterMs(meta.retryAfter);
+                if (auxStatusOut) *auxStatusOut = status;
+                error = why;
+                return kAuxiliaryParked;
+            };
             switch (outcome) {
                 case FetchOutcome::Cancelled:
+                    if (auxiliary) {
+                        if (im->stop.stop_requested()) {
+                            im->cancelled = true;
+                            im->lastError = "cancelled";
+                            error = im->lastError;
+                        }
+                        return AVERROR_EXIT;
+                    }
                     if (im->stop.stop_requested()) im->cancelled = true;
                     im->lastError = "cancelled";
                     error = im->lastError;
                     return AVERROR_EXIT;
                 case FetchOutcome::Refused:
                 case FetchOutcome::Overflow:
+                    if (auxiliary) return auxPark((int)http, detail);
                     return failTerminal(detail);
                 case FetchOutcome::TerminalTransport:
+                    if (auxiliary) {
+                        if (detail.find("redirect") != std::string::npos ||
+                            detail.find("downgrade") != std::string::npos ||
+                            detail.find("missing or invalid pinned") != std::string::npos)
+                            return failTerminal(detail + " (HTTP " + std::to_string(http) + ")");
+                        return auxPark((int)http, detail + " (HTTP " + std::to_string(http) + ")");
+                    }
                     return failTerminal(detail + " (HTTP " + std::to_string(http) + ")");
                 case FetchOutcome::TransientTransport:
+                    if (auxiliary)
+                        return auxPark((int)http, detail + " (HTTP " + std::to_string(http) + ")");
                     transient = true;
+                    hadTransient = true;
                     transientReason = detail + " (HTTP " + std::to_string(http) + ")";
                     break;
                 case FetchOutcome::Ok:
@@ -908,9 +1128,18 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             (http >= 500 && http <= 599) ||
                             (http == 400 && !firstWindow);
                         if (transientStatus) {
+                            if (auxiliary)
+                                return auxPark((int)http, "HTTP " + std::to_string(http));
                             transient = true;
+                            hadTransient = true;
                             transientReason = "HTTP " + std::to_string(http);
                             break;
+                        }
+                        if (auxiliary && http != 401 && http != 403 && http != 404 &&
+                            http != 410 && http != 412) {
+                            // An unusable auxiliary status is discarded; the
+                            // validated primary route stays.
+                            return auxPark((int)http, "HTTP " + std::to_string(http));
                         }
                         if (im->hasGrant) {
                             if (http == 412) {
@@ -963,8 +1192,10 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     // that lies about offsets would silently corrupt playback.
                     const RangeInfo info = parseContentRange(meta.contentRange);
                     if (!info.ok) {
-                        return rangeFail("malformed Content-Range \"" +
-                                         shortField(meta.contentRange) + "\"");
+                        const std::string message =
+                            "malformed Content-Range \"" + shortField(meta.contentRange) + "\"";
+                        if (auxiliary) return auxPark(206, message);
+                        return rangeFail(message);
                     }
                     if (im->strict) {
                         if (info.total < 0) {
@@ -1015,17 +1246,26 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         }
                     }
                     if (info.start != start) {
-                        return rangeFail("Content-Range start " + std::to_string(info.start) +
-                                         " != requested " + std::to_string(start));
+                        const std::string message =
+                            "Content-Range start " + std::to_string(info.start) +
+                            " != requested " + std::to_string(start);
+                        if (auxiliary) return auxPark(206, message);
+                        return rangeFail(message);
                     }
                     if (info.end > end) {
-                        return rangeFail("Content-Range end " + std::to_string(info.end) +
-                                         " beyond requested window end " + std::to_string(end));
+                        const std::string message =
+                            "Content-Range end " + std::to_string(info.end) +
+                            " beyond requested window end " + std::to_string(end);
+                        if (auxiliary) return auxPark(206, message);
+                        return rangeFail(message);
                     }
                     if (info.total >= 0) {
                         if (info.end >= info.total) {
-                            return rangeFail("Content-Range end " + std::to_string(info.end) +
-                                             " past total " + std::to_string(info.total));
+                            const std::string message =
+                                "Content-Range end " + std::to_string(info.end) +
+                                " past total " + std::to_string(info.total);
+                            if (auxiliary) return auxPark(206, message);
+                            return rangeFail(message);
                         }
                         if (im->size >= 0 && info.total != im->size) {
                             return rangeFail("resource total changed mid-stream (" +
@@ -1037,9 +1277,11 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     const int64_t windowEnd =
                         (info.total >= 0 && end >= info.total) ? info.total - 1 : end;
                     if (info.end != windowEnd) {
-                        return rangeFail("Content-Range end " + std::to_string(info.end) +
-                                         " != requested window end " +
-                                         std::to_string(windowEnd));
+                        const std::string message =
+                            "Content-Range end " + std::to_string(info.end) +
+                            " != requested window end " + std::to_string(windowEnd);
+                        if (auxiliary) return auxPark(206, message);
+                        return rangeFail(message);
                     }
                     const int64_t rangeLen = info.end - info.start + 1;
                     if ((int64_t)got.size() != rangeLen) {
@@ -1048,18 +1290,21 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                                 ? "truncated body: " + std::to_string(got.size()) + " of " +
                                       std::to_string(rangeLen) + " range bytes"
                                 : "body larger than the validated Content-Range";
+                        if (auxiliary) return auxPark(206, message);
                         if (got.size() < (size_t)rangeLen) {
                             transient = true;
+                            hadTransient = true;
                             transientReason = message;
                             break;
                         }
                         return rangeFail(message);
                     }
                     if (meta.contentLength >= 0 && meta.contentLength != rangeLen) {
-                        return rangeFail("Content-Length " +
-                                         std::to_string(meta.contentLength) +
-                                         " != Content-Range length " +
-                                         std::to_string(rangeLen));
+                        const std::string message =
+                            "Content-Length " + std::to_string(meta.contentLength) +
+                            " != Content-Range length " + std::to_string(rangeLen);
+                        if (auxiliary) return auxPark(206, message);
+                        return rangeFail(message);
                     }
                     // LOCATOR CONTINUITY, checked before any validator from this
                     // response is adopted: every window must resolve to the
@@ -1135,51 +1380,77 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         return false;
                     };
                     if (!checkValidator(meta.etag, im->etag, "ETag")) {
+                        if (auxiliary) return markTerminal(im->lastError);
                         error = im->lastError;
                         return AVERROR(EIO);
                     }
                     if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) {
+                        if (auxiliary) return markTerminal(im->lastError);
                         error = im->lastError;
                         return AVERROR(EIO);
                     }
 
-                    im->ranged = true;
-                    if (im->hasGrant) im->grantVerified = true;
-                    if (info.total >= 0) im->size = info.total;
-                    if (!im->pinned) {
-                        im->pinned = true;
-                        im->pinnedContentKey = im->contentKey;
-                        im->pinnedSize = im->size;
-                        im->pinnedStrength =
-                            im->origin.empty()
-                                ? media::IdentityStrength::Unknown
-                                : strongValidator(im->etag)
-                                      ? media::IdentityStrength::Verified
-                                      : im->size >= 0 ? media::IdentityStrength::Uncertain
-                                                      : media::IdentityStrength::Unknown;
-                        if (im->pinnedStrength == media::IdentityStrength::Verified)
-                            im->pinnedEtag = im->etag;
+                    if (!auxiliary) {
+                        im->ranged = true;
+                        if (im->hasGrant) im->grantVerified = true;
+                        if (info.total >= 0) im->size = info.total;
+                        if (!im->pinned) {
+                            im->pinned = true;
+                            im->pinnedContentKey = im->contentKey;
+                            im->pinnedSize = im->size;
+                            im->pinnedIdentityEncoding =
+                                identityContentEncoding(meta.contentEncoding);
+                            im->pinnedStrength =
+                                im->origin.empty()
+                                    ? media::IdentityStrength::Unknown
+                                    : strongValidator(im->etag)
+                                          ? media::IdentityStrength::Verified
+                                          : im->size >= 0 ? media::IdentityStrength::Uncertain
+                                                          : media::IdentityStrength::Unknown;
+                            if (im->pinnedStrength == media::IdentityStrength::Verified)
+                                im->pinnedEtag = im->etag;
+                        }
+                        // Qualification windows: three consecutive clean
+                        // sequential 206s in the current read epoch. The
+                        // initial probe/open window never counts; retries and
+                        // non-sequential reads reset the streak.
+                        if (im->strict && countQualification) {
+                            const bool clean = !hadTransient && attempts == 1 &&
+                                               im->expectedSequentialStart == start;
+                            if (clean) im->policy.noteCleanSequentialWindow();
+                            else if (im->expectedSequentialStart < 0 ||
+                                     start <= im->expectedSequentialStart)
+                                im->policy.noteUncleanWindow();
+                        }
+                        if (im->expectedSequentialStart < 0 ||
+                            start <= im->expectedSequentialStart)
+                            im->expectedSequentialStart = info.end + 1;
+                        // Throughput evidence: one sample per validated
+                        // transfer, the average over the last kRollingWindows.
+                        im->stats.bytesTransferred += (uint64_t)rangeLen;
+                        im->stats.windows++;
+                        im->stats.consecutiveFailures = 0;
+                        im->rolling[im->rollingNext] = {
+                            (uint64_t)rangeLen,
+                            (uint64_t)std::max<int64_t>(0, elapsed)};
+                        im->rollingNext = (im->rollingNext + 1) % kRollingWindows;
+                        if (im->rollingCount < kRollingWindows) im->rollingCount++;
+                        uint64_t rollingBytes = 0;
+                        uint64_t rollingNs = 0;
+                        for (size_t i = 0; i < im->rollingCount; ++i) {
+                            rollingBytes += im->rolling[i].first;
+                            rollingNs += im->rolling[i].second;
+                        }
+                        im->stats.rollingWindows = im->rollingCount;
+                        im->stats.averageBytesPerSecond =
+                            rollingNs == 0 ? 0.0
+                                           : (double)rollingBytes * 1e9 / (double)rollingNs;
+                        im->stats.windowBytes = kWindow;
+                    } else {
+                        im->stats.lane2Windows++;
+                        im->stats.lane2BytesTransferred += (uint64_t)rangeLen;
+                        im->lastAuxiliaryStatus = 206;
                     }
-                    // Throughput evidence: one sample per validated transfer,
-                    // the average over the last kRollingWindows.
-                    im->stats.bytesTransferred += (uint64_t)rangeLen;
-                    im->stats.windows++;
-                    im->stats.consecutiveFailures = 0;
-                    im->rolling[im->rollingNext] = {
-                        (uint64_t)rangeLen,
-                        (uint64_t)std::max<int64_t>(0, elapsed)};
-                    im->rollingNext = (im->rollingNext + 1) % kRollingWindows;
-                    if (im->rollingCount < kRollingWindows) im->rollingCount++;
-                    uint64_t rollingBytes = 0;
-                    uint64_t rollingNs = 0;
-                    for (size_t i = 0; i < im->rollingCount; ++i) {
-                        rollingBytes += im->rolling[i].first;
-                        rollingNs += im->rolling[i].second;
-                    }
-                    im->stats.rollingWindows = im->rollingCount;
-                    im->stats.averageBytesPerSecond =
-                        rollingNs == 0 ? 0.0 : (double)rollingBytes * 1e9 / (double)rollingNs;
-                    im->stats.windowBytes = kWindow;
                     if (im->liveRenewal && im->renewal) {
                         ether::DirectPlayRangeValidation v;
                         v.ok = true;
@@ -1208,15 +1479,20 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     // lastError describes the most recent transfer: a later
                     // success clears it, so a stale failure cannot turn a genuine
                     // end of input into a fault.
-                    im->lastError.clear();
+                    if (!auxiliary) im->lastError.clear();
                     return 0;
             }
             if (transient) {
+                if (auxiliary) return auxPark((int)http, transientReason);
+                hadTransient = true;
                 im->stats.transientFailures++;
                 im->stats.consecutiveFailures++;
                 im->stats.lastTransientStatus = http > 0 ? (int)http : 0;
                 const int64_t shift = std::min(attempts - 1, 4);
                 delayMs = std::min<int64_t>(kBackoffBaseMs << shift, kBackoffCapMs);
+                const int64_t retryAfter = retryAfterMs(meta.retryAfter);
+                if (retryAfter > delayMs) delayMs = retryAfter;
+                if (delayMs > 60LL * 1000) delayMs = 60LL * 1000;
                 const int64_t budgetLeft = retryDeadline - steadyNs();
                 if (attempts >= kMaxAttempts || budgetLeft <= delayMs * 1000 * 1000LL) {
                     // A 400 on a later window of a stream that was accepted
@@ -1235,18 +1511,45 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             }
         }
         if (!transient) return AVERROR(EIO);
+        if (auxiliary) return kAuxiliaryParked;
         // Backoff wait: interrupted promptly by the attempt's stop token, by an
         // abort (a seek superseding this window) or by close(). The wait is
         // sliced so a stop request wakes even when nothing notifies the cv.
         {
             std::unique_lock<std::mutex> lk(im->m);
+            // Retry-After and retry backoff never extend the one monotonic
+            // refill deadline: a live refill clamps the wait to the deadline
+            // and re-checks it on every slice.
+            int64_t boundedDelayMs = delayMs;
+            if (im->liveRenewal && im->renewal && im->control &&
+                im->control->refillActive()) {
+                const int64_t remaining =
+                    im->control->refillDeadlineNs() - liveNowNs(im);
+                if (remaining <= 0) {
+                    if (!syncRefillDeadlineLocked(im, liveNowNs(im))) {
+                        error = im->lastError;
+                        return AVERROR(EIO);
+                    }
+                } else {
+                    const int64_t remainingMs = (remaining + 999999) / 1000000;
+                    if (boundedDelayMs > remainingMs) boundedDelayMs = remainingMs;
+                }
+            }
             const auto deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(delayMs);
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(boundedDelayMs);
             const auto interrupted = [&] {
-                return im->stop.stop_requested() || im->abortTransfer.load() ||
-                       im->shutdown || token != im->windowToken;
+                return im->stop.stop_requested() || abortFlag->load() ||
+                       im->shutdown || token != im->windowToken ||
+                       (auxiliary && jobEpoch != im->readEpoch);
             };
             while (!interrupted()) {
+                if (im->liveRenewal && im->renewal && im->control &&
+                    im->control->refillActive()) {
+                    if (!syncRefillDeadlineLocked(im, liveNowNs(im))) {
+                        error = im->lastError;
+                        return AVERROR(EIO);
+                    }
+                }
                 const auto now = std::chrono::steady_clock::now();
                 if (now >= deadline) break;
                 const auto slice =
@@ -1311,9 +1614,17 @@ static ether::DirectPlayRangeValidation probeCandidate(
         if (rem <= 0) return fail("REFILL_TIMEOUT");
         timeoutMs = std::min<int64_t>(timeoutMs, (rem + 999999) / 1000000);
     }
+    FetchOptions fetchOpts;
+    fetchOpts.strict = true;
+    fetchOpts.ranged = true;
+    fetchOpts.hasGrant = im->hasGrant;
+    fetchOpts.secure = RangeAvio::secureLocator(candidate.mediaUrl);
+    fetchOpts.pinnedEtag = candidate.strongEtag;
+    fetchOpts.hasIfMatchOverride = true;
+    fetchOpts.ifMatchOverride = candidate.strongEtag;
     const FetchOutcome outcome =
-        fetch(im, candidate.mediaUrl, offset, end, got, http, meta, detail, effective,
-              control, timeoutMs, &candidate.strongEtag);
+        fetch(im->easy, fetchOpts, candidate.mediaUrl, offset, end, got, http, meta, detail,
+              effective, control, timeoutMs);
     if (control.stop.stop_requested()) return fail("CANCELLED");
     if (outcome == FetchOutcome::Cancelled) {
         return fail(im->probeAbort.load() ? "PROBE_SUPERSEDED" : "CANCELLED");
@@ -1361,6 +1672,8 @@ static ether::DirectPlayRangeValidation probeCandidate(
     v.effectiveUrl = effective;
     return v;
 }
+
+static void cancelAuxLocked(RangeImpl* im);
 
 // Service one active renewal operation on the owning prefetch thread until it
 // rotates, fails terminally or is cancelled. A seek during renewal keeps the
@@ -1479,13 +1792,21 @@ static int driveLiveRenewal(RangeImpl* im, std::stop_token stop) {
                     im->pinnedEtag = cand.strongEtag;
                 }
                 // Atomic rotation: preserve only committed/validated window
-                // bytes; discard uncommitted old-generation read-ahead.
+                // bytes; discard uncommitted old-generation read-ahead across
+                // both lanes. Locked attempts stay locked (v1: token rotation
+                // never reopens a comparable sample failure).
                 im->ready = false;
                 im->readyBody.clear();
                 im->readyError = 0;
                 im->readyDetail.clear();
+                cancelAuxLocked(im);
+                im->policy.onTokenRotation();
+                im->expectedSequentialStart = im->renewal->firstMissingByte();
+                im->policyLastNowNs = 0;
                 im->grantFailure.clear();
                 im->grantTerminal = false;
+                im->transportTerminal = false;
+                im->transportTerminalError.clear();
                 im->expirySignal = false;
                 im->probeAttempted = false;
                 im->pendingCandidate.reset();
@@ -1499,6 +1820,319 @@ static int driveLiveRenewal(RangeImpl* im, std::stop_token stop) {
                 // and re-probe at the current first missing byte.
                 im->probeAttempted = false;
             }
+        }
+    }
+}
+
+// ---- Adaptive two-lane helpers (all called with im->m held unless noted) ----
+
+static RangeAvio::PlaybackTransportControl::Activity currentActivity(RangeImpl* im) {
+    if (im->transportConfig.control) return im->transportConfig.control->activity();
+    RangeAvio::PlaybackTransportControl::Activity a;
+    a.readDemandActive = true;
+    return a;
+}
+
+static uint64_t cacheUsedLocked(RangeImpl* im, uint64_t externalRetainedBytes) {
+    uint64_t used = im->window.size();
+    for (const auto& q : im->ahead) used += q.body.size();
+    for (const auto& p : im->pendingWindows) used += p.second.size();
+    for (const auto& r : im->reservedRanges) {
+        if (r.second.end >= r.second.start)
+            used += static_cast<uint64_t>(r.second.end - r.second.start + 1);
+    }
+    used += externalRetainedBytes;
+    return used;
+}
+
+static int64_t contiguousEndLocked(RangeImpl* im) {
+    int64_t end = im->pos;
+    if (!im->window.empty() && im->pos >= im->windowPos &&
+        im->pos < im->windowPos + static_cast<int64_t>(im->window.size())) {
+        end = im->windowPos + static_cast<int64_t>(im->window.size());
+    } else if (!im->window.empty()) {
+        end = im->windowPos + static_cast<int64_t>(im->window.size());
+    } else {
+        end = im->pos;
+    }
+    if (!im->ahead.empty())
+        end = im->ahead.back().start + static_cast<int64_t>(im->ahead.back().body.size());
+    return end;
+}
+
+static int64_t runwayLocked(RangeImpl* im) {
+    int64_t end = contiguousEndLocked(im);
+    if (im->size >= 0 && end > im->size) end = im->size;
+    if (end <= im->pos) return 0;
+    return end - im->pos;
+}
+
+static int64_t earliestUncoveredLocked(RangeImpl* im) {
+    int64_t cursor = contiguousEndLocked(im);
+    for (;;) {
+        auto pit = im->pendingWindows.find(cursor);
+        if (pit != im->pendingWindows.end()) {
+            cursor += static_cast<int64_t>(pit->second.size());
+            continue;
+        }
+        bool advanced = false;
+        for (const auto& entry : im->reservedRanges) {
+            const RangeImpl::ReservedRange& r = entry.second;
+            if (r.start == cursor) {
+                cursor = r.end + 1;
+                advanced = true;
+                break;
+            }
+            if (r.start > cursor) break;
+        }
+        if (!advanced) return cursor;
+    }
+}
+
+static void drainPendingLocked(RangeImpl* im) {
+    bool changed = false;
+    for (;;) {
+        const int64_t end = contiguousEndLocked(im);
+        auto it = im->pendingWindows.find(end);
+        if (it == im->pendingWindows.end()) break;
+        RangeImpl::QueuedWindow w;
+        w.start = end;
+        w.body = std::move(it->second);
+        im->pendingWindows.erase(it);
+        const uint64_t len = static_cast<uint64_t>(w.body.size());
+        im->ahead.push_back(std::move(w));
+        im->contiguousValidatedBytes += len;
+        if (im->liveRenewal && im->renewal)
+            im->renewal->advanceFirstMissingByte(end + static_cast<int64_t>(len));
+        changed = true;
+    }
+    if (changed) im->cv.notify_all();
+}
+
+static void refreshPolicyStatsLocked(RangeImpl* im,
+                                     uint64_t externalRetainedBytes = 0) {
+    const AdaptiveTransportPolicy::Snapshot snap = im->policy.snapshot();
+    im->stats.transportMode = transportModeName(snap.mode);
+    im->stats.lane2State = snap.laneState;
+    im->stats.parallelReadActive = snap.parallelReadActive;
+    im->stats.parallelReadLabel = snap.parallelReadLabel;
+    im->stats.observedBytesPerSecond = snap.observedBytesPerSecond;
+    im->stats.singleLaneSampleBytesPerSecond = snap.singleLaneSampleBytesPerSecond;
+    im->stats.dualLaneSampleBytesPerSecond = snap.dualLaneSampleBytesPerSecond;
+    im->stats.singleLaneSamples = snap.singleLaneSamples;
+    im->stats.dualLaneSamples = snap.dualLaneSamples;
+    im->stats.cleanSequentialWindows = snap.cleanSequentialWindows;
+    im->stats.lane2Opens = snap.lane2Opens;
+    im->stats.lane2Keeps = snap.lane2Keeps;
+    im->stats.lane2Locks = snap.lane2Locks;
+    im->stats.lane2Parks = snap.lane2Parks;
+    im->stats.lastLane2Reason = snap.lastReason;
+    im->stats.lastSampleResult = snap.lastSampleResult;
+    im->stats.cacheUsedBytes = cacheUsedLocked(im, externalRetainedBytes);
+    im->stats.cacheCeilingBytes =
+        static_cast<uint64_t>(im->policy.cacheCeilingBytes() > 0
+                                  ? im->policy.cacheCeilingBytes()
+                                  : kAdaptiveSharedCacheCeilingBytes);
+    im->stats.lastAuxiliaryStatus = im->lastAuxiliaryStatus;
+    im->stats.contiguousValidatedBytes = im->contiguousValidatedBytes;
+    im->stats.totalBytes = im->size;
+}
+
+// Feed the policy only real active demand time and contiguous validated bytes.
+// Paused/seeking/near-EOF/renewal/cache-full intervals are never counted; if
+// lane 2 was active, such an interruption parks it without a win/loss.
+static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
+    const auto act = currentActivity(im);
+    AdaptiveTransportPolicy::Context ctx;
+    ctx.readDemandActive = act.readDemandActive;
+    ctx.paused = act.paused;
+    ctx.seeking = act.seeking;
+    ctx.nearEof = act.nearEof ||
+                  (im->size >= 0 && im->pos >= 0 &&
+                   im->size - im->pos <= 2LL * kWindow);
+    ctx.renewing = im->liveRenewal && im->renewal && im->renewal->renewalInFlight();
+    ctx.estimatedForwardDemandBytesPerSecond =
+        act.estimatedForwardDemandBytesPerSecond > 0.0
+            ? act.estimatedForwardDemandBytesPerSecond
+            : im->transportConfig.estimatedForwardDemandBytesPerSecond;
+    ctx.lowWaterBytes = im->transportConfig.lowWaterBytes;
+    ctx.cacheUsedBytes = cacheUsedLocked(im, act.externalRetainedBytes);
+    ctx.windowBytes = static_cast<uint64_t>(kWindow);
+    ctx.cacheFull = ctx.cacheUsedBytes >=
+                    static_cast<uint64_t>(im->policy.cacheCeilingBytes());
+    ctx.runwayBytes = runwayLocked(im);
+    im->policy.setContext(ctx);
+
+    if (im->policyLastNowNs == 0) {
+        im->policyLastNowNs = now;
+        im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+        im->policyLastWaitNs = im->firstHoleWaitNs;
+        im->policyLastRebuffers = act.rebufferCount;
+    }
+    int64_t dt = now - im->policyLastNowNs;
+    if (dt < 0) dt = 0;
+    const bool active = ctx.readDemandActive && !ctx.paused && !ctx.seeking &&
+                        !ctx.nearEof && !ctx.renewing && !ctx.cacheFull;
+    if (dt > 0) {
+        if (active) {
+            const uint64_t bytes =
+                im->contiguousValidatedBytes >= im->policyLastContiguousBytes
+                    ? im->contiguousValidatedBytes - im->policyLastContiguousBytes
+                    : 0;
+            const int64_t waitNs =
+                im->firstHoleWaitNs >= im->policyLastWaitNs
+                    ? static_cast<int64_t>(im->firstHoleWaitNs - im->policyLastWaitNs)
+                    : 0;
+            const uint64_t reb =
+                act.rebufferCount >= im->policyLastRebuffers
+                    ? act.rebufferCount - im->policyLastRebuffers
+                    : 0;
+            im->policy.observeActiveSlice(dt, bytes, waitNs, reb, now);
+        } else {
+            if (im->policy.lane2Active()) im->policy.onSampleInterrupted(now);
+            im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+            im->policyLastWaitNs = im->firstHoleWaitNs;
+            im->policyLastRebuffers = act.rebufferCount;
+        }
+        im->policyLastNowNs = now;
+        if (active) {
+            im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+            im->policyLastWaitNs = im->firstHoleWaitNs;
+            im->policyLastRebuffers = act.rebufferCount;
+        }
+    }
+    refreshPolicyStatsLocked(im, act.externalRetainedBytes);
+}
+
+// Cancel/fence the auxiliary lane and discard out-of-order bytes when the
+// policy leaves Parallel (or on seek/renewal/park/lock). The current window and
+// already-contiguous validated bytes stay.
+static void cancelAuxLocked(RangeImpl* im) {
+    if (im->auxRequest.abort) im->auxRequest.abort->store(true);
+    im->auxActiveJobId = 0;
+    im->auxRequest.valid = false;
+    im->auxJobReady = false;
+    for (auto it = im->reservedRanges.begin(); it != im->reservedRanges.end();) {
+        if (it->second.auxiliary) it = im->reservedRanges.erase(it);
+        else ++it;
+    }
+    im->pendingWindows.clear();
+    im->cv.notify_all();
+}
+
+static void enforcePolicyStateLocked(RangeImpl* im) {
+    if (im->policy.state() != AdaptiveTransportPolicy::State::Parallel) {
+        const bool hadAux = im->auxInFlight || im->auxRequest.valid || im->auxJobReady;
+        if (hadAux || !im->pendingWindows.empty()) cancelAuxLocked(im);
+    }
+}
+
+static void lane2Main(RangeImpl* im);
+
+static bool enterParallelLocked(RangeImpl* im, int64_t now) {
+    if (im->parallelQueue) return true;
+    if (!im->policy.lane2Active()) return false;
+    int64_t end = im->pos;
+    if (!im->window.empty() && im->pos >= im->windowPos &&
+        im->pos <= im->windowPos + static_cast<int64_t>(im->window.size()))
+        end = im->windowPos + static_cast<int64_t>(im->window.size());
+    if (im->ready && im->readyError == 0 && im->readyStart == end) {
+        RangeImpl::QueuedWindow q;
+        q.start = im->readyStart;
+        q.body = std::move(im->readyBody);
+        im->ahead.push_back(std::move(q));
+    }
+    im->ready = false;
+    im->readyStart = -1;
+    im->readyBody.clear();
+    im->readyError = 0;
+    im->readyDetail.clear();
+    im->wantStart = -1;
+    im->inFlight = false;
+    im->parallelQueue = true;
+    if (!im->lane2ThreadStarted) {
+        im->lane2ThreadStarted = true;
+        im->lane2Stop = false;
+        im->lane2Thread = std::thread([im] { lane2Main(im); });
+    }
+    im->policyLastNowNs = now;
+    im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+    im->policyLastWaitNs = im->firstHoleWaitNs;
+    im->policyLastRebuffers = currentActivity(im).rebufferCount;
+    im->cv.notify_all();
+    return true;
+}
+
+static void lane2Main(RangeImpl* im) {
+    for (;;) {
+        RangeImpl::AuxJob job;
+        {
+            std::unique_lock<std::mutex> lk(im->m);
+            im->cv.wait(lk, [&] {
+                return im->shutdown || im->lane2Stop || im->auxJobReady;
+            });
+            if (im->shutdown || im->lane2Stop) break;
+            if (!im->auxJobReady || !im->auxRequest.valid) {
+                im->auxJobReady = false;
+                continue;
+            }
+            job = im->auxRequest;
+            im->auxJobReady = false;
+            im->auxInFlight = true;
+            im->auxActiveJobId = job.jobId;
+        }
+        std::vector<uint8_t> body;
+        std::string error;
+        int64_t retryAfter = 0;
+        int auxStatus = 0;
+        FetchSnapshot snap;
+        snap.url = job.url;
+        snap.secure = job.secure;
+        snap.strict = job.strict;
+        snap.ranged = job.ranged;
+        snap.hasGrant = job.hasGrant;
+        snap.pinnedEtag = job.pinnedEtag;
+        snap.generation = job.generation;
+        const int rc = fetchAndValidate(im, job.start, job.token, body, error,
+                                        true /*countQualification*/, true /*auxiliary*/,
+                                        job.epoch, &im->easy2,
+                                        job.abort ? job.abort.get() : nullptr, &snap,
+                                        &retryAfter, &auxStatus);
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            const int64_t now = liveNowNs(im);
+            const bool stillCurrent = im->auxActiveJobId == job.jobId;
+            if (stillCurrent) im->auxActiveJobId = 0;
+            for (auto it = im->reservedRanges.begin(); it != im->reservedRanges.end();) {
+                if (it->second.auxiliary && it->second.jobId == job.jobId)
+                    it = im->reservedRanges.erase(it);
+                else
+                    ++it;
+            }
+            im->auxInFlight = false;
+            const bool epochCurrent =
+                job.token == im->windowToken && job.epoch == im->readEpoch;
+            if (stillCurrent && !im->shutdown && !im->grantTerminal &&
+                !im->transportTerminal && epochCurrent) {
+                if (rc == 0) {
+                    im->pendingWindows[job.start] = std::move(body);
+                    drainPendingLocked(im);
+                } else if (rc == kAuxiliaryParked) {
+                    im->lastAuxiliaryStatus = auxStatus;
+                    im->policy.onAuxiliaryFailure(auxStatus == 429 || retryAfter > 0,
+                                                  retryAfter, now);
+                    enforcePolicyStateLocked(im);
+                } else if (rc == kRenewalDeferred) {
+                    im->expirySignal = true;
+                } else if (rc == AVERROR_EXIT) {
+                    // Fenced/stale completion: discard silently.
+                } else {
+                    // Terminal identity/412/auth/host failure: fetchAndValidate
+                    // already recorded the typed reason and stopped the reader.
+                }
+            }
+            refreshPolicyStatsLocked(im, currentActivity(im).externalRetainedBytes);
+            im->cv.notify_all();
         }
     }
 }
@@ -1536,10 +2170,16 @@ static int serviceLiveRenewal(RangeImpl* im, std::stop_token stop) {
                 needRequest = !d.alreadyInFlight;
                 // Discard uncommitted old-generation read-ahead bytes at once;
                 // only previously validated committed window bytes survive.
+                // Both lanes are fenced; the old generation cannot publish
+                // anything after this point.
                 im->ready = false;
                 im->readyBody.clear();
                 im->readyError = 0;
                 im->readyDetail.clear();
+                cancelAuxLocked(im);
+                im->policy.beginRenewal();
+                im->expectedSequentialStart = committedEnd;
+                im->policyLastNowNs = 0;
                 publishLiveStatusLocked(im, true);
                 shouldDrive = true;
             }
@@ -1564,32 +2204,251 @@ static int serviceLiveRenewal(RangeImpl* im, std::stop_token stop) {
     return 0;
 }
 
+// One iteration of the parallel scheduler: at most two ranges in flight
+// (primary lane + auxiliary lane), bounded lookahead and shared RAM cache
+// accounting; contiguous validated bytes only are published in order.
+static void parallelPrefetchStep(RangeImpl* im, std::stop_token stop) {
+    constexpr int kMaxLookaheadWindows = 4;
+    int64_t pStart = -1, pEnd = -1;
+    uint64_t pJobId = 0, pToken = 0, pEpoch = 0;
+    bool launchAux = false;
+    RangeImpl::AuxJob auxJob;
+    {
+        std::unique_lock<std::mutex> lk(im->m);
+        auto hasWork = [&] {
+            if (im->shutdown || stop.stop_requested() || im->grantTerminal ||
+                im->transportTerminal)
+                return true;
+            if (im->liveRenewal && im->renewal &&
+                (im->renewal->renewalInFlight() || renewalDueLocked(im, liveNowNs(im))))
+                return true;
+            if (im->size >= 0 && earliestUncoveredLocked(im) >= im->size) return false;
+            const int lookahead = static_cast<int>(im->ahead.size() +
+                                                   im->pendingWindows.size() +
+                                                   im->reservedRanges.size());
+            if (lookahead >= kMaxLookaheadWindows) return false;
+            const auto act = currentActivity(im);
+            const uint64_t used = cacheUsedLocked(im, act.externalRetainedBytes);
+            const int64_t target = earliestUncoveredLocked(im);
+            const int64_t len = (im->size >= 0)
+                                    ? std::min<int64_t>(kWindow, im->size - target)
+                                    : kWindow;
+            if (len <= 0) return false;
+            if (lookahead > 0 &&
+                used + static_cast<uint64_t>(len) >
+                    static_cast<uint64_t>(im->policy.cacheCeilingBytes()))
+                return false;
+            return true;
+        };
+        if (!hasWork()) {
+            const auto deadline =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(20);
+            while (!hasWork()) {
+                if (im->policy.autoEnabled() && im->policy.eligible() &&
+                    !im->policy.locked()) {
+                    if (im->cv.wait_until(lk, deadline) == std::cv_status::timeout) break;
+                } else {
+                    im->cv.wait(lk);
+                }
+            }
+        }
+        if (im->shutdown || stop.stop_requested() || im->grantTerminal ||
+            im->transportTerminal)
+            return;
+        if (im->liveRenewal && im->renewal &&
+            (im->renewal->renewalInFlight() || renewalDueLocked(im, liveNowNs(im))))
+            return;
+        int64_t now = liveNowNs(im);
+        adaptiveTickLocked(im, now);
+        enforcePolicyStateLocked(im);
+        if ((im->policy.state() == AdaptiveTransportPolicy::State::Parked ||
+             im->policy.state() == AdaptiveTransportPolicy::State::Backoff) &&
+            im->policy.shouldOpenLane2(now)) {
+            im->policy.onLane2Opened(now);
+        }
+        enforcePolicyStateLocked(im);
+        const auto act = currentActivity(im);
+        uint64_t used = cacheUsedLocked(im, act.externalRetainedBytes);
+        const uint64_t ceiling =
+            static_cast<uint64_t>(im->policy.cacheCeilingBytes());
+        int lookahead = static_cast<int>(im->ahead.size() + im->pendingWindows.size() +
+                                         im->reservedRanges.size());
+        int64_t target = earliestUncoveredLocked(im);
+        if (im->size < 0 || target < im->size) {
+            int64_t end = 0;
+            if (!addChecked(target, kWindow - 1, end)) {
+                if (im->size >= 0) end = im->size - 1;
+                else end = target;
+            }
+            if (im->size >= 0 && end >= im->size) end = im->size - 1;
+            if (end >= target && lookahead < kMaxLookaheadWindows) {
+                const int64_t len = end - target + 1;
+                const bool roomPrimary =
+                    used + static_cast<uint64_t>(len) <= ceiling || lookahead == 0;
+                if (roomPrimary) {
+                    bool wantAux = im->policy.lane2Active() && !im->auxInFlight &&
+                                   !im->auxJobReady && im->pendingWindows.empty() &&
+                                   im->reservedRanges.empty() && lookahead + 2 <= kMaxLookaheadWindows &&
+                                   end == target + kWindow - 1 && end + 1 < im->size;
+                    int64_t aStart = end + 1;
+                    int64_t aEnd = aStart;
+                    if (wantAux) {
+                        aEnd = std::min<int64_t>(aStart + kWindow - 1, im->size - 1);
+                        const uint64_t auxLen = static_cast<uint64_t>(aEnd - aStart + 1);
+                        if (used + static_cast<uint64_t>(len) + auxLen > ceiling) {
+                            im->policy.onPressure("cache_full", now);
+                            enforcePolicyStateLocked(im);
+                            wantAux = false;
+                        }
+                    }
+                    pStart = target;
+                    pEnd = end;
+                    pJobId = ++im->nextJobId;
+                    pToken = im->windowToken;
+                    pEpoch = im->readEpoch;
+                    im->abortTransfer.store(false);
+                    im->reservedRanges[pStart] =
+                        RangeImpl::ReservedRange{pStart, pEnd, false, pJobId};
+                    if (wantAux) {
+                        const uint64_t aJobId = ++im->nextJobId;
+                        im->reservedRanges[aStart] =
+                            RangeImpl::ReservedRange{aStart, aEnd, true, aJobId};
+                        auxJob.valid = true;
+                        auxJob.jobId = aJobId;
+                        auxJob.start = aStart;
+                        auxJob.end = aEnd;
+                        auxJob.token = pToken;
+                        auxJob.epoch = pEpoch;
+                        auxJob.generation =
+                            (im->liveRenewal && im->renewal)
+                                ? im->renewal->grantGeneration()
+                                : 0;
+                        auxJob.url = im->url;
+                        auxJob.secure = RangeAvio::secureLocator(im->url);
+                        auxJob.strict = im->strict;
+                        auxJob.ranged = im->ranged;
+                        auxJob.hasGrant = im->hasGrant;
+                        auxJob.pinnedEtag = im->etag;
+                        auxJob.abort = std::make_shared<std::atomic<bool>>(false);
+                        im->auxRequest = auxJob;
+                        im->auxJobReady = true;
+                        launchAux = true;
+                    }
+                    used += static_cast<uint64_t>(len) +
+                            (wantAux ? static_cast<uint64_t>(aEnd - aStart + 1) : 0);
+                    (void)used;
+                    lookahead++;
+                }
+            }
+        }
+        if (pStart < 0) {
+            // No dispatchable job now (lookahead/cache full or near EOF). Wait
+            // briefly for the reader to consume a window or a policy tick.
+            if (!im->shutdown && !stop.stop_requested() && !im->grantTerminal &&
+                !im->transportTerminal)
+                im->cv.wait_for(lk, std::chrono::milliseconds(10));
+            refreshPolicyStatsLocked(im, act.externalRetainedBytes);
+        }
+    }
+    if (launchAux) im->cv.notify_all();
+    if (pStart < 0) return;
+
+    std::vector<uint8_t> body;
+    std::string detail;
+    const int rc = fetchAndValidate(im, pStart, pToken, body, detail,
+                                    true /*countQualification*/, false /*auxiliary*/,
+                                    pEpoch, &im->easy, nullptr, nullptr, nullptr, nullptr);
+    const int64_t now = liveNowNs(im);
+    {
+        std::lock_guard<std::mutex> lk(im->m);
+        for (auto it = im->reservedRanges.begin(); it != im->reservedRanges.end();) {
+            if (!it->second.auxiliary && it->second.jobId == pJobId)
+                it = im->reservedRanges.erase(it);
+            else
+                ++it;
+        }
+        if (rc == 0 && pToken == im->windowToken && pEpoch == im->readEpoch &&
+            !im->grantTerminal && !im->transportTerminal) {
+            im->pendingWindows[pStart] = std::move(body);
+            drainPendingLocked(im);
+        } else if (rc == kRenewalDeferred) {
+            // Next iteration services the single-flight renewal first.
+        } else if (rc == AVERROR_EXIT) {
+            // Seek/cancellation fenced this completion.
+        } else if (rc < 0) {
+            if (!im->grantTerminal) {
+                im->transportTerminal = true;
+                im->transportTerminalError = im->lastError;
+            }
+            im->ahead.clear();
+            im->pendingWindows.clear();
+            cancelAuxLocked(im);
+        }
+        adaptiveTickLocked(im, now);
+        enforcePolicyStateLocked(im);
+        const auto act = currentActivity(im);
+        refreshPolicyStatsLocked(im, act.externalRetainedBytes);
+        im->cv.notify_all();
+    }
+}
+
 // The read-ahead worker: fetch the window the reader asked for while the
-// reader consumes the current one. It never runs two transfers at once (one
-// easy handle), and a seek advances `windowToken` so a superseded result is
-// discarded instead of being published under the new position.
+// reader consumes the current one. Every attempt starts here on one lane; only
+// after the adaptive policy qualifies does it switch to the parallel queue.
 static void prefetchMain(RangeImpl* im, std::stop_token stop) {
     for (;;) {
+        if (im->shutdown || stop.stop_requested()) return;
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            if (im->grantTerminal || im->transportTerminal) return;
+        }
         if (im->liveRenewal && im->renewal) {
             const int rr = serviceLiveRenewal(im, stop);
             if (rr < 0) return;
+        }
+        if (im->parallelQueue) {
+            parallelPrefetchStep(im, stop);
+            continue;
         }
         int64_t start = -1;
         uint64_t token = 0;
         {
             std::unique_lock<std::mutex> lk(im->m);
-            if (im->liveRenewal) {
+            const bool adaptiveWake =
+                im->policy.autoEnabled() && im->policy.eligible() &&
+                !im->policy.locked();
+            if (im->liveRenewal || adaptiveWake) {
                 im->cv.wait_for(lk, std::chrono::milliseconds(20), [&] {
                     return im->shutdown || stop.stop_requested() || im->grantTerminal ||
+                           im->transportTerminal ||
                            (im->wantStart >= 0 && !im->ready && !im->inFlight);
                 });
             } else {
                 im->cv.wait(lk, [&] {
                     return im->shutdown || stop.stop_requested() ||
+                           im->grantTerminal || im->transportTerminal ||
                            (im->wantStart >= 0 && !im->ready && !im->inFlight);
                 });
             }
-            if (im->shutdown || stop.stop_requested() || im->grantTerminal) return;
+            if (im->shutdown || stop.stop_requested() || im->grantTerminal ||
+                im->transportTerminal)
+                return;
+            if (adaptiveWake) {
+                adaptiveTickLocked(im, liveNowNs(im));
+                enforcePolicyStateLocked(im);
+                if (!im->parallelQueue &&
+                    (im->policy.state() == AdaptiveTransportPolicy::State::Parked ||
+                     im->policy.state() == AdaptiveTransportPolicy::State::Backoff) &&
+                    im->policy.shouldOpenLane2(liveNowNs(im))) {
+                    im->policy.onLane2Opened(liveNowNs(im));
+                    enforcePolicyStateLocked(im);
+                    if (enterParallelLocked(im, liveNowNs(im))) continue;
+                }
+                if (im->liveRenewal && im->renewal &&
+                    (im->renewal->renewalInFlight() ||
+                     renewalDueLocked(im, liveNowNs(im))))
+                    continue;
+            }
             if (!(im->wantStart >= 0 && !im->ready && !im->inFlight)) continue;
             start = im->wantStart;
             token = im->wantToken;
@@ -1608,7 +2467,12 @@ static void prefetchMain(RangeImpl* im, std::stop_token stop) {
         {
             std::lock_guard<std::mutex> lk(im->m);
             im->inFlight = false;
-            if (!im->shutdown && token == im->windowToken && !im->grantTerminal) {
+            if (!im->shutdown && token == im->windowToken && !im->grantTerminal &&
+                !im->transportTerminal && rc == 0) {
+                im->contiguousValidatedBytes += body.size();
+            }
+            if (!im->shutdown && token == im->windowToken && !im->grantTerminal &&
+                !im->transportTerminal) {
                 im->ready = true;
                 im->readyStart = start;
                 im->readyBody = std::move(body);
@@ -1617,6 +2481,12 @@ static void prefetchMain(RangeImpl* im, std::stop_token stop) {
                 // The window is owed to the reader now; the reader schedules the
                 // successor when it adopts this one. A failure is never refetched.
                 im->wantStart = -1;
+            }
+            if (im->policy.autoEnabled() && im->policy.eligible()) {
+                adaptiveTickLocked(im, liveNowNs(im));
+                enforcePolicyStateLocked(im);
+                refreshPolicyStatsLocked(
+                    im, currentActivity(im).externalRetainedBytes);
             }
         }
         im->cv.notify_all();
@@ -1646,7 +2516,33 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
                 im->lastError = "cancelled";
                 return AVERROR_EXIT;
             }
-            if (im->grantTerminal) return AVERROR(EIO);
+            if (im->grantTerminal || im->transportTerminal) {
+                if (im->lastError.empty()) im->lastError = im->transportTerminalError;
+                return AVERROR(EIO);
+            }
+            if (im->parallelQueue) {
+                adaptiveTickLocked(im, liveNowNs(im));
+                enforcePolicyStateLocked(im);
+                if (!im->ahead.empty() && im->ahead.front().start == im->pos) {
+                    RangeImpl::QueuedWindow q = std::move(im->ahead.front());
+                    im->ahead.pop_front();
+                    im->window = std::move(q.body);
+                    im->windowPos = q.start;
+                    im->stats.prefetchedWindows++;
+                    im->cv.notify_all();
+                    break;
+                }
+                if (!im->ahead.empty() && im->ahead.front().start < im->pos) {
+                    im->ahead.pop_front();
+                    continue;
+                }
+                im->cv.notify_all();
+                const int64_t blockBegan = steadyNs();
+                im->cv.wait_for(lk, std::chrono::milliseconds(100));
+                im->firstHoleWaitNs +=
+                    static_cast<uint64_t>(std::max<int64_t>(0, steadyNs() - blockBegan));
+                continue;
+            }
             if (im->ready) {
                 if (im->readyStart == im->pos) {
                     im->window = std::move(im->readyBody);
@@ -1675,16 +2571,26 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
                 im->wantToken = im->windowToken;
                 im->cv.notify_all();
             }
+            const int64_t blockBegan = steadyNs();
             im->cv.wait_for(lk, std::chrono::milliseconds(100));
+            im->firstHoleWaitNs +=
+                static_cast<uint64_t>(std::max<int64_t>(0, steadyNs() - blockBegan));
         }
         im->stats.waitNs += (uint64_t)std::max<int64_t>(0, steadyNs() - waitBegan);
-        // Prefetch the successor while this window is consumed.
-        if (im->size < 0 || im->windowPos + (int64_t)im->window.size() < im->size) {
-            im->wantStart = im->windowPos + (int64_t)im->window.size();
-            im->wantToken = im->windowToken;
-            im->cv.notify_all();
-        } else {
-            im->wantStart = -1;
+        // Prefetch the successor while this window is consumed (single-lane
+        // path only; the parallel scheduler derives the next missing offset).
+        if (!im->parallelQueue) {
+            if (im->size < 0 || im->windowPos + (int64_t)im->window.size() < im->size) {
+                im->wantStart = im->windowPos + (int64_t)im->window.size();
+                im->wantToken = im->windowToken;
+                im->cv.notify_all();
+            } else {
+                im->wantStart = -1;
+            }
+        }
+        if (im->policy.autoEnabled() && im->policy.eligible()) {
+            adaptiveTickLocked(im, liveNowNs(im));
+            enforcePolicyStateLocked(im);
         }
         inWin = im->pos - im->windowPos;
         if (inWin < 0 || inWin >= (int64_t)im->window.size()) return AVERROR(EIO);
@@ -1716,6 +2622,7 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
                                     : (absPos = offset, true);
     if (!ok) return AVERROR(EOVERFLOW);
     if (absPos < 0) return AVERROR(EINVAL);
+    const int64_t oldPos = im->pos;
     im->pos = absPos;
     // Inside the current window: keep it, and the read-ahead window at the old
     // successor position is still the next window this read will need. Outside:
@@ -1732,6 +2639,30 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
         im->ready = false;
         im->readyBody.clear();
         im->abortTransfer.store(true);
+        im->cv.notify_all();
+    }
+    // Cancel/fence both lanes on seek: no pre-seek lane completion may publish.
+    if (absPos != oldPos || outside) {
+        im->readEpoch++;
+        if (!outside) {
+            im->windowToken++;
+            im->wantToken = im->windowToken;
+            im->wantStart = -1;
+            im->abortTransfer.store(true);
+        }
+        if (im->auxRequest.abort) im->auxRequest.abort->store(true);
+        im->auxActiveJobId = 0;
+        im->auxRequest.valid = false;
+        im->auxJobReady = false;
+        im->reservedRanges.clear();
+        im->ahead.clear();
+        im->pendingWindows.clear();
+        im->policy.resetReadEpoch();
+        im->expectedSequentialStart =
+            im->window.empty()
+                ? absPos
+                : im->windowPos + static_cast<int64_t>(im->window.size());
+        im->policyLastNowNs = 0;
         im->cv.notify_all();
     }
     if (im->liveRenewal && im->renewal) {
@@ -1755,6 +2686,11 @@ RangeAvio::RangeAvio() : impl_(std::make_unique<RangeImpl>()) {}
 RangeAvio::~RangeAvio() { close(); }
 
 void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
+
+void RangeAvio::configureTransport(const TransportConfig& config) {
+    if (!impl_) return;
+    impl_->transportConfig = config;
+}
 
 bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy policy,
                      const GrantExpectations* grant) {
@@ -1815,8 +2751,33 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
     im->cancelled = false; im->etag.clear(); im->lastModified.clear();
     im->pinned = false; im->pinnedStrength = media::IdentityStrength::Unknown;
     im->pinnedEtag.clear(); im->pinnedContentKey.clear(); im->pinnedSize = -1;
+    im->pinnedIdentityEncoding = false;
     im->origin.clear(); im->contentKey.clear();
     im->shutdown = false; im->abortTransfer.store(false);
+    im->transportTerminal = false;
+    im->transportTerminalError.clear();
+    im->readEpoch = 1;
+    im->expectedSequentialStart = -1;
+    im->parallelQueue = false;
+    im->ahead.clear();
+    im->pendingWindows.clear();
+    im->reservedRanges.clear();
+    im->nextJobId = 0;
+    im->lane2Stop = false;
+    im->auxJobReady = false;
+    im->auxInFlight = false;
+    im->auxRequest = RangeImpl::AuxJob{};
+    im->auxActiveJobId = 0;
+    im->lastAuxiliaryStatus = 0;
+    im->policyLastNowNs = 0;
+    im->policyLastContiguousBytes = 0;
+    im->policyLastWaitNs = 0;
+    im->policyLastRebuffers = 0;
+    im->contiguousValidatedBytes = 0;
+    im->firstHoleWaitNs = 0;
+    im->policy.configure(im->transportConfig.mode,
+                         im->transportConfig.sharedCacheCeilingBytes,
+                         im->transportConfig.lowWaterBytes);
     im->windowToken = 1; im->wantStart = -1; im->wantToken = im->windowToken;
     im->inFlight = false; im->ready = false; im->readyStart = -1;
     im->readyBody.clear(); im->readyError = 0; im->readyDetail.clear();
@@ -1843,7 +2804,7 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
     im->secure = secureLocator(url);
     curl_global_init(CURL_GLOBAL_DEFAULT);
     std::string handleDetail;
-    if (!ensureHandle(im, handleDetail)) {
+    if (!ensureHandle(im->easy, im->url, im->secure, handleDetail)) {
         error = "range-avio: " + handleDetail;
         return false;
     }
@@ -1853,10 +2814,12 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
     if (!ctx_) { error = "range-avio: avio_alloc_context failed"; close(); return false; }
     ctx_->seekable = AVIO_SEEKABLE_NORMAL;
     // Probe the first window now so HTTP errors surface at open, not mid-read.
-    // The same handle then serves every later window of this attempt.
+    // The same handle then serves every later window of this attempt. This
+    // initial probe window never counts toward the three clean media windows.
     std::vector<uint8_t> body;
     std::string detail;
-    if (fetchAndValidate(im, 0, im->windowToken, body, detail) < 0) {
+    if (fetchAndValidate(im, 0, im->windowToken, body, detail,
+                         false /*countQualification*/) < 0) {
         // URL may carry credentials/signature: never echo it.
         error = im->cancelled ? "range-avio open cancelled"
                               : "range-avio open failed: " + im->lastError;
@@ -1873,6 +2836,20 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
             im->wantStart = next;
             im->wantToken = im->windowToken;
         }
+        // The strict pinned-identity guard is satisfied only from the first
+        // accepted media response of a Strict/grant attempt. Standard/manual
+        // links (even with a strong ETag) stay single-lane.
+        const bool adaptiveEligible =
+            im->strict && im->pinned && im->pinnedStrength == media::IdentityStrength::Verified &&
+            im->size > 0 && strongValidator(im->pinnedEtag) && im->pinnedIdentityEncoding &&
+            !im->origin.empty() && !im->contentKey.empty() &&
+            im->expectedSequentialStart == next;
+        im->policy.setEligible(adaptiveEligible);
+        im->policyLastNowNs = liveNowNs(im);
+        im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+        im->policyLastWaitNs = im->firstHoleWaitNs;
+        im->policyLastRebuffers = currentActivity(im).rebufferCount;
+        refreshPolicyStatsLocked(im, currentActivity(im).externalRetainedBytes);
         if (grant != nullptr && grant->control) {
             im->liveRenewal = true;
             im->control = grant->control;
@@ -1952,6 +2929,7 @@ int64_t RangeAvio::size() const {
 RangeAvio::Stats RangeAvio::stats() const {
     if (!impl_) return {};
     std::lock_guard<std::mutex> lk(impl_->m);
+    refreshPolicyStatsLocked(impl_.get(), currentActivity(impl_.get()).externalRetainedBytes);
     return impl_->stats;
 }
 
@@ -1996,17 +2974,28 @@ void RangeAvio::close() {
         {
             std::lock_guard<std::mutex> lk(impl_->m);
             impl_->shutdown = true;
+            impl_->lane2Stop = true;
             impl_->wantStart = -1;
             impl_->abortTransfer.store(true);
             impl_->probeAbort.store(true);
+            if (impl_->auxRequest.abort) impl_->auxRequest.abort->store(true);
+            impl_->auxActiveJobId = 0;
+            impl_->auxRequest.valid = false;
+            impl_->auxJobReady = false;
         }
         impl_->cv.notify_all();
         if (impl_->prefetch.joinable()) impl_->prefetch.join();
-        // The handle is attempt-owned: destroy it only after the worker that
-        // used it has stopped, never while a transfer is in flight.
+        if (impl_->lane2Thread.joinable()) impl_->lane2Thread.join();
+        impl_->lane2ThreadStarted = false;
+        // The handles are attempt-owned: destroy them only after the workers
+        // that used them have stopped, never while a transfer is in flight.
         if (impl_->easy) {
             curl_easy_cleanup(impl_->easy);
             impl_->easy = nullptr;
+        }
+        if (impl_->easy2) {
+            curl_easy_cleanup(impl_->easy2);
+            impl_->easy2 = nullptr;
         }
     }
     // FFmpeg does not own a caller-supplied AVIO buffer: it must be
@@ -2023,6 +3012,10 @@ void RangeAvio::close() {
         impl_->window.clear();
         impl_->readyBody.clear();
         impl_->ready = false;
+        impl_->ahead.clear();
+        impl_->pendingWindows.clear();
+        impl_->reservedRanges.clear();
+        impl_->auxInFlight = false;
         impl_->pos = 0;
     }
     // curl_global_cleanup omitted: one-shot process, and global state
@@ -2037,6 +3030,7 @@ RangeAvio::~RangeAvio() {}
 void RangeAvio::setStopToken(std::stop_token) {}
 bool RangeAvio::open(const std::string&, std::string& error, RangePolicy,
                      const GrantExpectations*) { error = "range-avio: libcurl not linked"; return false; }
+void RangeAvio::configureTransport(const TransportConfig&) {}
 bool RangeAvio::grantVerified() const { return false; }
 std::string RangeAvio::grantFailureReason() const { return {}; }
 void RangeAvio::close() {}

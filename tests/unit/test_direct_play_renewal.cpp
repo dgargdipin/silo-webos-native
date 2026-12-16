@@ -220,6 +220,39 @@ TEST_CASE("direct-play renewal: single-flight probe, seek re-probe and atomic ro
     CHECK(c.beginRangeRequest(3000, 4095));
 }
 
+TEST_CASE("direct-play renewal: two-lane range keys both fence on renewal and out-of-order drain") {
+    const ether::DirectPlayGrant grant = makeGrant();
+    const media::DirectPlayBinding binding = bindingFrom(grant);
+    ether::DirectPlayRenewalCoordinator c;
+    c.beginAttempt(1, binding, 0, 0);
+    // Both lanes share the attempt/seekEpoch/grantGeneration and are fenced
+    // by their own requested range.
+    REQUIRE(c.beginRangeRequest(0, 1023));
+    REQUIRE(c.beginRangeRequest(1024, 2047));
+    CHECK(c.activeRangeCount() == 2);
+    auto second = goodValidation(binding, 1024, 2047);
+    auto d = c.onRangeComplete(1, c.seekEpoch(), 1, 1024, 2047, second, 10 * kMs);
+    CHECK(d.action == ether::DirectPlayRenewalAction::AcceptedRange);
+    CHECK(c.firstMissingByte() == 0); // out-of-order does not advance committed boundary
+    auto first = goodValidation(binding, 0, 1023);
+    d = c.onRangeComplete(1, c.seekEpoch(), 1, 0, 1023, first, 11 * kMs);
+    CHECK(d.action == ether::DirectPlayRenewalAction::AcceptedRange);
+    CHECK(c.firstMissingByte() == 1024);
+    c.advanceFirstMissingByte(2048); // contiguous drain through both validated windows
+    CHECK(c.firstMissingByte() == 2048);
+    CHECK(c.activeRangeCount() == 0);
+
+    REQUIRE(c.beginRangeRequest(2048, 3071));
+    REQUIRE(c.beginRangeRequest(3072, 4095));
+    const auto renew = c.beginRenewal(1, 20 * kMs);
+    REQUIRE(renew.action == ether::DirectPlayRenewalAction::RequestRenewal);
+    CHECK(c.activeRangeCount() == 0);
+    CHECK_FALSE(c.beginRangeRequest(2048, 3071));
+    auto oldGen = goodValidation(binding, 3072, 4095);
+    CHECK(c.onRangeComplete(1, c.seekEpoch(), 1, 3072, 4095, oldGen, 21 * kMs).action ==
+          ether::DirectPlayRenewalAction::StaleIgnored);
+}
+
 TEST_CASE("direct-play renewal: new grant preservation failures stop with typed reasons") {
     const ether::DirectPlayGrant grant = makeGrant();
     const media::DirectPlayBinding binding = bindingFrom(grant);

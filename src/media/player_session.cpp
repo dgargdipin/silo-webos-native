@@ -130,6 +130,40 @@ void PlayerSession::terminal(const std::string& why, SessionOutcome outcome) {
         refillDeadlineActive_ = false;
     }
     refreshDirectPlayClaim(snapshot_);
+    updateAdaptiveActivity();
+}
+
+void PlayerSession::updateAdaptiveActivity() {
+    if (!adaptiveControl_) return;
+    player::RangeAvio::PlaybackTransportControl::Activity a;
+    const SessionPhase p = snapshot_.phase;
+    a.paused = p == SessionPhase::Paused || p == SessionPhase::Pausing;
+    a.seeking = p == SessionPhase::Seeking || p == SessionPhase::Switching;
+    a.readDemandActive = (p == SessionPhase::Loading || p == SessionPhase::Starting ||
+                          p == SessionPhase::Playing) &&
+                         !a.paused && !a.seeking;
+    const int64_t nearEofNs = 10LL * 1000 * 1000 * 1000;
+    a.nearEof = p == SessionPhase::Draining ||
+                (snapshot_.durationNs > 0 && snapshot_.hasPosition &&
+                 snapshot_.durationNs - snapshot_.positionNs <= nearEofNs);
+    if (snapshot_.durationNs > 0) {
+        double bytes = 0.0;
+        if (snapshot_.directPlay.active && snapshot_.directPlay.byteLength > 0)
+            bytes = static_cast<double>(snapshot_.directPlay.byteLength);
+        else if (snapshot_.io && snapshot_.io->totalBytes > 0)
+            bytes = static_cast<double>(snapshot_.io->totalBytes);
+        if (bytes > 0.0)
+            a.estimatedForwardDemandBytesPerSecond =
+                bytes / (static_cast<double>(snapshot_.durationNs) / 1e9);
+    }
+    uint64_t retained = 0;
+    if (snapshot_.bufferedVideoBytes > 0)
+        retained += static_cast<uint64_t>(snapshot_.bufferedVideoBytes);
+    if (snapshot_.bufferedAudioBytes > 0)
+        retained += static_cast<uint64_t>(snapshot_.bufferedAudioBytes);
+    a.externalRetainedBytes = retained;
+    a.rebufferCount = snapshot_.holdCount;
+    adaptiveControl_->setActivity(a);
 }
 
 void PlayerSession::terminalFailure(const std::string& why) {
@@ -179,6 +213,7 @@ void PlayerSession::publish() {
         // Terminal state published by teardown, an open failure or an owed
         // audio choice.
         refreshDirectPlayClaim(snapshot_);
+        updateAdaptiveActivity();
         return;
     }
     // The track the pipeline is proven to decode comes from the selection
@@ -285,6 +320,7 @@ void PlayerSession::publish() {
             break;
     }
     refreshDirectPlayClaim(snapshot_);
+    updateAdaptiveActivity();
 }
 
 bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
@@ -332,6 +368,7 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     request_ = request;
     requestedAudioStream_ = audioStreamIndex;
     directPlayControl_.reset();
+    adaptiveControl_.reset();
     refillDeadlineActive_ = false;
 
     const media::DirectPlayBinding* directPlay =
@@ -400,6 +437,10 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
             player::grantExpectationsFromBinding(*directPlay, attempt, directPlayControl_);
         expectations.attempt = attempt;
         openOptions.grant = std::move(expectations);
+        adaptiveControl_ =
+            std::make_shared<player::RangeAvio::PlaybackTransportControl>();
+        openOptions.transport.mode = cfg_.transportMode;
+        openOptions.transport.control = adaptiveControl_;
         admitted = io_.openWithOptions(key_, source.uri, openOptions);
     } else {
         admitted = io_.open(key_, source.uri);

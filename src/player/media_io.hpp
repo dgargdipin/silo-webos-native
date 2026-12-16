@@ -39,6 +39,9 @@ struct AttemptKey {
 struct MediaOpenOptions {
     RangeAvio::RangePolicy rangePolicy = RangeAvio::RangePolicy::Standard;
     std::optional<RangeAvio::GrantExpectations> grant;
+    // Adaptive two-lane Auto transport (Single override). Defaults to Auto;
+    // Standard/legacy links remain single-lane via the strict identity guard.
+    RangeAvio::TransportConfig transport;
 };
 
 // Probe result. Published as immutable inventory before any selected-stream
