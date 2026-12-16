@@ -4,6 +4,7 @@
 #include <string_view>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
@@ -84,7 +85,8 @@ Element actionButton(std::string id, std::string text) {
 
 } // namespace
 
-SourcesScreen::SourcesScreen(media::SourcesModel& model, FrameTime now) : model_(model) {
+SourcesScreen::SourcesScreen(media::SourcesModel& model, FrameTime now, bool reserveTopBar)
+    : model_(model), reserveTopBar_(reserveTopBar) {
     (void)now;
     build(initialRow(model_.sources(), model_.selectedIndex()));
     animator_.reset(focus_.focusedId());
@@ -100,8 +102,17 @@ void SourcesScreen::build(int focusRow) {
     root_ = Element{};
     root_.id = "sources-root";
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{88, 88, 88, 0};
+    root_.style.padding = Insets{88, reserveTopBar_ ? 0 : 88, 88, 0};
     root_.style.gap = 24;
+    if (reserveTopBar_) {
+        Element slot;
+        slot.id = "topbar-slot";
+        slot.style.flow = Flow::Row;
+        slot.style.height = AxisSize{theme::kHomeTopBarSlotHeight};
+        slot.style.padding = Insets{0, theme::kTopBarInsetTop, 0, 0};
+        slot.style.gap = 0;
+        root_.children.push_back(std::move(slot));
+    }
     root_.children.push_back(label("sources-title", "Sources", 48));
 
     Element list;

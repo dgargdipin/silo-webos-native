@@ -50,7 +50,9 @@ TEST_CASE("m5 detail shows the library's title, resume state and saved versions"
     CHECK(element(screen, "detail-resume")->text == "Resume from 41:12");
     REQUIRE(element(screen, "detail-progress") != nullptr);
     REQUIRE(element(screen, "detail-play") != nullptr);
-    CHECK(element(screen, "detail-play")->text == "Resume");
+    CHECK(element(screen, "detail-play")->text == "Resume 0:41:12");
+    REQUIRE(element(screen, "detail-start-over") != nullptr);
+    CHECK(element(screen, "detail-start-over")->text == "Start Over");
     CHECK(element(screen, "version-row-0")->text == "/media/film.mkv (local)");
     CHECK(screen.focusedId() == "detail-play");
 
@@ -58,6 +60,14 @@ TEST_CASE("m5 detail shows the library's title, resume state and saved versions"
     const DetailScreen::Result play = press(screen, RemoteKey::Enter);
     CHECK(play.kind == DetailScreen::Result::Kind::Play);
     CHECK(play.versionId == "file:/media/film.mkv:1:2");
+
+    // Right reaches Start Over; Enter returns the same exact version with the
+    // explicit start-over intent (no direct resume shortcut).
+    CHECK(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-start-over");
+    const DetailScreen::Result startOver = press(screen, RemoteKey::Enter);
+    CHECK(startOver.kind == DetailScreen::Result::Kind::StartOver);
+    CHECK(startOver.versionId == "file:/media/film.mkv:1:2");
     CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::Back);
 }
 
@@ -70,6 +80,27 @@ TEST_CASE("m5 detail without a stored resume point says so and offers Play") {
     CHECK(element(screen, "detail-resume")->text == "No resume point");
     CHECK(element(screen, "detail-progress") == nullptr);
     CHECK(element(screen, "detail-play")->text == "Play");
+    CHECK(element(screen, "detail-start-over") == nullptr);
+}
+
+TEST_CASE("p0-7 detail resume button formats H:MM:SS only for an offerable point") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("v1", "/media/film.mkv (local)")};
+    model.preferredVersionId = "v1";
+    model.resumeLabel = "Resume from 1:02:03";
+    model.resumePositionNs = (3600 + 2 * 60 + 3) * 1'000'000'000LL;
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-play")->text == "Resume 1:02:03");
+    CHECK(element(screen, "detail-resume")->text == "Resume from 1:02:03");
+    REQUIRE(element(screen, "detail-start-over") != nullptr);
+
+    // A link problem suppresses the offerable resume label/action.
+    model.linkProblem = "the link this item was watched from is no longer saved";
+    DetailScreen blocked(model, kNow);
+    CHECK(element(blocked, "detail-play")->text == "Play");
+    CHECK(element(blocked, "detail-start-over") == nullptr);
+    CHECK(element(blocked, "detail-resume")->text.find("no longer saved") != std::string::npos);
 }
 
 TEST_CASE("m5 detail shows only what the probe reported") {

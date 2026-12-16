@@ -7,6 +7,7 @@
 #include <string_view>
 
 #include "ui/layout.hpp"
+#include "ui/strings.hpp"
 #include "ui/text_layout.hpp"
 #include "ui/theme.hpp"
 
@@ -442,7 +443,8 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     left.style.flow = Flow::Column;
     left.style.gap = theme::kSpaceMd;
     left.style.width = AxisSize{kBoardWidth};
-    left.children.push_back(label("search-title", "Search", 48));
+    left.children.push_back(label("search-title", std::string(strings::kTopBarSearch), 48));
+    left.children.push_back(label("search-scope", std::string(strings::kSearchScope), 24));
     left.children.push_back(label("search-query", entry_.labelText(), 56));
     if (!error_.empty()) left.children.push_back(label("search-error", error_, 32));
 
@@ -510,7 +512,9 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     right.style.flow = Flow::Column;
     right.style.gap = theme::kSpaceMd;
     right.children.push_back(label("search-results-title",
-                                   empty && !recent_.empty() ? "Recent searches" : "Results", 48));
+                                   std::string(empty && !recent_.empty() ? strings::kSearchRecent
+                                                                         : strings::kSearchResults),
+                                   48));
 
     Element list;
     list.id = std::string(kResultsListId);
@@ -520,8 +524,8 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     list.style.clipChildren = true;
     if (empty) {
         if (recent_.empty()) {
-            list.children.push_back(label("search-empty",
-                                          "Type to search saved sources and the library", 48));
+            list.children.push_back(
+                label("search-empty", std::string(strings::kSearchEmpty), 48));
         } else {
             for (int i = 0; i < static_cast<int>(recent_.size()); ++i) {
                 const std::string id = recentId(i);
@@ -536,7 +540,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
             }
         }
     } else if (matches_.empty()) {
-        list.children.push_back(label("search-empty", "No matches", 48));
+        list.children.push_back(label("search-empty", std::string(strings::kSearchNoMatches), 48));
     } else {
         const int end = std::min(matchCount, windowStart_ + kVisibleResults);
         for (int i = windowStart_; i < end; ++i) {
@@ -563,7 +567,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
         Element clearHistory;
         clearHistory.type = ElementType::Button;
         clearHistory.id = std::string(kClearHistoryId);
-        clearHistory.text = "Clear history";
+        clearHistory.text = std::string(strings::kSearchClearHistory);
         clearHistory.focusable = true;
         clearHistory.style.width = AxisSize{240};
         clearHistory.style.height = AxisSize{kRecentHeight};

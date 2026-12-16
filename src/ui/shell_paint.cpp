@@ -93,10 +93,10 @@ void appendText(std::vector<PaintRect>& paint, TextPainter& text, const Element&
     const int x = e.rect.x + kTextInset;
     const int y = e.rect.y + kTextInset;
     if (text.engine == nullptr) {
-        appendTextRects(paint, e.text, x, y, clip, theme::kTextPrimary);
+        appendTextRects(paint, e.text, x, y, clip, theme::textPrimary());
         return;
     }
-    appendEngineText(text, paint, e.text, x, y, clip, theme::kTextPrimary);
+    appendEngineText(text, paint, e.text, x, y, clip, theme::textPrimary());
 }
 
 // The legacy overlay walk: fills the focusable controls only, exactly as the
@@ -116,8 +116,10 @@ void appendScreenPaint(std::vector<PaintRect>& paint, TextPainter& text, const E
         const Rect r = intersect(posed.box, e.clip);
         if (r.w <= 0 || r.h <= 0) return;
         if (posed.hasShadow && shadow.w > 0 && shadow.h > 0)
-            paint.push_back(PaintRect{shadow, theme::kShadow});
-        paint.push_back(PaintRect{r, posed.focused ? theme::kButtonFocused : theme::kButton});
+            paint.push_back(PaintRect{shadow, theme::shadow()});
+        paint.push_back(PaintRect{r, posed.focused ? theme::buttonFocused()
+                                                   : (e.style.background ? *e.style.background
+                                                                         : theme::button())});
         appendText(paint, text, e);
     });
 }
@@ -232,9 +234,11 @@ void FramePainter::append(const Element& element, const PaintContext& context) {
             box = intersect(posed.box, clip);
             if (box.w <= 0 || box.h <= 0) return;
             if (posed.hasShadow && shadow.w > 0 && shadow.h > 0)
-                rectangles_.push_back(PaintRect{shadow, theme::kShadow});
+                rectangles_.push_back(PaintRect{shadow, theme::shadow()});
             rectangles_.push_back(
-                PaintRect{box, posed.focused ? theme::kButtonFocused : theme::kButton});
+                PaintRect{box, posed.focused ? theme::buttonFocused()
+                                            : (e.style.background ? *e.style.background
+                                                                  : theme::button())});
         } else if (e.style.background) {
             const Rect fill = intersect(box, clip);
             if (fill.w <= 0 || fill.h <= 0) return;
