@@ -1679,8 +1679,6 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.checkpointNs = matched->positionNs;
                     }
                 }
-                    }
-                }
             }
         }
     }

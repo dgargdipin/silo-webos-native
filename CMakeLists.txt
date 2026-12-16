@@ -250,6 +250,13 @@ if(NOT CMAKE_CROSSCOMPILING)
       src/ether/session.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp
       src/ui/bitmap_font.cpp src/ui/text_entry.cpp src/ui/text_layout.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp
       src/ui/sources_screen.cpp src/ui/add_source_screen.cpp src/platform/qa_launch.cpp)
+    target_sources(qa_tests PRIVATE
+      src/player/adaptive_transport.cpp src/player/subtitle_controls.cpp
+      src/platform/diagnostics.cpp src/platform/frame_metrics.cpp src/platform/playback_evidence.cpp
+      src/media/state_worker.cpp
+      src/ui/detail_screen.cpp src/ui/version_picker.cpp src/ui/home_screen.cpp src/ui/search_screen.cpp
+      src/ui/ether_settings_screen.cpp src/ui/exit_confirm.cpp src/ui/recovery_sheet.cpp
+      src/ui/subtitle_options.cpp src/ui/display_store.cpp src/ether/catalog.cpp)
     target_include_directories(qa_tests PRIVATE src third_party third_party/doctest
       ${CMAKE_CURRENT_SOURCE_DIR})
     # Static archives reference each other (avcodec needs swresample): group

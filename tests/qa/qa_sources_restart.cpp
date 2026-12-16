@@ -4,7 +4,7 @@
 #include <filesystem>
 #include <string>
 
-#include "platform/shell_runtime.hpp"
+#include "media/sources_model.hpp"
 
 /// Save two episodes, paste the second link again with an uppercase scheme,
 /// then restart the app. A duplicate must not invalidate the entire list.
@@ -21,15 +21,17 @@ TEST_CASE("QA repasting a link with HTTPS in capitals keeps Sources readable aft
     const auto path = (scratch.dir / "sources.json").string();
     const std::string first = "https://cdn.test/E01.mkv?sig=QaOne";
     const std::string second = "https://cdn.test/E02.mkv?sig=QaTwo";
-    platform::ShellRuntime shell({}, path);
-    REQUIRE(shell.addSource(first).outcome == platform::SourceOutcome::Applied);
-    REQUIRE(shell.addSource(second).outcome == platform::SourceOutcome::Applied);
-    const auto duplicate = shell.addSource("HTTPS" + second.substr(5));
+    media::SourcesModel shell;
+    std::string addError;
+    REQUIRE_MESSAGE(shell.add(first, addError), addError);
+    REQUIRE_MESSAGE(shell.add(second, addError), addError);
+    const bool duplicate = shell.add("HTTPS" + second.substr(5), addError);
+    REQUIRE(shell.save(path).status == media::StoreStatus::Ok);
 
     media::SourcesModel restored;
     std::string error;
     const bool loaded = restored.load(path, error);
-    CAPTURE(duplicate.outcome == platform::SourceOutcome::Applied);
+    CAPTURE(duplicate);
     CAPTURE(error);
     CAPTURE(restored.needsReset());
     CAPTURE(restored.sources().size());

@@ -1,11 +1,15 @@
 #include <doctest.h>
 
 #include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "media/player_session.hpp"
+#include "media/sources_model.hpp"
 #include "platform/application.hpp"
 #include "tests/support/scripted_media_io.hpp"
 #include "tests/support/scripted_pipeline.hpp"
@@ -50,9 +54,10 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
         decision = session.snapshot().error;
         return platform::PlayerBinding::OpenState::AwaitingStartDecision;
     };
-    // main.cpp forwards the start position with no implicit track override.
-    binding.start = [&](int64_t start, auto& why) {
-        if (session.continueOpen(start)) return true;
+    // main.cpp forwards the start position and chosen audio route (or -1 for
+    // the planned route) with no implicit track override.
+    binding.start = [&](int64_t start, int audioIndex, std::string& why) {
+        if (session.continueOpen(start, audioIndex)) return true;
         why = "the session refused the start";
         return false;
     };
@@ -63,9 +68,15 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
     binding.active = [&] { return session.snapshot().phase != media::SessionPhase::Terminal; };
     binding.playingObserved = [&] { return session.snapshot().playingObserved; };
     ui::FrameTime now{};
-    auto shell = std::make_unique<platform::ShellRuntime>(now, "", true);
-    REQUIRE(shell->addSource("https://cdn.test/remux.mkv").outcome == platform::SourceOutcome::SessionOnly);
+    const std::filesystem::path sourcesPath =
+        std::filesystem::temp_directory_path() / "silo-qa-audio-decisions-sources.json";
+    media::SourcesModel sources;
+    std::string sourceError;
+    REQUIRE_MESSAGE(sources.add("https://cdn.test/remux.mkv", sourceError), sourceError);
+    REQUIRE(sources.save(sourcesPath.string()).status == media::StoreStatus::Ok);
+    auto shell = std::make_unique<platform::ShellRuntime>(now, sourcesPath.string());
     platform::Application app(std::move(shell), std::move(binding));
+    std::remove(sourcesPath.string().c_str());
     REQUIRE(app.enqueue(RemoteKey::Enter));
     for (int i = 0; i < 2; ++i) {
         now += std::chrono::milliseconds(16);

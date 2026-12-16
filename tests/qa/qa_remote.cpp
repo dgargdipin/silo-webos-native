@@ -40,7 +40,7 @@ struct RemoteMovie {
             }
             return facts;
         };
-        binding.start = [](int64_t, auto&) { return true; };
+        binding.start = [](int64_t, int, std::string&) { return true; };
         binding.active = [] { return true; };
         binding.playingObserved = [] { return true; };
         binding.hudModel = [this] { return model; };
