@@ -223,6 +223,11 @@ public:
     // Opens the Search route from the current route (Home or Detail). Back
     // returns to that origin, never a hard-coded Home.
     bool openSearch();
+    // Returns from the player to the versions of one exact source: keeps an
+    // already-open Detail for it (with the version row focused), otherwise
+    // opens Detail for that saved/library source. Never starts a version.
+    bool openVersionsForSource(const std::string& sourceId, const std::string& uri,
+                               ui::FrameTime now);
     // Committed UTF-8 text from a platform keyboard (LG IME). Only the Search
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.

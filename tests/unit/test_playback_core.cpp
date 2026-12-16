@@ -27,6 +27,10 @@ struct RecordingAdapter : player::PipelineAdapter {
     // A pipeline that refuses the resume Play: no transport is reopened.
     bool playOk = true;
     bool pauseOk = true;
+    // When true a resume Play also models an inline genuine PLAYING callback
+    // (the hold harness uses this; resume tests that need a later callback keep
+    // the default false and call observePlaying() explicitly).
+    bool inlinePlayingOnPlay = false;
     // The deferred signalling path: setHdrInfo() stores the payload and the
     // firmware answers later (the real adapter's LOADCOMPLETED dispatch).
     bool hdrDeferred = false;
@@ -136,6 +140,10 @@ struct RecordingAdapter : player::PipelineAdapter {
         // An ABI acceptance reopens feeding; it is never transport observation.
         st.playAccepted = true;
         st.playing = true;
+        if (inlinePlayingOnPlay) {
+            st.playingObserved = true;
+            ++st.playingCallbacks;
+        }
         return true;
     }
     // The firmware raised PLAYING (the genuine observation).
@@ -2090,6 +2098,7 @@ struct HoldHarness {
         cfg.audioLimits = player::QueueLimits{64, kHoldCapBytes, 0};
         cfg.feed.maxAttemptsPerWake = 2;
         cfg.holdBudgetNs = holdBudgetNs;
+        adapter.inlinePlayingOnPlay = true;
         core = std::make_unique<player::PlaybackCore>(io, attemptKey(), io.inventory, adapter, cfg);
     }
 
@@ -2266,6 +2275,124 @@ TEST_CASE("hold: the bounded refill budget expires into a named stop reason") {
     CHECK(h.adapter.plays == 0);
 }
 
+TEST_CASE("hold: the refill deadline is anchored to the episode and fires at >= 20 s") {
+    const auto probe = [](int64_t offsetNs) {
+        HoldHarness h;
+        startPlayingWithCushion(h);
+        enterRefilling(h);
+        const int64_t episodeStartNs = h.core->snapshot().holdSinceNs;
+        REQUIRE(episodeStartNs > 0);
+        h.core->tick(episodeStartNs + offsetNs);
+        return h.core->snapshot();
+    };
+    SUBCASE("19.999 s is not yet the deadline") {
+        const player::CoreSnapshot snap = probe(19'999'000'000LL);
+        CHECK(snap.state == player::CoreState::Playing);
+        CHECK(snap.holdReason == player::HoldReason::Refilling);
+        CHECK(snap.terminalReason == player::TerminalReason::None);
+    }
+    SUBCASE("20.000 s ends at the boundary") {
+        const player::CoreSnapshot snap = probe(20'000'000'000LL);
+        CHECK(snap.state == player::CoreState::Failed);
+        CHECK(snap.holdReason == player::HoldReason::None);
+        CHECK(snap.terminalReason == player::TerminalReason::RefillTimeout);
+        CHECK(snap.error.find("buffering timed out") != std::string::npos);
+    }
+    SUBCASE("20.001 s also ends with the typed reason") {
+        const player::CoreSnapshot snap = probe(20'001'000'000LL);
+        CHECK(snap.state == player::CoreState::Failed);
+        CHECK(snap.terminalReason == player::TerminalReason::RefillTimeout);
+    }
+}
+
+TEST_CASE("hold: renewal at 19.9 s with no advancing playback still times out") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+    const int64_t episodeStartNs = h.core->snapshot().holdSinceNs;
+    REQUIRE(episodeStartNs > 0);
+
+    // A renewal completes late in the episode: fresh PLAYING evidence, ready
+    // callbacks and trickle/queued bytes arrive, but no presentation crosses
+    // the resume watermark.
+    h.adapter.st.playingObserved = true;
+    ++h.adapter.st.playingCallbacks;
+    ++h.adapter.st.frameReady;
+    for (int i = 0; i < 3; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.core->tick(episodeStartNs + 19'900'000'000LL);
+    CHECK(h.core->snapshot().state == player::CoreState::Playing);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // The anchored deadline still wins at exactly 20.000 s, even if the late
+    // data had admitted a resume Play.
+    h.core->tick(episodeStartNs + 20'000'000'000LL);
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    CHECK(snap.state == player::CoreState::Failed);
+    CHECK(snap.terminalReason == player::TerminalReason::RefillTimeout);
+    CHECK(snap.holdReason == player::HoldReason::None);
+}
+
+TEST_CASE("hold: stale frames and missing current PLAYING never finish a refill") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+    const int64_t episodeStartNs = h.core->snapshot().holdSinceNs;
+    const int64_t watermark = h.core->snapshot().presentationNs;
+    const uint64_t segment = h.core->snapshot().segment;
+    REQUIRE(episodeStartNs > 0);
+
+    // Freeze automatic frame publication so the test scripts each sample.
+    h.adapter.publishFrames = false;
+    h.adapter.inlinePlayingOnPlay = false;
+    for (int i = 0; i < 12; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 40'000'000LL, kHoldPacketBytes);
+    h.core->tick(episodeStartNs + 1'000'000'000LL);
+    REQUIRE(h.adapter.plays == 1); // resume Play was admitted
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // An advancing PTS without a fresh current PLAYING callback is not recovery.
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = watermark + 1'000'000'000LL;
+    h.core->tick(episodeStartNs + 2'000'000'000LL);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // A fresh PLAYING and a stale-generation advancing sample are not recovery.
+    h.adapter.observePlaying();
+    h.adapter.st.generation = segment == 0 ? 1 : segment - 1;
+    h.core->tick(episodeStartNs + 3'000'000'000LL);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // Current generation with a sample that does not cross the watermark is not.
+    h.adapter.st.generation = segment;
+    h.adapter.st.presentationPtsNs = watermark;
+    h.core->tick(episodeStartNs + 4'000'000'000LL);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
+
+    // Crossing the watermark on the current generation with current PLAYING
+    // evidence finishes the episode before the deadline.
+    h.adapter.st.presentationPtsNs = watermark + 1'000'000'000LL;
+    h.core->tick(episodeStartNs + 5'000'000'000LL);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    CHECK(h.core->snapshot().state == player::CoreState::Playing);
+}
+
+TEST_CASE("hold: an expired grant during refill ends sooner with its own reason") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+    const int64_t episodeStartNs = h.core->snapshot().holdSinceNs;
+    h.io.publishFailed("HTTP 403 link expired");
+    h.core->tick(episodeStartNs + 500'000'000LL);
+    const player::CoreSnapshot& snap = h.core->snapshot();
+    CHECK(snap.state == player::CoreState::Failed);
+    CHECK(snap.error.find("media I/O failed") != std::string::npos);
+    CHECK(snap.error.find("expired") != std::string::npos);
+    // Not the refill deadline: the attempt's own source failure is its reason.
+    CHECK(snap.terminalReason == player::TerminalReason::None);
+    CHECK(snap.holdReason == player::HoldReason::None);
+}
+
 TEST_CASE("hold: a user pause during refilling stays paused and never auto-resumes") {
     HoldHarness h;
     startPlayingWithCushion(h);
@@ -2407,10 +2534,13 @@ TEST_CASE("hold: a collapsing firmware lead enters refilling and recovers on a r
     h.tick(); // one Play is issued; the hold waits for observed progress
     CHECK(h.adapter.plays == 1);
     CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
-    // Observed progress after the resume is what actually clears it.
-    h.adapter.publishFrames = true;
-    for (int i = 0; i < 6 && h.core->snapshot().holdReason != player::HoldReason::None; ++i)
-        h.tick();
+    // Observed progress after the resume is what actually clears it: a
+    // current-generation presentation crossing the resume watermark.
+    h.adapter.publishFrames = false;
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = 9'000'000'000LL;
+    ++h.adapter.st.frameReady;
+    h.tick();
     CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
 }
 

@@ -632,6 +632,52 @@ bool ShellRuntime::openSearch() {
     return true;
 }
 
+bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std::string& uri,
+                                         ui::FrameTime now) {
+    pendingOpen_.reset();
+    const auto focusVersions = [this, now] {
+        if (route_ != "detail" || !detailScreen_) return;
+        // Landing on the primary Play action means Down reaches the version
+        // list; if the viewer came from a version row focus is already there.
+        if (detailScreen_->focusedId() == std::string(ui::DetailScreen::kPlayId))
+            detailScreen_->handleKey(ui::RemoteKey::Down, now);
+    };
+    if (route_ == "detail" && detailScreen_ && !uri.empty()) {
+        for (const media::MediaSource& source : detailSources_)
+            if (source.uri == uri) {
+                focusVersions();
+                return true;
+            }
+    }
+    std::string itemId;
+    if (library_) {
+        const std::string redacted = media::redactUri(uri);
+        for (const media::LibraryEntry& entry : library_->entries()) {
+            if (!sourceId.empty() && entry.sourceId == sourceId) {
+                itemId = entry.id;
+                break;
+            }
+        }
+        if (itemId.empty())
+            for (const media::LibraryEntry& entry : library_->entries()) {
+                if (!uri.empty() && (entry.sourceUri == redacted || entry.sourceUri == uri)) {
+                    itemId = entry.id;
+                    break;
+                }
+            }
+    }
+    if (itemId.empty()) {
+        for (const media::MediaSource& source : sourcesModel_.sources())
+            if (!uri.empty() && source.uri == uri) {
+                itemId = source.uri;
+                break;
+            }
+    }
+    if (itemId.empty() || !openDetail(itemId, now)) return false;
+    focusVersions();
+    return true;
+}
+
 bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
     if (!searchScreen_ || route_ != "search") {
         error = "Search is not open";

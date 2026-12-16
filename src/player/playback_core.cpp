@@ -75,6 +75,14 @@ const char* holdReasonName(HoldReason reason) {
     return "none";
 }
 
+const char* terminalReasonName(TerminalReason reason) {
+    switch (reason) {
+        case TerminalReason::None: return "none";
+        case TerminalReason::RefillTimeout: return "REFILL_TIMEOUT";
+    }
+    return "none";
+}
+
 RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t durationNs,
                             int chosenAudioStream) {
     RoutePlan plan;
@@ -959,9 +967,16 @@ size_t PlaybackCore::videoLowWaterBytes() const {
 }
 
 bool PlaybackCore::observedProgressSince(const PipelineStats& st) const {
-    if (st.frameReady > holdProgressFrameBase_) return true;
+    // Recovery is a current-generation transport observation plus an advancing
+    // presentation that crosses the resume watermark. A frame-ready counter, a
+    // stale segment's sample or a playback callback from before the resume Play
+    // alone never finishes the episode.
+    if (st.generation != snap_.segment) return false;
+    if (!st.playingObserved) return false;
+    if (st.playingCallbacks == holdProgressPlayingBase_) return false;
     if (!st.hasPresentationPts) return false;
-    return !holdProgressHadPts_ || st.presentationPtsNs > holdProgressPtsBase_;
+    if (!holdProgressHadPts_) return true;
+    return st.presentationPtsNs > holdProgressPtsBase_;
 }
 
 void PlaybackCore::enterHold(HoldReason reason, int64_t nowNs) {
@@ -975,6 +990,21 @@ void PlaybackCore::enterHold(HoldReason reason, int64_t nowNs) {
     holdSinceNs_ = nowNs;
     snap_.holdReason = reason;
     snap_.holdSinceNs = nowNs;
+    if (reason == HoldReason::Refilling) {
+        // One watermark and deadline per involuntary episode. A later resume
+        // Play or renewed data never moves either: recovery must cross this
+        // mark on a current-generation transport observation.
+        holdResumeWatermarkValid_ = snap_.hasPresentation || havePresentation_;
+        holdResumeWatermarkNs_ =
+            snap_.hasPresentation ? snap_.presentationNs : lastPresentationNs_;
+        holdProgressHadPts_ = holdResumeWatermarkValid_;
+        holdProgressPtsBase_ = holdResumeWatermarkNs_;
+    } else {
+        // A different hold episode (seek/switch/initial fill) never inherits a
+        // refill watermark.
+        holdResumeWatermarkValid_ = false;
+        holdResumeWatermarkNs_ = 0;
+    }
 }
 
 void PlaybackCore::endHold() {
@@ -983,13 +1013,21 @@ void PlaybackCore::endHold() {
     holdPausedFirmware_ = false;
     holdAwaitingProgress_ = false;
     holdGoalBaseBytes_ = 0;
+    holdProgressHadPts_ = false;
+    holdProgressPtsBase_ = 0;
+    holdProgressPlayingBase_ = 0;
+    holdResumeWatermarkNs_ = 0;
+    holdResumeWatermarkValid_ = false;
     snap_.holdReason = HoldReason::None;
     snap_.holdSinceNs = 0;
 }
 
 void PlaybackCore::holdTimedOut() {
+    const HoldReason reason = holdReason_;
     const std::string ms = std::to_string(cfg_.holdBudgetNs / 1000000);
     endHold();
+    if (reason == HoldReason::Refilling)
+        snap_.terminalReason = TerminalReason::RefillTimeout;
     fail("buffering timed out: video cushion was not refilled within " + ms + " ms");
 }
 
@@ -997,8 +1035,16 @@ void PlaybackCore::resumeFromHold(int64_t nowNs) {
     (void)nowNs;
     const PipelineStats before = pipe_.stats();
     holdProgressFrameBase_ = before.frameReady;
-    holdProgressHadPts_ = before.hasPresentationPts;
-    holdProgressPtsBase_ = before.presentationPtsNs;
+    holdProgressPlayingBase_ = before.playingCallbacks;
+    bool haveBasePts = before.hasPresentationPts;
+    int64_t basePts = haveBasePts ? before.presentationPtsNs : 0;
+    if (holdResumeWatermarkValid_ &&
+        (!haveBasePts || holdResumeWatermarkNs_ > basePts)) {
+        haveBasePts = true;
+        basePts = holdResumeWatermarkNs_;
+    }
+    holdProgressHadPts_ = haveBasePts;
+    holdProgressPtsBase_ = basePts;
     if (!pipe_.play()) {
         endHold();
         fail("pipeline refused to resume after buffering");
@@ -1075,13 +1121,17 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     }
 
     if (holdReason_ == HoldReason::Refilling) {
+        // The deadline is anchored to the episode start and wins at the exact
+        // boundary, before any late progress/resume branch can beat it.
+        if (nowNs - holdSinceNs_ >= cfg_.holdBudgetNs) {
+            holdTimedOut();
+            return;
+        }
         if (holdAwaitingProgress_) {
             // Never clear on Play admission alone: this transport must produce
             // fresh progress first.
             if (observedProgressSince(st)) {
                 endHold();
-            } else if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
-                holdTimedOut();
             }
             return;
         }
@@ -1097,10 +1147,6 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
         }
         if (leadKnown && leadMs >= cfg_.healthyLeadMs) {
             resumeFromHold(nowNs);
-            return;
-        }
-        if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
-            holdTimedOut();
             return;
         }
         return;

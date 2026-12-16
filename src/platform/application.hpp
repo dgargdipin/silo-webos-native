@@ -16,6 +16,7 @@
 #include "player/playback_core.hpp"
 #include "player/subtitle_service.hpp"
 #include "ui/player_hud.hpp"
+#include "ui/recovery_sheet.hpp"
 #include "ui/resume_prompt.hpp"
 
 namespace ui {
@@ -151,7 +152,16 @@ struct PlayerBinding {
     // remembered-track notice or durable write is committed before this is
     // true.
     std::function<bool()> playingObserved;
+    // The attempt's typed involuntary hold state, separate from the viewer's
+    // pause. None when nothing holds the picture; unknown stays None/null.
+    std::function<player::HoldReason()> holdReason;
     std::function<ui::PlayerHudModel()> hudModel;
+    // The attempt's typed terminal reason and last verified position, retained
+    // after active() becomes false (and until a fresh attempt replaces them)
+    // so the application can offer a same-edition Retry / Versions / Back.
+    std::function<player::TerminalReason()> terminalReason;
+    std::function<std::string()> terminalError;
+    std::function<std::optional<std::int64_t>()> verifiedPosition;
     // What the viewer's last audio/subtitle choice became, as the session
     // observed it: the request, the track it proved, the revision and why a
     // request was refused. The HUD's marks and /state's tracks group read these.
@@ -200,6 +210,7 @@ enum class PlaybackNoticeReason : std::uint8_t {
     OperationRefused,
     PreferenceRestored,
     DolbyVisionProfile7Unverified,
+    RefillTimeout,
 };
 
 const char* playbackNoticeKindName(PlaybackNoticeKind kind) noexcept;
@@ -254,6 +265,10 @@ public:
     static constexpr const char* kDolbyVisionP7RefusalText =
         "Dolby Vision Profile 7 enhancement-layer playback is not verified on this TV";
     static constexpr const char* kDolbyVisionP7RawFlag = "SILO_DV_P7_RAW";
+    // The readable terminal reason for an involuntary refill timeout.
+    static constexpr const char* kRefillTimeoutText =
+        "This connection can't keep up with this version";
+    static constexpr const char* kRefillTimeoutReasonCode = "REFILL_TIMEOUT";
     static bool shouldOfferResume(media::IdentityStrength identityStrength, bool watched,
                                   std::int64_t positionNs);
     // `naturalEnd` must be observed, never assumed: a failed seek or a
@@ -291,6 +306,11 @@ public:
     const ui::PlayerHud* hud() const { return hud_.get(); }
     // The resume offer on screen, null when the viewer is not being asked.
     const ui::ResumePrompt* resumePrompt() const { return resumePrompt_.get(); }
+    // The interactive terminal recovery sheet, null while no recovery is owed.
+    const ui::RecoverySheet* recoverySheet() const { return recoverySheet_.get(); }
+    // The typed terminal reason the active recovery sheet is answering, None
+    // when no recovery is on screen.
+    player::TerminalReason recoveryReason() const { return recoveryReason_; }
     // The live playback notice, or null. Owned here, painted by overlayFrame.
     const PlaybackNotice* playbackNotice() const { return notice_ ? &*notice_ : nullptr; }
     // The notice's element tree while one is live, null otherwise. Independent
@@ -335,6 +355,7 @@ private:
         Probing,        // attempt admitted, inventory not published yet
         Deciding,       // the resume offer is on screen, nothing is playing
         Playing,
+        Recovering,     // the attempt ended with a typed recovery decision
     };
     // Offers one admitted key to the player; false = the screen below owns it.
     bool handleKey(ui::RemoteKey key, ui::FrameTime now);
@@ -396,6 +417,16 @@ private:
     bool observedPlaying() const;
     void saveTrackPreference(media::TrackPreference preference);
     void notePreferenceRestored(bool audio, ui::FrameTime now);
+    // Typed hold/terminal facts from the binding, and the HUD model with the
+    // passive buffering flag carried from the typed hold state.
+    player::TerminalReason currentTerminalReason() const;
+    ui::PlayerHudModel currentHudModel() const;
+    // Enter / leave the typed terminal recovery sheet. Retry keeps the exact
+    // source and retryStartNs_ for the fresh attempt; Back and Versions take
+    // the ordinary leave-playback paths.
+    void enterRecovery(player::TerminalReason reason, ui::FrameTime now);
+    void applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now);
+    void clearRecovery();
 
     std::unique_ptr<ShellRuntime> shell_;
     PlayerBinding player_;
@@ -465,6 +496,21 @@ private:
     ui::Element noticeRoot_;
     ui::FramePainter painter_;
     AppSnapshot snapshot_;
+    std::unique_ptr<ui::RecoverySheet> recoverySheet_;
+    player::TerminalReason recoveryReason_ = player::TerminalReason::None;
+    // The exact attempt/source a Retry must reopen, and the last verified
+    // position it may resume from. Never a substitute edition.
+    std::string recoveryUri_;
+    std::string recoverySourceId_;
+    std::string recoveryIdentity_;
+    std::optional<std::int64_t> recoveryPositionNs_;
+    std::optional<std::int64_t> retryStartNs_;
+    std::string retryUri_;
+    std::string retrySourceId_;
+    std::string retryIdentity_;
+    // The last window the application saw, so Retry can begin on the next
+    // command without waiting for another open request.
+    WindowState lastWindow_;
 };
 
 } // namespace platform

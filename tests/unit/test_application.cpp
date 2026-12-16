@@ -85,8 +85,14 @@ struct StubPlayer {
     bool playingObserved = true;
     std::string evidence = "{}";
     std::vector<std::string> calls;
+    std::vector<std::string> openedUris;
     int opens = 0;
     int stopCalls = 0;
+    // Typed hold/terminal facts the TV binding carries to the application.
+    player::HoldReason holdReason = player::HoldReason::None;
+    player::TerminalReason terminalReason = player::TerminalReason::None;
+    std::string terminalErrorText;
+    std::optional<std::int64_t> verifiedPosition;
     std::int64_t seekTarget = -1;
     // The probe's inventory and the durable facts of the source: both are
     // facts the controller may read, never decide for itself.
@@ -133,8 +139,17 @@ struct StubPlayer {
         PlayerBinding b;
         b.open = [this](const std::string& uri, const std::string&, std::string& error) {
             ++opens;
+            openedUris.push_back(uri);
             calls.push_back("open");
-            if (openState == PlayerBinding::OpenState::Failed) error = "probe refused";
+            terminalReason = player::TerminalReason::None;
+            terminalErrorText.clear();
+            verifiedPosition.reset();
+            if (openState == PlayerBinding::OpenState::Failed) {
+                error = "probe refused";
+                active = false;
+                return openState;
+            }
+            active = true;
             return openState;
         };
         b.poll = [this](std::string& error) {
@@ -200,10 +215,15 @@ struct StubPlayer {
             ui::PlayerHudModel model;
             model.title = "Fixture";
             model.paused = paused;
+            model.buffering = holdReason != player::HoldReason::None;
             model.positionNs = positionNs;
             model.durationNs = 600'000'000'000LL;
             return model;
         };
+        b.holdReason = [this] { return holdReason; };
+        b.terminalReason = [this] { return terminalReason; };
+        b.terminalError = [this] { return terminalErrorText; };
+        b.verifiedPosition = [this] { return verifiedPosition; };
         b.evidence = [this] { return evidence; };
         b.audioSelection = [this] { return audioSelection; };
         b.subtitleSelection = [this] { return subtitleSelection; };
@@ -2400,4 +2420,149 @@ TEST_CASE("the developer flag keeps the Dolby Vision Profile 7 raw route reachab
     CHECK(evidence["video"]["dolbyVisionProfile7Raw"] == true);
     CHECK(evidence["video"]["dolbyVisionProfile7RawFlag"] == "SILO_DV_P7_RAW");
     removeSources(list);
+}
+
+
+// ---- H4: typed refill hold and terminal recovery ----
+
+TEST_CASE("refill timeout shows an interactive recovery sheet and Retry resumes same source") {
+    const auto list = sourcesWithOneMedia("refill-recovery");
+    StubPlayer player;
+    awaitStartDecision(player);
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    REQUIRE(player.opens == 1);
+    const std::string sourceUri = player.openedUris.back();
+
+    // Normal involuntary buffering stays passive informational UI.
+    player.holdReason = player::HoldReason::Refilling;
+    app.step(kStart + 32ms, kReady);
+    CHECK(app.hud() != nullptr);
+    CHECK(app.recoverySheet() == nullptr);
+    CHECK(app.playbackNotice() == nullptr);
+    CHECK(app.snapshot().state.state == "player");
+
+    // At the monotonic deadline the attempt ends with the typed reason.
+    player.holdReason = player::HoldReason::None;
+    player.terminalReason = player::TerminalReason::RefillTimeout;
+    player.terminalErrorText = "buffering timed out: video cushion was not refilled";
+    player.verifiedPosition = 41'000'000'000LL;
+    player.active = false;
+    app.step(kStart + 48ms, kReady);
+
+    REQUIRE(app.recoverySheet() != nullptr);
+    CHECK(app.recoveryReason() == player::TerminalReason::RefillTimeout);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "player");
+    CHECK(app.snapshot().state.state == "recovery");
+    CHECK(app.snapshot().state.ui.hudMenu == "recovery");
+    CHECK(app.snapshot().state.focusedElement == std::string(ui::RecoverySheet::kRetryId));
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->kind == platform::PlaybackNoticeKind::Persistent);
+    CHECK(app.playbackNotice()->reasonCode == "REFILL_TIMEOUT");
+    CHECK(app.playbackNotice()->recoveryActions ==
+          std::vector<std::string>{"Retry", "Versions", "Back"});
+
+    const debugapi::Element* retry = element(app.snapshot(), "recovery-retry");
+    const debugapi::Element* versions = element(app.snapshot(), "recovery-versions");
+    const debugapi::Element* back = element(app.snapshot(), "recovery-back");
+    REQUIRE(retry != nullptr);
+    REQUIRE(versions != nullptr);
+    REQUIRE(back != nullptr);
+    CHECK(retry->text == "Retry");
+    CHECK(versions->text == "Versions");
+    CHECK(back->text == "Back");
+    CHECK(retry->type == "button");
+    CHECK(versions->type == "button");
+    CHECK(back->type == "button");
+    const debugapi::Element* noticeReason = element(app.snapshot(), "playback-notice-reason");
+    REQUIRE(noticeReason != nullptr);
+    CHECK(noticeReason->text == "REFILL_TIMEOUT");
+
+    const json playerState = playerJson(app);
+    CHECK(playerState["session"]["terminalReason"] == "REFILL_TIMEOUT");
+    CHECK(playerState["notice"]["reasonCode"] == "REFILL_TIMEOUT");
+    CHECK(playerState["notice"]["recoveryActions"] ==
+          json::array({"Retry", "Versions", "Back"}));
+
+    // Retry opens a fresh attempt for the exact same source at the last
+    // verified position; it does not substitute another URI. The binding's
+    // fresh open replaces the previous attempt's retained typed facts.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    app.step(kStart + 80ms, kReady);
+    CHECK(player.opens == 2);
+    REQUIRE(player.openedUris.size() == 2);
+    CHECK(player.openedUris.back() == sourceUri);
+    CHECK(player.startCalls == 2);
+    CHECK(player.startPositionNs == 41'000'000'000LL);
+    CHECK(app.recoverySheet() == nullptr);
+    CHECK(app.playbackNotice() == nullptr);
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.snapshot().state.state == "player");
+    removeSources(list);
+}
+
+TEST_CASE("refill recovery Back and Versions restore the prior screen and focus") {
+    SUBCASE("remote Back takes the same route as the sheet Back action") {
+        const auto list = sourcesWithOneMedia("refill-back");
+        StubPlayer player;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        openAttempt(app, player);
+        player.terminalReason = player::TerminalReason::RefillTimeout;
+        player.active = false;
+        app.step(kStart + 16ms, kReady);
+        REQUIRE(app.recoverySheet() != nullptr);
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+        app.step(kStart + 32ms, kReady);
+        CHECK(app.recoverySheet() == nullptr);
+        CHECK(app.playbackNotice() == nullptr);
+        CHECK(app.snapshot().state.route == "sources");
+        CHECK(app.snapshot().state.focusedElement == "source-0");
+        CHECK_FALSE(app.snapshot().playerOwnsSurface);
+        removeSources(list);
+    }
+    SUBCASE("the sheet Back button restores the same focus") {
+        const auto list = sourcesWithOneMedia("refill-back-button");
+        StubPlayer player;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        openAttempt(app, player);
+        player.terminalReason = player::TerminalReason::RefillTimeout;
+        player.active = false;
+        app.step(kStart + 16ms, kReady);
+        REQUIRE(app.recoverySheet() != nullptr);
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+        app.step(kStart + 32ms, kReady);
+        REQUIRE(app.snapshot().state.focusedElement ==
+                std::string(ui::RecoverySheet::kVersionsId));
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+        app.step(kStart + 48ms, kReady);
+        REQUIRE(app.snapshot().state.focusedElement == std::string(ui::RecoverySheet::kBackId));
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+        app.step(kStart + 64ms, kReady);
+        CHECK(app.snapshot().state.route == "sources");
+        CHECK(app.snapshot().state.focusedElement == "source-0");
+        removeSources(list);
+    }
+    SUBCASE("Versions returns to the Detail version list for the exact source") {
+        const auto list = sourcesWithOneMedia("refill-versions");
+        StubPlayer player;
+        Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+        openAttempt(app, player);
+        player.terminalReason = player::TerminalReason::RefillTimeout;
+        player.active = false;
+        app.step(kStart + 16ms, kReady);
+        REQUIRE(app.recoverySheet() != nullptr);
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+        app.step(kStart + 32ms, kReady);
+        REQUIRE(app.snapshot().state.focusedElement ==
+                std::string(ui::RecoverySheet::kVersionsId));
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+        app.step(kStart + 48ms, kReady);
+        CHECK(app.snapshot().state.route == "detail");
+        CHECK(app.snapshot().state.focusedElement == "version-row-0");
+        CHECK(app.recoverySheet() == nullptr);
+        removeSources(list);
+    }
 }

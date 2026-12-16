@@ -116,6 +116,9 @@ struct SessionSnapshot {
     // for: a refill is the player's own hold, never a user pause, and a stall it
     // could not recover from ends the attempt with a named reason.
     player::HoldReason holdReason = player::HoldReason::None;
+    // Typed terminal reason from the core (REFILL_TIMEOUT for the 20 s
+    // involuntary refill deadline). None when the attempt ended any other way.
+    player::TerminalReason terminalReason = player::TerminalReason::None;
     int64_t holdSinceNs = 0;
     uint64_t holdCount = 0;
     uint64_t underruns = 0;

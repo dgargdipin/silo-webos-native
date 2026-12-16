@@ -51,6 +51,7 @@ const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept {
         case PlaybackNoticeReason::PreferenceRestored: return "preference_restored";
         case PlaybackNoticeReason::DolbyVisionProfile7Unverified:
             return "dolby_vision_profile7_unverified";
+        case PlaybackNoticeReason::RefillTimeout: return "REFILL_TIMEOUT";
     }
     return "none";
 }
@@ -96,7 +97,7 @@ bool mentions(const std::string& lower, const char* needle) {
 PlaybackNoticeReason classifyCommon(const PlaybackNoticeReason fallback, const std::string& error) {
     std::string lower = error;
     for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (mentions(lower, "buffering timed out")) return PlaybackNoticeReason::BufferingTimeout;
+    if (mentions(lower, "buffering timed out")) return PlaybackNoticeReason::RefillTimeout;
     if (mentions(lower, "expired") || mentions(lower, "unauthorized") ||
         mentions(lower, "forbidden") || mentions(lower, "403") || mentions(lower, "401"))
         return PlaybackNoticeReason::LinkExpired;
@@ -586,6 +587,113 @@ bool Application::observedPlaying() const {
     return player_.playingObserved && player_.playingObserved();
 }
 
+ui::PlayerHudModel Application::currentHudModel() const {
+    ui::PlayerHudModel model = player_.hudModel ? player_.hudModel() : ui::PlayerHudModel{};
+    if (player_.holdReason && player_.holdReason() != player::HoldReason::None)
+        model.buffering = true;
+    return model;
+}
+
+player::TerminalReason Application::currentTerminalReason() const {
+    if (player_.terminalReason) {
+        const player::TerminalReason reason = player_.terminalReason();
+        if (reason != player::TerminalReason::None) return reason;
+    }
+    if (player_.active && player_.active()) return player::TerminalReason::None;
+    if (!player_.evidence) return player::TerminalReason::None;
+    const std::string text = player_.evidence();
+    if (text.empty()) return player::TerminalReason::None;
+    nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object() || !parsed.contains("session") ||
+        !parsed["session"].is_object())
+        return player::TerminalReason::None;
+    const auto& session = parsed["session"];
+    if (!session.contains("terminalReason") || !session["terminalReason"].is_string())
+        return player::TerminalReason::None;
+    if (session["terminalReason"].get<std::string>() ==
+        player::terminalReasonName(player::TerminalReason::RefillTimeout))
+        return player::TerminalReason::RefillTimeout;
+    return player::TerminalReason::None;
+}
+
+void Application::clearRecovery() {
+    recoverySheet_.reset();
+    recoveryReason_ = player::TerminalReason::None;
+    recoveryUri_.clear();
+    recoverySourceId_.clear();
+    recoveryIdentity_.clear();
+    recoveryPositionNs_.reset();
+}
+
+void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now) {
+    if (phase_ == Phase::Recovering || recoverySheet_) return;
+    recoveryReason_ = reason;
+    recoveryUri_ = pendingUri_;
+    recoverySourceId_ = pendingSourceId_;
+    recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryPositionNs_.reset();
+    if (player_.verifiedPosition) recoveryPositionNs_ = player_.verifiedPosition();
+    if (!recoveryPositionNs_) {
+        const ui::PlayerHudModel model = currentHudModel();
+        if (model.positionNs) recoveryPositionNs_ = model.positionNs;
+    }
+    if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    if (player_.active && player_.active()) {
+        std::string error;
+        if (player_.stop) player_.stop("Stopped", error);
+    }
+    hud_.reset();
+    resumePrompt_.reset();
+    chapters_.reset();
+    requestedChapter_ = -1;
+    const std::string title = "Playback stopped";
+    recoverySheet_ = std::make_unique<ui::RecoverySheet>(
+        title, kRefillTimeoutText, kRefillTimeoutReasonCode, now);
+    phase_ = Phase::Recovering;
+    shell_->setSourceStatus(kRefillTimeoutText);
+    publishNotice(PlaybackNoticeKind::Persistent, PlaybackNoticeReason::RefillTimeout,
+                  "playback.refill", kRefillTimeoutText, now, {"Retry", "Versions", "Back"});
+}
+
+void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now) {
+    if (!recoverySheet_) return;
+    if (choice == ui::RecoverySheet::Choice::None) return;
+    if (choice == ui::RecoverySheet::Choice::Retry) {
+        retryStartNs_ = recoveryPositionNs_.value_or(0);
+        retryUri_ = recoveryUri_;
+        retrySourceId_ = recoverySourceId_;
+        retryIdentity_ = recoveryIdentity_;
+        if (player_.active && player_.active()) {
+            std::string error;
+            if (player_.stop) player_.stop("Stopped", error);
+        }
+        clearRecovery();
+        dismissNotice();
+        resetNoticeTracking();
+        resetPreferenceTracking();
+        // Keep pendingUri_ and pendingSourceId_: Retry is bound to this exact
+        // source/edition, never a substitute.
+        if (lastWindow_.ready && !lastWindow_.windowId.empty()) {
+            beginAttempt(lastWindow_, now);
+        } else {
+            pendingAt_ = now;
+            phase_ = Phase::AwaitingWindow;
+            shell_->playerInputChanged();
+        }
+        return;
+    }
+    const std::string uri = recoveryUri_;
+    const std::string sourceId = recoverySourceId_;
+    if (player_.active && player_.active()) {
+        std::string error;
+        if (player_.stop) player_.stop("Stopped", error);
+    }
+    clearRecovery();
+    finishAttempt();
+    if (choice == ui::RecoverySheet::Choice::Versions)
+        shell_->openVersionsForSource(sourceId, uri, now);
+}
+
 void Application::saveTrackPreference(media::TrackPreference preference) {
     if (!preferenceSink_) return;
     if (preference.identityStrength != media::IdentityStrength::Verified) return;
@@ -809,11 +917,19 @@ ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clea
 
 ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     ShellRuntime::RouteFrame frame;
-    if (!resumePrompt_ && !hud_ && !notice_) return frame;
+    if (!recoverySheet_ && !resumePrompt_ && !hud_ && !notice_) return frame;
     painter_.beginFrame();
     ui::PaintContext context;
     context.engine = textEngine_;
-    if (resumePrompt_) {
+    if (recoverySheet_) {
+        // The terminal recovery sheet is the interactive layer over the plane.
+        context.focusedId = recoverySheet_->focusedId();
+        const ui::PoseSource pose = [this, now](std::string_view id) {
+            return recoverySheet_->pose(id, now);
+        };
+        context.pose = &pose;
+        painter_.append(recoverySheet_->root(), context);
+    } else if (resumePrompt_) {
         // The offer covers the plane: it is decided before anything plays.
         context.focusedId = resumePrompt_->focusedId();
         const ui::PoseSource pose = [this, now](std::string_view id) {
@@ -884,6 +1000,15 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
         case Phase::Playing:
             applyKeyToPlayer(key, now);
             return true;
+        case Phase::Recovering:
+            if (recoverySheet_) {
+                const ui::RecoverySheet::Choice choice = recoverySheet_->handleKey(key, now);
+                if (choice != ui::RecoverySheet::Choice::None)
+                    applyRecoveryChoice(choice, now);
+            } else {
+                applyRecoveryChoice(ui::RecoverySheet::Choice::Back, now);
+            }
+            return true;
     }
     return false;
 }
@@ -893,7 +1018,7 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     // Back ordering lives in PlayerHud/phase handling: the top sheet, then the
     // interactive chrome, then leaving playback. A notice is passive and never
     // consumes Back; it goes away with the surface.
-    const ui::PlayerHudModel model = player_.hudModel();
+    const ui::PlayerHudModel model = currentHudModel();
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
     switch (result.kind) {
@@ -1030,6 +1155,8 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     std::string error;
     // A different attempt begins: no notice from the previous film may survive.
     ++attempt_;
+    recoverySheet_.reset();
+    recoveryReason_ = player::TerminalReason::None;
     dismissNotice();
     resetNoticeTracking();
     resetPreferenceTracking();
@@ -1052,6 +1179,10 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
         SILO_EVENT(EventCode::SessionOpenFailed,
                    {.level = Level::Warn, .evidence = Evidence::Observed});
         pendingUri_.clear();
+        retryStartNs_.reset();
+        retryUri_.clear();
+        retrySourceId_.clear();
+        retryIdentity_.clear();
         phase_ = Phase::Idle;
         shell_->setSourceStatus("Cannot play: " + error);
         return;
@@ -1061,7 +1192,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     shell_->playerInputChanged();
     if (state == PlayerBinding::OpenState::Opened) {
         phase_ = Phase::Playing;
-        hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+        hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
         return;
     }
     phase_ = state == PlayerBinding::OpenState::AwaitingStartDecision ? Phase::Deciding
@@ -1072,7 +1203,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     }
     // Probing: the attempt owns the plane before it plays, so its chrome is up
     // while the inventory is still being read.
-    hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+    hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
 }
 
 void Application::openDecision(ui::FrameTime now) {
@@ -1101,6 +1232,28 @@ void Application::openDecision(ui::FrameTime now) {
     resume_.identityKnown = identityKnown;
     resume_.watched = stored.watched;
     phase_ = Phase::Deciding;
+    // A Retry from the terminal recovery sheet is bound to the exact source and
+    // edition it came from: it resumes at the last verified position without
+    // asking the stored-resume question or substituting another version.
+    if (retryStartNs_) {
+        const bool sameSource = pendingUri_ == retryUri_ && pendingSourceId_ == retrySourceId_;
+        const bool sameEdition =
+            retryIdentity_.empty() ||
+            (!probe_.resourceIdentity.empty() && probe_.resourceIdentity == retryIdentity_);
+        const bool matched = sameSource && sameEdition;
+        const std::int64_t retryStart = *retryStartNs_;
+        retryStartNs_.reset();
+        retryUri_.clear();
+        retrySourceId_.clear();
+        retryIdentity_.clear();
+        if (matched) {
+            decisionStartNs_ = retryStart;
+            resumeOfferPending_ = false;
+            resume_.decision = "resume";
+            showStartDecision(now);
+            return;
+        }
+    }
     if (shouldOfferResume(identityKnown ? probe_.identityStrength
                                         : media::IdentityStrength::Unknown,
                           stored.watched, stored.positionNs)) {
@@ -1131,7 +1284,7 @@ std::string Application::audioDecisionLabel() const {
 void Application::showAudioChooser(ui::FrameTime now) {
     resumePrompt_.reset();
     if (!hud_) {
-        hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+        hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
         hud_->setChapters(probe_.chapters);
     }
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
@@ -1278,7 +1431,7 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
     chapters_ = probe_.chapters;
     requestedChapter_ = -1;
     positionNs_.reset();
-    hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+    hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
     // The chapter list was published by the probe; the choosers still read
     // `probe_.streams`, which is where the restore matched the saved track.
     hud_->setChapters(chapters_);
@@ -1549,6 +1702,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
 }
 
 std::string Application::hudMenuName() const {
+    if (recoverySheet_) return "recovery";
     if (!hud_) return "none";
     if (const ui::TrackMenu* tracks = hud_->trackMenu())
         return tracks->model().kind == ui::TrackMenuModel::Kind::Audio ? "audio" : "subtitles";
@@ -1576,6 +1730,11 @@ void Application::cancelPending(const std::string& status) {
     decisionAudioIndex_.reset();
     resumeOfferPending_ = false;
     startRefused_ = false;
+    clearRecovery();
+    retryStartNs_.reset();
+    retryUri_.clear();
+    retrySourceId_.clear();
+    retryIdentity_.clear();
     dismissNotice();
     resetNoticeTracking();
     // The decision belonged to the attempt that was cancelled: no attempt, no
@@ -1588,6 +1747,11 @@ void Application::cancelPending(const std::string& status) {
 void Application::finishAttempt() {
     hud_.reset();
     resumePrompt_.reset();
+    clearRecovery();
+    retryStartNs_.reset();
+    retryUri_.clear();
+    retrySourceId_.clear();
+    retryIdentity_.clear();
     chapters_.reset();
     requestedChapter_ = -1;
     decisionStartNs_.reset();
@@ -1611,6 +1775,7 @@ bool Application::openSavedSource(const std::string& uri) {
 }
 
 void Application::step(ui::FrameTime now, const WindowState& window) {
+    lastWindow_ = window;
     // A notice expires on the frame boundary; no timer thread owns it.
     expireNotice(now);
     // One bounded batch for both input sources, applied on this thread.
@@ -1675,30 +1840,38 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 break;
             }
             phase_ = Phase::Playing;
-            hud_ = std::make_unique<ui::PlayerHud>(player_.hudModel(), now);
+            hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
             break;
         }
         case Phase::Deciding:
             // Nothing advances until the viewer answers the offer.
             break;
         case Phase::Playing: {
+            const player::TerminalReason terminal = currentTerminalReason();
+            if (terminal != player::TerminalReason::None) {
+                enterRecovery(terminal, now);
+                break;
+            }
             // An attempt can end on its own (natural end, failure): the
             // retained evidence must stay answerable after the plane is gone.
             if (!player_.active()) finishAttempt();
             break;
         }
+        case Phase::Recovering:
+            break;
     }
     // The HUD follows the observed attempt every frame; a key is the only
     // activity, so this is what auto-hides idle chrome. The chapter list rides
     // setChapters() once, so this per-frame update never copies it.
     if (hud_ && (phase_ == Phase::Playing || phase_ == Phase::Probing)) {
-        const ui::PlayerHudModel model = player_.hudModel();
+        const ui::PlayerHudModel model = currentHudModel();
         positionNs_ = model.positionNs;
         ui::HudPlaybackState state;
         state.title = model.title;
         state.positionNs = model.positionNs;
         state.durationNs = model.durationNs;
         state.paused = model.paused;
+        state.buffering = model.buffering;
         state.chapterName = model.chapterName;
         hud_->updatePlayback(state, now);
         // The choosers follow the session's own selection facts every frame.
@@ -1724,11 +1897,27 @@ void Application::refreshSnapshot() {
                 projected.operationId = notice_->operationId;
                 projected.attempt = notice_->attempt;
                 projected.ageMs = std::max<std::int64_t>(0, frameNowMs_ - noticeShownAtMs_);
+                projected.recoveryActions = notice_->recoveryActions;
                 noticeEvidence = std::move(projected);
             }
             std::string playerJson = withPreferenceEvidence(
                 playbackEvidenceWithNotice(evidence, noticeEvidence), preferenceAudio_,
                 preferenceSubtitle_);
+            if (recoveryReason_ != player::TerminalReason::None) {
+                // The application's typed terminal recovery is visible in the
+                // player JSON even when a stub binding did not publish it.
+                nlohmann::json parsed = nlohmann::json::parse(playerJson, nullptr, false);
+                if (!parsed.is_discarded() && parsed.is_object()) {
+                    if (!parsed.contains("session") || !parsed["session"].is_object())
+                        parsed["session"] = nlohmann::json::object();
+                    parsed["session"]["terminalReason"] =
+                        player::terminalReasonName(recoveryReason_);
+                    parsed["session"]["recoveryActions"] = nlohmann::json::array(
+                        {"Retry", "Versions", "Back"});
+                    playerJson =
+                        parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                }
+            }
             if (dvP7RawRoute_) {
                 // Developer diagnostics: the original Profile 7 route was taken
                 // only because the explicit opt-in flag was set.
@@ -1757,13 +1946,15 @@ void Application::refreshSnapshot() {
         if (requestedChapter_ >= 0) chapter.requestedIndex = requestedChapter_;
         snapshot_.state.ui.chapter = chapter;
     }
-    snapshot_.playerOwnsSurface =
-        phase_ == Phase::Probing || phase_ == Phase::Deciding || phase_ == Phase::Playing;
+    snapshot_.playerOwnsSurface = phase_ == Phase::Probing || phase_ == Phase::Deciding ||
+                                  phase_ == Phase::Playing || phase_ == Phase::Recovering;
     if (!snapshot_.playerOwnsSurface) return;
     // The player owns the surface, so the elements of the screen underneath are
     // not what a device script can see or reach: publish the overlay's own tree.
     snapshot_.state.elements.clear();
-    if (resumePrompt_) {
+    if (recoverySheet_) {
+        debugapi::appendElementTree(recoverySheet_->root(), snapshot_.state.elements);
+    } else if (resumePrompt_) {
         debugapi::appendElementTree(resumePrompt_->root(), snapshot_.state.elements);
     } else if (hud_) {
         debugapi::appendElementTree(hud_->root(), snapshot_.state.elements);
@@ -1778,11 +1969,14 @@ void Application::refreshSnapshot() {
     snapshot_.state.route = "player";
     // "resume" is the resume question, "audio" the start decision's chooser:
     // both are decisions in which nothing plays yet.
-    snapshot_.state.state = phase_ != Phase::Deciding ? "player"
-                            : startRefused_          ? "refused"
-                            : resumePrompt_          ? "resume"
-                                                     : "audio";
-    if (resumePrompt_) {
+    snapshot_.state.state = phase_ == Phase::Recovering ? "recovery"
+                            : phase_ != Phase::Deciding   ? "player"
+                            : startRefused_               ? "refused"
+                            : resumePrompt_               ? "resume"
+                                                          : "audio";
+    if (recoverySheet_) {
+        snapshot_.state.focusedElement = recoverySheet_->focusedId();
+    } else if (resumePrompt_) {
         snapshot_.state.focusedElement = resumePrompt_->focusedId();
     } else {
         snapshot_.state.focusedElement = hud_ && hud_->visible() ? hud_->focusedId() : std::string();

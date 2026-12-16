@@ -122,6 +122,7 @@ TEST_CASE("m3 evidence publishes schema v1 with null unknowns") {
     CHECK(j["session"]["observedPositionSegment"].is_null());
     CHECK(j["session"]["landingNs"].is_null());
     CHECK(j["session"]["durationNs"].is_null());
+    CHECK(j["session"]["terminalReason"].is_null());
     // No adapter sample: an unloaded attempt is not a measured "not loaded".
     CHECK(j["session"]["loaded"].is_null());
     CHECK(j["session"]["loadCompleted"].is_null());
@@ -652,6 +653,7 @@ TEST_CASE("m3 evidence publishes the live playback notice and null when none") {
     notice.operationId = "audio.select";
     notice.attempt = 7;
     notice.ageMs = 250;
+    notice.recoveryActions = {"Retry", "Versions", "Back"};
     diagnostics.notice = notice;
     const json shown =
         parseEvidence(platform::playbackEvidenceJson(session, route, stats, diagnostics));
@@ -660,6 +662,8 @@ TEST_CASE("m3 evidence publishes the live playback notice and null when none") {
     CHECK(shown["notice"]["operationId"] == "audio.select");
     CHECK(shown["notice"]["attempt"] == 7);
     CHECK(shown["notice"]["ageMs"] == 250);
+    CHECK(shown["notice"]["recoveryActions"] ==
+          json::array({"Retry", "Versions", "Back"}));
 
     // Attaching a live notice to an already serialized player object replaces
     // its field without touching the attempt's other facts.
@@ -670,6 +674,24 @@ TEST_CASE("m3 evidence publishes the live playback notice and null when none") {
     const json cleared = parseEvidence(platform::playbackEvidenceWithNotice(base, std::nullopt));
     CHECK(cleared["notice"].is_null());
     CHECK(cleared["session"]["attempt"] == 7);
+}
+
+TEST_CASE("evidence publishes the typed refill terminal reason and null otherwise") {
+    media::SessionSnapshot session;
+    session.phase = media::SessionPhase::Terminal;
+    session.outcome = media::SessionOutcome::Failed;
+    session.terminalReason = player::TerminalReason::RefillTimeout;
+    session.error = "buffering timed out: video cushion was not refilled within 20000 ms";
+    const json refill = parseEvidence(platform::playbackEvidenceJson(
+        session, player::RoutePlan{}, player::PipelineStats{}, {}));
+    CHECK(refill["session"]["terminalReason"] == "REFILL_TIMEOUT");
+
+    media::SessionSnapshot other = session;
+    other.terminalReason = player::TerminalReason::None;
+    other.error = "pipeline error: decoder error";
+    const json unknown = parseEvidence(platform::playbackEvidenceJson(
+        other, player::RoutePlan{}, player::PipelineStats{}, {}));
+    CHECK(unknown["session"]["terminalReason"].is_null());
 }
 
 TEST_CASE("m3 evidence publishes the track choosers' own transactions") {

@@ -24,6 +24,12 @@ namespace player {
 enum class HoldReason { None, InitialFill, Refilling, Seeking, Switching };
 const char* holdReasonName(HoldReason reason);
 
+// The typed reason an attempt reached Failed from an observed core decision.
+// Never parsed from the error text: None means no typed terminal reason (an
+// unknown or unclassified failure stays null in evidence).
+enum class TerminalReason { None, RefillTimeout };
+const char* terminalReasonName(TerminalReason reason);
+
 // What the route can do, decided before any pipeline call so a refusal is
 // never discovered after quality was dropped.
 enum class RouteDisposition {
@@ -257,6 +263,9 @@ struct CoreSnapshot {
     uint64_t underruns = 0;
     uint64_t bufferedVideoBytes = 0;
     uint64_t bufferedAudioBytes = 0;
+    // Typed terminal outcome reason, independent of the human-readable error.
+    // None for every failure that did not come from a named core decision.
+    TerminalReason terminalReason = TerminalReason::None;
 };
 
 // Exact EOS completion: the request this layer reserved, settled in the
@@ -536,6 +545,15 @@ private:
     uint64_t holdProgressFrameBase_ = 0;
     bool holdProgressHadPts_ = false;
     int64_t holdProgressPtsBase_ = 0;
+    // The refill episode's resume watermark: the presentation the attempt last
+    // observed before the involuntary hold began. Recovery must cross it on a
+    // current-generation transport observation; trickle bytes, renewed tokens,
+    // stale frames and ready callbacks never move the deadline or the mark.
+    int64_t holdResumeWatermarkNs_ = 0;
+    bool holdResumeWatermarkValid_ = false;
+    // Genuine PLAYING callbacks baselined before the resume Play; a current
+    // callback after it is the timely transport observation recovery needs.
+    uint64_t holdProgressPlayingBase_ = 0;
 };
 
 } // namespace player

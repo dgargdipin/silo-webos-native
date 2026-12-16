@@ -93,6 +93,7 @@ void PlayerSession::publish() {
     const player::PipelineStats st = pipeline_ ? pipeline_->stats() : player::PipelineStats{};
     snapshot_.segment = c.segment;
     snapshot_.holdReason = c.holdReason;
+    snapshot_.terminalReason = c.terminalReason;
     snapshot_.holdSinceNs = c.holdSinceNs;
     snapshot_.holdCount = c.holdCount;
     snapshot_.underruns = c.underruns;

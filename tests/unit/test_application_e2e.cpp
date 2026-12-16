@@ -282,6 +282,12 @@ public:
             // Periodic checkpoint: 15 s of verified advancing playback.
             persistProgress(/*force=*/false);
             const media::SessionSnapshot snap = session_->snapshot();
+            if (snap.hasPosition && snap.positionVerified)
+                lastVerifiedPositionNs_ = snap.positionNs;
+            if (snap.terminalReason != player::TerminalReason::None) {
+                lastTerminalReason_ = snap.terminalReason;
+                lastTerminalError_ = snap.error;
+            }
             if (snap.phase == media::SessionPhase::Terminal) {
                 switch (snap.outcome) {
                     case media::SessionOutcome::NaturalEnd:
@@ -544,6 +550,9 @@ private:
             if (session_->open(request, error)) {
                 sessionUri_ = uri;
                 lastCheckpointPositionNs_ = 0;
+                lastTerminalReason_ = player::TerminalReason::None;
+                lastTerminalError_.clear();
+                lastVerifiedPositionNs_.reset();
                 attemptIdentity_.clear(); // captured from this attempt's probe
                 attemptIdentityStrength_ = media::IdentityStrength::Unknown;
                 probeRefusal_.clear();
@@ -666,10 +675,19 @@ private:
             if (session_) {
                 const media::SessionSnapshot snap = session_->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;
+                model.buffering = snap.holdReason != player::HoldReason::None;
                 if (snap.hasPosition) model.positionNs = snap.positionNs;
                 if (snap.durationNs > 0) model.durationNs = snap.durationNs;
             }
             return model;
+        };
+        binding.holdReason = [this] {
+            return session_ ? session_->snapshot().holdReason : player::HoldReason::None;
+        };
+        binding.terminalReason = [this] { return lastTerminalReason_; };
+        binding.terminalError = [this] { return lastTerminalError_; };
+        binding.verifiedPosition = [this] -> std::optional<std::int64_t> {
+            return lastVerifiedPositionNs_;
         };
         // The attempt's two choosers and the one path a chosen stream takes: the
         // session qualifies it, keeps the track that was playing when it refuses,
@@ -765,7 +783,10 @@ private:
             attemptIdentityStrength_ == media::IdentityStrength::Unknown)
             return;
         const std::string& id = attemptIdentity_;
+        const bool refillFailure =
+            !naturalEnd && snap.terminalReason == player::TerminalReason::RefillTimeout;
         const bool retire =
+            !refillFailure &&
             Application::shouldRetireProgress(snap.positionNs, snap.durationNs, naturalEnd) &&
             (naturalEnd || (snap.hasPosition && snap.positionVerified));
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
@@ -812,6 +833,10 @@ private:
         evidenceDiag_.audioSelection =
             session_ ? std::optional<player::AudioSelectionResult>(session_->audioSelection())
                      : std::nullopt;
+        if (stats.loads > 0 || snap.holdReason != player::HoldReason::None)
+            evidenceDiag_.hold = platform::playbackHoldFromSession(snap, clock_.nowNs());
+        else
+            evidenceDiag_.hold.reset();
         evidence_.observe(snap, route, stats);
         sessionPlayerJson_ = evidence_.json(evidenceDiag_);
     }
@@ -882,6 +907,9 @@ private:
     std::vector<std::int64_t> startRequests_;
     std::vector<int> startAudioRequests_;
     std::string probeRefusal_;
+    player::TerminalReason lastTerminalReason_ = player::TerminalReason::None;
+    std::string lastTerminalError_;
+    std::optional<std::int64_t> lastVerifiedPositionNs_;
     // Producer script state.
     bool serving_ = false;
     bool ended_ = false;

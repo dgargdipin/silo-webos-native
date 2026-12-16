@@ -92,11 +92,14 @@ const char* dispositionName(player::RouteDisposition disposition) {
 
 json noticeJson(const std::optional<NoticeEvidence>& notice) {
     if (!notice) return nullptr;
+    json actions = json::array();
+    for (const std::string& action : notice->recoveryActions) actions.push_back(action);
     return json{{"kind", notice->kind},
                 {"reasonCode", nullString(notice->reasonCode)},
                 {"operationId", nullString(notice->operationId)},
                 {"attempt", notice->attempt},
-                {"ageMs", notice->ageMs}};
+                {"ageMs", notice->ageMs},
+                {"recoveryActions", std::move(actions)}};
 }
 
 json hdrTypeJson(const player::HdrMetadata& hdr) {
@@ -154,6 +157,29 @@ PlaybackHoldDiagnostics playbackHoldFromCore(const player::CoreSnapshot& snapsho
     hold.count = snapshot.holdCount;
     hold.bufferedVideoBytes = snapshot.bufferedVideoBytes;
     hold.bufferedAudioBytes = snapshot.bufferedAudioBytes;
+    hold.videoBitrateBitsPerSecond = videoBitrateBitsPerSecond;
+    hold.underruns = snapshot.underruns;
+    return hold;
+}
+
+PlaybackHoldDiagnostics playbackHoldFromSession(const media::SessionSnapshot& snapshot,
+                                                int64_t nowNs,
+                                                std::optional<double> videoBitrateBitsPerSecond) {
+    PlaybackHoldDiagnostics hold;
+    hold.reason = snapshot.holdReason;
+    if (snapshot.holdReason != player::HoldReason::None && snapshot.holdSinceNs > 0) {
+        const int64_t elapsedNs = nowNs - snapshot.holdSinceNs;
+        hold.sinceMs = elapsedNs > 0 ? elapsedNs / 1000000 : 0;
+    }
+    hold.count = snapshot.holdCount;
+    hold.bufferedVideoBytes =
+        snapshot.bufferedVideoBytes > 0
+            ? std::optional<uint64_t>(static_cast<uint64_t>(snapshot.bufferedVideoBytes))
+            : std::optional<uint64_t>(0);
+    hold.bufferedAudioBytes =
+        snapshot.bufferedAudioBytes > 0
+            ? std::optional<uint64_t>(static_cast<uint64_t>(snapshot.bufferedAudioBytes))
+            : std::optional<uint64_t>(0);
     hold.videoBitrateBitsPerSecond = videoBitrateBitsPerSecond;
     hold.underruns = snapshot.underruns;
     return hold;
@@ -249,6 +275,11 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"firstFrameSeen", session.firstFrameSeen},
         {"durationNs", session.durationNs > 0 ? json(session.durationNs) : json(nullptr)},
         {"error", nullText(session.error)},
+        // Typed terminal reason: null until a named core decision ended the
+        // attempt (REFILL_TIMEOUT for the involuntary 20 s refill deadline).
+        {"terminalReason", session.terminalReason == player::TerminalReason::None
+                               ? json(nullptr)
+                               : json(player::terminalReasonName(session.terminalReason))},
     };
 
     // clock: presentation is only what the pipeline published.

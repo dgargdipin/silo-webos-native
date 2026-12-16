@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "media/player_session.hpp"
 #include "media/media_source.hpp" // IdentityStrength
@@ -48,6 +49,14 @@ PlaybackHoldDiagnostics playbackHoldFromCore(const player::CoreSnapshot& snapsho
                                             std::optional<double> videoBitrateBitsPerSecond =
                                                 std::nullopt);
 
+// The same projection from the session snapshot main.cpp owns, so the TV
+// adapter publishes the typed hold state through the existing schema instead
+// of leaving the whole hold group null.
+PlaybackHoldDiagnostics playbackHoldFromSession(const media::SessionSnapshot& snapshot,
+                                                int64_t nowNs,
+                                                std::optional<double> videoBitrateBitsPerSecond =
+                                                    std::nullopt);
+
 // The player JSON's notice field: the viewer-facing outcome of a playback
 // action, as the frame owner currently holds it. `ageMs` is measured from the
 // frame the notice was published; an absent notice publishes null.
@@ -57,6 +66,7 @@ struct NoticeEvidence {
     std::string operationId;
     uint64_t attempt = 0;
     int64_t ageMs = 0;
+    std::vector<std::string> recoveryActions;
 };
 
 // Everything /state.player needs that the session and the pipeline do not

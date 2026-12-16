@@ -796,6 +796,12 @@ int main(int argc, char** argv) {
     // is still unobserved.
     std::optional<uint64_t> resumeCallbackBase;
     bool resumePending = false;
+    // Typed last facts retained for the application's terminal recovery: the
+    // reason the attempt ended, the verified position Retry may resume from,
+    // and the human-readable error. A fresh open replaces them.
+    player::TerminalReason lastTerminalReason = player::TerminalReason::None;
+    std::string lastTerminalError;
+    std::optional<int64_t> lastVerifiedPositionNs;
     // One playback attempt identity per open, allocated here so a stale record
     // can never answer for a newer attempt (the session and the media worker
     // both use exactly this id).
@@ -858,7 +864,12 @@ int main(int argc, char** argv) {
                             const std::string& uri) {
         if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         const std::string& id = identity;
+        // A refill timeout is a failure: preserve the verified checkpoint but
+        // never turn it into a watched update.
+        const bool refillFailure =
+            !naturalEnd && snap.terminalReason == player::TerminalReason::RefillTimeout;
         const bool retire =
+            !refillFailure &&
             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
                                                         naturalEnd) &&
             (naturalEnd || (snap.hasPosition && snap.positionVerified));
@@ -943,6 +954,14 @@ int main(int argc, char** argv) {
         // The audio switch transaction as this attempt observed it; without one
         // the tracks group publishes nulls instead of an applied-looking state.
         evidenceDiag.audioSelection = ctx.audioSelection;
+        // The typed hold group: only an attempt that reached the adapter (or a
+        // typed hold) has measured hold facts; otherwise the group stays null.
+        if (stats.loads > 0 || snap.holdReason != player::HoldReason::None) {
+            evidenceDiag.hold =
+                platform::playbackHoldFromSession(snap, nowNs);
+        } else {
+            evidenceDiag.hold.reset();
+        }
         evidence.observe(snap, route, stats);
         sessionPlayerJson = evidence.json(evidenceDiag);
     };
@@ -1063,7 +1082,9 @@ int main(int argc, char** argv) {
                        {.level = level,
                         .attempt = it->attemptId,
                         .a = static_cast<std::int64_t>(outcome),
-                        .b = stopped ? 1 : 0});
+                        .b = terminal.terminalReason == player::TerminalReason::None
+                                 ? 0
+                                 : static_cast<std::int64_t>(terminal.terminalReason)});
             // The record belongs to this attempt: while a newer attempt owns the
             // player it publishes its own evidence, and this one only its events.
             if (it->attemptId == currentAttemptId) {
@@ -1166,6 +1187,9 @@ int main(int argc, char** argv) {
                                    .count();
             currentAttemptId = sessionConfig.attemptId;
             probeRefusal.clear();
+            lastTerminalReason = player::TerminalReason::None;
+            lastTerminalError.clear();
+            lastVerifiedPositionNs.reset();
             if (session->open(req, error)) {
                 sessionUri = req.source.uri;
                 attemptSourceId = req.source.sourceId;
@@ -1325,6 +1349,12 @@ int main(int argc, char** argv) {
         playbackBinding.playingObserved = [&] {
             return session && session->snapshot().playingObserved;
         };
+        playbackBinding.holdReason = [&] {
+            return session ? session->snapshot().holdReason : player::HoldReason::None;
+        };
+        playbackBinding.terminalReason = [&] { return lastTerminalReason; };
+        playbackBinding.terminalError = [&] { return lastTerminalError; };
+        playbackBinding.verifiedPosition = [&] { return lastVerifiedPositionNs; };
         playbackBinding.hudModel = [&]() -> ui::PlayerHudModel {
             ui::PlayerHudModel model;
             // The viewer's label, never the transport value: the signed query
@@ -1333,6 +1363,8 @@ int main(int argc, char** argv) {
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;
+                // Involuntary rebuffer/buffering is passive informational UI.
+                model.buffering = snap.holdReason != player::HoldReason::None;
                 if (snap.hasPosition) model.positionNs = snap.positionNs;
                 if (snap.durationNs > 0) model.durationNs = snap.durationNs;
                 // The chapter the viewer is actually inside, named by the
@@ -1845,6 +1877,12 @@ int main(int argc, char** argv) {
                 // The observed outcome decides the terminal path: a cancelled
                 // attempt is never reported as a natural end.
                 const media::SessionSnapshot snap = session->snapshot();
+                if (snap.hasPosition && snap.positionVerified)
+                    lastVerifiedPositionNs = snap.positionNs;
+                if (snap.terminalReason != player::TerminalReason::None) {
+                    lastTerminalReason = snap.terminalReason;
+                    lastTerminalError = snap.error;
+                }
                 // The session's own phase, at the transition: requested is not
                 // admitted, admitted is not observed.
                 if (!lastSessionPhase || *lastSessionPhase != snap.phase) {
