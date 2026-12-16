@@ -1444,5 +1444,23 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   renewal handle, token or grant id), corrupt sidecar isolation, profile scope
   filtering and fail-closed next-day Resume/Retry; explicit Auto chooser row.
 - **Verified combined gate**: host build + ctest **3/3** (unit, shell QA,
-  goldens) passed; ARM cross build linked `silo`. Adaptive two-lane Auto
-  transport remains the last owner-required transport lane.
+  goldens) passed; ARM cross build linked `silo`.
+- **Adaptive two-lane Auto transport** (`79087dd`, merged `d4a0acb`): every
+  attempt starts single-lane; strict identity/clean-window/demand/cache guards;
+  second lane only on pinned strong-ETag 206 representation after 3 clean
+  windows with 2x2 s samples, kept only at >=15% contiguous validated goodput
+  with no worse first-hole wait/rebuffer; single-lane lock on comparable
+  failure; incomparable samples park; 120 MiB shared RAM accounting (no flash
+  spill); seek/renewal fencing across both lanes; Retry-After/backoff;
+  `SILO_PARALLEL_READ`/`SILO_TRANSPORT_MODE=single` override; redacted
+  adaptive IO evidence and Parallel read active wording.
+- **Final post-merge gate**: host build + ctest **3/3** passed (unit 99.72 s,
+  shell QA, goldens), ARM cross build linked `silo`; IPK packaged as
+  `dev.ether.silowebos.native_0.1.0_arm.ipk` (SHA-256
+  `ac69c0c2a58b05cae1d8365758df8185ec3a846a348dae361ed36140e8d11392`,
+  includes DejaVuSans.ttf + licence), inventory OK (75 src sources, 74 unit
+  tests). Desktop/TV SSH timed out during this pass, so physical LG
+  qualification, downgrade IPK round trip and final Astra review remain
+  pending hardware/network availability. Ether server work is on
+  `ether-strict` branch `lane/direct-play-grants`; production fork `ether-src`
+  was deliberately left untouched per Astra's ruling.
