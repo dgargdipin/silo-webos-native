@@ -28,12 +28,15 @@ void assignRowId(std::string& target, int index) {
     target.assign(buffer, written > 0 ? static_cast<std::size_t>(written) : 0);
 }
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -115,7 +118,7 @@ void ChapterMenu::build() {
     panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
                                  theme::kSpaceXl};
     panel.style.background = theme::kSurface;
-    panel.children.push_back(label("chapter-menu-title", "Chapters", 48));
+    panel.children.push_back(label("chapter-menu-title", "Chapters", 48, TextRole::Heading));
 
     Element list;
     list.id = std::string(kListId);
@@ -135,10 +138,11 @@ void ChapterMenu::build() {
         rewriteRow(row, i);
         row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
+        row.style.text = theme::roleStyle(TextRole::Control, 24);
         list.children.push_back(std::move(row));
         graph_.landingOrder.push_back(rowId(i));
     }
-    if (entries_.empty()) list.children.push_back(label("chapter-menu-empty", "No chapters", 48));
+    if (entries_.empty()) list.children.push_back(label("chapter-menu-empty", "No chapters", 28, TextRole::Body));
     panel.children.push_back(std::move(list));
     root_.children.push_back(std::move(panel));
     solveLayout(root_, LayoutConstraints{1920, 1080});

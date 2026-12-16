@@ -18,12 +18,15 @@ constexpr int kListHeight = kRowHeight + kRowGap +
     SourcesScreen::kVisibleRows * kRowHeight + (SourcesScreen::kVisibleRows - 1) * kRowGap;
 constexpr std::string_view kRowPrefix = "source-";
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -80,6 +83,7 @@ Element actionButton(std::string id, std::string text) {
     e.focusable = true;
     e.style.width = AxisSize{240};
     e.style.height = AxisSize{kRowHeight};
+    e.style.text = theme::roleStyle(TextRole::Control, 24);
     return e;
 }
 
@@ -113,7 +117,7 @@ void SourcesScreen::build(int focusRow) {
         slot.style.gap = 0;
         root_.children.push_back(std::move(slot));
     }
-    root_.children.push_back(label("sources-title", "Sources", 48));
+    root_.children.push_back(label("sources-title", "Sources", 48, TextRole::Heading));
 
     Element list;
     list.id = "sources-list";
@@ -129,6 +133,7 @@ void SourcesScreen::build(int focusRow) {
         add.text = "+ Add source";
         add.focusable = true;
         add.style.height = AxisSize{kRowHeight};
+        add.style.text = theme::roleStyle(TextRole::Control, 28);
         list.children.push_back(std::move(add));
         graph_.landingOrder.push_back(std::string(kAddRowId));
     }
@@ -143,6 +148,7 @@ void SourcesScreen::build(int focusRow) {
         // their recovery actions (Astra P1).
         row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
+        row.style.text = theme::roleStyle(TextRole::Control, 24);
         list.children.push_back(std::move(row));
         graph_.landingOrder.push_back(id);
     }
@@ -152,6 +158,7 @@ void SourcesScreen::build(int focusRow) {
         empty.id = "sources-empty";
         empty.text = "No sources. Add a file or URL.";
         empty.style.height = AxisSize{48};
+        empty.style.text = theme::roleStyle(TextRole::Body, 32);
         list.children.push_back(std::move(empty));
     }
     if (recovery) {
@@ -167,7 +174,9 @@ void SourcesScreen::build(int focusRow) {
         graph_.landingOrder.push_back(std::string(kRemoveId));
     }
     root_.children.push_back(std::move(list));
-    root_.children.push_back(label("sources-status", status_, 32));
+    Element statusLabel = label("sources-status", status_, 32, TextRole::Body);
+    statusLabel.style.text.color = theme::textMuted();
+    root_.children.push_back(std::move(statusLabel));
     solveLayout(root_, LayoutConstraints{1920, 1080});
 
     if (recovery) {

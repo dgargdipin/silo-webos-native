@@ -74,12 +74,15 @@ bool timelineKnown(const HudPlaybackState& state) {
            *state.positionNs <= *state.durationNs;
 }
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -91,6 +94,7 @@ Element button(std::string_view id, std::string text, int width, int height) {
     e.focusable = true;
     e.style.width = AxisSize{width};
     e.style.height = AxisSize{height};
+    e.style.text = theme::roleStyle(TextRole::Control, 24);
     return e;
 }
 
@@ -204,15 +208,15 @@ void PlayerHud::build() {
     panel.style.gap = kPanelGap;
     panel.style.padding = Insets{kPanelPadding, kPanelPadding, kPanelPadding, kPanelPadding};
     panel.style.background = kPanelColor;
-    panel.children.push_back(label("player-hud-title", state_.title, kTitleHeight));
+    panel.children.push_back(label("player-hud-title", state_.title, kTitleHeight, TextRole::Heading));
     // The chapter being watched, then the next one with the time left until it:
     // both are facts the attempt observed, and each line is absent when its
     // fact is unknown.
     if (!chapter.empty())
-        panel.children.push_back(label(std::string(kChapterId), chapter, kChapterHeight));
+        panel.children.push_back(label(std::string(kChapterId), chapter, kChapterHeight, TextRole::Body));
     if (next >= 0) {
         panel.children.push_back(
-            label(std::string(kNextChapterId), nextChapterLabel(), kChapterHeight));
+            label(std::string(kNextChapterId), nextChapterLabel(), kChapterHeight, TextRole::Body));
         drawnRemainingSecond_ =
             (chapters_->entries()[next].startNs - *state_.positionNs) / kSecondNs;
     }
@@ -249,7 +253,7 @@ void PlayerHud::build() {
             label(std::string(kElapsedId),
                   state_.positionNs ? player::chapterTimestampLabel(*state_.positionNs)
                                     : std::string(),
-                  kTimelineHeight));
+                  kTimelineHeight, TextRole::Control));
 
         Element track = button(kTrackId, {}, kTrackWidth, kTimelineHeight);
         track.style.background = kTrackColor;
@@ -283,7 +287,7 @@ void PlayerHud::build() {
 
         row.children.push_back(
             label(std::string(kDurationId), player::chapterTimestampLabel(*state_.durationNs),
-                  kTimelineHeight));
+                  kTimelineHeight, TextRole::Control));
         panel.children.push_back(std::move(row));
     }
 
@@ -356,7 +360,8 @@ void PlayerHud::buildBufferingNotice() {
     notice.focusable = false;
     notice.style.width = AxisSize{kBufferingWidth};
     notice.style.height = AxisSize{kBufferingHeight};
-    notice.style.background = theme::kSurfaceRaised;
+    notice.style.text = theme::roleStyle(TextRole::Body, 28);
+    notice.style.background = theme::surfaceRaised();
     bufferingNotice_.children.push_back(std::move(notice));
 }
 

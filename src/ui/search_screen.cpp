@@ -56,12 +56,15 @@ int parseIdNumber(std::string_view id, std::string_view prefix) {
     return error == std::errc{} && end == last ? value : -1;
 }
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -443,10 +446,17 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     left.style.flow = Flow::Column;
     left.style.gap = theme::kSpaceMd;
     left.style.width = AxisSize{kBoardWidth};
-    left.children.push_back(label("search-title", std::string(strings::kTopBarSearch), 48));
-    left.children.push_back(label("search-scope", std::string(strings::kSearchScope), 24));
-    left.children.push_back(label("search-query", entry_.labelText(), 56));
-    if (!error_.empty()) left.children.push_back(label("search-error", error_, 32));
+    left.children.push_back(label("search-title", std::string(strings::kTopBarSearch), 48, TextRole::Heading));
+    Element scopeLabel = label("search-scope", std::string(strings::kSearchScope), 20,
+                               TextRole::Caption, true, 2, 44);
+    scopeLabel.style.text.color = theme::textMuted();
+    left.children.push_back(std::move(scopeLabel));
+    left.children.push_back(label("search-query", entry_.labelText(), 44, TextRole::Heading));
+    if (!error_.empty()) {
+        Element errorLabel = label("search-error", error_, 24, TextRole::Body);
+        errorLabel.style.text.color = theme::textMuted();
+        left.children.push_back(std::move(errorLabel));
+    }
 
     Element keyboard;
     keyboard.id = "search-keyboard";
@@ -473,6 +483,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
             key.focusable = true;
             key.style.width = AxisSize{kKeyWidth};
             key.style.height = AxisSize{kKeyHeight};
+            key.style.text = theme::roleStyle(TextRole::Control, 24);
             row.children.push_back(std::move(key));
             graph_.landingOrder.push_back(id);
         }
@@ -497,12 +508,15 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
         key.focusable = true;
         key.style.width = AxisSize{actionWidth[i]};
         key.style.height = AxisSize{kKeyHeight};
+        key.style.text = theme::roleStyle(TextRole::Control, 20);
         actionRow.children.push_back(std::move(key));
         graph_.landingOrder.push_back(actionIds[i]);
     }
     keyboard.children.push_back(std::move(actionRow));
     left.children.push_back(std::move(keyboard));
-    left.children.push_back(label("search-status", status_, 32));
+    Element statusLabel = label("search-status", status_, 24, TextRole::Body);
+    statusLabel.style.text.color = theme::textMuted();
+    left.children.push_back(std::move(statusLabel));
     root_.children.push_back(std::move(left));
 
     // Right: up to a screenful of matches, or recent searches when empty.
@@ -514,7 +528,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     right.children.push_back(label("search-results-title",
                                    std::string(empty && !recent_.empty() ? strings::kSearchRecent
                                                                          : strings::kSearchResults),
-                                   48));
+                                   48, TextRole::Heading));
 
     Element list;
     list.id = std::string(kResultsListId);
@@ -524,8 +538,8 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     list.style.clipChildren = true;
     if (empty) {
         if (recent_.empty()) {
-            list.children.push_back(
-                label("search-empty", std::string(strings::kSearchEmpty), 48));
+            list.children.push_back(label("search-empty", std::string(strings::kSearchEmpty), 28,
+                                          TextRole::Body, true, 4, 160));
         } else {
             for (int i = 0; i < static_cast<int>(recent_.size()); ++i) {
                 const std::string id = recentId(i);
@@ -535,12 +549,13 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
                 row.text = recent_[i];
                 row.focusable = true;
                 row.style.height = AxisSize{kRecentHeight};
+                row.style.text = theme::roleStyle(TextRole::Control, 24);
                 list.children.push_back(std::move(row));
                 rightFocusIds.push_back(id);
             }
         }
     } else if (matches_.empty()) {
-        list.children.push_back(label("search-empty", std::string(strings::kSearchNoMatches), 48));
+        list.children.push_back(label("search-empty", std::string(strings::kSearchNoMatches), 28, TextRole::Body, true, 2, 80));
     } else {
         const int end = std::min(matchCount, windowStart_ + kVisibleResults);
         for (int i = windowStart_; i < end; ++i) {
@@ -557,6 +572,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
             row.text = std::move(text);
             row.focusable = true;
             row.style.height = AxisSize{kResultHeight};
+            row.style.text = theme::roleStyle(TextRole::Control, 24);
             list.children.push_back(std::move(row));
             rightFocusIds.push_back(id);
         }
@@ -571,6 +587,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
         clearHistory.focusable = true;
         clearHistory.style.width = AxisSize{240};
         clearHistory.style.height = AxisSize{kRecentHeight};
+        clearHistory.style.text = theme::roleStyle(TextRole::Control, 24);
         right.children.push_back(std::move(clearHistory));
         rightFocusIds.push_back(std::string(kClearHistoryId));
     }

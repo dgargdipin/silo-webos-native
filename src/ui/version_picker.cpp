@@ -1,5 +1,7 @@
 #include "ui/version_picker.hpp"
 
+#include "ui/theme.hpp"
+
 namespace ui {
 namespace {
 
@@ -13,6 +15,7 @@ Element VersionPicker::rowElement(int index) const {
     e.id = rowIdFor(row.id);
     e.text = row.label;
     e.style.height = AxisSize{kRowHeight};
+    e.style.text = theme::roleStyle(TextRole::Control, 24);
     if (row.available) {
         e.type = ElementType::Button;
         e.focusable = true;

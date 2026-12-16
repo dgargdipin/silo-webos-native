@@ -4,6 +4,7 @@
 #include <vector>
 
 #include "ui/layout.hpp"
+#include "ui/theme.hpp"
 
 namespace ui {
 namespace {
@@ -117,6 +118,7 @@ Element line(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.style.height = AxisSize{32};
+    e.style.text = theme::roleStyle(TextRole::Body, 24);
     return e;
 }
 
@@ -322,6 +324,7 @@ void TextEntry::rebuild() {
     value.id = "text-entry-value";
     value.text = labelText();
     value.style.height = AxisSize{56};
+    value.style.text = theme::roleStyle(TextRole::Heading, 40);
     root_.children.push_back(std::move(value));
 
     if (!hint_.empty()) root_.children.push_back(line("text-entry-hint", hint_));
@@ -362,6 +365,7 @@ void TextEntry::rebuild() {
             key.focusable = true;
             key.style.width = AxisSize{96};
             key.style.height = AxisSize{56};
+            key.style.text = theme::roleStyle(TextRole::Control, 22);
             rowElement.children.push_back(std::move(key));
 
             graph_.landingOrder.push_back(rows[r][c]);

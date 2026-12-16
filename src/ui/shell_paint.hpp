@@ -105,6 +105,7 @@ struct PaintContext {
     const TextEngine* engine = nullptr; // null: M2 bitmap font, painted as rects
     Rect clip{0, 0, theme::kCanvasWidth, theme::kCanvasHeight};
     Rgb text = theme::kTextPrimary;
+    Rgb background = theme::kSurface;
 };
 
 // Retained frame buffers: beginFrame() rewinds, append() fills, finish() lends
@@ -126,8 +127,12 @@ public:
     const std::string& textError() const { return textError_; }
 
 private:
+    void appendNode(const Element& element, const PaintContext& context, Rect inheritedClip,
+                    Rgb inheritedBackground, Rgb inheritedText);
+
     std::vector<PaintRect> rectangles_;
     std::vector<GlyphQuad> glyphs_;
+    const TextEngine* pinnedEngine_ = nullptr;
     bool textOk_ = true;
     std::string textError_;
 };

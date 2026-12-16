@@ -60,11 +60,12 @@ struct GlyphCell {
 // carries mutable glyph state anyway.
 class GlyphAtlas {
 public:
-    // A 64 px cell holds every glyph of an em up to ~48 px including its
-    // bearings; a larger glyph is refused rather than clipped (see insert).
-    static constexpr int kCellSize = 64;
+    // A 128 px cell holds every glyph of the role-sized faces used in
+    // production, including a 105 px Large-title glyph; anything larger is
+    // refused rather than clipped (see insert).
+    static constexpr int kCellSize = 128;
     static constexpr int kColumns = 8;
-    static constexpr int kCapacity = 256; // hard cap, cells
+    static constexpr int kCapacity = 768; // hard cap, cells
 
     GlyphAtlas();
 
@@ -76,6 +77,14 @@ public:
     unsigned revision() const { return revision_; }
     std::size_t size() const { return cells_.size(); }
     bool empty() const { return cells_.empty(); }
+
+    // While a frame is open every cell touched by that frame is pinned: the
+    // LRU replacement may only reuse cells from an earlier frame, so a glyph
+    // placement already emitted this frame can never be invalidated. If every
+    // cell is pinned the insert is refused (nullptr), never a silent clobber.
+    void beginFrame();
+    void endFrame();
+    bool frameActive() const { return frameActive_; }
 
     // Null when `key` is not cached. A hit refreshes the cell's LRU stamp.
     const GlyphCell* find(const GlyphKey& key);
@@ -91,6 +100,7 @@ private:
         GlyphKey key;
         GlyphCell cell;
         std::uint64_t used = 0;
+        std::uint64_t frame = 0;
     };
 
     int acquireSlot(const GlyphKey& key);
@@ -101,6 +111,8 @@ private:
     std::unordered_map<GlyphKey, int, GlyphKeyHash> index_;
     CoverageSurface sheet_;
     std::uint64_t tick_ = 0;
+    std::uint64_t frame_ = 0;
+    bool frameActive_ = false;
     unsigned revision_ = 0;
 };
 

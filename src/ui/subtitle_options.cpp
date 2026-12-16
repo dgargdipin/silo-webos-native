@@ -20,12 +20,15 @@ constexpr std::string_view kRowIds[] = {
     SubtitleOptions::kBackgroundId, SubtitleOptions::kResetId,
 };
 
-Element label(std::string id, std::string text, int height) {
+Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
+              bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
     e.type = ElementType::Label;
     e.id = std::move(id);
     e.text = std::move(text);
-    e.style.height = AxisSize{height};
+    const int box = boxBase > 0 ? boxBase : basePx;
+    e.style.height = AxisSize{theme::typeScale(box)};
+    e.style.text = theme::roleStyle(role, basePx, wrap, maxLines);
     return e;
 }
 
@@ -104,7 +107,7 @@ void SubtitleOptions::build() {
     panel.style.padding =
         Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
     panel.style.background = theme::kSurface;
-    panel.children.push_back(label(std::string(kTitleId), "Subtitle options", theme::kTextTitle));
+    panel.children.push_back(label(std::string(kTitleId), "Subtitle options", theme::kTextTitle, TextRole::Heading));
 
     graph_ = FocusGraph{};
     for (std::string_view id : kRowIds) {
@@ -116,7 +119,8 @@ void SubtitleOptions::build() {
         row.focusable = on;
         row.enabled = on;
         row.style.height = AxisSize{kRowHeight};
-        if (!on) row.style.background = theme::kRefusedRow;
+        row.style.text = theme::roleStyle(TextRole::Control, 24);
+        if (!on) row.style.background = theme::refusedRow();
         panel.children.push_back(std::move(row));
         if (on) graph_.landingOrder.push_back(std::string(id));
     }

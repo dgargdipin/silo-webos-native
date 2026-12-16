@@ -1166,13 +1166,14 @@ void Application::rebuildNoticeElement() {
         ui::Insets{kNoticePadding, kNoticePadding, kNoticePadding, kNoticePadding};
     panel.style.width = ui::AxisSize{kNoticeWidth};
     panel.style.height = ui::AxisSize{panelHeight};
-    panel.style.background = ui::theme::kSurfaceRaised;
+    panel.style.background = ui::theme::surfaceRaised();
     ui::Element text;
     text.type = ui::ElementType::Label;
     text.id = std::string(kNoticeTextId);
     text.text = notice.text;
     text.focusable = false;
     text.style.height = ui::AxisSize{40};
+    text.style.text = ui::theme::roleStyle(ui::TextRole::Body, 28);
     panel.children.push_back(std::move(text));
     ui::Element reason;
     reason.type = ui::ElementType::Label;
@@ -1180,6 +1181,8 @@ void Application::rebuildNoticeElement() {
     reason.text = notice.reasonCode;
     reason.focusable = false;
     reason.style.height = ui::AxisSize{28};
+    reason.style.text = ui::theme::roleStyle(ui::TextRole::Caption, 20);
+    reason.style.text.color = ui::theme::textMuted();
     panel.children.push_back(std::move(reason));
     if (!notice.recoveryActions.empty()) {
         // Passive labels, like the notice itself: the actions name what the
@@ -1195,6 +1198,7 @@ void Application::rebuildNoticeElement() {
         actionsLabel.text = std::move(actions);
         actionsLabel.focusable = false;
         actionsLabel.style.height = ui::AxisSize{28};
+        actionsLabel.style.text = ui::theme::roleStyle(ui::TextRole::Caption, 20);
         panel.children.push_back(std::move(actionsLabel));
     }
     noticeRoot_.children.push_back(std::move(panel));
@@ -1239,6 +1243,7 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     painter_.beginFrame();
     ui::PaintContext context;
     context.engine = textEngine_;
+    context.background = ui::theme::surface();
     if (recoverySheet_) {
         // The terminal recovery sheet is the interactive layer over the plane.
         context.focusedId = recoverySheet_->focusedId();
@@ -1280,6 +1285,7 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
         noticeContext.engine = textEngine_;
         noticeContext.focusedId = {};
         noticeContext.pose = nullptr;
+        noticeContext.background = ui::theme::surfaceRaised();
         painter_.append(noticeRoot_, noticeContext);
     }
     const ui::UiFrame painted = painter_.finish();

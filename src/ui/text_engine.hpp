@@ -78,8 +78,10 @@ public:
                              const std::vector<std::string>& searchPath);
 
     // Em size in pixels is pixelSize * dpi / 72, so with the default 72 DPI
-    // pixelSize is the em height in pixels. Changing it drops the cache (the
-    // cells were rasterized at the old size) and prewarms at the new one.
+    // pixelSize is the em height in pixels. This is the default size used by
+    // the single-size calls below; the multi-size entry points take an
+    // explicit pixel size and share the same atlas keyed by (face, size,
+    // glyph), so switching roles never clears or invalidates another size.
     void setPixelSize(int px);
     void setDpi(int dpi);
 
@@ -98,25 +100,31 @@ public:
     // Whole-pixel pen advance of one code point. Invalid UTF-8 never reaches
     // here (decodeUtf8 yields U+FFFD); an absent glyph advances as the face's
     // .notdef box would be drawn. A cached glyph answers from the atlas; a miss
-    // loads the outline without rasterizing it.
-    int glyphAdvance(char32_t codepoint) const;
+    // loads the outline without rasterizing it. `px` 0 means the default size.
+    int glyphAdvance(char32_t codepoint, int px = 0) const;
 
-    // Cached cell for one code point (rasterized on first use, metrics and
-    // advance included), or null when the face cannot draw it. This is what a
-    // textured painter places: `glyphAdvance` and `glyph` share one cache.
-    const GlyphCell* glyph(char32_t codepoint) const;
+    // Cached cell for one code point at an explicit size (rasterized on first
+    // use, metrics and advance included), or null when the face cannot draw it.
+    // `glyphAdvance` and `glyph` share the one size-bucketed cache.
+    const GlyphCell* glyph(char32_t codepoint, int px = 0) const;
 
-    // Line box for the current size: ascent, descent, lineHeight (no text).
-    TextMetrics metrics() const;
+    // Line box for a size: ascent, descent, lineHeight (no text).
+    TextMetrics metrics(int px = 0) const;
 
     // Geometry of `text` (lines split on '\n'), no rasterization.
-    TextMetrics measureUtf8(std::string_view text) const;
+    TextMetrics measureUtf8(std::string_view text, int px = 0) const;
 
-    // Rasterize `text` from cached glyph coverage. Invalid UTF-8 decodes to
-    // U+FFFD, coverage is clipped to the returned surface, and `missingGlyphs`
-    // reports code points the face cannot draw (they are still drawn as
-    // .notdef, never left blank).
-    RenderedText renderUtf8(std::string_view text, int maxWidth, RenderFlags flags) const;
+    // Rasterize `text` from cached glyph coverage at an explicit size. Invalid
+    // UTF-8 decodes to U+FFFD, coverage is clipped to the returned surface,
+    // and `missingGlyphs` reports code points the face cannot draw (they are
+    // still drawn as .notdef, never left blank).
+    RenderedText renderUtf8(std::string_view text, int maxWidth, RenderFlags flags,
+                            int px = 0) const;
+
+    // Pin/unpin atlas cells for one frame so glyph placements already emitted
+    // cannot be invalidated by a miss later in the same frame.
+    void beginFrame() const { atlas_.beginFrame(); }
+    void endFrame() const { atlas_.endFrame(); }
 
 private:
     struct GlyphLookup {
@@ -127,16 +135,19 @@ private:
 
     bool initLibrary();
     bool loadFace(const std::string& path);
-    bool applySize();
+    bool applySize(int px) const;
+    bool ensureSize(int px) const;
+    int resolveSize(int px) const { return px > 0 ? px : pixelSize_; }
     void fail(std::string message);
     void unload();
     void resetCache();
     void prewarm(std::string_view text);
-    GlyphLookup lookupGlyph(char32_t codepoint) const;
+    GlyphLookup lookupGlyph(char32_t codepoint, int px) const;
 
     FT_LibraryRec_* library_ = nullptr;
     FT_FaceRec_* face_ = nullptr;
     int pixelSize_ = 20;
+    mutable int activePixelSize_ = 0;
     int dpi_ = 72;
     std::string fontPath_;
     std::string error_;

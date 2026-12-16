@@ -11,6 +11,7 @@
 #include "media/state_worker.hpp"
 #include "platform/frame_png.hpp"
 #include "platform/shell_runtime.hpp"
+#include "ui/theme.hpp"
 #include "platform/software_frame.hpp"
 #include "ui/paint.hpp"
 #include "ui/shell_paint.hpp"
@@ -86,7 +87,7 @@ int runHeadlessShell(const debugapi::Config& config) {
         // Same paint list the GLES backend draws on device; the host
         // reference rasterizes it deterministically.
         const std::vector<ui::PaintRect> paint =
-            runtime.paint(frameNow, ui::Rgb{0x12, 0x34, 0x56});
+            runtime.paint(frameNow, ui::theme::surface());
         png = encodeFramePng(rasterizeShell(1920, 1080, paint), 1920, 1080);
         return !png.empty();
     });
