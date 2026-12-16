@@ -68,6 +68,12 @@ struct PreferencesSaveFailure {
     std::vector<TrackPreference> committedPreferences;
 };
 
+struct PinsSaveFailure {
+    StoreStatus status = StoreStatus::WriteFailed;
+    bool committedKnown = false;
+    std::vector<DirectPlayPin> committedPins;
+};
+
 PreferencesSaveFailure classifyPreferencesSaveFailure(const std::string& path,
                                                       const LibraryStore& previous) {
     PreferencesSaveFailure out;
@@ -82,6 +88,25 @@ PreferencesSaveFailure classifyPreferencesSaveFailure(const std::string& path,
     out.committedPreferences = probe.preferences();
     if (probe.preferences() == previous.preferences()) {
         out.status = StoreStatus::WriteFailed; // nothing landed
+        return out;
+    }
+    out.committedKnown = true;
+    out.status = StoreStatus::DurabilityUncertain;
+    return out;
+}
+
+PinsSaveFailure classifyPinsSaveFailure(const std::string& path,
+                                       const LibraryStore& previous) {
+    PinsSaveFailure out;
+    LibraryStore probe;
+    std::string error;
+    if (!probe.loadPins(path, error)) {
+        out.status = StoreStatus::DurabilityUncertain;
+        return out;
+    }
+    out.committedPins = probe.pins();
+    if (probe.pins() == previous.pins()) {
+        out.status = StoreStatus::WriteFailed;
         return out;
     }
     out.committedKnown = true;
@@ -178,6 +203,13 @@ StateRequestId StateWorker::savePreference(TrackPreference preference) {
     Request request;
     request.kind = Kind::Preference;
     request.preference = std::move(preference);
+    return submit(std::move(request));
+}
+
+StateRequestId StateWorker::saveDirectPlayPin(DirectPlayPin pin) {
+    Request request;
+    request.kind = Kind::Pin;
+    request.pin = std::move(pin);
     return submit(std::move(request));
 }
 
@@ -309,6 +341,9 @@ StateResult StateWorker::execute(const Request& request) {
         case Kind::Preference:
             executePreference(request.preference, out);
             break;
+        case Kind::Pin:
+            executePin(request.pin, out);
+            break;
         case Kind::Flush:
             executeFlush(out);
             break;
@@ -340,9 +375,10 @@ void StateWorker::executeLoad(StateResult& out) {
         sources_ = std::make_shared<SourcesModel>();
         libraryStatus_ = StoreStatus::Absent;
         preferencesStatus_ = StoreStatus::Absent;
+        pinsStatus_ = StoreStatus::Absent;
         sourcesStatus_ = StoreStatus::Absent;
-        libraryBlocked_ = preferencesBlocked_ = sourcesBlocked_ = false;
-        libraryUncertain_ = preferencesUncertain_ = sourcesUncertain_ = false;
+        libraryBlocked_ = preferencesBlocked_ = pinsBlocked_ = sourcesBlocked_ = false;
+        libraryUncertain_ = preferencesUncertain_ = pinsUncertain_ = sourcesUncertain_ = false;
         out.outcome = StateOutcome::SessionOnly;
         out.status = StoreStatus::Absent;
         out.error = directory_.error.empty() ? "session-only: no verified state directory"
@@ -393,6 +429,22 @@ void StateWorker::executeLoad(StateResult& out) {
         preferencesBlockedError_ = preferenceWhy;
         errors.push_back(preferenceWhy);
     }
+    // Direct-play pinned selectors are their own versioned sidecar. A corrupt
+    // sidecar blocks only pin writes; links/progress/preferences stay usable.
+    std::string pinsWhy;
+    if (library->loadPins(pinsPath(), pinsWhy)) {
+        pinsStatus_ = library->pinsStatus();
+        pinsBlocked_ = false;
+        pinsUncertain_ = false;
+        pinsBlockedError_.clear();
+    } else {
+        pinsStatus_ = library->pinsStatus();
+        pinsBlocked_ = true;
+        pinsUncertain_ = false;
+        pinsBlockedStatus_ = pinsStatus_;
+        pinsBlockedError_ = pinsWhy;
+        errors.push_back(pinsWhy);
+    }
     library_ = std::move(library);
 
     auto sources = std::make_shared<SourcesModel>();
@@ -414,6 +466,7 @@ void StateWorker::executeLoad(StateResult& out) {
         out.outcome = StateOutcome::Failed;
         out.status = libraryBlocked_         ? libraryBlockedStatus_
                      : preferencesBlocked_   ? preferencesBlockedStatus_
+                     : pinsBlocked_          ? pinsBlockedStatus_
                                              : sourcesBlockedStatus_;
         out.error = joinErrors(errors);
         return;
@@ -544,16 +597,34 @@ void StateWorker::executePreference(const TrackPreference& preference, StateResu
     persistPreferences(std::move(candidate), out);
 }
 
+void StateWorker::executePin(const DirectPlayPin& pin, StateResult& out) {
+    if (pin.itemId.empty() || pin.scopeKey.empty() || pin.editionId.empty() ||
+        pin.representationId.empty()) {
+        reject(out, StoreStatus::Ok, "direct-play pin rejected: incomplete selector");
+        return;
+    }
+    if (pinsUnavailable(out)) return;
+    auto candidate = std::make_shared<LibraryStore>(*library_);
+    if (!candidate->recordPin(pin)) {
+        reject(out, StoreStatus::Ok, "direct-play pin rejected: invalid selector");
+        return;
+    }
+    persistPins(std::move(candidate), out);
+}
+
 void StateWorker::executeFlush(StateResult& out) {
-    if (libraryBlocked_ || preferencesBlocked_ || sourcesBlocked_) {
+    if (libraryBlocked_ || preferencesBlocked_ || pinsBlocked_ || sourcesBlocked_) {
         const char* store = libraryBlocked_ ? "library"
                             : preferencesBlocked_ ? "preferences"
+                            : pinsBlocked_ ? "direct-play pins"
                                                    : "sources";
         const StoreStatus status = libraryBlocked_ ? libraryBlockedStatus_
                                    : preferencesBlocked_ ? preferencesBlockedStatus_
+                                   : pinsBlocked_ ? pinsBlockedStatus_
                                                          : sourcesBlockedStatus_;
         const std::string& why = libraryBlocked_ ? libraryBlockedError_
                                  : preferencesBlocked_ ? preferencesBlockedError_
+                                 : pinsBlocked_ ? pinsBlockedError_
                                                        : sourcesBlockedError_;
         reject(out, status, blockedMessage(store, status, why, "reset it"));
         return;
@@ -570,6 +641,10 @@ void StateWorker::executeFlush(StateResult& out) {
     if (out.outcome != StateOutcome::Applied) return;
     if (preferencesUncertain_ || preferencesStatus_ != StoreStatus::Absent) {
         persistPreferences(std::make_shared<LibraryStore>(*library_), out);
+        if (out.outcome != StateOutcome::Applied) return;
+    }
+    if (pinsUncertain_ || pinsStatus_ != StoreStatus::Absent) {
+        persistPins(std::make_shared<LibraryStore>(*library_), out);
         if (out.outcome != StateOutcome::Applied) return;
     }
     persistSources(std::make_shared<SourcesModel>(*sources_), out);
@@ -597,6 +672,17 @@ void StateWorker::executeReset(StateResult& out) {
         preferencesUncertain_ = false;
         preferencesBlockedStatus_ = StoreStatus::Absent;
         preferencesBlockedError_.clear();
+        cleared = true;
+    }
+    if (pinsBlocked_ || pinsUncertain_) {
+        auto reset = std::make_shared<LibraryStore>(*library_);
+        reset->resetPins();
+        library_ = std::move(reset);
+        pinsStatus_ = StoreStatus::Absent;
+        pinsBlocked_ = false;
+        pinsUncertain_ = false;
+        pinsBlockedStatus_ = StoreStatus::Absent;
+        pinsBlockedError_.clear();
         cleared = true;
     }
     if (sourcesBlocked_ || sourcesUncertain_) {
@@ -648,6 +734,7 @@ void StateWorker::persistLibrary(std::shared_ptr<LibraryStore> candidate, StateR
         // on disk; preferences stay with their independent sidecar.
         auto adopted = std::make_shared<LibraryStore>(failure.committed);
         adopted->replacePreferences(library_->preferences());
+        adopted->replacePins(library_->pins());
         library_ = std::move(adopted);
         libraryUncertain_ = true;
         libraryBlockedError_ = out.error;
@@ -690,6 +777,40 @@ void StateWorker::persistPreferences(std::shared_ptr<LibraryStore> candidate, St
         }
         preferencesUncertain_ = true;
         preferencesBlockedError_ = out.error;
+    }
+}
+
+void StateWorker::persistPins(std::shared_ptr<LibraryStore> candidate, StateResult& out) {
+    if (!directory_.durable) {
+        library_ = std::move(candidate);
+        out.outcome = StateOutcome::SessionOnly;
+        out.status = StoreStatus::Ok;
+        out.error = kSessionOnlyReason;
+        return;
+    }
+    std::string error;
+    if (candidate->savePins(pinsPath(), error)) {
+        pinsStatus_ = candidate->pinsStatus();
+        library_ = std::move(candidate);
+        pinsUncertain_ = false;
+        out.outcome = StateOutcome::Applied;
+        out.status = StoreStatus::Ok;
+        return;
+    }
+    const PinsSaveFailure failure = classifyPinsSaveFailure(pinsPath(), *library_);
+    out.status = failure.status;
+    out.outcome = outcomeForFailedWrite(out.status);
+    out.error = error;
+    if (out.outcome == StateOutcome::DurabilityUncertain) {
+        if (failure.committedKnown) {
+            auto adopted = std::make_shared<LibraryStore>(*library_);
+            adopted->replacePins(failure.committedPins);
+            library_ = std::move(adopted);
+        } else {
+            library_ = std::move(candidate);
+        }
+        pinsUncertain_ = true;
+        pinsBlockedError_ = out.error;
     }
 }
 
@@ -772,6 +893,22 @@ bool StateWorker::preferencesUnavailable(StateResult& out) const {
     return false;
 }
 
+bool StateWorker::pinsUnavailable(StateResult& out) const {
+    if (pinsBlocked_) {
+        reject(out, pinsBlockedStatus_,
+               blockedMessage("direct-play pins", pinsBlockedStatus_,
+                              pinsBlockedError_, "reset it"));
+        return true;
+    }
+    if (pinsUncertain_) {
+        reject(out, StoreStatus::DurabilityUncertain,
+               blockedMessage("direct-play pins", StoreStatus::DurabilityUncertain,
+                              pinsBlockedError_, "flush or reset it"));
+        return true;
+    }
+    return false;
+}
+
 bool StateWorker::sourcesUnavailable(StateResult& out) const {
     if (sourcesBlocked_) {
         reject(out, sourcesBlockedStatus_,
@@ -818,6 +955,10 @@ std::string StateWorker::libraryPath() const {
 
 std::string StateWorker::preferencesPath() const {
     return directory_.path + "/" + kPreferencesFile;
+}
+
+std::string StateWorker::pinsPath() const {
+    return directory_.path + "/" + kPinsFile;
 }
 
 std::string StateWorker::sourcesPath() const {

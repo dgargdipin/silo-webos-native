@@ -1505,4 +1505,378 @@ TEST_CASE("direct-play UI: profile switch cancels an in-flight grant and drops i
     CHECK(rt.snapshot(0, 0).player.find("OLD-SECRET") == std::string::npos);
 }
 
+TEST_CASE("direct-play UI: durable pinned selector survives restart and never crosses scope") {
+    FixtureServer server;
+    const std::string itemId = "content-persist";
+    const std::string mediaUrl =
+        "https://media.example/persisted-resource?sig=PERSIST-SECRET";
+    server.homeBody = homeWithTitle(itemId, "Persisted Movie");
+    server.detailBody = detailWithEditions(itemId, "Persisted Movie", {{"9001", "2160p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex bodyMutex;
+    std::vector<json> bodies;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        {
+            std::lock_guard<std::mutex> lock(bodyMutex);
+            bodies.push_back(json::parse(req.body));
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-pin", "rep-pin", mediaUrl).dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+
+    // First process: resolve a grant and persist ONLY its private selector.
+    std::vector<media::DirectPlayPin> savedPins;
+    {
+        platform::ShellRuntime rt(ui::FrameTime{});
+        rt.setDirectPlayPinSink([&](const media::DirectPlayPin& pin) {
+            savedPins.push_back(pin);
+        });
+        rt.setEtherSession(sessionFor(server, "profile-a"));
+        REQUIRE(waitFor(rt, [&] {
+            return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+        }));
+        press(rt, ui::RemoteKey::Enter);
+        REQUIRE(rt.route() == "detail");
+        REQUIRE(waitFor(rt, [&] {
+            return ui::findElement(rt.root(), "detail-play") != nullptr;
+        }));
+        press(rt, ui::RemoteKey::Enter);
+        REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
+        REQUIRE(savedPins.size() == 1);
+    }
+    const media::DirectPlayPin pin = savedPins[0];
+    REQUIRE(pin.pinned());
+    CHECK(pin.scopeKey == "ether|server-fixture|account-fixture|profile-a");
+    CHECK(pin.itemId == itemId);
+    CHECK(pin.editionId == "ed-pin");
+    CHECK(pin.representationId == "rep-pin");
+    CHECK(pin.byteLength == int64_t{19044761600LL});
+    CHECK(pin.strongEtag == "\"ed-etag-1\"");
+    CHECK(pin.contentEncoding == "identity");
+    CHECK(pin.title == "Persisted Movie");
+    CHECK(pin.identityKey() ==
+          "ether-direct|ether|server-fixture|account-fixture|profile-a|content-persist|ed-pin|rep-pin");
+
+    // Simulated restart: a fresh runtime gets the committed sidecar pins and a
+    // library checkpoint under the stable scope|item|edition|representation id.
+    auto library = std::make_shared<media::LibraryStore>();
+    std::string loadError;
+    REQUIRE(library->load("/nonexistent/silo-library.json", loadError));
+    library->recordProgress(pin.identityKey(), "Persisted Movie", "ether:item:ed:rep",
+                            media::IdentityStrength::Verified, 50'000'000'000LL,
+                            100'000'000'000LL, 1000);
+    platform::ShellRuntime restarted(ui::FrameTime{});
+    restarted.setDirectPlayPins({pin});
+    restarted.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(restarted, [&] {
+        return elementText(restarted, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(restarted, ui::RemoteKey::Enter);
+    REQUIRE(restarted.route() == "detail");
+    // The committed library snapshot arrives after the catalogue Detail opened;
+    // reconciliation rebuilds Detail with the pinned Resume.
+    restarted.setLibrary(library);
+    REQUIRE(waitFor(restarted, [&] {
+        return ui::findElement(restarted.root(), "detail-play") != nullptr &&
+               elementText(restarted, "detail-resume").find("Resume from") != std::string::npos;
+    }));
+    CHECK(elementText(restarted, "detail-play").find("Resume") != std::string::npos);
+    press(restarted, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(restarted, [&] { return restarted.takePendingOpen().has_value(); }));
+    {
+        std::lock_guard<std::mutex> lock(bodyMutex);
+        REQUIRE(bodies.size() == 2);
+        const json& exact = bodies.back();
+        CHECK(exact["selection"] == "explicit");
+        CHECK(exact["item_id"] == itemId);
+        CHECK(exact["edition_id"] == "ed-pin");
+        CHECK(exact["representation_id"] == "rep-pin");
+        CHECK(exact["byte_length"] == int64_t{19044761600LL});
+        CHECK(exact["strong_etag"] == "\"ed-etag-1\"");
+        CHECK(!exact.contains("file_id"));
+        CHECK(!exact.contains("media_url"));
+        CHECK(!exact.contains("renewal_handle"));
+        CHECK(!exact.contains("grant_id"));
+    }
+    CHECK(restarted.snapshot(0, 0).player.find("PERSIST-SECRET") == std::string::npos);
+    CHECK(restarted.snapshot(0, 0).player.find("ed-etag-1") == std::string::npos);
+    CHECK(restarted.snapshot(0, 0).player.find("rh_9f3c1A7b5D2e4F6a8B0c") == std::string::npos);
+
+    // Another profile never inherits the profile-a pin: it issues the ordinary
+    // explicit file offer, not the pinned selector.
+    platform::ShellRuntime otherProfile(ui::FrameTime{});
+    otherProfile.setDirectPlayPins({pin});
+    otherProfile.setEtherSession(sessionFor(server, "profile-b"));
+    REQUIRE(waitFor(otherProfile, [&] {
+        return elementText(otherProfile, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(otherProfile, ui::RemoteKey::Enter);
+    REQUIRE(otherProfile.route() == "detail");
+    REQUIRE(waitFor(otherProfile, [&] {
+        return ui::findElement(otherProfile.root(), "detail-play") != nullptr;
+    }));
+    press(otherProfile, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(otherProfile, [&] {
+        return otherProfile.takePendingOpen().has_value();
+    }));
+    {
+        std::lock_guard<std::mutex> lock(bodyMutex);
+        REQUIRE(bodies.size() == 3);
+        const json& offer = bodies.back();
+        CHECK(offer["selection"] == "explicit");
+        CHECK(offer["file_id"] == "9001");
+        CHECK(!offer.contains("edition_id"));
+        CHECK(!offer.contains("strong_etag"));
+    }
+
+    // Missing pinned entry for existing Ether progress: fail closed to the
+    // catalogue-only versions list; no primary action substitutes an edition.
+    platform::ShellRuntime missingPin(ui::FrameTime{});
+    missingPin.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(missingPin, [&] {
+        return elementText(missingPin, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(missingPin, ui::RemoteKey::Enter);
+    REQUIRE(missingPin.route() == "detail");
+    REQUIRE(waitFor(missingPin, [&] {
+        return elementText(missingPin, "version-row-0").find("2160p") != std::string::npos;
+    }));
+    missingPin.setLibrary(library);
+    CHECK(ui::findElement(missingPin.root(), "detail-play") == nullptr);
+    CHECK(elementText(missingPin, "detail-resume") == "Pinned version unavailable");
+    const ui::Element* versionRow = ui::findElement(missingPin.root(), "version-row-0");
+    REQUIRE(versionRow != nullptr);
+    CHECK(versionRow->focusable);
+}
+
+TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable versions") {
+    FixtureServer server;
+    const std::string itemId = "content-auto-row";
+    server.homeBody = homeWithTitle(itemId, "Auto Movie");
+    server.detailBody = detailWithEditions(
+        itemId, "Auto Movie", {{"9001", "2160p"}, {"9002", "1080p"}});
+    WatchedRequests watched;
+    watched.install(server);
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex bodyMutex;
+    std::vector<json> bodies;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        json body = json::parse(req.body);
+        {
+            std::lock_guard<std::mutex> lock(bodyMutex);
+            bodies.push_back(body);
+        }
+        json grant = directPlayGrantJson(itemId, "9001", "ed-auto", "rep-auto",
+                                         "https://media.example/auto?sig=AUTO-SECRET");
+        if (body.value("selection", "") == "auto") grant["selection"] = "auto";
+        res.status = 201;
+        res.set_content(grant.dump(), "application/json");
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "version-row-2").find("Auto") != std::string::npos;
+    }));
+    // Explicit rows remain exact and available; Auto is its own row.
+    CHECK(elementText(rt, "version-row-0").find("2160p") != std::string::npos);
+    CHECK(elementText(rt, "version-row-1").find("1080p") != std::string::npos);
+    const ui::Element* autoRow = ui::findElement(rt.root(), "version-row-2");
+    REQUIRE(autoRow != nullptr);
+    CHECK(autoRow->focusable);
+
+    // Selecting the Auto row issues the explicit selection:"auto" request once.
+    REQUIRE(rt.focusedId() == "detail-play");
+    press(rt, ui::RemoteKey::Down); // version-row-0
+    press(rt, ui::RemoteKey::Down); // version-row-1
+    press(rt, ui::RemoteKey::Down); // version-row-2 (Auto)
+    REQUIRE(rt.focusedId() == "version-row-2");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
+    {
+        std::lock_guard<std::mutex> lock(bodyMutex);
+        REQUIRE(bodies.size() == 1);
+        CHECK(bodies[0]["selection"] == "auto");
+        CHECK(bodies[0]["item_id"] == itemId);
+        CHECK(!bodies[0].contains("file_id"));
+        CHECK(!bodies[0].contains("edition_id"));
+    }
+    // Selecting the Auto row again with an existing Auto pin is an exact pinned
+    // retry, never a second Auto resolution that could substitute an edition.
+    REQUIRE(rt.focusedId() == "version-row-2");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
+    {
+        std::lock_guard<std::mutex> lock(bodyMutex);
+        REQUIRE(bodies.size() == 2);
+        CHECK(bodies[1]["selection"] == "explicit");
+        CHECK(bodies[1]["edition_id"] == "ed-auto");
+        CHECK(bodies[1]["representation_id"] == "rep-auto");
+        CHECK(!bodies[1].contains("file_id"));
+    }
+    // A concrete explicit row still issues its exact file offer (deliberate new
+    // selection, never an Auto call).
+    press(rt, ui::RemoteKey::Up); // version-row-1
+    press(rt, ui::RemoteKey::Up); // version-row-0
+    REQUIRE(rt.focusedId() == "version-row-0");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
+    {
+        std::lock_guard<std::mutex> lock(bodyMutex);
+        REQUIRE(bodies.size() == 3);
+        CHECK(bodies[2]["selection"] == "explicit");
+        CHECK(bodies[2]["file_id"] == "9001");
+        CHECK(!bodies[2].contains("edition_id"));
+    }
+    CHECK_FALSE(watched.sawManaged());
+}
+
+TEST_CASE("direct-play UI: live renewal result reaches the callback sink and updates the durable pin") {
+    FixtureServer server;
+    const std::string itemId = "content-renew";
+    const std::string oldUrl =
+        "https://media.example/old-resource?sig=OLD-RENEW-SECRET";
+    const std::string newUrl =
+        "https://media.example/new-resource?sig=NEW-RENEW-SECRET";
+    server.homeBody = homeWithTitle(itemId, "Renew Movie");
+    server.detailBody = detailWithEditions(itemId, "Renew Movie", {{"9001", "2160p"}});
+    WatchedRequests watched;
+    watched.install(server);
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex m;
+    std::vector<json> renewBodies;
+    bool refuseRenew = false;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-r", "rep-r", oldUrl).dump(),
+                        "application/json");
+    });
+    server.srv.Post("/api/v2/direct-play/grants/renew", [&](const httplib::Request& req,
+                                                            httplib::Response& res) {
+        {
+            std::lock_guard<std::mutex> lock(m);
+            renewBodies.push_back(json::parse(req.body));
+        }
+        if (refuseRenew) {
+            res.status = 412;
+            res.set_content(
+                json{{"type", "/problems/direct_play/validator_changed"},
+                     {"title", "Direct play unavailable"},
+                     {"status", 412},
+                     {"reason", "VALIDATOR_CHANGED"},
+                     {"retryable", false},
+                     {"detail", "upstream https://leak.example/?sig=RENEW-LEAK"}}
+                    .dump(),
+                "application/problem+json");
+            return;
+        }
+        json rotated = directPlayGrantJson(itemId, "9001", "ed-r", "rep-r", newUrl,
+                                           "g_2", "rh_7b2d9E4f1A6c8D3e5F0a");
+        rotated["server_time"] = "2026-12-15T20:05:00Z";
+        rotated["expires_at"] = "2026-12-15T20:20:00Z";
+        res.status = 200;
+        res.set_content(rotated.dump(), "application/json");
+    });
+    REQUIRE(server.start());
+    std::vector<media::DirectPlayPin> pins;
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setDirectPlayPinSink([&](const media::DirectPlayPin& pin) { pins.push_back(pin); });
+    struct RenewalOutcome {
+        bool called = false;
+        uint64_t attempt = 0;
+        uint64_t oldGeneration = 0;
+        bool ok = false;
+        media::DirectPlayBinding renewed;
+        std::string reason;
+    } outcome;
+    rt.setEtherRenewalResultSink(
+        [&](uint64_t attempt, uint64_t oldGeneration,
+            const media::DirectPlayBinding* renewed, const std::string& reasonCode,
+            const std::string& detail) {
+            (void)detail;
+            outcome.called = true;
+            outcome.attempt = attempt;
+            outcome.oldGeneration = oldGeneration;
+            outcome.ok = renewed != nullptr;
+            if (renewed) outcome.renewed = *renewed;
+            outcome.reason = reasonCode;
+        });
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] { return ui::findElement(rt.root(), "detail-play") != nullptr; }));
+    press(rt, ui::RemoteKey::Enter);
+    std::optional<media::MediaSource> opened;
+    REQUIRE(waitFor(rt, [&] {
+        if (auto candidate = rt.takePendingOpen()) {
+            opened = candidate;
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->directPlay.has_value());
+    const media::DirectPlayBinding active = *opened->directPlay;
+    REQUIRE(rt.requestEtherGrantRenewal(active, 7, 1));
+    REQUIRE(waitFor(rt, [&] { return outcome.called; }));
+    CHECK(outcome.attempt == 7);
+    CHECK(outcome.oldGeneration == 1);
+    CHECK(outcome.ok);
+    CHECK(outcome.reason.empty());
+    CHECK(outcome.renewed.grantGeneration == 2);
+    CHECK(outcome.renewed.grantId == "g_2");
+    CHECK(outcome.renewed.mediaUrl == newUrl);
+    CHECK(outcome.renewed.editionId == "ed-r");
+    CHECK(outcome.renewed.representationId == "rep-r");
+    REQUIRE(pins.size() >= 2);
+    CHECK(pins.back().strongEtag == "\"ed-etag-1\"");
+    CHECK(pins.back().editionId == "ed-r");
+    CHECK(pins.back().updatedAtMs > 0);
+    {
+        std::lock_guard<std::mutex> lock(m);
+        REQUIRE(renewBodies.size() == 1);
+        const json& body = renewBodies[0];
+        CHECK(body["grant_id"] == "g_1");
+        CHECK(body["renewal_handle"] == "rh_9f3c1A7b5D2e4F6a8B0c");
+        CHECK(body["edition_id"] == "ed-r");
+        CHECK(body["representation_id"] == "rep-r");
+        CHECK(body["strong_etag"] == "\"ed-etag-1\"");
+        CHECK(body["byte_length"] == int64_t{19044761600LL});
+    }
+    // A typed renewal failure is delivered to the same sink with no URL leak.
+    const media::DirectPlayBinding rotated = outcome.renewed;
+    outcome = RenewalOutcome{};
+    {
+        std::lock_guard<std::mutex> lock(m);
+        refuseRenew = true;
+    }
+    REQUIRE(rt.requestEtherGrantRenewal(rotated, 7, 2));
+    REQUIRE(waitFor(rt, [&] { return outcome.called; }));
+    CHECK_FALSE(outcome.ok);
+    CHECK(outcome.reason == "VALIDATOR_CHANGED");
+    CHECK_FALSE(watched.sawManaged());
+}
+
 #endif // SILO_HAVE_LIBCURL

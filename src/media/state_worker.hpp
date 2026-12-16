@@ -109,6 +109,8 @@ public:
     static constexpr const char* kLibraryFile = "library.json";
     static constexpr const char* kPreferencesFile = "preferences.json";
     static constexpr const char* kSourcesFile = "sources.json";
+    // Durable Ether direct-play pinned selectors (separate versioned sidecar).
+    static constexpr const char* kPinsFile = "direct_play_pins.json";
 
     // `directory` comes from resolveStateDirectory(). durable == false means
     // session-only: nothing is read or written, every mutation still applies in
@@ -132,6 +134,9 @@ public:
     // rolled-back choice. A corrupt sidecar blocks preference writes without
     // blocking links/progress.
     StateRequestId savePreference(TrackPreference preference);
+    // Persists one exact-pinned direct-play selector in its own sidecar on the
+    // same bounded atomic write path. Never carries URL/handle/token/grant_id.
+    StateRequestId saveDirectPlayPin(DirectPlayPin pin);
     // Re-writes both stores from the committed state. This is the verification
     // step that clears a store left uncertain by a failed save; a store that
     // could not be loaded stays blocked until reset().
@@ -168,6 +173,7 @@ private:
         Checkpoint,
         Complete,
         Preference,
+        Pin,
         Flush,
         Reset
     };
@@ -179,6 +185,7 @@ private:
         ProgressUpdate progress;
         CompletionUpdate completion;
         TrackPreference preference;
+        DirectPlayPin pin;
     };
 
     struct StoredResult {
@@ -196,11 +203,13 @@ private:
     void executeCheckpoint(const ProgressUpdate& update, StateResult& out);
     void executeCompletion(const CompletionUpdate& update, StateResult& out);
     void executePreference(const TrackPreference& preference, StateResult& out);
+    void executePin(const DirectPlayPin& pin, StateResult& out);
     void executeFlush(StateResult& out);
     void executeReset(StateResult& out);
 
     void persistLibrary(std::shared_ptr<LibraryStore> candidate, StateResult& out);
     void persistPreferences(std::shared_ptr<LibraryStore> candidate, StateResult& out);
+    void persistPins(std::shared_ptr<LibraryStore> candidate, StateResult& out);
     void persistSources(std::shared_ptr<SourcesModel> candidate, StateResult& out);
     // Publishes the answer for a request that touched the source list.
     void publishSourceCommit(const StateResult& result);
@@ -208,6 +217,7 @@ private:
     // True when the store cannot be mutated; `out` is already rejected.
     bool libraryUnavailable(StateResult& out) const;
     bool preferencesUnavailable(StateResult& out) const;
+    bool pinsUnavailable(StateResult& out) const;
     bool sourcesUnavailable(StateResult& out) const;
     bool isStale(const std::string& id, uint64_t revision, StateResult& out) const;
     std::string validateIdentity(const std::string& id, const char* what) const;
@@ -215,6 +225,7 @@ private:
                                const char* recovery) const;
     std::string libraryPath() const;
     std::string preferencesPath() const;
+    std::string pinsPath() const;
     std::string sourcesPath() const;
     StateResult refusedResult(StateRequestId id, std::string error) const;
     void trimLocked();
@@ -228,20 +239,25 @@ private:
     std::shared_ptr<const SourcesModel> sources_;
     StoreStatus libraryStatus_ = StoreStatus::Absent;
     StoreStatus preferencesStatus_ = StoreStatus::Absent;
+    StoreStatus pinsStatus_ = StoreStatus::Absent;
     StoreStatus sourcesStatus_ = StoreStatus::Absent;
     bool libraryBlocked_ = false;
     bool preferencesBlocked_ = false;
+    bool pinsBlocked_ = false;
     bool sourcesBlocked_ = false;
     // A save failed without proving whether the rename landed: the attempted
     // state is committed and the store refuses mutations until flush().
     bool libraryUncertain_ = false;
     bool preferencesUncertain_ = false;
+    bool pinsUncertain_ = false;
     bool sourcesUncertain_ = false;
     StoreStatus libraryBlockedStatus_ = StoreStatus::Absent;
     StoreStatus preferencesBlockedStatus_ = StoreStatus::Absent;
+    StoreStatus pinsBlockedStatus_ = StoreStatus::Absent;
     StoreStatus sourcesBlockedStatus_ = StoreStatus::Absent;
     std::string libraryBlockedError_;
     std::string preferencesBlockedError_;
+    std::string pinsBlockedError_;
     std::string sourcesBlockedError_;
     std::unordered_map<std::string, uint64_t> lastRevision_;
 

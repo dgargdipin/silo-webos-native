@@ -114,6 +114,12 @@ public:
     int64_t seekEpoch() const { return seekEpoch_; }
     int64_t firstMissingByte() const { return firstMissingByte_; }
     bool renewalInFlight() const { return renewalActive_; }
+    // Live refill episode control: the one 20-second deadline belongs to the
+    // involuntary rebuffer episode, not to the attempt's whole lifetime.
+    // beginRefillDeadline starts only when none is active (never extends).
+    void beginRefillDeadline(int64_t nowNs) { deadline_.begin(nowNs); }
+    void endRefillDeadline() { deadline_.reset(); }
+    bool refillDeadlineActive() const { return deadline_.active(); }
     int64_t renewalOldGeneration() const { return renewalOldGeneration_; }
     int64_t refillDeadlineNs() const { return deadline_.deadlineNs(); }
     uint64_t renewalsCompleted() const { return renewalsCompleted_; }

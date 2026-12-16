@@ -115,9 +115,38 @@ std::string strictReason(const std::string& code, const std::string& fallback) {
     return code;
 }
 
+bool uriSchemeChar(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) != 0 || c == '+' || c == '-' || c == '.';
+}
+
+bool uriDelimiter(char c) {
+    switch (c) {
+        case ' ': case '\t': case '\n': case '\r': case '\v': case '\f':
+        case '"': case '\'': case '<': case '>': case '{': case '}': case '`':
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Whole provider URLs are capabilities: replace the entire URI-shaped token
+// (host included) before generic text redaction so no provider locator leaks.
+std::string maskUriTokens(std::string text) {
+    std::size_t at = 0;
+    while ((at = text.find("://", at)) != std::string::npos) {
+        std::size_t begin = at;
+        while (begin > 0 && uriSchemeChar(text[begin - 1])) --begin;
+        std::size_t end = at + 3;
+        while (end < text.size() && !uriDelimiter(text[end])) ++end;
+        text.replace(begin, end - begin, "***");
+        at = begin + 3;
+    }
+    return text;
+}
+
 std::string redactDetail(const std::string& detail) {
     if (detail.empty()) return {};
-    return media::redactText(detail);
+    return media::redactText(maskUriTokens(detail));
 }
 
 std::vector<std::string> recoveryActions() { return {"Retry", "Versions", "Back"}; }

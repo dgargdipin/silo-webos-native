@@ -764,11 +764,44 @@ int main(int argc, char** argv) {
             std::cerr << "silo: ether settings not loaded" << std::endl;
         }
     }
+    // Live direct-play renewal bridge: the RangeAvio prefetch thread posts one
+    // single-flight request per (attempt, oldGrantGeneration); the frame loop
+    // forwards it to the grant service and delivers the candidate/failure back
+    // through the same shared control the owning reader owns on its worker.
+    struct GrantRenewalAsk {
+        uint64_t attempt = 0;
+        uint64_t oldGeneration = 0;
+        media::DirectPlayBinding binding;
+    };
+    std::mutex grantRenewalMutex;
+    std::deque<GrantRenewalAsk> grantRenewalAsks;
+    std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> activeGrantControl;
+    uint64_t activeGrantAttemptId = 0;
     if (shellRuntime) {
         // Settings persistence runs on the bounded off-frame atomic writer: the
         // frame thread only enqueues and shows pending/failure status. Profile
         // scope moves only after a successful application.
         shellRuntime->setEtherSettingsPersistence(etherSettingsPath);
+        shellRuntime->setEtherRenewalResultSink(
+            [&](uint64_t attempt, uint64_t oldGeneration,
+                const media::DirectPlayBinding* renewed, const std::string& reasonCode,
+                const std::string& detail) {
+                std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> control;
+                {
+                    std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                    if (attempt != activeGrantAttemptId) return;
+                    control = activeGrantControl;
+                }
+                if (!control) return;
+                if (renewed != nullptr) {
+                    player::RangeAvio::GrantExpectations expectations =
+                        player::grantExpectationsFromBinding(*renewed, attempt, control);
+                    expectations.grantGeneration = renewed->grantGeneration;
+                    control->submitGrantRotation(attempt, oldGeneration, expectations);
+                } else {
+                    control->submitRenewalFailure(attempt, oldGeneration, reasonCode, detail);
+                }
+            });
         shellRuntime->setEtherSettingsSink(
             [&application](const ether::EtherSettings& settings) {
                 if (application)
@@ -1156,6 +1189,14 @@ int main(int argc, char** argv) {
                 attemptStartedNs = -1;
                 sessionUri.clear();
                 attemptDirectPlay.reset();
+                {
+                    std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                    if (activeGrantAttemptId == it->attemptId) {
+                        activeGrantControl.reset();
+                        activeGrantAttemptId = 0;
+                        grantRenewalAsks.clear();
+                    }
+                }
                 attemptIdentity.clear();
                 attemptIdentityStrength = media::IdentityStrength::Unknown;
                 resumeCallbackBase.reset();
@@ -1189,6 +1230,15 @@ int main(int argc, char** argv) {
             media::SessionConfig sessionConfig;
             // The attempt identity is allocated here, once per open.
             sessionConfig.attemptId = nextPlaybackAttempt++;
+            if (directPlay != nullptr) {
+                const media::DirectPlayBinding bindingForRenewal = *directPlay;
+                sessionConfig.onDirectPlayRenewalRequested =
+                    [&, bindingForRenewal](uint64_t renewalAttempt, uint64_t oldGeneration) {
+                        std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                        grantRenewalAsks.push_back(
+                            GrantRenewalAsk{renewalAttempt, oldGeneration, bindingForRenewal});
+                    };
+            }
             // The probe publishes its inventory and waits: the start position
             // is the viewer's answer (Resume/Start over), never an assumption,
             // so a remembered position is not applied here.
@@ -1271,6 +1321,11 @@ int main(int argc, char** argv) {
                 attemptDirectPlay =
                     directPlay ? std::optional<media::DirectPlayBinding>(*directPlay)
                                : std::nullopt;
+                if (directPlay != nullptr) {
+                    std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                    activeGrantControl = session->directPlayControl();
+                    activeGrantAttemptId = sessionConfig.attemptId;
+                }
                 attemptSourceId = req.source.sourceId;
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
@@ -1563,6 +1618,10 @@ int main(int argc, char** argv) {
         application->setPreferenceSink([&stateWorker](const media::TrackPreference& preference) {
             stateWorker.savePreference(preference);
         });
+        application->setDirectPlayPinSink(
+            [&stateWorker](const media::DirectPlayPin& pin) {
+                stateWorker.saveDirectPlayPin(pin);
+            });
     }
 #endif
 
@@ -2276,6 +2335,36 @@ int main(int argc, char** argv) {
             platform::recorder().frameHeartbeat(platform::FramePhase::CommandApply, frameIndex);
             const auto commandApplyStart = std::chrono::steady_clock::now();
             application->step(now, window);
+            // Drain live renewal asks posted by the RangeAvio prefetch thread
+            // (single-flight keyed by attempt + old grant generation).
+            {
+                std::deque<GrantRenewalAsk> asks;
+                {
+                    std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                    asks.swap(grantRenewalAsks);
+                }
+                for (const GrantRenewalAsk& ask : asks) {
+                    if (ask.attempt != activeGrantAttemptId) continue;
+                    bool requested = false;
+                    if (application) {
+                        requested = application->requestEtherGrantRenewal(
+                            ask.binding, ask.attempt, ask.oldGeneration);
+                    }
+                    if (!requested) {
+                        std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> control;
+                        {
+                            std::lock_guard<std::mutex> lock(grantRenewalMutex);
+                            if (activeGrantAttemptId == ask.attempt)
+                                control = activeGrantControl;
+                        }
+                        if (control) {
+                            control->submitRenewalFailure(
+                                ask.attempt, ask.oldGeneration, "DIRECT_PLAY_UNAVAILABLE",
+                                "live renewal request could not be queued");
+                        }
+                    }
+                }
+            }
             // Home Exit confirmation and the one-way PlatformClose: Back at
             // Home asks for confirmation, Cancel returns to the app/focus
             // intact, Confirm starts the single close exactly once.

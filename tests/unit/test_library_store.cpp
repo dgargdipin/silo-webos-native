@@ -1,5 +1,6 @@
 #include <doctest.h>
 
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -904,4 +905,284 @@ TEST_CASE("P0-9 subtitle controls round-trip in the preference sidecar and reset
     bad = reset;
     bad.subtitleBackground = -1;
     CHECK_FALSE(afterReset.recordPreference(bad));
+}
+
+namespace {
+
+media::DirectPlayPin directPlayPin(const std::string& scope = "ether|srv|acct|profile-a",
+                                   const std::string& item = "item-1",
+                                   const std::string& edition = "ed-1",
+                                   const std::string& rep = "rep-1") {
+    media::DirectPlayPin pin;
+    pin.scopeKey = scope;
+    pin.itemId = item;
+    pin.selection = "explicit";
+    pin.fileId = "9001";
+    pin.editionId = edition;
+    pin.representationId = rep;
+    pin.byteLength = 8192;
+    pin.strongEtag = "\"pin-etag-1\"";
+    pin.contentEncoding = "identity";
+    pin.title = "Pinned Movie";
+    pin.versionLabel = "2160p";
+    pin.updatedAtMs = 1000;
+    return pin;
+}
+
+} // namespace
+
+TEST_CASE("direct-play pins sidecar round-trips only the private selector and survives downgrade") {
+    TempDir tmp;
+    const std::string libraryPath = tmp.file();
+    const std::string preferencesPath = tmp.file("preferences.json");
+    const std::string pinsPath = tmp.file("direct_play_pins.json");
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(libraryPath, error));
+    const media::DirectPlayPin pin = directPlayPin();
+    const std::string identity = pin.identityKey();
+    CHECK(identity == "ether-direct|ether|srv|acct|profile-a|item-1|ed-1|rep-1");
+    store.recordProgress(identity, "Pinned Movie", "ether:item-1:ed-1:rep-1",
+                         media::IdentityStrength::Verified, 5000000000LL, 10000000000LL, 1000);
+    REQUIRE(store.recordPin(pin));
+    const media::DirectPlayPin otherProfile =
+        directPlayPin("ether|srv|acct|profile-b", "item-1", "ed-1", "rep-1");
+    REQUIRE(store.recordPin(otherProfile));
+    REQUIRE(store.save(libraryPath, error));
+    REQUIRE(store.savePins(pinsPath, error));
+    REQUIRE(store.preferencesStatus() == media::StoreStatus::Absent);
+
+    // The sidecar carries only the selector + stable display metadata, atomic 0600.
+    const std::string bytes = readFile(pinsPath);
+    CHECK(bytes.find("\"version\": 1") != std::string::npos);
+    CHECK(bytes.find("\"pins\"") != std::string::npos);
+    CHECK(bytes.find("\"scopeKey\": \"ether|srv|acct|profile-a\"") != std::string::npos);
+    CHECK(bytes.find("\"itemId\": \"item-1\"") != std::string::npos);
+    CHECK(bytes.find("\"editionId\": \"ed-1\"") != std::string::npos);
+    CHECK(bytes.find("\"representationId\": \"rep-1\"") != std::string::npos);
+    CHECK(bytes.find("\"byteLength\": 8192") != std::string::npos);
+    CHECK(bytes.find("\"strongEtag\": \"\\\"pin-etag-1\\\"\"") != std::string::npos);
+    CHECK(bytes.find("\"contentEncoding\": \"identity\"") != std::string::npos);
+    CHECK(bytes.find("\"title\": \"Pinned Movie\"") != std::string::npos);
+    CHECK(bytes.find("\"versionLabel\": \"2160p\"") != std::string::npos);
+    CHECK(bytes.find("http://") == std::string::npos);
+    CHECK(bytes.find("https://") == std::string::npos);
+    CHECK(bytes.find("media_url") == std::string::npos);
+    CHECK(bytes.find("mediaUrl") == std::string::npos);
+    CHECK(bytes.find("renewal") == std::string::npos);
+    CHECK(bytes.find("grant_id") == std::string::npos);
+    CHECK(bytes.find("grantId") == std::string::npos);
+    CHECK(bytes.find("token") == std::string::npos);
+    struct stat st {};
+    REQUIRE(::stat(pinsPath.c_str(), &st) == 0);
+    CHECK((st.st_mode & 0777) == 0600);
+    // Visible library format stays compatible and redacted: no selector/tag leaks.
+    const std::string libraryBytes = readFile(libraryPath);
+    CHECK(libraryBytes.find("direct_play_pins") == std::string::npos);
+    CHECK(libraryBytes.find("pin-etag-1") == std::string::npos);
+    CHECK(libraryBytes.find("\"pins\"") == std::string::npos);
+    CHECK(libraryBytes.find("pin-etag-1") == std::string::npos);
+
+    // Reload: exact selector recovered; scope keys never cross-profile inherit.
+    media::LibraryStore loaded;
+    REQUIRE(loaded.load(libraryPath, error));
+    REQUIRE(loaded.loadPins(pinsPath, error));
+    CHECK(loaded.pinsStatus() == media::StoreStatus::Ok);
+    const media::DirectPlayPin* found = loaded.findPin("ether|srv|acct|profile-a", "item-1");
+    REQUIRE(found != nullptr);
+    CHECK(*found == pin);
+    const media::DirectPlayPin* byIdentity = loaded.findPinByIdentityKey(identity);
+    REQUIRE(byIdentity != nullptr);
+    CHECK(*byIdentity == pin);
+    CHECK(loaded.findPin("ether|srv|acct|profile-c", "item-1") == nullptr);
+    const media::DirectPlayPin* other =
+        loaded.findPin("ether|srv|acct|profile-b", "item-1");
+    REQUIRE(other != nullptr);
+    CHECK(other->scopeKey == "ether|srv|acct|profile-b");
+
+    // Downgrade simulation: an old build rewrites library.json/preferences.json
+    // with only what it knows and deletes one progress entry. The pin sidecar
+    // is untouched and the deleted progress entry is never resurrected.
+    media::LibraryStore oldBuild;
+    REQUIRE(oldBuild.load(libraryPath, error));
+    oldBuild.resetEntries();
+    oldBuild.recordProgress("other", "Other", "http://host/b.mkv",
+                           media::IdentityStrength::Verified, 1, 10, 2000);
+    REQUIRE(oldBuild.save(libraryPath, error));
+    media::LibraryStore afterDowngrade;
+    REQUIRE(afterDowngrade.load(libraryPath, error));
+    CHECK(afterDowngrade.find(identity) == nullptr);
+    CHECK(afterDowngrade.find("other") != nullptr);
+    REQUIRE(afterDowngrade.loadPins(pinsPath, error));
+    CHECK(afterDowngrade.findPin("ether|srv|acct|profile-a", "item-1") != nullptr);
+
+    // Invalid pins are refused before they can poison the sidecar.
+    media::DirectPlayPin bad = pin;
+    bad.strongEtag = "W/\"weak\"";
+    CHECK_FALSE(afterDowngrade.recordPin(bad));
+    bad = pin;
+    bad.byteLength = 0;
+    CHECK_FALSE(afterDowngrade.recordPin(bad));
+    bad = pin;
+    bad.scopeKey = "local-only";
+    CHECK_FALSE(afterDowngrade.recordPin(bad));
+    bad = pin;
+    bad.contentEncoding = "gzip";
+    CHECK_FALSE(afterDowngrade.recordPin(bad));
+}
+
+TEST_CASE("direct-play pins sidecar corruption is isolated and never treated as empty or writable") {
+    TempDir tmp;
+    const std::string libraryPath = tmp.file();
+    const std::string preferencesPath = tmp.file("preferences.json");
+    const std::string pinsPath = tmp.file("direct_play_pins.json");
+    writeFile(libraryPath,
+              R"({"version": 1, "entries": [{"id": "keep", "title": "Keep", "sourceUri": "u", "sourceId": "", "identityStrength": "verified", "positionNs": 5, "durationNs": 10, "watched": false, "updatedAtMs": 1}]})");
+    const std::string badDocs[] = {
+        R"({ not json)",
+        R"({"version": 2, "pins": []})",
+        R"({"version": 1, "pins": {}})",
+        R"({"version": 1, "pins": [{"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "weak", "contentEncoding": "identity"}]})",
+        R"({"version": 1, "pins": [{"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "\"etag\"", "contentEncoding": "identity", "mediaUrl": "https://leak.example/x?sig=SECRET"}]})",
+        R"({"version": 1, "pins": [{"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "\"etag\"", "contentEncoding": "identity", "grantId": "g_1"}]})",
+        R"({"version": 1, "pins": [{"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "\"etag\"", "contentEncoding": "identity", "renewalHandle": "rh_secret"}]})",
+        R"({"version": 1, "pins": [)"
+        R"({"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "\"etag\"", "contentEncoding": "identity"},)"
+        R"({"scopeKey": "ether|s|a|p", "itemId": "i", "editionId": "e", "representationId": "r", "byteLength": 1, "strongEtag": "\"etag\"", "contentEncoding": "identity"}]})",
+    };
+    for (const std::string& doc : badDocs) {
+        writeFile(pinsPath, doc);
+        media::LibraryStore store;
+        std::string error;
+        REQUIRE(store.load(libraryPath, error));
+        REQUIRE(store.find("keep") != nullptr);
+        CHECK_FALSE(store.loadPins(pinsPath, error));
+        CHECK(store.pinsStatus() == (doc == R"({ not json)" ? media::StoreStatus::Corrupt
+                                                             : media::StoreStatus::UnsupportedSchema));
+        CHECK(store.pinsNeedReset());
+        CHECK(store.pins().empty());
+        CHECK(error.find("pins") != std::string::npos);
+        CHECK_FALSE(store.savePins(pinsPath, error));
+        CHECK(error.find("reset") != std::string::npos);
+        // Healthy links/progress still save and load independently.
+        REQUIRE(store.save(libraryPath, error));
+        CHECK(readFile(pinsPath) == doc); // corrupt sidecar is never overwritten
+    }
+    // Explicit reset is the only recovery; links/progress remain intact.
+    writeFile(pinsPath, "{ not json");
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(libraryPath, error));
+    CHECK_FALSE(store.loadPins(pinsPath, error));
+    store.resetPins();
+    REQUIRE(store.recordPin(directPlayPin()));
+    REQUIRE(store.savePins(pinsPath, error));
+    CHECK(store.pins().size() == 1);
+    REQUIRE(store.save(libraryPath, error));
+    CHECK(store.find("keep") != nullptr);
+}
+
+TEST_CASE("direct-play pins sidecar interrupted write leaves the previous selector intact") {
+    TempDir tmp;
+    const std::string pinsPath = tmp.file("direct_play_pins.json");
+    const std::string libraryPath = tmp.file();
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(libraryPath, error));
+    media::DirectPlayPin first = directPlayPin();
+    REQUIRE(store.recordPin(first));
+    REQUIRE(store.savePins(pinsPath, error));
+    const std::string before = readFile(pinsPath);
+
+    media::DirectPlayPin second = first;
+    second.representationId = "rep-2";
+    second.strongEtag = "\"pin-etag-2\"";
+    second.updatedAtMs = 2000;
+    REQUIRE(store.recordPin(second));
+    media::setWriteFault(media::WriteFault::BeforeRename);
+    CHECK_FALSE(store.savePins(pinsPath, error));
+    media::setWriteFault(media::WriteFault::None);
+    CHECK(readFile(pinsPath) == before);
+    media::LibraryStore reloaded;
+    REQUIRE(reloaded.load(libraryPath, error));
+    REQUIRE(reloaded.loadPins(pinsPath, error));
+    const media::DirectPlayPin* kept =
+        reloaded.findPin("ether|srv|acct|profile-a", "item-1", "ed-1", "rep-1");
+    REQUIRE(kept != nullptr);
+    CHECK(kept->strongEtag == "\"pin-etag-1\"");
+    CHECK(reloaded.findPin("ether|srv|acct|profile-a", "item-1", "ed-1", "rep-2") == nullptr);
+}
+
+TEST_CASE("direct-play pins state worker survives restart and corrupt pins never block progress") {
+    TempDir tmp;
+    const media::StateDirectory dir =
+        media::resolveStateDirectoryUnderRoot((tmp.path / "state").string());
+    REQUIRE(dir.durable);
+    const std::string pinsPath = dir.path + "/" + media::StateWorker::kPinsFile;
+    const std::string libraryPath = dir.path + "/" + media::StateWorker::kLibraryFile;
+    const media::DirectPlayPin pin = directPlayPin();
+    {
+        media::StateWorker worker(dir);
+        worker.load();
+        REQUIRE(waitResult(worker).has_value());
+        worker.saveDirectPlayPin(pin);
+        const auto saved = waitResult(worker);
+        REQUIRE(saved.has_value());
+        CHECK(saved->outcome == media::StateOutcome::Applied);
+        REQUIRE(saved->library != nullptr);
+        CHECK(saved->library->findPin("ether|srv|acct|profile-a", "item-1") != nullptr);
+        CHECK(readFile(pinsPath).find("pin-etag-1") != std::string::npos);
+        CHECK(readFile(pinsPath).find("http") == std::string::npos);
+        CHECK(readFile(libraryPath).find("pin-etag-1") == std::string::npos);
+    }
+    // Reload after "restart": exact selector survives with scope intact.
+    {
+        media::StateWorker worker(dir);
+        worker.load();
+        const auto loaded = waitResult(worker);
+        REQUIRE(loaded.has_value());
+        REQUIRE(loaded->library != nullptr);
+        const media::DirectPlayPin* recovered =
+            loaded->library->findPin("ether|srv|acct|profile-a", "item-1");
+        REQUIRE(recovered != nullptr);
+        CHECK(*recovered == pin);
+        CHECK(loaded->library->findPin("ether|srv|acct|profile-b", "item-1") == nullptr);
+    }
+    // Corrupt pins sidecar blocks only pin writes; links/progress still work.
+    writeFile(pinsPath, "{ not json");
+    media::StateWorker worker(dir);
+    worker.load();
+    const auto loaded = waitResult(worker);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->outcome == media::StateOutcome::Failed);
+    REQUIRE(loaded->library != nullptr);
+    media::ProgressUpdate progress;
+    progress.id = "movie-1";
+    progress.title = "Movie";
+    progress.sourceUri = "http://host/a.mkv";
+    progress.identityStrength = media::IdentityStrength::Verified;
+    progress.positionNs = 1000;
+    progress.durationNs = 5000;
+    progress.revision = 1;
+    worker.checkpoint(progress);
+    const auto progressed = waitResult(worker);
+    REQUIRE(progressed.has_value());
+    CHECK(progressed->outcome == media::StateOutcome::Applied);
+    CHECK(progressed->library->find("movie-1") != nullptr);
+    worker.saveDirectPlayPin(pin);
+    const auto rejected = waitResult(worker);
+    REQUIRE(rejected.has_value());
+    CHECK(rejected->outcome == media::StateOutcome::Rejected);
+    CHECK(rejected->error.find("direct-play pins") != std::string::npos);
+    CHECK(readFile(pinsPath) == "{ not json");
+    worker.reset();
+    const auto reset = waitResult(worker);
+    REQUIRE(reset.has_value());
+    CHECK(reset->outcome == media::StateOutcome::Applied);
+    worker.saveDirectPlayPin(pin);
+    const auto recovered = waitResult(worker);
+    REQUIRE(recovered.has_value());
+    CHECK(recovered->outcome == media::StateOutcome::Applied);
+    CHECK(recovered->library->find("movie-1") != nullptr);
+    CHECK(recovered->library->findPin("ether|srv|acct|profile-a", "item-1") != nullptr);
 }

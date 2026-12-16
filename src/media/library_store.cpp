@@ -1,6 +1,7 @@
 #include "media/library_store.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <filesystem>
 #include <sys/stat.h>
 
@@ -271,6 +272,171 @@ nlohmann::json preferencesArrayJson(const std::vector<TrackPreference>& preferen
     return out;
 }
 
+bool strongPinEtag(const std::string& etag) {
+    if (etag.size() < 2 || etag.front() != '"' || etag.back() != '"') return false;
+    for (std::size_t i = 1; i + 1 < etag.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(etag[i]);
+        if (c != 0x21 && !(c >= 0x23 && c <= 0x7E) && c < 0x80) return false;
+    }
+    return true;
+}
+
+bool pinKeyValid(const DirectPlayPin& pin, std::string& why) {
+    if (pin.scopeKey.empty() || pin.scopeKey == "local-only") {
+        why = "invalid or empty \"scopeKey\"";
+        return false;
+    }
+    if (pin.scopeKey.find("://") != std::string::npos) {
+        why = "\"scopeKey\" must not be a URL";
+        return false;
+    }
+    if (pin.itemId.empty()) {
+        why = "empty \"itemId\"";
+        return false;
+    }
+    if (pin.editionId.empty()) {
+        why = "empty \"editionId\"";
+        return false;
+    }
+    if (pin.representationId.empty()) {
+        why = "empty \"representationId\"";
+        return false;
+    }
+    if (pin.byteLength <= 0) {
+        why = "\"byteLength\" is not positive";
+        return false;
+    }
+    if (!strongPinEtag(pin.strongEtag)) {
+        why = "\"strongEtag\" is not an exact quoted strong entity-tag";
+        return false;
+    }
+    if (pin.contentEncoding != "identity") {
+        why = "\"contentEncoding\" is not identity";
+        return false;
+    }
+    if (!pin.selection.empty() && pin.selection != "auto" && pin.selection != "explicit") {
+        why = "\"selection\" is not auto or explicit";
+        return false;
+    }
+    if (pin.fileId.find("://") != std::string::npos) {
+        why = "\"fileId\" must not be a URL";
+        return false;
+    }
+    if (pin.updatedAtMs < 0) {
+        why = "\"updatedAtMs\" is negative";
+        return false;
+    }
+    return true;
+}
+
+const char* const kForbiddenPinFields[] = {
+    "mediaUrl", "media_url", "renewalHandle", "renewal_handle", "grantId", "grant_id",
+    "token", "bearerToken", "bearer_token", "url", "uri", "authorization",
+};
+
+bool pinJsonPrivate(const nlohmann::json& j, std::string& why) {
+    if (!j.is_object()) {
+        why = "pin is not an object";
+        return false;
+    }
+    for (const char* key : kForbiddenPinFields) {
+        if (j.contains(key)) {
+            why = std::string("forbidden capability field \"") + key +
+                  "\" may not be persisted in the selector sidecar";
+            return false;
+        }
+    }
+    return true;
+}
+
+nlohmann::json pinJson(const DirectPlayPin& p) {
+    return {{"scopeKey", p.scopeKey},
+            {"itemId", p.itemId},
+            {"selection", p.selection},
+            {"fileId", p.fileId},
+            {"editionId", p.editionId},
+            {"representationId", p.representationId},
+            {"byteLength", p.byteLength},
+            {"strongEtag", p.strongEtag},
+            {"contentEncoding", p.contentEncoding},
+            {"title", p.title},
+            {"versionLabel", p.versionLabel},
+            {"updatedAtMs", p.updatedAtMs}};
+}
+
+nlohmann::json pinsArrayJson(const std::vector<DirectPlayPin>& pins) {
+    nlohmann::json out = nlohmann::json::array();
+    for (const DirectPlayPin& p : pins) out.push_back(pinJson(p));
+    return out;
+}
+
+const DirectPlayPin* findPinIn(const std::vector<DirectPlayPin>& pins, const std::string& scopeKey,
+                               const std::string& itemId, const std::string& editionId,
+                               const std::string& representationId) {
+    for (const DirectPlayPin& p : pins) {
+        if (p.scopeKey != scopeKey || p.itemId != itemId) continue;
+        if (!editionId.empty() && p.editionId != editionId) continue;
+        if (!representationId.empty() && p.representationId != representationId) continue;
+        return &p;
+    }
+    return nullptr;
+}
+
+bool readPin(const nlohmann::json& j, DirectPlayPin& out, std::string& why) {
+    if (!pinJsonPrivate(j, why)) return false;
+    if (!readString(j, "scopeKey", true, out.scopeKey, why)) return false;
+    if (!readString(j, "itemId", true, out.itemId, why)) return false;
+    if (!readString(j, "selection", false, out.selection, why)) return false;
+    if (!readString(j, "fileId", false, out.fileId, why)) return false;
+    if (!readString(j, "editionId", true, out.editionId, why)) return false;
+    if (!readString(j, "representationId", true, out.representationId, why)) return false;
+    const auto length = j.find("byteLength");
+    if (length == j.end() || !length->is_number_integer() || length->is_number_float()) {
+        why = "\"byteLength\" is missing or not an integer";
+        return false;
+    }
+    if (length->is_number_unsigned()) {
+        const uint64_t value = length->get<uint64_t>();
+        if (value == 0 || value > static_cast<uint64_t>(INT64_MAX)) {
+            why = "\"byteLength\" is outside positive signed 64-bit range";
+            return false;
+        }
+        out.byteLength = static_cast<int64_t>(value);
+    } else {
+        out.byteLength = length->get<int64_t>();
+    }
+    if (!readString(j, "strongEtag", true, out.strongEtag, why)) return false;
+    if (!readString(j, "contentEncoding", true, out.contentEncoding, why)) return false;
+    if (!readString(j, "title", false, out.title, why)) return false;
+    if (!readString(j, "versionLabel", false, out.versionLabel, why)) return false;
+    if (!readInt(j, "updatedAtMs", out.updatedAtMs, why)) return false;
+    if (!out.selection.empty() && out.selection != "auto" && out.selection != "explicit") {
+        why = "\"selection\" is not auto or explicit";
+        return false;
+    }
+    return pinKeyValid(out, why);
+}
+
+bool readPinsArray(const nlohmann::json& stored, std::vector<DirectPlayPin>& out,
+                   std::string& why) {
+    if (!stored.is_array()) {
+        why = "\"pins\" is not an array";
+        return false;
+    }
+    out.clear();
+    for (const auto& j : stored) {
+        DirectPlayPin pin;
+        if (!readPin(j, pin, why)) return false;
+        if (findPinIn(out, pin.scopeKey, pin.itemId, pin.editionId, pin.representationId) !=
+            nullptr) {
+            why = "duplicate pin for one scope, item, edition and representation";
+            return false;
+        }
+        out.push_back(std::move(pin));
+    }
+    return true;
+}
+
 bool readPreferencesArray(const nlohmann::json& stored,
                           std::vector<TrackPreference>& out, std::string& why) {
     if (!stored.is_array()) {
@@ -347,9 +513,12 @@ std::string mediaIdentity(const std::string& sourceUri, const std::string& netwo
 bool LibraryStore::load(const std::string& path, std::string& error) {
     entries_.clear();
     preferences_.clear();
+    pins_.clear();
     needsReset_ = false;
     preferencesNeedsReset_ = false;
+    pinsNeedsReset_ = false;
     preferencesStatus_ = StoreStatus::Absent;
+    pinsStatus_ = StoreStatus::Absent;
     legacyPreferencesUnmigrated_ = false;
     error.clear();
     const StoreRead read = readJsonStore(path);
@@ -460,6 +629,121 @@ void LibraryStore::replacePreferences(std::vector<TrackPreference> preferences) 
     legacyPreferencesUnmigrated_ = false;
 }
 
+bool LibraryStore::loadPins(const std::string& path, std::string& error) {
+    error.clear();
+    const StoreRead read = readJsonStore(path);
+    pinsStatus_ = read.status;
+    if (read.status == StoreStatus::Absent) {
+        pins_.clear();
+        pinsNeedsReset_ = false;
+        return true;
+    }
+    if (read.status != StoreStatus::Ok) {
+        pins_.clear();
+        pinsNeedsReset_ = true;
+        error = read.error;
+        return false;
+    }
+    std::string why;
+    const auto& doc = read.document;
+    if (!doc.is_object()) {
+        why = "pins document is not an object";
+    } else if (!pinJsonPrivate(doc, why)) {
+        // Forbidden provider capability fields are refused even at top level.
+    } else if (const auto version = doc.find("version");
+               version == doc.end() || !version->is_number_integer()) {
+        why = "missing pins schema version";
+    } else if (version->get<int64_t>() != kSchemaVersion) {
+        why = "unsupported pins schema version " + std::to_string(version->get<int64_t>());
+    } else if (const auto stored = doc.find("pins");
+               stored == doc.end() || !stored->is_array()) {
+        why = "\"pins\" is not an array";
+    } else if (!readPinsArray(doc.at("pins"), pins_, why)) {
+        pins_.clear();
+    }
+    if (!why.empty()) {
+        pins_.clear();
+        pinsNeedsReset_ = true;
+        pinsStatus_ = StoreStatus::UnsupportedSchema;
+        error = path + ": invalid pins document: " + why;
+        return false;
+    }
+    pinsNeedsReset_ = false;
+    pinsStatus_ = StoreStatus::Ok;
+    return true;
+}
+
+bool LibraryStore::savePins(const std::string& path, std::string& error) {
+    error.clear();
+    if (pinsNeedsReset_) {
+        error = path + ": refusing to save over a pins store that could not be read (reset it first)";
+        return false;
+    }
+    for (const DirectPlayPin& pin : pins_) {
+        std::string why;
+        if (!pinKeyValid(pin, why)) {
+            error = path + ": refusing to save invalid pin: " + why;
+            return false;
+        }
+    }
+    nlohmann::json doc;
+    doc["version"] = kSchemaVersion;
+    doc["pins"] = pinsArrayJson(pins_);
+    const StoreWrite write = writeJsonStoreAtomic(path, doc);
+    if (write.status != StoreStatus::Ok) {
+        error = write.error;
+        pinsStatus_ = write.status;
+        return false;
+    }
+    pinsStatus_ = StoreStatus::Ok;
+    return true;
+}
+
+void LibraryStore::resetPins() {
+    pins_.clear();
+    pinsStatus_ = StoreStatus::Absent;
+    pinsNeedsReset_ = false;
+}
+
+void LibraryStore::replacePins(std::vector<DirectPlayPin> pins) {
+    pins_ = std::move(pins);
+    pinsStatus_ = StoreStatus::Ok;
+}
+
+bool LibraryStore::recordPin(const DirectPlayPin& pin) {
+    std::string why;
+    if (!pinKeyValid(pin, why)) return false;
+    for (DirectPlayPin& existing : pins_) {
+        if (existing.scopeKey == pin.scopeKey && existing.itemId == pin.itemId &&
+            existing.editionId == pin.editionId &&
+            existing.representationId == pin.representationId) {
+            existing = pin;
+            return true;
+        }
+    }
+    pins_.push_back(pin);
+    return true;
+}
+
+const DirectPlayPin* LibraryStore::findPin(const std::string& scopeKey, const std::string& itemId,
+                                           const std::string& editionId,
+                                           const std::string& representationId) const {
+    const DirectPlayPin* best = nullptr;
+    for (const DirectPlayPin& p : pins_) {
+        if (p.scopeKey != scopeKey || p.itemId != itemId) continue;
+        if (!editionId.empty() && p.editionId != editionId) continue;
+        if (!representationId.empty() && p.representationId != representationId) continue;
+        if (best == nullptr || p.updatedAtMs >= best->updatedAtMs) best = &p;
+    }
+    return best;
+}
+
+const DirectPlayPin* LibraryStore::findPinByIdentityKey(const std::string& identityKey) const {
+    for (const DirectPlayPin& p : pins_)
+        if (p.identityKey() == identityKey) return &p;
+    return nullptr;
+}
+
 bool LibraryStore::save(const std::string& path, std::string& error) {
     error.clear();
     if (needsReset_) {
@@ -511,10 +795,13 @@ void LibraryStore::resetEntries() {
 void LibraryStore::reset() {
     entries_.clear();
     preferences_.clear();
+    pins_.clear();
     status_ = StoreStatus::Absent;
     preferencesStatus_ = StoreStatus::Absent;
+    pinsStatus_ = StoreStatus::Absent;
     needsReset_ = false;
     preferencesNeedsReset_ = false;
+    pinsNeedsReset_ = false;
     legacyPreferencesUnmigrated_ = false;
 }
 

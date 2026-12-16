@@ -599,7 +599,11 @@ struct MediaIoWorker::Impl {
                 if (demuxer.eof()) {
                     publishEndOfInput(key, attempt);
                 } else {
-                    publishFailed(key, attempt, "read failed: " + demuxer.error());
+                    const std::string grantReason = demuxer.grantFailureReason();
+                    publishFailed(key, attempt,
+                                  grantReason.empty()
+                                      ? "read failed: " + demuxer.error()
+                                      : "read failed: " + grantReason);
                 }
                 return;
             }

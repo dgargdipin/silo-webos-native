@@ -50,6 +50,7 @@ extern "C" {
 #include <utility>
 #include <vector>
 
+#include "ether/direct_play_renewal.hpp"
 #include "media/redact.hpp"
 #include "player/artifact_hash.hpp"
 
@@ -318,6 +319,25 @@ struct RangeImpl {
     std::string grantFailure;
     std::string lastError;
 
+    // Live grant renewal (endtoend-ruling §3.3). Only active for a grant-bound
+    // open carrying a DirectPlayTransportControl; existing strict/no-control
+    // calls keep their original behavior.
+    bool liveRenewal = false;
+    std::shared_ptr<RangeAvio::DirectPlayTransportControl> control;
+    RangeAvio::GrantExpectations activeExpectations;
+    std::unique_ptr<ether::DirectPlayRenewalCoordinator> renewal;
+    uint64_t renewalAttempt = 0;
+    std::optional<RangeAvio::GrantExpectations> pendingCandidate;
+    bool probeAttempted = false;
+    int64_t lastProbeSeekEpoch = 0;
+    int64_t lastProbeOffset = -1;
+    std::atomic<bool> probeAbort{false};
+    bool grantTerminal = false;
+    bool expirySignal = false;
+    bool expiryConfigured = false;
+    int64_t renewalDueAtNs = 0;
+    bool refillMirrored = false;
+
     // ONE ATTEMPT-OWNED EASY HANDLE. Every window and every redirect hop
     // reuses this one, so curl keeps its connection, DNS and TLS caches for
     // the attempt. It is only touched by open() and the worker below, never
@@ -458,10 +478,12 @@ static CURL* ensureHandle(RangeImpl* im, std::string& detail) {
 
 // One Range GET into `body` on the attempt's handle. Returns the classified
 // outcome; `detail` names the transport failure for a non-Ok result.
-static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
+static FetchOutcome fetch(RangeImpl* im, const std::string& requestUrl,
+                          int64_t start, int64_t end,
                           std::vector<uint8_t>& body, long& http, ResponseMeta& meta,
                           std::string& detail, std::string& effective,
-                          const TransferControl& control, int64_t timeoutMs) {
+                          const TransferControl& control, int64_t timeoutMs,
+                          const std::string* ifMatchOverride = nullptr) {
     if (control.stop.stop_requested() ||
         (control.abort && control.abort->load())) {
         return FetchOutcome::Cancelled;
@@ -476,12 +498,14 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     // pinned validator, every later request must carry it, so an origin cannot
     // silently serve different bytes under the same range.
     struct curl_slist* reqHeaders = nullptr;
-    if (im->strict && im->ranged) {
-        if (!strongValidator(im->etag)) {
+    if (im->strict && (im->ranged || ifMatchOverride != nullptr)) {
+        const std::string& pinnedEtag =
+            ifMatchOverride != nullptr ? *ifMatchOverride : im->etag;
+        if (!strongValidator(pinnedEtag)) {
             detail = "strict range policy: missing or invalid pinned ETag for If-Match";
             return FetchOutcome::TerminalTransport;
         }
-        const std::string header = "If-Match: " + im->etag;
+        const std::string header = "If-Match: " + pinnedEtag;
         reqHeaders = curl_slist_append(nullptr, header.c_str());
         if (!reqHeaders) {
             detail = "curl_slist_append failed";
@@ -497,7 +521,14 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     std::snprintf(range, sizeof(range), "%lld-%lld", (long long)start, (long long)end);
     std::string errbuf(CURL_ERROR_SIZE, '\0');
     // Per-transfer options only: the handle (and its connection cache) lives
-    // for the whole attempt.
+    // for the whole attempt. The URL is set on every transfer because a live
+    // grant rotation changes it while reusing the same easy handle (which is
+    // only ever touched by the owning thread: never concurrently).
+    const bool requestSecure = RangeAvio::secureLocator(requestUrl);
+    curl_easy_setopt(c, CURLOPT_URL, requestUrl.c_str());
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS,
+                     requestSecure ? (long)CURLPROTO_HTTPS
+                                   : (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
     curl_easy_setopt(c, CURLOPT_RANGE, range);
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, writeCb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &sink);
@@ -548,6 +579,170 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
     return FetchOutcome::Ok;
 }
 
+constexpr int kRenewalDeferred = -1234567;
+
+int64_t liveNowNs(RangeImpl* im) {
+    if (im->activeExpectations.clockNs) return im->activeExpectations.clockNs();
+    if (im->control && im->control->hasClock()) return im->control->nowNs();
+    return steadyNs();
+}
+
+media::DirectPlayBinding bindingFromExpectations(RangeImpl* im,
+                                                 const RangeAvio::GrantExpectations& exp,
+                                                 uint64_t generation) {
+    media::DirectPlayBinding b;
+    b.revision = 1;
+    b.scopeKey = "range-avio";
+    b.itemId = exp.itemId.empty() ? std::string("item") : exp.itemId;
+    b.selection = exp.selection.empty() ? std::string("explicit") : exp.selection;
+    b.editionId = exp.editionId.empty() ? std::string("edition") : exp.editionId;
+    b.representationId = exp.representationId.empty() ? std::string("representation")
+                                                      : exp.representationId;
+    b.byteLength = exp.byteLength;
+    b.contentEncoding = exp.contentEncoding;
+    b.etagFingerprint = sha256Hex(exp.strongEtag.data(), exp.strongEtag.size()).substr(0, 16);
+    b.grantId = exp.grantId.empty() ? std::string("g_live") : exp.grantId;
+    b.grantGeneration = generation == 0 ? 1 : generation;
+    b.mediaUrl = exp.mediaUrl;
+    b.strongEtag = exp.strongEtag;
+    b.renewalHandle = exp.renewalHandle.empty() ? std::string("rh_live_placeholder") : exp.renewalHandle;
+    b.expiresAt = exp.expiresAt;
+    b.serverTime = exp.serverTime;
+    return b;
+}
+
+ether::DirectPlayGrant grantFromExpectations(const RangeAvio::GrantExpectations& exp) {
+    ether::DirectPlayGrant g;
+    g.revision = ether::kDirectPlayGrantRevision;
+    g.grantId = exp.grantId;
+    g.kind = "direct_original";
+    g.selection = exp.selection.empty() ? std::string("explicit") : exp.selection;
+    g.itemId = exp.itemId;
+    g.editionId = exp.editionId;
+    g.representationId = exp.representationId;
+    g.byteLength = exp.byteLength;
+    g.strongEtag = exp.strongEtag;
+    g.contentEncoding = exp.contentEncoding;
+    g.mediaUrl = exp.mediaUrl;
+    g.expiresAt = exp.expiresAt;
+    g.serverTime = exp.serverTime;
+    g.renewalHandle = exp.renewalHandle;
+    return g;
+}
+
+std::string redactLiveDetail(const std::string& detail) {
+    if (detail.empty()) return {};
+    std::string text = detail;
+    std::size_t at = 0;
+    while ((at = text.find("://", at)) != std::string::npos) {
+        std::size_t begin = at;
+        while (begin > 0 &&
+               (std::isalnum(static_cast<unsigned char>(text[begin - 1])) ||
+                text[begin - 1] == '+' || text[begin - 1] == '-' || text[begin - 1] == '.')) {
+            --begin;
+        }
+        std::size_t end = at + 3;
+        while (end < text.size() && text[end] != ' ' && text[end] != '\t' &&
+               text[end] != '\r' && text[end] != '\n' && text[end] != '"' &&
+               text[end] != '\'' && text[end] != '<' && text[end] != '>' &&
+               text[end] != '{' && text[end] != '}' && text[end] != '`')
+            ++end;
+        text.replace(begin, end - begin, "***");
+        at = begin + 3;
+    }
+    return media::redactText(text);
+}
+
+void publishLiveStatusLocked(RangeImpl* im, bool inFlight, const std::string& reason = {},
+                             const std::string& detail = {}) {
+    if (!im->control) return;
+    RangeAvio::DirectPlayTransportControl::Status status;
+    status.valid = true;
+    status.attempt = im->renewalAttempt;
+    status.grantGeneration = im->renewal ? im->renewal->grantGeneration() : 1;
+    status.renewals = im->renewal ? im->renewal->renewalsCompleted() : 0;
+    status.renewalInFlight = inFlight;
+    status.reasonCode = reason;
+    status.detail = redactLiveDetail(detail);
+    im->control->publishStatus(status);
+}
+
+void setLiveTerminalLocked(RangeImpl* im, const std::string& reason,
+                           const std::string& detail) {
+    im->grantTerminal = true;
+    im->grantFailure = reason.empty() ? std::string("DIRECT_PLAY_UNAVAILABLE") : reason;
+    im->lastError = im->grantFailure;
+    if (!detail.empty()) im->lastError += ": " + redactLiveDetail(detail);
+    im->ready = false;
+    im->readyBody.clear();
+    im->readyError = AVERROR(EIO);
+    im->readyDetail = im->lastError;
+    im->window.clear();
+    im->wantStart = -1;
+    im->wantToken = im->windowToken;
+    im->probeAbort.store(true);
+    publishLiveStatusLocked(im, false, im->grantFailure, detail);
+    im->cv.notify_all();
+}
+
+bool syncRefillDeadlineLocked(RangeImpl* im, int64_t now) {
+    if (!im->control || !im->renewal) return true;
+    const bool active = im->control->refillActive();
+    if (active && !im->refillMirrored) {
+        im->renewal->beginRefillDeadline(im->control->refillStartedNs());
+        im->refillMirrored = true;
+    } else if (!active && im->refillMirrored) {
+        im->renewal->endRefillDeadline();
+        im->refillMirrored = false;
+    }
+    if (active) {
+        const ether::DirectPlayRenewalDecision d = im->renewal->onDeadlineCheck(now);
+        if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+            setLiveTerminalLocked(im, d.reasonCode, d.detail);
+            return false;
+        }
+    }
+    return true;
+}
+
+bool renewalDueLocked(RangeImpl* im, int64_t now) {
+    if (im->expirySignal) return true;
+    if (!im->expiryConfigured) return false;
+    return now >= im->renewalDueAtNs;
+}
+
+void configureExpiryFromExpectations(RangeImpl* im, const RangeAvio::GrantExpectations& exp,
+                                     int64_t now) {
+    im->expiryConfigured = false;
+    im->renewalDueAtNs = 0;
+    if (exp.deadlineSteadyNs > 0) {
+        const int64_t remaining = exp.deadlineSteadyNs - now;
+        int64_t lead = exp.renewalLeadNs < 0 ? 0 : exp.renewalLeadNs;
+        const int64_t quarter = remaining > 0 ? remaining / 4 : 0;
+        if (lead > quarter) lead = quarter;
+        im->expiryConfigured = true;
+        im->renewalDueAtNs = exp.deadlineSteadyNs - lead;
+        return;
+    }
+    int64_t ttlNs = exp.remainingTtlNs;
+    if (ttlNs <= 0 && !exp.expiresAt.empty() && !exp.serverTime.empty()) {
+        int64_t expiresUnix = 0, serverUnix = 0;
+        if (ether::parseRfc3339Utc(exp.expiresAt, expiresUnix) &&
+            ether::parseRfc3339Utc(exp.serverTime, serverUnix) && expiresUnix > serverUnix) {
+            ttlNs = (expiresUnix - serverUnix) * 1000LL * 1000 * 1000;
+        }
+    }
+    if (ttlNs <= 0) return;
+    int64_t lead = exp.renewalLeadNs < 0 ? 0 : exp.renewalLeadNs;
+    // Just ahead of expiry: for very short TTLs the lead shrinks with the
+    // lifetime so renewal does not fire at open on a healthy grant.
+    const int64_t quarter = ttlNs / 4;
+    if (quarter <= 0) return;
+    if (lead > quarter) lead = quarter;
+    im->expiryConfigured = true;
+    im->renewalDueAtNs = now + ttlNs - lead;
+}
+
 // Fetch and validate one window starting at `start`. `token` identifies the
 // request: a seek advances it, so a transfer whose result arrives after the
 // seek is discarded instead of being published as the new position's window.
@@ -557,6 +752,9 @@ static FetchOutcome fetch(RangeImpl* im, int64_t start, int64_t end,
 static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             std::vector<uint8_t>& body, std::string& error) {
     int64_t end = 0;
+    int64_t liveSeekEpoch = 0;
+    uint64_t liveGeneration = 0;
+    uint64_t liveAttempt = 0;
     {
         std::lock_guard<std::mutex> lk(im->m);
         if (im->stop.stop_requested()) {
@@ -564,6 +762,10 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             im->lastError = "cancelled";
             error = im->lastError;
             return AVERROR_EXIT;
+        }
+        if (im->grantTerminal) {
+            error = im->lastError;
+            return AVERROR(EIO);
         }
         if (!addChecked(start, kWindow - 1, end)) {
             // A wrapped end would look like EOF and be reported as a clean end.
@@ -573,6 +775,25 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
         }
         if (im->size >= 0 && end >= im->size) end = im->size - 1;
         if (end < start) return AVERROR_EOF;
+        if (im->liveRenewal && im->renewal) {
+            const int64_t now = liveNowNs(im);
+            if (!syncRefillDeadlineLocked(im, now)) {
+                error = im->lastError;
+                return AVERROR(EIO);
+            }
+            if (im->renewal->renewalInFlight() || renewalDueLocked(im, now))
+                return kRenewalDeferred;
+            if (!im->renewal->beginRangeRequest(start, end)) {
+                if (im->renewal->stopped() || im->grantTerminal) {
+                    error = im->lastError;
+                    return AVERROR(EIO);
+                }
+                return kRenewalDeferred;
+            }
+            liveSeekEpoch = im->renewal->seekEpoch();
+            liveGeneration = im->renewal->grantGeneration();
+            liveAttempt = im->renewal->attempt();
+        }
     }
 
     TransferControl control{im->stop, &im->abortTransfer};
@@ -599,6 +820,27 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
             error = im->lastError;
             return AVERROR(EIO);
         }
+        int64_t timeoutBudgetMs = (remainingNs + 999999) / 1000000;
+        if (im->liveRenewal && im->renewal) {
+            std::lock_guard<std::mutex> lk(im->m);
+            if (im->grantTerminal) {
+                error = im->lastError;
+                return AVERROR(EIO);
+            }
+            const int64_t now = liveNowNs(im);
+            if (!syncRefillDeadlineLocked(im, now)) {
+                error = im->lastError;
+                return AVERROR(EIO);
+            }
+            if (im->renewal->renewalInFlight() || renewalDueLocked(im, now))
+                return kRenewalDeferred;
+            if (im->expiryConfigured) {
+                const int64_t untilDueNs = im->renewalDueAtNs - now;
+                if (untilDueNs <= 0) return kRenewalDeferred;
+                const int64_t untilDueMs = (untilDueNs + 999999) / 1000000;
+                if (untilDueMs < timeoutBudgetMs) timeoutBudgetMs = untilDueMs;
+            }
+        }
         ++attempts;
         std::vector<uint8_t> got;
         long http = 0;
@@ -606,9 +848,10 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
         std::string detail;
         std::string effective;
         const int64_t began = steadyNs();
-        const int64_t timeoutMs = (remainingNs + 999999) / 1000000;
+        const int64_t timeoutMs = timeoutBudgetMs < 1 ? 1 : timeoutBudgetMs;
         const FetchOutcome outcome =
-            fetch(im, start, end, got, http, meta, detail, effective, control, timeoutMs);
+            fetch(im, im->url, start, end, got, http, meta, detail, effective, control,
+                  timeoutMs);
         const int64_t elapsed = steadyNs() - began;
 
         bool transient = false;
@@ -670,10 +913,40 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             break;
                         }
                         if (im->hasGrant) {
-                            if (http == 412)
+                            if (http == 412) {
+                                if (im->liveRenewal && im->renewal) {
+                                    ether::DirectPlayRangeValidation bad;
+                                    bad.ok = false;
+                                    bad.requestedStart = start;
+                                    bad.requestedEnd = end;
+                                    bad.reasonCode = "STRICT_GRANT_HTTP_412";
+                                    const auto d = im->renewal->onRangeComplete(
+                                        liveAttempt, liveSeekEpoch, liveGeneration, start, end,
+                                        bad, liveNowNs(im));
+                                    if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                                        setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                                        error = im->lastError;
+                                        return AVERROR(EIO);
+                                    }
+                                }
                                 return failTerminal(
                                     "STRICT_GRANT_HTTP_412: origin rejected If-Match or "
                                     "validator changed");
+                            }
+                            if (http == 403 && im->liveRenewal && im->renewal) {
+                                const int64_t now = liveNowNs(im);
+                                const bool nearExpiry =
+                                    (im->expiryConfigured && now >= im->renewalDueAtNs) ||
+                                    (im->control && im->control->refillActive() &&
+                                     now >= im->control->refillDeadlineNs());
+                                if (nearExpiry) {
+                                    // A 403 near the grant's conservative expiry is a
+                                    // recognised provider expiry signal: request renewal
+                                    // once. A generic 403 stays terminal AUTH_REVOKED.
+                                    im->expirySignal = true;
+                                    return kRenewalDeferred;
+                                }
+                            }
                             if (http == 401 || http == 403)
                                 return failTerminal(
                                     "STRICT_GRANT_MEDIA_AUTH_REFUSED: origin refused HTTP " +
@@ -907,6 +1180,30 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     im->stats.averageBytesPerSecond =
                         rollingNs == 0 ? 0.0 : (double)rollingBytes * 1e9 / (double)rollingNs;
                     im->stats.windowBytes = kWindow;
+                    if (im->liveRenewal && im->renewal) {
+                        ether::DirectPlayRangeValidation v;
+                        v.ok = true;
+                        v.requestedStart = start;
+                        v.requestedEnd = end;
+                        v.rangeStart = info.start;
+                        v.rangeEnd = info.end;
+                        v.totalLength = info.total;
+                        v.strongEtag = meta.etag;
+                        v.contentEncoding = meta.contentEncoding;
+                        v.effectiveUrl = effective;
+                        const auto decision = im->renewal->onRangeComplete(
+                            liveAttempt, liveSeekEpoch, liveGeneration, start, end, v,
+                            liveNowNs(im));
+                        if (decision.action == ether::DirectPlayRenewalAction::StopFailure) {
+                            setLiveTerminalLocked(im, decision.reasonCode, decision.detail);
+                            error = im->lastError;
+                            return AVERROR(EIO);
+                        }
+                        if (decision.action == ether::DirectPlayRenewalAction::StaleIgnored) {
+                            error = "stale range completion discarded";
+                            return AVERROR_EXIT;
+                        }
+                    }
                     body = std::move(got);
                     // lastError describes the most recent transfer: a later
                     // success clears it, so a stale failure cannot turn a genuine
@@ -972,21 +1269,328 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
     }
 }
 
+// Probe a rotated candidate grant URL with a real bounded range GET at the
+// current first missing byte before any rotation is published. Validates the
+// complete strict expectation set (single-part 206, exact Content-Range/body,
+// positive total, pinned strong ETag, identity encoding, trusted origin). The
+// probe never mutates committed continuity state; failures return a typed
+// reason code and no URL/validator text.
+static ether::DirectPlayRangeValidation probeCandidate(
+    RangeImpl* im, const RangeAvio::GrantExpectations& candidate, int64_t offset,
+    std::stop_token stop) {
+    ether::DirectPlayRangeValidation v;
+    v.requestedStart = offset;
+    v.strongEtag.clear();
+    const auto fail = [&](const char* reason) {
+        v.ok = false;
+        v.reasonCode = reason;
+        return v;
+    };
+    if (offset < 0 || candidate.byteLength <= 0 || offset >= candidate.byteLength)
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    if (!strongValidator(candidate.strongEtag))
+        return fail("STRICT_GRANT_ETAG_MISMATCH");
+    if (candidate.contentEncoding != "identity")
+        return fail("STRICT_GRANT_ENCODING_MISMATCH");
+    int64_t end = 0;
+    if (!addChecked(offset, kWindow - 1, end)) return fail("STRICT_GRANT_RANGE_REFUSED");
+    if (end >= candidate.byteLength) end = candidate.byteLength - 1;
+    if (end < offset) return fail("STRICT_GRANT_RANGE_REFUSED");
+    v.requestedEnd = end;
+
+    TransferControl control{stop, &im->probeAbort};
+    std::vector<uint8_t> got;
+    long http = 0;
+    ResponseMeta meta;
+    std::string detail;
+    std::string effective;
+    const int64_t now = liveNowNs(im);
+    int64_t timeoutMs = 10000;
+    if (im->control && im->control->refillActive()) {
+        const int64_t rem = im->control->refillDeadlineNs() - now;
+        if (rem <= 0) return fail("REFILL_TIMEOUT");
+        timeoutMs = std::min<int64_t>(timeoutMs, (rem + 999999) / 1000000);
+    }
+    const FetchOutcome outcome =
+        fetch(im, candidate.mediaUrl, offset, end, got, http, meta, detail, effective,
+              control, timeoutMs, &candidate.strongEtag);
+    if (control.stop.stop_requested()) return fail("CANCELLED");
+    if (outcome == FetchOutcome::Cancelled) {
+        return fail(im->probeAbort.load() ? "PROBE_SUPERSEDED" : "CANCELLED");
+    }
+    if (http == 412) return fail("STRICT_GRANT_HTTP_412");
+    if (http == 401 || http == 403) return fail("STRICT_GRANT_MEDIA_AUTH_REFUSED");
+    if (outcome == FetchOutcome::Refused || outcome == FetchOutcome::Overflow)
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    if (outcome == FetchOutcome::TerminalTransport) {
+        if (detail.find("redirect") != std::string::npos ||
+            detail.find("downgrade") != std::string::npos)
+            return fail("STRICT_GRANT_UNTRUSTED_REDIRECT");
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    }
+    if (outcome == FetchOutcome::TransientTransport) return fail("PROVIDER_UNAVAILABLE");
+    if (http != 206) return fail("STRICT_GRANT_RANGE_REFUSED");
+    const RangeInfo info = parseContentRange(meta.contentRange);
+    if (!info.ok || info.start != offset || info.end != end)
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    if (info.total < 0 || info.total != candidate.byteLength)
+        return fail("STRICT_GRANT_LENGTH_MISMATCH");
+    if (!strongValidator(meta.etag) || meta.etag != candidate.strongEtag)
+        return fail("STRICT_GRANT_ETAG_MISMATCH");
+    if (!identityContentEncoding(meta.contentEncoding))
+        return fail("STRICT_GRANT_ENCODING_MISMATCH");
+    const int64_t rangeLen = info.end - info.start + 1;
+    if ((int64_t)got.size() != rangeLen)
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    if (meta.contentLength >= 0 && meta.contentLength != rangeLen)
+        return fail("STRICT_GRANT_RANGE_REFUSED");
+    const std::string origin = urlOrigin(effective);
+    const std::string key = urlContentKey(effective);
+    const std::string expectedOrigin = urlOrigin(candidate.mediaUrl);
+    const std::string expectedKey = urlContentKey(candidate.mediaUrl);
+    if (origin.empty() || key.empty() || expectedOrigin.empty() || expectedKey.empty() ||
+        origin != expectedOrigin || key != expectedKey ||
+        !RangeAvio::redirectHopAllowed(RangeAvio::secureLocator(candidate.mediaUrl), effective))
+        return fail("STRICT_GRANT_UNTRUSTED_REDIRECT");
+    v.ok = true;
+    v.rangeStart = info.start;
+    v.rangeEnd = info.end;
+    v.totalLength = info.total;
+    v.strongEtag = meta.etag;
+    v.contentEncoding = meta.contentEncoding;
+    v.effectiveUrl = effective;
+    return v;
+}
+
+// Service one active renewal operation on the owning prefetch thread until it
+// rotates, fails terminally or is cancelled. A seek during renewal keeps the
+// same operation and re-runs the real probe for the new first missing byte.
+static int driveLiveRenewal(RangeImpl* im, std::stop_token stop) {
+    for (;;) {
+        if (stop.stop_requested()) return -2;
+        int64_t now = liveNowNs(im);
+        RangeAvio::GrantExpectations probeExp;
+        int64_t probeOffset = 0;
+        int64_t probeSeekEpoch = 0;
+        uint64_t oldGen = 0;
+        bool doProbe = false;
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            if (im->shutdown) return -2;
+            if (im->grantTerminal) return -1;
+            if (!im->renewal || !im->renewal->renewalInFlight()) return 0;
+            if (!syncRefillDeadlineLocked(im, now)) return -1;
+            RangeAvio::DirectPlayRenewalEvent ev;
+            bool haveEvent = false;
+            if (im->control && im->control->takeEvent(ev)) haveEvent = true;
+            if (haveEvent) {
+                if (ev.attempt != 0 && ev.attempt != im->renewalAttempt) continue;
+                const uint64_t attempt = ev.attempt == 0 ? im->renewalAttempt : ev.attempt;
+                if (ev.kind == RangeAvio::DirectPlayRenewalEvent::Kind::Failure) {
+                    const auto d = im->renewal->onRenewalResponse(
+                        attempt, ev.oldGrantGeneration, nullptr, ev.reasonCode, ev.detail, now);
+                    if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                        setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                        return -1;
+                    }
+                } else {
+                    RangeAvio::GrantExpectations cand = ev.candidate;
+                    if (!cand.clockNs) cand.clockNs = im->activeExpectations.clockNs;
+                    if (!cand.control) cand.control = im->control;
+                    if (cand.attempt == 0) cand.attempt = im->renewalAttempt;
+                    if (cand.grantGeneration == 0)
+                        cand.grantGeneration = ev.oldGrantGeneration + 1;
+                    const ether::DirectPlayGrant g = grantFromExpectations(cand);
+                    const auto d = im->renewal->onRenewalResponse(
+                        attempt, ev.oldGrantGeneration, &g, {}, {}, now);
+                    if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                        setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                        return -1;
+                    }
+                    if (d.action == ether::DirectPlayRenewalAction::ProbeNewUrl) {
+                        cand.grantGeneration = d.newGrantGeneration;
+                        im->pendingCandidate = std::move(cand);
+                        im->probeAttempted = false;
+                    }
+                }
+                continue;
+            }
+            if (im->renewal->pendingCandidate() != nullptr && im->pendingCandidate.has_value()) {
+                const int64_t curSeek = im->renewal->seekEpoch();
+                const int64_t curOffset = im->renewal->firstMissingByte();
+                if (!im->probeAttempted || im->lastProbeSeekEpoch != curSeek ||
+                    im->lastProbeOffset != curOffset) {
+                    probeExp = *im->pendingCandidate;
+                    probeOffset = curOffset;
+                    probeSeekEpoch = curSeek;
+                    oldGen = static_cast<uint64_t>(im->renewal->renewalOldGeneration());
+                    im->probeAttempted = true;
+                    im->lastProbeSeekEpoch = curSeek;
+                    im->lastProbeOffset = curOffset;
+                    im->probeAbort.store(false);
+                    doProbe = true;
+                }
+            }
+        }
+        if (!doProbe) {
+            if (im->control) im->control->waitForEvent(5);
+            else {
+                std::unique_lock<std::mutex> lk(im->m);
+                im->cv.wait_for(lk, std::chrono::milliseconds(5));
+            }
+            continue;
+        }
+        const ether::DirectPlayRangeValidation v = probeCandidate(im, probeExp, probeOffset, stop);
+        now = liveNowNs(im);
+        {
+            std::lock_guard<std::mutex> lk(im->m);
+            if (im->shutdown) return -2;
+            if (im->grantTerminal) return -1;
+            const auto d = im->renewal->onProbeResult(im->renewalAttempt, oldGen, probeSeekEpoch,
+                                                      probeOffset, v, now);
+            if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                return -1;
+            }
+            if (d.action == ether::DirectPlayRenewalAction::RotateAndRestart) {
+                RangeAvio::GrantExpectations cand = probeExp;
+                cand.grantGeneration = d.newGrantGeneration;
+                im->url = cand.mediaUrl;
+                im->grantMediaUrl = cand.mediaUrl;
+                im->grantOrigin = urlOrigin(cand.mediaUrl);
+                im->grantContentKey = urlContentKey(cand.mediaUrl);
+                im->grantEtag = cand.strongEtag;
+                im->grantLength = cand.byteLength;
+                im->grantEncoding = cand.contentEncoding;
+                im->secure = RangeAvio::secureLocator(cand.mediaUrl);
+                const std::string effective =
+                    v.effectiveUrl.empty() ? cand.mediaUrl : v.effectiveUrl;
+                im->origin = urlOrigin(effective);
+                im->contentKey = urlContentKey(effective);
+                im->etag = cand.strongEtag;
+                im->lastModified.clear();
+                im->activeExpectations = cand;
+                if (!im->activeExpectations.control)
+                    im->activeExpectations.control = im->control;
+                im->size = cand.byteLength;
+                if (im->pinned) {
+                    im->pinnedContentKey = im->contentKey;
+                    im->pinnedSize = im->size;
+                    im->pinnedEtag = cand.strongEtag;
+                }
+                // Atomic rotation: preserve only committed/validated window
+                // bytes; discard uncommitted old-generation read-ahead.
+                im->ready = false;
+                im->readyBody.clear();
+                im->readyError = 0;
+                im->readyDetail.clear();
+                im->grantFailure.clear();
+                im->grantTerminal = false;
+                im->expirySignal = false;
+                im->probeAttempted = false;
+                im->pendingCandidate.reset();
+                configureExpiryFromExpectations(im, cand, now);
+                publishLiveStatusLocked(im, false);
+                im->cv.notify_all();
+                return 0;
+            }
+            if (d.action == ether::DirectPlayRenewalAction::ProbeNewUrl) {
+                // A seek superseded the probe: keep the same renewal operation
+                // and re-probe at the current first missing byte.
+                im->probeAttempted = false;
+            }
+        }
+    }
+}
+
+// Starts a due renewal request once (single-flight) and then drives it to
+// rotation/failure. Returns 0 continue, -1 terminal failure, -2 cancelled.
+static int serviceLiveRenewal(RangeImpl* im, std::stop_token stop) {
+    if (!im->liveRenewal || !im->renewal) return 0;
+    bool shouldDrive = false;
+    bool needRequest = false;
+    uint64_t oldGen = 0;
+    {
+        std::lock_guard<std::mutex> lk(im->m);
+        if (im->shutdown || stop.stop_requested()) return -2;
+        if (im->grantTerminal) return -1;
+        const int64_t now = liveNowNs(im);
+        if (!syncRefillDeadlineLocked(im, now)) return -1;
+        if (im->renewal->renewalInFlight()) {
+            shouldDrive = true;
+        } else if (renewalDueLocked(im, now)) {
+            // The probe offset is the first byte not present in committed/
+            // validated buffered bytes: any uncommitted read-ahead window is
+            // discarded, never counted as committed.
+            const int64_t committedEnd =
+                !im->window.empty() ? im->windowPos + (int64_t)im->window.size() : im->pos;
+            if (im->renewal->firstMissingByte() != committedEnd)
+                im->renewal->onSeek(committedEnd, now);
+            const auto d = im->renewal->beginRenewal(im->renewalAttempt, now);
+            if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                return -1;
+            }
+            if (d.action == ether::DirectPlayRenewalAction::RequestRenewal) {
+                oldGen = d.oldGrantGeneration;
+                needRequest = !d.alreadyInFlight;
+                // Discard uncommitted old-generation read-ahead bytes at once;
+                // only previously validated committed window bytes survive.
+                im->ready = false;
+                im->readyBody.clear();
+                im->readyError = 0;
+                im->readyDetail.clear();
+                publishLiveStatusLocked(im, true);
+                shouldDrive = true;
+            }
+        }
+    }
+    if (needRequest) {
+        const bool requested =
+            im->control && im->control->requestRenewal(im->renewalAttempt, oldGen);
+        if (!requested) {
+            std::lock_guard<std::mutex> lk(im->m);
+            const int64_t now = liveNowNs(im);
+            const auto d = im->renewal->onRenewalResponse(
+                im->renewalAttempt, oldGen, nullptr, "DIRECT_PLAY_UNAVAILABLE",
+                "live renewal path unavailable", now);
+            if (d.action == ether::DirectPlayRenewalAction::StopFailure) {
+                setLiveTerminalLocked(im, d.reasonCode, d.detail);
+                return -1;
+            }
+        }
+    }
+    if (shouldDrive) return driveLiveRenewal(im, stop);
+    return 0;
+}
+
 // The read-ahead worker: fetch the window the reader asked for while the
 // reader consumes the current one. It never runs two transfers at once (one
 // easy handle), and a seek advances `windowToken` so a superseded result is
 // discarded instead of being published under the new position.
 static void prefetchMain(RangeImpl* im, std::stop_token stop) {
     for (;;) {
+        if (im->liveRenewal && im->renewal) {
+            const int rr = serviceLiveRenewal(im, stop);
+            if (rr < 0) return;
+        }
         int64_t start = -1;
         uint64_t token = 0;
         {
             std::unique_lock<std::mutex> lk(im->m);
-            im->cv.wait(lk, [&] {
-                return im->shutdown || stop.stop_requested() ||
-                       (im->wantStart >= 0 && !im->ready && !im->inFlight);
-            });
-            if (im->shutdown || stop.stop_requested()) return;
+            if (im->liveRenewal) {
+                im->cv.wait_for(lk, std::chrono::milliseconds(20), [&] {
+                    return im->shutdown || stop.stop_requested() || im->grantTerminal ||
+                           (im->wantStart >= 0 && !im->ready && !im->inFlight);
+                });
+            } else {
+                im->cv.wait(lk, [&] {
+                    return im->shutdown || stop.stop_requested() ||
+                           (im->wantStart >= 0 && !im->ready && !im->inFlight);
+                });
+            }
+            if (im->shutdown || stop.stop_requested() || im->grantTerminal) return;
+            if (!(im->wantStart >= 0 && !im->ready && !im->inFlight)) continue;
             start = im->wantStart;
             token = im->wantToken;
             im->inFlight = true;
@@ -995,10 +1599,16 @@ static void prefetchMain(RangeImpl* im, std::stop_token stop) {
         std::vector<uint8_t> body;
         std::string detail;
         const int rc = fetchAndValidate(im, start, token, body, detail);
+        if (im->liveRenewal && rc == kRenewalDeferred) {
+            std::lock_guard<std::mutex> lk(im->m);
+            im->inFlight = false;
+            im->cv.notify_all();
+            continue; // next loop drives the single-flight renewal first
+        }
         {
             std::lock_guard<std::mutex> lk(im->m);
             im->inFlight = false;
-            if (!im->shutdown && token == im->windowToken) {
+            if (!im->shutdown && token == im->windowToken && !im->grantTerminal) {
                 im->ready = true;
                 im->readyStart = start;
                 im->readyBody = std::move(body);
@@ -1022,6 +1632,7 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
         im->lastError = "cancelled";
         return AVERROR_EXIT;
     }
+    if (im->grantTerminal) return AVERROR(EIO);
     if (im->size >= 0 && im->pos >= im->size) return AVERROR_EOF;
     int64_t inWin = im->pos - im->windowPos;
     if (inWin < 0 || inWin >= (int64_t)im->window.size()) {
@@ -1035,6 +1646,7 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
                 im->lastError = "cancelled";
                 return AVERROR_EXIT;
             }
+            if (im->grantTerminal) return AVERROR(EIO);
             if (im->ready) {
                 if (im->readyStart == im->pos) {
                     im->window = std::move(im->readyBody);
@@ -1110,7 +1722,8 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
     // drop it and invalidate any transfer for the old position, so its bytes
     // can never be adopted as the new position's window.
     const int64_t off = absPos - im->windowPos;
-    if (off < 0 || off >= (int64_t)im->window.size()) {
+    const bool outside = off < 0 || off >= (int64_t)im->window.size();
+    if (outside) {
         im->window.clear();
         im->windowPos = absPos;
         im->windowToken++;
@@ -1120,6 +1733,20 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
         im->readyBody.clear();
         im->abortTransfer.store(true);
         im->cv.notify_all();
+    }
+    if (im->liveRenewal && im->renewal) {
+        const bool renewing = im->renewal->renewalInFlight();
+        if (outside || renewing) {
+            // A seek fences old completions through the coordinator's seek
+            // epoch. During renewal it never cancels the renewal: the candidate
+            // probe is re-run at the new first missing byte.
+            im->renewal->onSeek(renewing ? absPos : absPos,
+                                liveNowNs(im));
+            if (renewing) {
+                im->probeAbort.store(true);
+                im->cv.notify_all();
+            }
+        }
     }
     return absPos;
 }
@@ -1196,6 +1823,21 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
     im->stats = RangeAvio::Stats{};
     im->stats.windowBytes = kWindow;
     im->rollingCount = 0; im->rollingNext = 0;
+    im->liveRenewal = false;
+    im->control.reset();
+    im->activeExpectations = {};
+    im->renewal.reset();
+    im->renewalAttempt = 0;
+    im->pendingCandidate.reset();
+    im->probeAttempted = false;
+    im->lastProbeSeekEpoch = 0;
+    im->lastProbeOffset = -1;
+    im->probeAbort.store(false);
+    im->grantTerminal = false;
+    im->expirySignal = false;
+    im->expiryConfigured = false;
+    im->renewalDueAtNs = 0;
+    im->refillMirrored = false;
     // The transport policy belongs to the locator we were asked to open, not to
     // whatever a redirect resolves to: an https locator never downgrades.
     im->secure = secureLocator(url);
@@ -1230,6 +1872,29 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
         if (im->size < 0 || next < im->size) {
             im->wantStart = next;
             im->wantToken = im->windowToken;
+        }
+        if (grant != nullptr && grant->control) {
+            im->liveRenewal = true;
+            im->control = grant->control;
+            im->activeExpectations = *grant;
+            if (!im->activeExpectations.control)
+                im->activeExpectations.control = im->control;
+            im->renewalAttempt = grant->attempt != 0 ? grant->attempt : 1;
+            im->renewal = std::make_unique<ether::DirectPlayRenewalCoordinator>();
+            const uint64_t generation =
+                grant->grantGeneration == 0 ? 1 : grant->grantGeneration;
+            const media::DirectPlayBinding binding =
+                bindingFromExpectations(im, *grant, generation);
+            const int64_t now = liveNowNs(im);
+            im->renewal->beginAttempt(im->renewalAttempt, binding, next, now);
+            // The 20s deadline belongs to an involuntary refill episode only.
+            im->renewal->endRefillDeadline();
+            configureExpiryFromExpectations(im, *grant, now);
+            if (im->control->refillActive()) {
+                im->renewal->beginRefillDeadline(im->control->refillStartedNs());
+                im->refillMirrored = true;
+            }
+            publishLiveStatusLocked(im, false);
         }
     }
     im->prefetch = std::thread([im, stop] { prefetchMain(im, stop); });
@@ -1290,6 +1955,40 @@ RangeAvio::Stats RangeAvio::stats() const {
     return impl_->stats;
 }
 
+uint64_t RangeAvio::grantGeneration() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    if (!impl_->renewal) return 0;
+    return impl_->renewal->grantGeneration();
+}
+uint64_t RangeAvio::grantRenewals() const {
+    if (!impl_) return 0;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    if (!impl_->renewal) return 0;
+    return impl_->renewal->renewalsCompleted();
+}
+bool RangeAvio::renewalInFlight() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->renewal && impl_->renewal->renewalInFlight();
+}
+bool RangeAvio::grantTerminalFailure() const {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    return impl_->grantTerminal;
+}
+bool RangeAvio::submitGrantRotation(uint64_t attempt, uint64_t oldGeneration,
+                                    const GrantExpectations& candidate) {
+    if (!impl_ || !impl_->control) return false;
+    return impl_->control->submitGrantRotation(attempt, oldGeneration, candidate);
+}
+bool RangeAvio::submitRenewalFailure(uint64_t attempt, uint64_t oldGeneration,
+                                     std::string reasonCode, std::string detail) {
+    if (!impl_ || !impl_->control) return false;
+    return impl_->control->submitRenewalFailure(attempt, oldGeneration, std::move(reasonCode),
+                                                std::move(detail));
+}
+
 void RangeAvio::releaseContext() { ctx_ = nullptr; }
 
 void RangeAvio::close() {
@@ -1299,6 +1998,7 @@ void RangeAvio::close() {
             impl_->shutdown = true;
             impl_->wantStart = -1;
             impl_->abortTransfer.store(true);
+            impl_->probeAbort.store(true);
         }
         impl_->cv.notify_all();
         if (impl_->prefetch.joinable()) impl_->prefetch.join();
@@ -1352,5 +2052,15 @@ std::string RangeAvio::uncertainIdentity() const { return {}; }
 bool RangeAvio::cancelled() const { return false; }
 int64_t RangeAvio::size() const { return -1; }
 RangeAvio::Stats RangeAvio::stats() const { return {}; }
+uint64_t RangeAvio::grantGeneration() const { return 0; }
+uint64_t RangeAvio::grantRenewals() const { return 0; }
+bool RangeAvio::renewalInFlight() const { return false; }
+bool RangeAvio::grantTerminalFailure() const { return false; }
+bool RangeAvio::submitGrantRotation(uint64_t, uint64_t, const GrantExpectations&) {
+    return false;
+}
+bool RangeAvio::submitRenewalFailure(uint64_t, uint64_t, std::string, std::string) {
+    return false;
+}
 } // namespace player
 #endif // SILO_HAVE_LIBCURL

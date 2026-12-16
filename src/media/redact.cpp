@@ -76,6 +76,40 @@ std::string redactUri(std::string_view uri) {
     return out;
 }
 
+
+// Free-form diagnostics may embed `token=...`, `sig=...`, `renewal_handle=...`
+// outside a URI. Mask credential-like assignments while preserving the key.
+std::string redactAssignments(std::string text) {
+    static const char* const kKeys[] = {
+        "token", "access_token", "bearer_token", "sig", "signature",
+        "renewal_handle", "authorization", "strong_etag",
+    };
+    for (const char* key : kKeys) {
+        const std::string needle = std::string(key) + "=";
+        std::size_t at = 0;
+        while ((at = text.find(needle, at)) != std::string::npos) {
+            const bool boundary = at == 0 ||
+                                  !(std::isalnum(static_cast<unsigned char>(text[at - 1])) ||
+                                    text[at - 1] == '_');
+            if (!boundary) {
+                at += needle.size();
+                continue;
+            }
+            std::size_t valueEnd = at + needle.size();
+            while (valueEnd < text.size() && text[valueEnd] != ' ' &&
+                   text[valueEnd] != '\t' && text[valueEnd] != '\r' &&
+                   text[valueEnd] != '\n' && text[valueEnd] != ',' &&
+                   text[valueEnd] != ')' && text[valueEnd] != ';')
+                ++valueEnd;
+            if (valueEnd > at + needle.size() && text.compare(at + needle.size(), 3, "***") != 0) {
+                text.replace(at + needle.size(), valueEnd - (at + needle.size()), "***");
+            }
+            at += needle.size() + 3;
+        }
+    }
+    return text;
+}
+
 std::string redactText(std::string_view text) {
     std::string out;
     std::size_t i = 0;
@@ -93,7 +127,7 @@ std::string redactText(std::string_view text) {
         out.append(redactUri(text.substr(begin, end - begin)));
         i = end;
     }
-    return out;
+    return redactAssignments(std::move(out));
 }
 
 } // namespace media

@@ -142,6 +142,19 @@ public:
     // resume facts read. Owned by the caller (the state worker's committed
     // value); a change rebuilds the two screens that read it.
     void setLibrary(std::shared_ptr<const media::LibraryStore> library);
+    // Reconciles the private durable pinned selectors loaded from the
+    // versioned sidecar. Scope keys prevent cross-profile inheritance; the
+    // selector is never displayed or logged.
+    void setDirectPlayPins(std::vector<media::DirectPlayPin> pins);
+    // Persists one proven exact-pinned selector through the state worker.
+    void setDirectPlayPinSink(std::function<void(const media::DirectPlayPin&)> sink);
+    // Live grant renewal result sink (frame thread). Called with either the
+    // rotated binding or a typed failure reason; never carries URL/handle/token.
+    void setEtherRenewalResultSink(
+        std::function<void(std::uint64_t attempt, std::uint64_t oldGeneration,
+                           const media::DirectPlayBinding* renewed,
+                           const std::string& reasonCode, const std::string& detail)>
+            sink);
     // The Ether connection (main constructs it from persisted settings). The
     // runtime hands the session to its catalogue worker; every request runs
     // off the frame thread and a configured session starts one Home request.
@@ -257,6 +270,11 @@ public:
     // Exact Retry after a direct-play failure: fresh authorization for the
     // pinned edition/representation/validator, never another edition or URL.
     bool retryEtherDirectPlay(const std::string& itemId, const std::string& fileId);
+    // Single-flight live renewal of an active direct-play binding keyed by
+    // (attempt, oldGrantGeneration). The catalogue worker performs the request;
+    // the result reaches the sink on a later frame.
+    bool requestEtherGrantRenewal(const media::DirectPlayBinding& binding,
+                                  std::uint64_t attempt, std::uint64_t oldGeneration);
     // Committed UTF-8 text from a platform keyboard (LG IME). Only the Search
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.
@@ -350,19 +368,44 @@ private:
         std::string fileId;
         std::string versionRowId;
         std::string selection; // auto | explicit
+        std::string title;
+        std::string versionLabel;
         bool exactPinned = false;
         std::uint64_t attempt = 0;
         std::uint64_t oldGrantGeneration = 0;
     };
     std::optional<PendingEtherGrant> pendingEtherGrant_;
+    struct PendingEtherRenewal {
+        std::uint64_t requestId = 0;
+        std::uint64_t attempt = 0;
+        std::uint64_t oldGeneration = 0;
+        media::DirectPlayBinding base;
+        std::string title;
+        std::string versionLabel;
+    };
+    std::map<std::uint64_t, PendingEtherRenewal> pendingEtherRenewals_;
     std::string etherGrantStatus_;
     std::string etherGrantReasonCode_;
     // Last resolved pin per stable scope+item, used for exact Retry/Resume.
     // Private transport capabilities stay in memory only; never serialized.
     std::map<std::string, media::DirectPlayBinding> etherPins_;
+    // Private durable pinned selectors reconciled from the committed sidecar.
+    // Keyed by stable identity (scope|item|edition|representation); lookups
+    // always filter the current scope key.
+    std::map<std::string, media::DirectPlayPin> durablePins_;
+    std::function<void(const media::DirectPlayPin&)> directPlayPinSink_;
+    std::function<void(std::uint64_t, std::uint64_t, const media::DirectPlayBinding*,
+                       const std::string&, const std::string&)>
+        etherRenewalResultSink_;
     std::vector<std::string> detailEtherFileIds_;
+    const media::DirectPlayPin* lookupPin(const std::string& scopeKey,
+                                          const std::string& itemId) const;
     bool requestEtherGrant(const std::string& itemId, const std::string& fileId,
                            const std::string& versionRowId);
+    bool requestEtherAutoGrant(const std::string& itemId, const std::string& versionRowId);
+    void publishDirectPlayPin(const media::DirectPlayBinding& binding,
+                              const std::string& title, const std::string& versionLabel);
+    void cancelPendingEtherRenewals();
     void cancelPendingEtherGrant();
     void handleEtherGrantResult(const ether::CatalogueResult& result, ui::FrameTime now,
                                 bool& changed);
