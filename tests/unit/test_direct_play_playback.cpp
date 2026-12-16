@@ -237,3 +237,56 @@ TEST_CASE("direct-play evidence: only Playing permits Original file claim") {
     CHECK(j["directPlay"]["stage"] == "failed");
     CHECK(j["directPlay"]["reasonCode"] == "VALIDATOR_CHANGED");
 }
+
+TEST_CASE("direct-play playback: live renewal counters and typed failures reach redacted evidence") {
+    testsupport::ScriptedMediaIo io;
+    io.inventory = inventory(true);
+    testsupport::VirtualClock clock;
+    auto pipeline = std::make_unique<testsupport::ScriptedPipeline>(
+        clock, testsupport::ScriptedPipelineBehavior{});
+    media::SessionConfig cfg;
+    cfg.awaitStartDecision = true;
+    media::PlayerSession session(io, std::move(pipeline), cfg);
+    const media::DirectPlayBinding b = binding();
+    std::string error;
+    REQUIRE(session.open(requestFor(b), error));
+    REQUIRE(session.directPlayControl() != nullptr);
+    session.tick(0);
+    REQUIRE(session.snapshot().phase == media::SessionPhase::AwaitingStartDecision);
+    player::RangeAvio::DirectPlayTransportControl::Status status;
+    status.valid = true;
+    status.attempt = 1;
+    status.grantGeneration = 3;
+    status.renewals = 2;
+    status.reasonCode.clear();
+    session.directPlayControl()->publishStatus(status);
+    session.tick(10'000'000);
+    CHECK(session.snapshot().directPlay.renewals == 2);
+    CHECK(session.snapshot().directPlay.grantGeneration == 3);
+    const auto liveJson = nlohmann::json::parse(platform::playbackEvidenceJson(
+        session.snapshot(), session.route(), session.pipelineStats(),
+        platform::EvidenceDiagnostics{}));
+    CHECK(liveJson["directPlay"]["renewals"] == 2);
+    CHECK(liveJson["directPlay"]["grantGeneration"] == 3);
+    checkNoSecrets(liveJson.dump());
+
+    // Start the core, then deliver a terminal identity failure: it removes
+    // Playing/claim and publishes the named reason + redacted detail only.
+    REQUIRE(session.continueOpen(0));
+    session.tick(20'000'000);
+    io.publishFailed("read failed: VALIDATOR_CHANGED: upstream "
+                     "https://leak.example/?sig=URL-SECRET token=RAW-ETAG-SECRET");
+    session.tick(30'000'000);
+    CHECK(session.snapshot().phase == media::SessionPhase::Terminal);
+    const auto failedJson = nlohmann::json::parse(platform::playbackEvidenceJson(
+        session.snapshot(), session.route(), session.pipelineStats(),
+        platform::EvidenceDiagnostics{}));
+    CHECK(failedJson["directPlay"]["stage"] == "failed");
+    CHECK(failedJson["directPlay"]["reasonCode"] == "VALIDATOR_CHANGED");
+    CHECK(failedJson["directPlay"]["claim"].is_null());
+    CHECK(failedJson["directPlay"]["playing"] == false);
+    checkNoSecrets(failedJson.dump());
+    CHECK(failedJson.dump().find("leak.example") == std::string::npos);
+    std::string stopError;
+    session.stop(stopError);
+}

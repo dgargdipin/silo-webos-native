@@ -293,7 +293,7 @@ public:
     // True only when openUrl() used a grant-bound Strict reader and the first
     // real range validated every pinned expectation.
     bool grantVerified() const { return grantVerified_; }
-    std::string grantFailureReason() const { return grantFailure_; }
+    std::string grantFailureReason() const;
     void close();
     bool isOpen() const;
     // The exact path/URL handed to FFmpeg by open()/openUrl(). Kept for

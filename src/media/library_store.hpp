@@ -7,6 +7,7 @@
 #include <string_view>
 #include <vector>
 
+#include "media/direct_play_binding.hpp"
 #include "media/json_store.hpp"
 #include "media/media_source.hpp" // IdentityStrength
 
@@ -120,6 +121,28 @@ public:
     void resetPreferences();
     void replacePreferences(std::vector<TrackPreference> preferences);
 
+    // Durable Ether direct-play pinned selectors live in their own versioned
+    // sidecar (direct_play_pins.json), separate from library/progress and
+    // preferences. Only the exact-pinned selector + stable display metadata is
+    // stored: never a media URL, renewal handle, bearer token or grant id. A
+    // corrupt/invalid sidecar blocks only pin writes until resetPins(); links,
+    // progress and preferences remain usable. Absent is not an error.
+    bool loadPins(const std::string& path, std::string& error);
+    bool savePins(const std::string& path, std::string& error);
+    StoreStatus pinsStatus() const { return pinsStatus_; }
+    bool pinsNeedReset() const { return pinsNeedsReset_; }
+    void resetPins();
+    void replacePins(std::vector<DirectPlayPin> pins);
+    // Inserts or replaces one pin keyed by (scope, item, edition, representation).
+    bool recordPin(const DirectPlayPin& pin);
+    // Latest pin for a scope+item, optionally restricted to one edition and
+    // representation. Never crosses scope keys (profile isolation).
+    const DirectPlayPin* findPin(const std::string& scopeKey, const std::string& itemId,
+                                 const std::string& editionId = {},
+                                 const std::string& representationId = {}) const;
+    const DirectPlayPin* findPinByIdentityKey(const std::string& identityKey) const;
+    const std::vector<DirectPlayPin>& pins() const { return pins_; }
+
     // Outcome of the last load(); Ok and Absent both mean the in-memory store
     // is trustworthy.
     StoreStatus status() const { return status_; }
@@ -164,10 +187,13 @@ public:
 private:
     std::vector<LibraryEntry> entries_;
     std::vector<TrackPreference> preferences_;
+    std::vector<DirectPlayPin> pins_;
     StoreStatus status_ = StoreStatus::Absent;
     StoreStatus preferencesStatus_ = StoreStatus::Absent;
+    StoreStatus pinsStatus_ = StoreStatus::Absent;
     bool needsReset_ = false;
     bool preferencesNeedsReset_ = false;
+    bool pinsNeedsReset_ = false;
     // True only while legacy embedded preferences loaded from library.json
     // have not yet been written to their sidecar; save() then keeps that
     // legacy field so a failed migration cannot lose them on the next write.

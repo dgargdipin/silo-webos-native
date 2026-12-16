@@ -367,6 +367,13 @@ public:
     // Called only after the session proved the choice active; absent means
     // nothing durable is written. The callback must not block the frame.
     void setPreferenceSink(std::function<void(const media::TrackPreference&)> sink);
+    // Persists one private exact-pinned direct-play selector through the state
+    // worker's versioned sidecar. Never carries URL/handle/token/grant_id.
+    void setDirectPlayPinSink(std::function<void(const media::DirectPlayPin&)> sink);
+    // Single-flight live renewal of an active direct-play binding. Routed to
+    // the catalogue worker; result arrives through the shell's renewal sink.
+    bool requestEtherGrantRenewal(const media::DirectPlayBinding& binding,
+                                  std::uint64_t attempt, std::uint64_t oldGeneration);
     // Stable profile scope for remembered tracks. Empty keeps the local-only
     // scope; a signed-in profile supplies its own stable id so one profile's
     // choice is never inherited by another (or by the local-only scope).

@@ -813,6 +813,16 @@ bool Demuxer::seekToNs(int64_t targetNs) {
     return true;
 }
 
+std::string Demuxer::grantFailureReason() const {
+#ifdef SILO_HAVE_LIBCURL
+    if (impl_ && impl_->avio) {
+        const std::string live = impl_->avio->grantFailureReason();
+        if (!live.empty()) return live;
+    }
+#endif
+    return grantFailure_;
+}
+
 std::optional<RangeAvio::Stats> Demuxer::ioStats() const {
 #ifdef SILO_HAVE_LIBCURL
     if (!impl_ || !impl_->avio) return std::nullopt;

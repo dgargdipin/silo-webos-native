@@ -1,10 +1,18 @@
 #pragma once
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
+#include <vector>
 
-#include "media/media_source.hpp" // media::IdentityStrength
+#include "media/direct_play_binding.hpp" // media::DirectPlayBinding
+#include "media/media_source.hpp"        // media::IdentityStrength
 struct AVIOContext;
 namespace player {
 
@@ -53,6 +61,12 @@ public:
     // carries If-Match for the pinned validator. A non-conforming origin fails
     // closed instead of being promoted to a verified direct-play identity.
     enum class RangePolicy { Standard, Strict };
+    // Thread-safe bridge between the live RangeAvio prefetch loop, the
+    // PlayerSession frame loop and the production grant-service callback path.
+    // It carries only private in-memory renewal requests/candidates and safe
+    // status; no URL/validator/handle ever leaves it into diagnostics.
+    class DirectPlayTransportControl;
+
     // Expectations from a resolved Ether direct-play grant. When supplied,
     // Strict policy is mandatory and the very first real range response is
     // compared with every pinned expectation before any byte is published.
@@ -63,7 +77,159 @@ public:
         std::string contentEncoding = "identity";
         std::string editionId;      // safe identity context for diagnostics
         std::string representationId;
+        // Private live-renewal context (all in-memory capabilities).
+        uint64_t attempt = 0;
+        uint64_t grantGeneration = 1;
+        std::string grantId;
+        std::string renewalHandle;
+        std::string selection = "explicit";
+        std::string itemId;
+        std::string expiresAt;
+        std::string serverTime;
+        int64_t remainingTtlNs = 0; // conservative lifetime measured at receipt
+        int64_t deadlineSteadyNs = 0; // absolute conservative monotonic deadline
+        int64_t renewalLeadNs = 5LL * 1000 * 1000 * 1000;
+        std::shared_ptr<DirectPlayTransportControl> control;
+        std::function<int64_t()> clockNs; // injectable monotonic clock (tests)
     };
+    struct DirectPlayRenewalEvent {
+        enum class Kind { Rotation, Failure };
+        Kind kind = Kind::Rotation;
+        uint64_t attempt = 0;
+        uint64_t oldGrantGeneration = 0;
+        GrantExpectations candidate; // Rotation only
+        std::string reasonCode;      // Failure only (safe typed code)
+        std::string detail;          // Failure only (redacted)
+    };
+    class DirectPlayTransportControl {
+    public:
+        DirectPlayTransportControl() = default;
+        struct Status {
+            bool valid = false;
+            uint64_t attempt = 0;
+            uint64_t grantGeneration = 0;
+            uint64_t renewals = 0;
+            bool renewalInFlight = false;
+            std::string reasonCode;
+            std::string detail;
+        };
+        void setRenewalRequest(std::function<void(uint64_t, uint64_t)> fn) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            renewalRequest_ = std::move(fn);
+        }
+        void setClock(std::function<int64_t()> fn) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            clockNs_ = std::move(fn);
+        }
+        int64_t nowNs() const {
+            std::function<int64_t()> fn;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                fn = clockNs_;
+            }
+            if (fn) return fn();
+            return 0;
+        }
+        bool hasClock() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return static_cast<bool>(clockNs_);
+        }
+        bool requestRenewal(uint64_t attempt, uint64_t oldGeneration) {
+            std::function<void(uint64_t, uint64_t)> fn;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                fn = renewalRequest_;
+            }
+            if (!fn) return false;
+            fn(attempt, oldGeneration);
+            return true;
+        }
+        bool submitGrantRotation(uint64_t attempt, uint64_t oldGeneration,
+                                 const GrantExpectations& candidate) {
+            DirectPlayRenewalEvent event;
+            event.kind = DirectPlayRenewalEvent::Kind::Rotation;
+            event.attempt = attempt;
+            event.oldGrantGeneration = oldGeneration;
+            event.candidate = candidate;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                events_.push_back(std::move(event));
+            }
+            cv_.notify_all();
+            return true;
+        }
+        bool submitRenewalFailure(uint64_t attempt, uint64_t oldGeneration,
+                                  std::string reasonCode, std::string detail = {}) {
+            DirectPlayRenewalEvent event;
+            event.kind = DirectPlayRenewalEvent::Kind::Failure;
+            event.attempt = attempt;
+            event.oldGrantGeneration = oldGeneration;
+            event.reasonCode = std::move(reasonCode);
+            event.detail = std::move(detail);
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                events_.push_back(std::move(event));
+            }
+            cv_.notify_all();
+            return true;
+        }
+        bool takeEvent(DirectPlayRenewalEvent& out) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (events_.empty()) return false;
+            out = std::move(events_.front());
+            events_.pop_front();
+            return true;
+        }
+        void waitForEvent(int timeoutMs) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait_for(lock, std::chrono::milliseconds(timeoutMs),
+                         [&] { return !events_.empty(); });
+        }
+        void beginRefillDeadline(int64_t nowNs) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (refillActive_) return; // one episode deadline; never extend
+            refillActive_ = true;
+            refillStartedNs_ = nowNs;
+            refillDeadlineNs_ = nowNs + 20LL * 1000 * 1000 * 1000;
+        }
+        void endRefillDeadline() {
+            std::lock_guard<std::mutex> lock(mutex_);
+            refillActive_ = false;
+            refillStartedNs_ = 0;
+            refillDeadlineNs_ = 0;
+        }
+        bool refillActive() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return refillActive_;
+        }
+        int64_t refillStartedNs() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return refillStartedNs_;
+        }
+        int64_t refillDeadlineNs() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return refillDeadlineNs_;
+        }
+        void publishStatus(const Status& status) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            status_ = status;
+        }
+        Status status() const {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return status_;
+        }
+    private:
+        mutable std::mutex mutex_;
+        std::condition_variable cv_;
+        std::function<void(uint64_t, uint64_t)> renewalRequest_;
+        std::function<int64_t()> clockNs_;
+        std::deque<DirectPlayRenewalEvent> events_;
+        bool refillActive_ = false;
+        int64_t refillStartedNs_ = 0;
+        int64_t refillDeadlineNs_ = 0;
+        Status status_;
+    };
+
     RangeAvio();
     ~RangeAvio();
     RangeAvio(const RangeAvio&) = delete;
@@ -136,8 +302,49 @@ public:
         int consecutiveFailures = 0;
     };
     Stats stats() const;
+    // Live grant renewal evidence (safe; no URL/validator/handle). Empty/0
+    // before a grant-bound open with a renewal control.
+    uint64_t grantGeneration() const;
+    uint64_t grantRenewals() const;
+    bool renewalInFlight() const;
+    bool grantTerminalFailure() const;
+    // Apply a rotated grant candidate on the prefetch thread: validates the
+    // new URL with a real range probe at the current first missing byte before
+    // rotating; old uncommitted bytes are discarded.
+    bool submitGrantRotation(uint64_t attempt, uint64_t oldGeneration,
+                             const GrantExpectations& candidate);
+    bool submitRenewalFailure(uint64_t attempt, uint64_t oldGeneration,
+                              std::string reasonCode, std::string detail = {});
 private:
     std::unique_ptr<RangeImpl> impl_;
     AVIOContext* ctx_ = nullptr;
 };
+
+
+// Builds the private live-renewal expectations from a resolved direct-play
+// binding. Used by PlayerSession's production open and by the renewal result
+// callback path; never renders into diagnostics.
+inline RangeAvio::GrantExpectations grantExpectationsFromBinding(
+    const media::DirectPlayBinding& binding, uint64_t attempt,
+    std::shared_ptr<RangeAvio::DirectPlayTransportControl> control = {}) {
+    RangeAvio::GrantExpectations out;
+    out.mediaUrl = binding.mediaUrl;
+    out.strongEtag = binding.strongEtag;
+    out.byteLength = binding.byteLength;
+    out.contentEncoding = binding.contentEncoding;
+    out.editionId = binding.editionId;
+    out.representationId = binding.representationId;
+    out.attempt = attempt;
+    out.grantGeneration = binding.grantGeneration == 0 ? 1 : binding.grantGeneration;
+    out.grantId = binding.grantId;
+    out.renewalHandle = binding.renewalHandle;
+    out.selection = binding.selection;
+    out.itemId = binding.itemId;
+    out.expiresAt = binding.expiresAt;
+    out.serverTime = binding.serverTime;
+    out.remainingTtlNs = binding.grantRemainingNs;
+    out.deadlineSteadyNs = binding.grantDeadlineSteadyNs;
+    out.control = std::move(control);
+    return out;
+}
 } // namespace player

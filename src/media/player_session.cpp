@@ -1,9 +1,11 @@
 #include "media/player_session.hpp"
 
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <utility>
 
+#include "media/redact.hpp"
 #include "player/load_payload.hpp"
 
 namespace media {
@@ -17,9 +19,53 @@ std::string namedReasonCode(const std::string& error) {
                                "STRICT_GRANT_MEDIA_URL_MISMATCH", "STRICT_GRANT_MEDIA_AUTH_REFUSED",
                                "STRICT_GRANT_HTTP_412", "STRICT_GRANT_RANGE_REFUSED",
                                "DIRECT_PLAY_BYTES_UNVERIFIED"}) {
-        if (error.rfind(prefix, 0) == 0) return prefix;
+        if (error.find(prefix) != std::string::npos) return prefix;
+    }
+    // Frozen renew/identity failure vocabulary from the live renewal state
+    // machine (endtoend-ruling §1.4/§3.3). Named before the generic fallback.
+    for (const char* code : {"VALIDATOR_CHANGED", "LENGTH_CHANGED", "EDITION_CHANGED",
+                             "REPRESENTATION_CHANGED", "IDENTITY_ENCODING_REQUIRED",
+                             "UNTRUSTED_ORIGIN", "AUTH_REQUIRED", "AUTH_REVOKED",
+                             "DIRECT_PLAY_FORBIDDEN", "RENEWAL_EXPIRED", "GRANT_REVOKED",
+                             "GRANT_SUPERSEDED", "INVALID_RENEWAL", "RENEWAL_NOT_ROTATED",
+                             "RENEWAL_IDENTITY_MISMATCH", "RANGE_UNSUPPORTED",
+                             "PROVIDER_UNAVAILABLE", "DIRECT_PLAY_UNAVAILABLE",
+                             "REFILL_TIMEOUT"}) {
+        if (error.find(code) != std::string::npos) return code;
     }
     return "DIRECT_PLAY_UNAVAILABLE";
+}
+
+int64_t steadyNowNs() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Direct-play failure detail in evidence/state is redacted: whole URI-shaped
+// tokens (provider host included) are masked, then generic redaction scrubs
+// credentials and assignments. Never exposes media URL, raw validator, handle
+// or bearer token.
+std::string redactDirectPlayFailure(const std::string& text) {
+    std::string out = text;
+    std::size_t at = 0;
+    while ((at = out.find("://", at)) != std::string::npos) {
+        std::size_t begin = at;
+        while (begin > 0 &&
+               (std::isalnum(static_cast<unsigned char>(out[begin - 1])) ||
+                out[begin - 1] == '+' || out[begin - 1] == '-' || out[begin - 1] == '.')) {
+            --begin;
+        }
+        std::size_t end = at + 3;
+        while (end < out.size() && out[end] != ' ' && out[end] != '\t' &&
+               out[end] != '\r' && out[end] != '\n' && out[end] != '"' &&
+               out[end] != '\'' && out[end] != '<' && out[end] != '>' &&
+               out[end] != '{' && out[end] != '}' && out[end] != '`')
+            ++end;
+        out.replace(begin, end - begin, "***");
+        at = begin + 3;
+    }
+    return media::redactText(out);
 }
 
 void refreshDirectPlayClaim(SessionSnapshot& snapshot) {
@@ -68,13 +114,20 @@ PlayerSession::~PlayerSession() {
 void PlayerSession::terminal(const std::string& why, SessionOutcome outcome) {
     snapshot_.phase = SessionPhase::Terminal;
     if (snapshot_.outcome == SessionOutcome::None) snapshot_.outcome = outcome;
-    snapshot_.error = why;
+    if (snapshot_.directPlay.active && outcome == SessionOutcome::Failed)
+        snapshot_.error = redactDirectPlayFailure(why);
+    else
+        snapshot_.error = why;
     snapshot_.state = outcome == SessionOutcome::Failed ? SessionState::Failed
                                                         : SessionState::Stopped;
     if (snapshot_.directPlay.active && outcome == SessionOutcome::Failed &&
         snapshot_.directPlay.failureReason.empty()) {
-        snapshot_.directPlay.failureReason = why;
+        snapshot_.directPlay.failureReason = snapshot_.error;
         snapshot_.directPlay.reasonCode = namedReasonCode(why);
+    }
+    if (refillDeadlineActive_ && directPlayControl_) {
+        directPlayControl_->endRefillDeadline();
+        refillDeadlineActive_ = false;
     }
     refreshDirectPlayClaim(snapshot_);
 }
@@ -106,9 +159,26 @@ void PlayerSession::publish() {
     // Transport evidence belongs to the attempt whatever its phase; the media
     // producer publishes a lock-protected snapshot, never the live demuxer.
     snapshot_.io = io_.ioStats();
+    if (snapshot_.directPlay.active && directPlayControl_) {
+        const auto status = directPlayControl_->status();
+        if (status.valid) {
+            snapshot_.directPlay.renewals = status.renewals;
+            if (status.grantGeneration != 0)
+                snapshot_.directPlay.grantGeneration = status.grantGeneration;
+        }
+        const bool refilling = snapshot_.holdReason == player::HoldReason::Refilling;
+        if (refilling && !refillDeadlineActive_) {
+            directPlayControl_->beginRefillDeadline(steadyNowNs());
+            refillDeadlineActive_ = true;
+        } else if (!refilling && refillDeadlineActive_) {
+            directPlayControl_->endRefillDeadline();
+            refillDeadlineActive_ = false;
+        }
+    }
     if (!core_) {
         // Terminal state published by teardown, an open failure or an owed
         // audio choice.
+        refreshDirectPlayClaim(snapshot_);
         return;
     }
     // The track the pipeline is proven to decode comes from the selection
@@ -179,8 +249,17 @@ void PlayerSession::publish() {
                                                 : SessionOutcome::Failed;
             break;
     }
-    if (snapshot_.phase == SessionPhase::Terminal)
+    if (snapshot_.phase == SessionPhase::Terminal) {
         snapshot_.cleanup = cleanupOwed ? CleanupResult::Pending : CleanupResult::NotRequired;
+        if (snapshot_.directPlay.active && snapshot_.outcome == SessionOutcome::Failed) {
+            if (!snapshot_.error.empty())
+                snapshot_.error = redactDirectPlayFailure(snapshot_.error);
+            if (snapshot_.directPlay.failureReason.empty() && !snapshot_.error.empty()) {
+                snapshot_.directPlay.failureReason = snapshot_.error;
+                snapshot_.directPlay.reasonCode = namedReasonCode(snapshot_.error);
+            }
+        }
+    }
 
     switch (snapshot_.phase) {
         case SessionPhase::Idle:
@@ -252,6 +331,8 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     snapshot_.state = SessionState::Ready;
     request_ = request;
     requestedAudioStream_ = audioStreamIndex;
+    directPlayControl_.reset();
+    refillDeadlineActive_ = false;
 
     const media::DirectPlayBinding* directPlay =
         request.source.directPlay && request.source.directPlay->pinned()
@@ -306,13 +387,18 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     if (directPlay != nullptr) {
         player::MediaOpenOptions openOptions;
         openOptions.rangePolicy = player::RangeAvio::RangePolicy::Strict;
-        player::RangeAvio::GrantExpectations expectations;
-        expectations.mediaUrl = directPlay->mediaUrl;
-        expectations.strongEtag = directPlay->strongEtag;
-        expectations.byteLength = directPlay->byteLength;
-        expectations.contentEncoding = directPlay->contentEncoding;
-        expectations.editionId = directPlay->editionId;
-        expectations.representationId = directPlay->representationId;
+        directPlayControl_ =
+            std::make_shared<player::RangeAvio::DirectPlayTransportControl>();
+        if (cfg_.onDirectPlayRenewalRequested) {
+            const auto callback = cfg_.onDirectPlayRenewalRequested;
+            directPlayControl_->setRenewalRequest(
+                [callback](uint64_t renewalAttempt, uint64_t oldGeneration) {
+                    callback(renewalAttempt, oldGeneration);
+                });
+        }
+        player::RangeAvio::GrantExpectations expectations =
+            player::grantExpectationsFromBinding(*directPlay, attempt, directPlayControl_);
+        expectations.attempt = attempt;
         openOptions.grant = std::move(expectations);
         admitted = io_.openWithOptions(key_, source.uri, openOptions);
     } else {
@@ -354,7 +440,7 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
                 break;
             case player::IoEvent::Kind::Failed:
                 if (snapshot_.directPlay.active) {
-                    snapshot_.directPlay.failureReason = event->error;
+                    snapshot_.directPlay.failureReason = redactDirectPlayFailure(event->error);
                     snapshot_.directPlay.reasonCode = namedReasonCode(event->error);
                 }
                 terminalFailure("media open failed: " + event->error);
@@ -714,6 +800,7 @@ bool PlayerSession::tick(int64_t nowNs) {
         }
     }
     if (!core_) {
+        publish();
         syncSubtitles();
         return snapshot_.phase == SessionPhase::Playing;
     }

@@ -420,13 +420,27 @@ void Application::setTextEngine(const ui::TextEngine* engine) {
 void Application::setLibrary(std::shared_ptr<const media::LibraryStore> library) {
     if (library_ == library) return; // unchanged committed snapshot
     library_ = library;
+    const std::vector<media::DirectPlayPin> pins =
+        library ? library->pins() : std::vector<media::DirectPlayPin>{};
     shell_->setLibrary(std::move(library));
+    shell_->setDirectPlayPins(pins);
     refreshSnapshot(); // the browser changed, not the playback attempt
 }
 
 void Application::setPreferenceSink(
     std::function<void(const media::TrackPreference&)> sink) {
     preferenceSink_ = std::move(sink);
+}
+
+void Application::setDirectPlayPinSink(
+    std::function<void(const media::DirectPlayPin&)> sink) {
+    if (shell_) shell_->setDirectPlayPinSink(std::move(sink));
+}
+
+bool Application::requestEtherGrantRenewal(const media::DirectPlayBinding& binding,
+                                           std::uint64_t attempt,
+                                           std::uint64_t oldGeneration) {
+    return shell_ && shell_->requestEtherGrantRenewal(binding, attempt, oldGeneration);
 }
 
 void Application::setProfileScope(std::string profileScope) {

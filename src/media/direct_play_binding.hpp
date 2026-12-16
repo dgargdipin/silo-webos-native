@@ -38,6 +38,11 @@ struct DirectPlayBinding {
     std::string serverTime;
     int64_t expiresAtUnix = 0;
     int64_t serverTimeUnix = 0;
+    // Conservative grant lifetime (expires_at - server_time minus measured
+    // request latency) captured when the grant arrived, and the absolute
+    // monotonic deadline derived from it. In-memory only: never persisted.
+    int64_t grantRemainingNs = 0;
+    int64_t grantDeadlineSteadyNs = 0;
     bool operator==(const DirectPlayBinding&) const = default;
 
     // Whether the grant carries every pinned expectation needed for strict
@@ -76,6 +81,59 @@ inline std::string DirectPlayBinding::safeSummary() const {
     out += " etag_fingerprint=" + etagFingerprint;
     out += " grant_generation=" + std::to_string(grantGeneration);
     return out;
+}
+
+// Private durable pinned selector for exact Retry / next-day Resume. It carries
+// ONLY the selector fields the frozen exact-pinned issue request needs plus
+// stable display metadata. It NEVER carries a grant URL, renewal handle, bearer
+// token or grant id. The raw strong_etag is required by the exact-pinned wire
+// request and is stored only in this private sidecar, never in visible
+// snapshots/logs/library.json/preferences.json.
+struct DirectPlayPin {
+    std::string scopeKey; // stable server|account|profile scope (catalogue key)
+    std::string itemId;
+    std::string selection; // original intent: "auto" or "explicit" (display/retry)
+    std::string fileId;    // last explicit offer row, for matching Detail versions
+    std::string editionId;
+    std::string representationId;
+    int64_t byteLength = 0;
+    std::string strongEtag;
+    std::string contentEncoding = "identity";
+    std::string title;        // stable display metadata
+    std::string versionLabel; // stable display metadata
+    int64_t updatedAtMs = 0;
+
+    bool pinned() const {
+        return !scopeKey.empty() && scopeKey != "local-only" && !itemId.empty() &&
+               !editionId.empty() && !representationId.empty() && byteLength > 0 &&
+               !strongEtag.empty() && contentEncoding == "identity";
+    }
+    // Same stable progress/resume identity as DirectPlayBinding::identityKey().
+    std::string identityKey() const {
+        return "ether-direct|" + scopeKey + "|" + itemId + "|" + editionId + "|" +
+               representationId;
+    }
+    bool operator==(const DirectPlayPin&) const = default;
+};
+
+inline DirectPlayPin directPlayPinFromBinding(const DirectPlayBinding& binding,
+                                              const std::string& title = {},
+                                              const std::string& versionLabel = {},
+                                              int64_t updatedAtMs = 0) {
+    DirectPlayPin pin;
+    pin.scopeKey = binding.scopeKey;
+    pin.itemId = binding.itemId;
+    pin.selection = binding.selection;
+    pin.fileId = binding.fileId;
+    pin.editionId = binding.editionId;
+    pin.representationId = binding.representationId;
+    pin.byteLength = binding.byteLength;
+    pin.strongEtag = binding.strongEtag;
+    pin.contentEncoding = binding.contentEncoding;
+    pin.title = title;
+    pin.versionLabel = versionLabel;
+    pin.updatedAtMs = updatedAtMs;
+    return pin;
 }
 
 // Three obligation stages plus typed refusal. "Direct Play - Original file" is

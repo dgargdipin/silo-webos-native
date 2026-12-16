@@ -102,6 +102,11 @@ struct SessionConfig {
     // canvas falls back to the routed video and says so in `degradation`.
     int displayWidth = 1920;
     int displayHeight = 1080;
+    // Live renewal callback: invoked from the owning RangeAvio prefetch thread
+    // with (attempt, oldGrantGeneration). Must be thread-safe and non-blocking;
+    // the production path posts the request to the grant service.
+    std::function<void(uint64_t attempt, uint64_t oldGeneration)>
+        onDirectPlayRenewalRequested;
 };
 
 struct SessionSnapshot {
@@ -240,6 +245,11 @@ public:
     // Frame-loop service (open evidence + ingest + feed + lifecycle).
     bool tick(int64_t nowNs);
     const SessionSnapshot& snapshot() const { return snapshot_; }
+    // Private live direct-play transport bridge (null before any grant-bound
+    // open or after a non-grant open). Shared with RangeAvio; safe to poll.
+    std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> directPlayControl() const {
+        return directPlayControl_;
+    }
     // Observed adapter statistics: the live sample while the attempt still owns
     // its core, the retained terminal sample afterwards (never defaults).
     player::PipelineStats pipelineStats() const;
@@ -346,6 +356,8 @@ private:
     bool hasTerminalSample_ = false;
     // Created on the first subtitle selection, so an attempt that never uses
     // subtitles pays for nothing.
+    std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> directPlayControl_;
+    bool refillDeadlineActive_ = false;
     std::unique_ptr<player::SubtitleService> subtitle_;
     std::function<void(const player::SubtitleFrame&)> subtitleOverlaySink_;
     player::SelectionResult subtitleSelection_;
