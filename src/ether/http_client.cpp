@@ -1,5 +1,7 @@
 #include "ether/http_client.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <mutex>
 #include <string>
 #include <utility>
@@ -125,14 +127,25 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
     addHeader(&headers, "X-Silo-Device-Name", request.identity.deviceName);
     // Caller headers (correlation ids etc.) are validated: a CR/LF would split
     // the request into a second header and is refused rather than sent.
+    bool hasContentType = false;
     for (const auto& [name, value] : request.extraHeaders) {
         if (name.empty() || name.find_first_of(":\r\n") != std::string::npos) continue;
         if (value.find_first_of("\r\n") != std::string::npos) continue;
+        if (name.size() == 12 &&
+            std::equal(name.begin(), name.end(), "content-type",
+                       [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) ==
+                                  std::tolower(static_cast<unsigned char>(b));
+                       })) {
+            hasContentType = true;
+        }
         addHeader(&headers, name.c_str(), value);
     }
     addHeader(&headers, "X-Profile-Id", request.identity.profileId);
     addHeader(&headers, "Accept-Language", request.identity.acceptLanguage);
-    if (!request.body.empty()) addHeader(&headers, "Content-Type", "application/json");
+    if (!request.body.empty() && !hasContentType) {
+        addHeader(&headers, "Content-Type", "application/json");
+    }
 
     ResponseSink sink;
     sink.cap = limits.maxResponseBytes;

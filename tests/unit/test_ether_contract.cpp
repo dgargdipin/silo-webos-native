@@ -66,6 +66,10 @@ TEST_CASE("ether fixtures parse as the documented contract") {
         CHECK(parsed.value.allowed);
         CHECK(parsed.value.protocolVersions == std::vector<int>{3});
         CHECK(parsed.value.deliveries.front() == "original_http");
+        // The pre-grant fixture carries no direct_play_grants object and stays
+        // parseable; it just does not negotiate grants (catalogue only).
+        CHECK_FALSE(parsed.value.directPlayGrantsRevision.has_value());
+        CHECK_FALSE(parsed.value.supportsDirectPlayGrants());
     }
 
     SUBCASE("home page") {
@@ -192,6 +196,25 @@ TEST_CASE("ether contract refuses unknown versions and malformed bodies") {
         CHECK(parsed.error == ether::ContractError::NotOriginalQuality);
     }
 
+    SUBCASE("direct_play_grants must be an object with an integer revision") {
+        json doc = json::parse(mustFixture("playback-capabilities.json"));
+        doc["features"].push_back("ether_direct_play_grants_v1");
+        for (const json& bad : {json("yes"), json(1), json(nullptr), json::array()}) {
+            doc["direct_play_grants"] = bad;
+            const auto parsed = ether::parsePlaybackCapabilities(doc.dump());
+            CHECK(parsed.error == ether::ContractError::WrongType);
+            CHECK(parsed.detail.find("direct_play_grants") != std::string::npos);
+        }
+        doc["direct_play_grants"] = json{{"revision", "1"}};
+        CHECK(ether::parsePlaybackCapabilities(doc.dump()).error == ether::ContractError::WrongType);
+        doc["direct_play_grants"] = json{{"revision", 1.0}};
+        CHECK(ether::parsePlaybackCapabilities(doc.dump()).error == ether::ContractError::WrongType);
+        doc["direct_play_grants"] = json::object();
+        const auto missing = ether::parsePlaybackCapabilities(doc.dump());
+        CHECK(missing.error == ether::ContractError::MissingField);
+        CHECK(missing.detail.find("revision") != std::string::npos);
+    }
+
     SUBCASE("malformed JSON") {
         for (const char* body : {"", "{", "not json", "[]", "{\"a\":}", "null"}) {
             CHECK(ether::parseAuthSession(body).error == ether::ContractError::Malformed);
@@ -292,6 +315,75 @@ TEST_CASE("ether contract names the field it is missing") {
         json caps = json::parse(mustFixture("playback-capabilities.json"));
         caps["allowed"] = "true";
         CHECK(ether::parsePlaybackCapabilities(caps.dump()).error == ether::ContractError::WrongType);
+    }
+}
+
+TEST_CASE("ether contract negotiates direct-play grant v1 additively") {
+    const auto baseDoc = [] {
+        json doc = json::parse(mustFixture("playback-capabilities.json"));
+        doc["features"].push_back("ether_direct_play_grants_v1");
+        doc["direct_play_grants"] = json{{"revision", 1}};
+        return doc;
+    };
+
+    SUBCASE("all frozen preconditions are present") {
+        const auto parsed = ether::parsePlaybackCapabilities(baseDoc().dump());
+        REQUIRE(parsed.ok());
+        CHECK(parsed.value.directPlayGrantsRevision.has_value());
+        CHECK(*parsed.value.directPlayGrantsRevision == 1);
+        CHECK(parsed.value.supportsDirectPlayGrants());
+    }
+
+    SUBCASE("legacy capabilities without the optional object are unsupported for grants") {
+        json doc = json::parse(mustFixture("playback-capabilities.json"));
+        doc["features"].push_back("ether_direct_play_grants_v1");
+        const auto parsed = ether::parsePlaybackCapabilities(doc.dump());
+        REQUIRE(parsed.ok());
+        CHECK_FALSE(parsed.value.supportsDirectPlayGrants());
+    }
+
+    SUBCASE("feature missing is unsupported") {
+        json doc = baseDoc();
+        doc["features"] = {"playback_plan_v3"};
+        const auto parsed = ether::parsePlaybackCapabilities(doc.dump());
+        REQUIRE(parsed.ok());
+        CHECK_FALSE(parsed.value.supportsDirectPlayGrants());
+    }
+
+    SUBCASE("unknown grant revision parses but is unsupported") {
+        json doc = baseDoc();
+        doc["direct_play_grants"]["revision"] = 2;
+        const auto parsed = ether::parsePlaybackCapabilities(doc.dump());
+        REQUIRE(parsed.ok());
+        CHECK(*parsed.value.directPlayGrantsRevision == 2);
+        CHECK_FALSE(parsed.value.supportsDirectPlayGrants());
+    }
+
+    SUBCASE("allowed=false never supports grants") {
+        json doc = baseDoc();
+        doc["allowed"] = false;
+        const auto parsed = ether::parsePlaybackCapabilities(doc.dump());
+        REQUIRE(parsed.ok());
+        CHECK_FALSE(parsed.value.supportsDirectPlayGrants());
+    }
+
+    SUBCASE("missing identity or protocol never supports grants") {
+        ether::PlaybackCapabilities caps;
+        caps.revision = "ether-playback-v3";
+        caps.allowed = true;
+        caps.installationId = "install-1";
+        caps.protocolVersions = {3};
+        caps.features = {"ether_direct_play_grants_v1"};
+        caps.directPlayGrantsRevision = 1;
+        CHECK(caps.supportsDirectPlayGrants());
+        caps.installationId.clear();
+        CHECK_FALSE(caps.supportsDirectPlayGrants());
+        caps.installationId = "install-1";
+        caps.protocolVersions = {2};
+        CHECK_FALSE(caps.supportsDirectPlayGrants());
+        caps.protocolVersions = {3};
+        caps.revision = "ether-playback-v4";
+        CHECK_FALSE(caps.supportsDirectPlayGrants());
     }
 }
 
