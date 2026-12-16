@@ -435,7 +435,19 @@ TEST_CASE("m3 debug keys share the physical handler") {
     auto ok500 = physical.onKey(KEY_OK, false, t0 + 500ms);
     REQUIRE(ok500.has_value());
     CHECK(*ok500 == ui::RemoteKey::LongPress);
-    // reset during a hold swallows the release
+    // Repeated Back downs while held emit one physical Back; release is needed
+    // before another press can act.
+    auto back = physical.onKey(KEY_BACK, true, t0);
+    REQUIRE(back.has_value());
+    CHECK(*back == ui::RemoteKey::Back);
+    CHECK_FALSE(physical.onKey(KEY_BACK, true, t0).has_value());
+    CHECK_FALSE(physical.onKey(KEY_BACK, true, t0 + 100ms).has_value());
+    CHECK_FALSE(physical.onKey(KEY_BACK, false, t0 + 120ms).has_value());
+    auto back2 = physical.onKey(KEY_BACK, true, t0 + 200ms);
+    REQUIRE(back2.has_value());
+    CHECK(*back2 == ui::RemoteKey::Back);
+    physical.reset();
+    // reset during a hold swallows both releases
     CHECK_FALSE(physical.onKey(KEY_OK, true, t0).has_value());
     physical.reset();
     CHECK_FALSE(physical.onKey(KEY_OK, false, t0 + 900ms).has_value());

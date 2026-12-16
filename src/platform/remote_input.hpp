@@ -13,7 +13,8 @@ std::optional<ui::RemoteKey> parseRemoteKey(std::string_view name);
 
 // Normalizes raw evdev key events into semantic keys. OK is classified on
 // release: short press = Enter, >= 500 ms hold = LongPress. Duplicate OK
-// downs while held produce no action; reset() clears the hold tracker on
+// downs while held produce no action; a held Back key also emits one Back on
+// press and ignores repeats until release. reset() clears the trackers on
 // keyboard leave/removal.
 class RemoteInput {
 public:
@@ -25,6 +26,7 @@ public:
 private:
     bool okDown_ = false;
     ui::FrameTime okDownAt_{};
+    bool backDown_ = false;
 };
 
 } // namespace platform

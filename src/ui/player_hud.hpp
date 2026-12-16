@@ -5,6 +5,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 #include <string_view>
 
 #include "player/chapter_navigation.hpp"
@@ -12,6 +13,7 @@
 #include "ui/element.hpp"
 #include "ui/focus.hpp"
 #include "ui/input.hpp"
+#include "ui/subtitle_options.hpp"
 #include "ui/track_menu.hpp"
 
 namespace ui {
@@ -79,11 +81,14 @@ public:
             // The viewer chose a stream; streamIndex names it.
             AudioTrack,
             SubtitleTrack,
-            // Subtitles were turned off (streamIndex -1). SubtitleSettings is
-            // retained for the caller's no-op: no settings sheet exists yet, so
-            // the control that exposed it is gone and it is never reported.
+            // Subtitles were turned off (streamIndex -1).
             SubtitlesOff,
+            // The subtitle options overlay opened from the Subtitles pane.
             SubtitleSettings,
+            // The viewer changed one of the subtitle controls, or reset the
+            // overrides (resetControls true). `subtitleControls` carries the
+            // resulting values; Reset never changes the selected track.
+            SubtitleControlsChanged,
             Back
         };
         Kind kind = Kind::None;
@@ -92,12 +97,14 @@ public:
         // Chosen stream for AudioTrack, SubtitleTrack and SubtitlesOff; -1 for
         // every other kind.
         int streamIndex = -1;
+        player::SubtitleControls subtitleControls;
+        bool resetControls = false;
     };
 
     static constexpr std::int64_t kSeekStepNs = 10'000'000'000LL;
     // Idle time after which the chrome hides itself. The caller drives it with
     // the FrameTime it hands to update(); no clock is read here.
-    static constexpr std::chrono::milliseconds kAutoHideDelay{3000};
+    static constexpr std::chrono::milliseconds kAutoHideDelay{5000};
 
     // Starts revealed, so playback opens with chrome and hides it after the
     // idle deadline.
@@ -114,6 +121,10 @@ public:
     // The open track menu, or null. appendTo() paints it over the chrome, so a
     // caller only reads it to inspect what the viewer sees.
     const TrackMenu* trackMenu() const { return trackMenuOpen_ ? &trackMenu_ : nullptr; }
+    // The open subtitle options overlay, or null.
+    const SubtitleOptions* subtitleOptions() const {
+        return subtitleOptionsOpen_ && subtitleOptions_ ? &*subtitleOptions_ : nullptr;
+    }
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
 
     // Replaces the model and hides the HUD once it has been idle for
@@ -143,6 +154,9 @@ public:
     // anything plays). False, changing nothing, when the file carries no such
     // stream: an overlay that did not open is never reported.
     bool openTrackMenu(TrackMenuModel::Kind kind);
+    // Supplies the current values/capabilities drawn by the options overlay.
+    void setSubtitleOptionsModel(const SubtitleOptionsModel& model);
+    bool openSubtitleOptions();
 
     // Appends what the chrome contributes to a frame: nothing while hidden, and
     // never a per-pixel expansion of text.
@@ -168,6 +182,8 @@ private:
     std::string nextChapterLabel() const;
     void updateChapterLabels();
     int progressWidth() const;
+    void solveHudLayout();
+    void placeChapterTicks();
     void openChapterMenu();
     bool hasAudioTracks() const;
     bool hasSubtitleTracks() const;
@@ -194,6 +210,12 @@ private:
     TrackMenuModel audioTracks_;
     TrackMenuModel subtitleTracks_;
     bool trackMenuOpen_ = false;
+    // Retained options overlay: the model follows the session every frame.
+    std::optional<SubtitleOptions> subtitleOptions_;
+    bool subtitleOptionsOpen_ = false;
+    // One tick id per chapter start (rebuilt only with the tree), so a warm
+    // progress update places ticks without allocating a string.
+    std::vector<std::string> tickIds_;
     FrameTime lastActivity_{};
     // The frame being painted, so the track menu's focus eases with it.
     FrameTime frameTime_{};

@@ -89,10 +89,15 @@ SubtitleCompositor::~SubtitleCompositor() { close(); }
 SubtitleCompositor::SubtitleCompositor(SubtitleCompositor&& other) noexcept
     : impl_(std::move(other.impl_)), cfg_(std::move(other.cfg_)),
       bitmapCues_(std::move(other.bitmapCues_)), textSpans_(std::move(other.textSpans_)),
-      owned_(std::move(other.owned_)), renderSerial_(other.renderSerial_), open_(other.open_) {
+      owned_(std::move(other.owned_)), renderSerial_(other.renderSerial_), open_(other.open_),
+      controls_(other.controls_), authoredStyle_(other.authoredStyle_),
+      builtInStyle_(other.builtInStyle_), textChunks_(std::move(other.textChunks_)) {
     other.impl_ = std::make_unique<Impl>();
     other.open_ = false;
     other.renderSerial_ = 0;
+    other.authoredStyle_ = false;
+    other.builtInStyle_ = false;
+    other.textChunks_.clear();
 }
 
 SubtitleCompositor& SubtitleCompositor::operator=(SubtitleCompositor&& other) noexcept {
@@ -105,9 +110,16 @@ SubtitleCompositor& SubtitleCompositor::operator=(SubtitleCompositor&& other) no
     owned_ = std::move(other.owned_);
     renderSerial_ = other.renderSerial_;
     open_ = other.open_;
+    controls_ = other.controls_;
+    authoredStyle_ = other.authoredStyle_;
+    builtInStyle_ = other.builtInStyle_;
+    textChunks_ = std::move(other.textChunks_);
     other.impl_ = std::make_unique<Impl>();
     other.open_ = false;
     other.renderSerial_ = 0;
+    other.authoredStyle_ = false;
+    other.builtInStyle_ = false;
+    other.textChunks_.clear();
     return *this;
 }
 
@@ -125,9 +137,12 @@ void SubtitleCompositor::close() {
 #endif
     bitmapCues_.clear();
     textSpans_.clear();
+    textChunks_.clear();
     owned_.clear();
     renderSerial_ = 0;
     open_ = false;
+    authoredStyle_ = false;
+    builtInStyle_ = false;
 }
 
 bool SubtitleCompositor::isOpen() const { return open_; }
@@ -141,7 +156,7 @@ bool SubtitleCompositor::fontFailed() const {
 }
 
 size_t SubtitleCompositor::activeCues(int64_t presentationNs) const {
-    const int64_t nowMs = presentationNs / 1000000;
+    const int64_t nowMs = presentationNs / 1000000 - controls_.delayMs;
     size_t active = 0;
     for (const auto& span : textSpans_)
         if (nowMs >= span.first && nowMs < span.second) ++active;
@@ -223,7 +238,44 @@ bool SubtitleCompositor::useDefaultStyle(SubtitleError& error, std::string& deta
         return false;
     }
     if (impl_->headerSeen) return true;
-    const int size = std::max(16, cfg_.canvasHeight * 48 / 1080);
+    const int size = std::max(16, cfg_.canvasHeight * controls_.sizePx() / 1080);
+    int alignment = 2;
+    int marginV = std::max(20, cfg_.canvasHeight * 20 / 1080);
+    switch (controls_.offset) {
+        case SubtitleOffset::Bottom: alignment = 2; break;
+        case SubtitleOffset::LowerThird:
+            alignment = 2;
+            marginV = std::max(20, cfg_.canvasHeight * 220 / 1080);
+            break;
+        case SubtitleOffset::Top:
+            alignment = 8;
+            marginV = std::max(20, cfg_.canvasHeight * 60 / 1080);
+            break;
+    }
+    int borderStyle = 1;
+    int outline = 2;
+    int shadow = 2;
+    std::string backColour = "&H80000000";
+    switch (controls_.background) {
+        case SubtitleBackground::Box:
+            borderStyle = 3;
+            outline = 6;
+            shadow = 0;
+            backColour = "&H80000000";
+            break;
+        case SubtitleBackground::Shadow:
+            borderStyle = 1;
+            outline = 2;
+            shadow = 2;
+            backColour = "&H80000000";
+            break;
+        case SubtitleBackground::None:
+            borderStyle = 1;
+            outline = 0;
+            shadow = 0;
+            backColour = "&HFF000000";
+            break;
+    }
     std::string header =
         "[Script Info]\nScriptType: v4.00+\nPlayResX: " + std::to_string(cfg_.canvasWidth) +
         "\nPlayResY: " + std::to_string(cfg_.canvasHeight) +
@@ -231,11 +283,16 @@ bool SubtitleCompositor::useDefaultStyle(SubtitleError& error, std::string& deta
         "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, "
         "Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, "
         "Encoding\nStyle: Default," + cfg_.defaultFontFamily + "," + std::to_string(size) +
-        ",&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,20,1"
-        "\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
+        ",&H00FFFFFF,&H000000FF,&H00000000," + backColour +
+        ",0,0,0,0,100,100,0,0," + std::to_string(borderStyle) + "," + std::to_string(outline) +
+        "," + std::to_string(shadow) + "," + std::to_string(alignment) + ",10,10," +
+        std::to_string(marginV) +
+        ",1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, "
         "Effect, Text\n";
     ass_process_codec_private(impl_->track, header.data(), (int)header.size());
     impl_->headerSeen = true;
+    builtInStyle_ = true;
+    authoredStyle_ = false;
     error = SubtitleError::None;
     detail.clear();
     return true;
@@ -275,6 +332,8 @@ bool SubtitleCompositor::processCodecPrivate(const std::vector<uint8_t>& data, S
     }
     ass_process_codec_private(impl_->track, const_cast<char*>(header.data()), (int)header.size());
     impl_->headerSeen = true;
+    authoredStyle_ = true;
+    builtInStyle_ = false;
 #endif
     error = SubtitleError::None;
     detail.clear();
@@ -301,6 +360,7 @@ bool SubtitleCompositor::addTextChunk(const SubtitleTextChunk& chunk, SubtitleEr
     if (!useDefaultStyle(error, detail)) return false;
     ass_process_chunk(impl_->track, chunk.ass.data(), (int)chunk.ass.size(), chunk.startMs,
                       chunk.durationMs);
+    textChunks_.push_back(chunk);
     textSpans_.emplace_back(chunk.startMs, chunk.startMs + chunk.durationMs);
 #endif
     error = SubtitleError::None;
@@ -341,6 +401,34 @@ void SubtitleCompositor::flush() {
 #endif
     bitmapCues_.clear();
     textSpans_.clear();
+    textChunks_.clear();
+}
+
+void SubtitleCompositor::setControls(const SubtitleControls& controls) {
+    SubtitleControls next = controls;
+    next.normalize();
+    if (next == controls_) return;
+    const bool styleChanged = next.sizeIndex != controls_.sizeIndex ||
+                              next.offset != controls_.offset ||
+                              next.background != controls_.background;
+    controls_ = next;
+    if (!open_ || !builtInStyle_ || authoredStyle_ || !styleChanged) return;
+#ifdef SILO_HAVE_LIBASS
+    if (!impl_->track || !impl_->library) return;
+    ass_free_track(impl_->track);
+    impl_->track = ass_new_track(impl_->library);
+    impl_->headerSeen = false;
+    if (!impl_->track) return;
+    textSpans_.clear();
+    SubtitleError error = SubtitleError::None;
+    std::string detail;
+    if (!useDefaultStyle(error, detail)) return;
+    for (const SubtitleTextChunk& chunk : textChunks_) {
+        ass_process_chunk(impl_->track, chunk.ass.data(), (int)chunk.ass.size(), chunk.startMs,
+                          chunk.durationMs);
+        textSpans_.emplace_back(chunk.startMs, chunk.startMs + chunk.durationMs);
+    }
+#endif
 }
 
 SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
@@ -350,7 +438,7 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     frame.renderSerial = renderSerial_;
     owned_.clear();
     if (!open_) return frame;
-    const int64_t nowMs = presentationNs / 1000000;
+    const int64_t nowMs = presentationNs / 1000000 - controls_.delayMs;
 
     std::vector<Layer> layers;
     int64_t cueStartMs = 0, cueEndMs = 0;
@@ -407,7 +495,8 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
         // span reported is the one the picture actually shows.
         if (anyImage)
             for (const auto& span : textSpans_)
-                if (nowMs >= span.first && nowMs < span.second) noteSpan(span.first, span.second);
+                if (nowMs >= span.first && nowMs < span.second)
+                    noteSpan(span.first + controls_.delayMs, span.second + controls_.delayMs);
     }
 #endif
     for (const SubtitleBitmapRect& cue : bitmapCues_) {
@@ -425,7 +514,8 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
         layer.srcH = cue.h;
         layer.rgba = cue.rgba.data();
         layers.push_back(layer);
-        noteSpan(cue.startMs, cue.startMs + cue.durationMs);
+        noteSpan(cue.startMs + controls_.delayMs,
+                 cue.startMs + cue.durationMs + controls_.delayMs);
     }
     if (!visible || layers.empty()) return frame;
     frame.visible = true;

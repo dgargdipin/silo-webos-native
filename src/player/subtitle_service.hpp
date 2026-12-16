@@ -6,6 +6,7 @@
 
 #include "player/media_io.hpp"
 #include "player/subtitle_compositor.hpp"
+#include "player/subtitle_controls.hpp"
 
 namespace player {
 
@@ -105,6 +106,13 @@ public:
         SubtitleClockSample clock;
         int64_t cueStartNs = 0;
         int64_t cueEndNs = 0;
+        // P0-9 controls: the viewer's current values and whether the active
+        // renderer can honour the style rows (Size/Offset/Background). Bitmap
+        // cues and authored ASS keep authored pixels, so those rows publish a
+        // visible reason and stay disabled; Delay and Reset remain available.
+        SubtitleControls controls;
+        bool styleControlsSupported = false;
+        std::string styleControlsReason = "No subtitle track selected";
         // Pixels are on the display path: the frame was composed AND the display
         // owner accepted it for drawing (presentedSerial).
         bool visible = false;
@@ -165,6 +173,11 @@ public:
 
     // Frame-thread clock publication; the worker composes off this sample.
     void setClock(const SubtitleClockSample& sample);
+    // Applies the P0-9 controls to the active (and future) selection. Delay is
+    // honoured by every renderer; style overrides apply only to the generated
+    // plain-dialogue style and are ignored for authored ASS. Returns true when
+    // the request was admitted (the published State carries the clamped values).
+    bool setControls(const SubtitleControls& controls);
 
     // Take the pixels off the display now: a seek or an "off" hands an explicit
     // cleared frame to the caller of this call, and a render already in flight is

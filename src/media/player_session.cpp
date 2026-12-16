@@ -477,10 +477,30 @@ bool PlayerSession::selectSubtitle(int streamIndex) {
         config.defaultFontPath = cfg_.subtitleFontPath;
         subtitle_ = std::make_unique<player::SubtitleService>(io_, config);
     }
+    subtitle_->setControls(subtitleControls_);
     const bool selected = subtitle_->select(key_, *stream, result);
     subtitleSelection_ = result;
     syncSubtitles();
     return selected;
+}
+
+bool PlayerSession::setSubtitleControls(const player::SubtitleControls& controls) {
+    player::SubtitleControls normalized = controls;
+    normalized.normalize();
+    subtitleControls_ = normalized;
+    if (!subtitle_) return true;
+    const bool admitted = subtitle_->setControls(normalized);
+    syncSubtitles();
+    return admitted;
+}
+
+bool PlayerSession::subtitleStyleSupported() const {
+    return subtitle_ ? subtitle_->state().styleControlsSupported : false;
+}
+
+std::string PlayerSession::subtitleStyleReason() const {
+    if (!subtitle_) return "No subtitle track selected";
+    return subtitle_->state().styleControlsReason;
 }
 
 bool PlayerSession::disableSubtitles() {

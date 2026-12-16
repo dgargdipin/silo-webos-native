@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "player/media_io.hpp"          // SubtitleKey
+#include "player/subtitle_controls.hpp"
 #include "player/subtitle_decoder.hpp"  // SubtitleTextChunk, SubtitleBitmapRect
 
 namespace player {
@@ -93,6 +94,13 @@ public:
     bool processCodecPrivate(const std::vector<uint8_t>& data, SubtitleError& error,
                             std::string& detail);
     bool useDefaultStyle(SubtitleError& error, std::string& detail);
+    // Owner ruling 7 controls. Delay shifts the query clock for every track;
+    // style overrides apply only to the generated built-in style of plain
+    // dialogue, never to an authored ASS script (positioned signs, drawings,
+    // animations and shared style records are kept verbatim).
+    void setControls(const SubtitleControls& controls);
+    const SubtitleControls& controls() const { return controls_; }
+    bool authoredStyle() const { return authoredStyle_; }
     // `chunk.ass` carries its own ReadOrder, and libass treats a repeated
     // ReadOrder as the same event: a track's chunks must number their events.
     bool addTextChunk(const SubtitleTextChunk& chunk, SubtitleError& error, std::string& detail);
@@ -133,6 +141,14 @@ private:
     std::vector<std::shared_ptr<std::vector<uint8_t>>> owned_;
     uint64_t renderSerial_ = 0;
     bool open_ = false;
+    SubtitleControls controls_;
+    // True after a script header was accepted: libass owns authored styling,
+    // so only Delay (a timing shift) may touch it.
+    bool authoredStyle_ = false;
+    bool builtInStyle_ = false;
+    // Retained chunks let a built-in style change be reapplied in one pass
+    // without touching authored scripts.
+    std::vector<SubtitleTextChunk> textChunks_;
 };
 
 } // namespace player

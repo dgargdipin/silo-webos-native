@@ -93,6 +93,33 @@ bool preferenceKeyValid(const TrackPreference& preference, std::string& why) {
         why = "preference names no track identity or fingerprint";
         return false;
     }
+    if (preference.subtitleDelayMs < -10000 || preference.subtitleDelayMs > 10000) {
+        why = "\"subtitleDelayMs\" is out of range";
+        return false;
+    }
+    if (preference.subtitleSizeIndex < 0 || preference.subtitleSizeIndex > 4) {
+        why = "\"subtitleSizeIndex\" is out of range";
+        return false;
+    }
+    if (preference.subtitleOffset < 0 || preference.subtitleOffset > 2) {
+        why = "\"subtitleOffset\" is out of range";
+        return false;
+    }
+    if (preference.subtitleBackground < 0 || preference.subtitleBackground > 2) {
+        why = "\"subtitleBackground\" is out of range";
+        return false;
+    }
+    return true;
+}
+
+bool readSignedInt(const nlohmann::json& j, const char* key, int64_t& out, std::string& why) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) return true;
+    if (!it->is_number_integer()) {
+        why = std::string("\"") + key + "\" is not an integer";
+        return false;
+    }
+    out = it->get<int64_t>();
     return true;
 }
 
@@ -136,6 +163,31 @@ bool readPreference(const nlohmann::json& j, TrackPreference& out, std::string& 
     int64_t revision = 0;
     if (!readInt(j, "selectionRevision", revision, why)) return false;
     out.selectionRevision = static_cast<uint64_t>(revision);
+    int64_t delayMs = 0, sizeIndex = 1, offset = 0, background = 1;
+    if (!readSignedInt(j, "subtitleDelayMs", delayMs, why)) return false;
+    if (!readSignedInt(j, "subtitleSizeIndex", sizeIndex, why)) return false;
+    if (!readSignedInt(j, "subtitleOffset", offset, why)) return false;
+    if (!readSignedInt(j, "subtitleBackground", background, why)) return false;
+    if (delayMs < -10000 || delayMs > 10000) {
+        why = "\"subtitleDelayMs\" is out of range";
+        return false;
+    }
+    if (sizeIndex < 0 || sizeIndex > 4) {
+        why = "\"subtitleSizeIndex\" is out of range";
+        return false;
+    }
+    if (offset < 0 || offset > 2) {
+        why = "\"subtitleOffset\" is out of range";
+        return false;
+    }
+    if (background < 0 || background > 2) {
+        why = "\"subtitleBackground\" is out of range";
+        return false;
+    }
+    out.subtitleDelayMs = static_cast<int>(delayMs);
+    out.subtitleSizeIndex = static_cast<int>(sizeIndex);
+    out.subtitleOffset = static_cast<int>(offset);
+    out.subtitleBackground = static_cast<int>(background);
     return preferenceKeyValid(out, why);
 }
 
@@ -206,7 +258,11 @@ nlohmann::json preferenceJson(const TrackPreference& p) {
             {"channelLayout", p.channelLayout},
             {"titleHint", p.titleHint},
             {"explicitOff", p.explicitOff},
-            {"selectionRevision", p.selectionRevision}};
+            {"selectionRevision", p.selectionRevision},
+            {"subtitleDelayMs", p.subtitleDelayMs},
+            {"subtitleSizeIndex", p.subtitleSizeIndex},
+            {"subtitleOffset", p.subtitleOffset},
+            {"subtitleBackground", p.subtitleBackground}};
 }
 
 nlohmann::json preferencesArrayJson(const std::vector<TrackPreference>& preferences) {

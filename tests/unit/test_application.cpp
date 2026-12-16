@@ -134,6 +134,12 @@ struct StubPlayer {
     int subtitlesOffPicks = 0;
     // An admitted subtitle request the session has not proved applied.
     bool admitUnprovenSubtitle = false;
+    // P0-9 subtitle controls/capability as the session publishes them.
+    player::SubtitleControls subtitleControls;
+    bool subtitleStyleSupported = false;
+    std::string subtitleStyleReason = "No subtitle track selected";
+    bool refuseSubtitleControls = false;
+    int subtitleControlApplies = 0;
 
     PlayerBinding binding() {
         PlayerBinding b;
@@ -267,6 +273,21 @@ struct StubPlayer {
             subtitleSelection.applied = -1;
             subtitleSelection.appliedKnown = true;
             subtitleSelection.revision += 1;
+            return true;
+        };
+        b.subtitleControls = [this] { return subtitleControls; };
+        b.subtitleStyleSupported = [this] { return subtitleStyleSupported; };
+        b.subtitleStyleReason = [this] { return subtitleStyleReason; };
+        b.applySubtitleControls = [this](const player::SubtitleControls& controls,
+                                         std::string& error) {
+            calls.push_back("subtitleControls");
+            if (refuseSubtitleControls) {
+                error = "active renderer cannot honour that override";
+                return false;
+            }
+            subtitleControls = controls;
+            subtitleControls.normalize();
+            ++subtitleControlApplies;
             return true;
         };
         return b;
@@ -454,11 +475,13 @@ TEST_CASE("physical and debug keys share one command order") {
     app.step(kStart, kReady);
     CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Applied);
     CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::Applied);
-    // Application order is admission order: Enter then Enter is pause, resume.
-    REQUIRE(player.calls.size() == 3);
+    // Application order is admission order: open (and the shared P7 probe
+    // check on an already-opened attempt), then Enter -> pause, Enter -> resume.
+    REQUIRE(player.calls.size() == 4);
     CHECK(player.calls[0] == "open");
-    CHECK(player.calls[1] == "pause");
-    CHECK(player.calls[2] == "resume");
+    CHECK(player.calls[1] == "probe");
+    CHECK(player.calls[2] == "pause");
+    CHECK(player.calls[3] == "resume");
     removeSources(list);
 }
 
@@ -492,11 +515,18 @@ TEST_CASE("Back cancels probing and cannot reopen on a late result") {
     player.pollState = PlayerBinding::OpenState::Probing;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     openAttempt(app, player);
-    // The probe is still running: it owns the plane, nothing is playing yet.
+    // The probe is still running: it owns the plane, nothing is playing yet,
+    // and its chrome is visibly up. One physical Back dismisses that layer.
     CHECK(player.calls.back() == "open");
-    // Back abandons the probing attempt instead of leaving the player.
     REQUIRE(app.enqueue(ui::RemoteKey::Back));
     app.step(kStart + 16ms, kReady);
+    REQUIRE(app.hud() != nullptr);
+    CHECK_FALSE(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+    CHECK(app.snapshot().state.route == "player");
+    // The next Back, with no visible layer left, abandons probing.
+    REQUIRE(app.enqueue(ui::RemoteKey::Back));
+    app.step(kStart + 32ms, kReady);
     CHECK(player.stopCalls == 1);
     CHECK(app.hud() == nullptr);
     CHECK(app.snapshot().state.route == "sources");
@@ -504,7 +534,7 @@ TEST_CASE("Back cancels probing and cannot reopen on a late result") {
     // attempt and it cannot open a second one.
     player.pollState = PlayerBinding::OpenState::Opened;
     player.active = true;
-    app.step(kStart + 32ms, kReady);
+    app.step(kStart + 48ms, kReady);
     CHECK(app.hud() == nullptr);
     CHECK(app.snapshot().state.route == "sources");
     CHECK(player.opens == 1);
@@ -530,9 +560,13 @@ TEST_CASE("player Enter reaches HUD and transport") {
     app.step(kStart, kReady);
     CHECK(player.calls.back() == "resume");
     CHECK_FALSE(player.paused);
-    // Up reaches the timeline and Right seeks through it.
+    // Up past the skip-back control reaches the timeline and Right seeks
+    // through it.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
     app.step(kStart, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
+    app.step(kStart, kReady);
+    REQUIRE(app.hud()->focusedId() == "player-hud-track");
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
     app.step(kStart, kReady);
     CHECK(player.calls.back() == "seek");
@@ -701,22 +735,24 @@ TEST_CASE("chapter keys seek through the chapter list") {
     CHECK(app.snapshot().state.ui.chapter->count == 3);
     CHECK(app.snapshot().state.ui.chapter->currentIndex == 1); // the observed position
     CHECK_FALSE(app.snapshot().state.ui.chapter->requestedIndex.has_value());
-    // Right leaves the transport's play button for "Next >", Enter asks for it.
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
-    app.step(kStart + 16ms, kReady);
-    CHECK(app.hud()->focusedId() == "player-hud-chapter-next");
+    // Right walks the transport row (skip-forward, Prev, Next), Enter asks
+    // for the focused "Next ch".
+    for (int i = 0; i < 6 && app.hud()->focusedId() != "player-hud-chapter-next"; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 16ms, kReady);
+    }
+    REQUIRE(app.hud()->focusedId() == "player-hud-chapter-next");
     CHECK(app.hud()->visible());
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart + 32ms, kReady);
     CHECK(player.seekChapterIndex == 2);
     CHECK(app.snapshot().state.ui.chapter->requestedIndex == 2);
-    // Back to "< Prev" and Enter: the chapter before the observed position.
+    // Left to "< Prev" and Enter: the chapter before the observed position.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Left, {}}).accepted);
     app.step(kStart + 48ms, kReady);
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Left, {}}).accepted);
-    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.hud()->focusedId() == "player-hud-chapter-prev");
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
-    app.step(kStart + 80ms, kReady);
+    app.step(kStart + 64ms, kReady);
     CHECK(player.seekChapterIndex == 1);
     CHECK(app.snapshot().state.ui.chapter->requestedIndex == 1);
     removeSources(list);
@@ -881,8 +917,11 @@ namespace {
 
 // The frame the choosers' rows are read from: the app already holds the probe.
 void openChooser(Application& app, StubPlayer& player, const char* control) {
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
-    app.step(kStart + 16ms, kReady);
+    (void)player;
+    for (int i = 0; i < 8 && app.hud()->focusedId() != control; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 16ms, kReady);
+    }
     REQUIRE(app.hud()->focusedId() == control);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart + 32ms, kReady);
@@ -1037,12 +1076,12 @@ TEST_CASE("subtitles off clears the selection") {
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     probeAttempt(app, player);
     REQUIRE(app.hud() != nullptr);
-    // Right past the audio control onto Subtitles, then Enter: the subtitle
-    // menu offers Off first and the file's own streams after it.
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
-    app.step(kStart + 16ms, kReady);
-    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
-    app.step(kStart + 32ms, kReady);
+    // Right past skip-forward and the audio control onto Subtitles, then
+    // Enter: the subtitle menu offers Off first and the file's own streams.
+    for (int i = 0; i < 6 && app.hud()->focusedId() != "player-hud-subtitles"; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 16ms, kReady);
+    }
     REQUIRE(app.hud()->focusedId() == "player-hud-subtitles");
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart + 48ms, kReady);
@@ -1911,6 +1950,8 @@ TEST_CASE("explicit subtitle Off is stored and restored distinctly from no prefe
     probeAttempt(app, player);
     REQUIRE(app.hud() != nullptr);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
     app.step(kStart + 32ms, kReady);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
     app.step(kStart + 48ms, kReady);
@@ -2156,6 +2197,8 @@ TEST_CASE("refused or unproven subtitle choices are never stored") {
     REQUIRE(app.hud() != nullptr);
     // Open the subtitle chooser: Off is row 0, the ASS stream row 1.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
     app.step(kStart + 32ms, kReady);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
     app.step(kStart + 48ms, kReady);
@@ -2290,7 +2333,7 @@ TEST_CASE("Back with only a notice on screen leaves playback") {
     REQUIRE(app.playbackNotice() != nullptr);
 
     // Idle hides the interactive chrome while the notice stays on screen.
-    app.step(kStart + 4000ms, kReady);
+    app.step(kStart + 6000ms, kReady);
     REQUIRE(app.hud() != nullptr);
     CHECK_FALSE(app.hud()->visible());
     REQUIRE(app.playbackNotice() != nullptr);
@@ -2299,11 +2342,66 @@ TEST_CASE("Back with only a notice on screen leaves playback") {
 
     // The notice is not a Back target: with no HUD on screen Back leaves.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
-    app.step(kStart + 4016ms, kReady);
+    app.step(kStart + 6016ms, kReady);
     CHECK(player.stopCalls == 1);
     CHECK(app.hud() == nullptr);
     CHECK(app.playbackNotice() == nullptr);
     CHECK(app.snapshot().state.route == "sources");
+    removeSources(list);
+}
+
+TEST_CASE("Back during probing dismisses the visible HUD before cancelling the open") {
+    const auto list = sourcesWithOneMedia("back-probe-hud");
+    StubPlayer player;
+    player.openState = PlayerBinding::OpenState::Probing;
+    player.pollState = PlayerBinding::OpenState::Probing;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+
+    // One physical Back dismisses the visible interactive chrome only.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.hud() != nullptr);
+    CHECK_FALSE(app.hud()->visible());
+    CHECK(player.stopCalls == 0);
+    CHECK(app.snapshot().state.route == "player");
+    CHECK(app.snapshot().playerOwnsSurface);
+
+    // The next Back, with no interactive layer left, cancels probing and
+    // restores the Sources focus.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    CHECK(app.snapshot().state.route == "sources");
+    CHECK(app.snapshot().state.focusedElement == "source-0");
+    CHECK_FALSE(app.snapshot().playerOwnsSurface);
+    removeSources(list);
+}
+
+TEST_CASE("Back during a start audio chooser closes the sheet before the chrome") {
+    const auto list = sourcesWithOneMedia("back-audio-chooser");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = flacPlusAlternateStreams();
+    player.probeFacts.audioChoiceRequired = true;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "audio");
+    // The chooser is the top sheet: Back closes it without starting anything
+    // and without leaving the attempt open on a dead decision.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    CHECK(app.snapshot().state.ui.hudMenu == "none");
+    CHECK(app.hud() == nullptr);
+    CHECK(player.stopCalls == 1);
+    CHECK(player.startCalls == 0);
+    CHECK(app.snapshot().state.route == "sources");
+    CHECK(app.snapshot().state.focusedElement == "source-0");
     removeSources(list);
 }
 
@@ -2369,11 +2467,25 @@ TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the st
     press(app, ui::RemoteKey::Enter, 32ms); // probe the chosen version
     app.step(kStart + 48ms, kReady);        // poll answers: the start decision refuses
 
-    // Nothing was played raw: no Play reached the session.
+    // Nothing was played raw: no Play reached the session. The producer and
+    // plane are retired on refusal, never kept behind the refusal sheet.
     CHECK(player.startCalls == 0);
+    CHECK(player.stopCalls == 1);
+    CHECK_FALSE(player.active);
     CHECK(app.snapshot().playerOwnsSurface);
     CHECK(app.hud() == nullptr);
-    CHECK(app.snapshot().state.state == "refused");
+    CHECK(app.snapshot().state.state == "recovery");
+    REQUIRE(app.recoverySheet() != nullptr);
+    CHECK(app.recoveryReason() == player::TerminalReason::None);
+    // Versions is a real focusable action here; Retry is not offered for a
+    // refusal of this edition's Profile 7 enhancement layer.
+    CHECK(element(app.snapshot(), "recovery-retry") == nullptr);
+    REQUIRE(element(app.snapshot(), "recovery-versions") != nullptr);
+    CHECK(element(app.snapshot(), "recovery-versions")->text == "Versions");
+    REQUIRE(element(app.snapshot(), "recovery-back") != nullptr);
+    CHECK(element(app.snapshot(), "recovery-back")->text == "Back");
+    CHECK(app.snapshot().state.focusedElement ==
+          std::string(ui::RecoverySheet::kVersionsId));
     REQUIRE(app.playbackNotice() != nullptr);
     CHECK(app.playbackNotice()->kind == platform::PlaybackNoticeKind::Refusal);
     CHECK(app.playbackNotice()->reasonCode == "dolby_vision_profile7_unverified");
@@ -2386,14 +2498,98 @@ TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the st
     CHECK(actions->text.find("Versions") != std::string::npos);
     CHECK(actions->text.find("Back") != std::string::npos);
 
-    // The attempt stays open at the decision point until Back leaves it,
-    // returning to Detail with the version list and focus intact.
-    CHECK(player.stopCalls == 0);
+    // Back leaves the refusal and returns to Detail with version focus intact;
+    // the already-retired attempt is not stopped a second time.
     press(app, ui::RemoteKey::Back, 64ms);
     CHECK(player.stopCalls == 1);
     CHECK(app.hud() == nullptr);
+    CHECK(app.recoverySheet() == nullptr);
     REQUIRE(app.snapshot().state.route == "detail");
     CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    removeSources(list);
+}
+
+TEST_CASE("Dolby Vision Profile 7 refusal Versions action reaches the version list") {
+    ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+    const auto list = sourcesWithOneMedia("dv-p7-versions-action");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {dolbyVisionVideo(7, true),
+                                 stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    press(app, ui::RemoteKey::Enter, 0ms); // Home -> Detail
+    press(app, ui::RemoteKey::Down, 16ms); // version row
+    press(app, ui::RemoteKey::Enter, 32ms);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.recoverySheet() != nullptr);
+    REQUIRE(app.snapshot().state.focusedElement ==
+            std::string(ui::RecoverySheet::kVersionsId));
+    // Enter activates the focused Versions action, returning to the exact
+    // source's version list without starting anything.
+    press(app, ui::RemoteKey::Enter, 64ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    CHECK(app.recoverySheet() == nullptr);
+    CHECK(player.startCalls == 0);
+    CHECK(player.stopCalls == 1);
+    removeSources(list);
+}
+
+TEST_CASE("Dolby Vision Profile 7 direct-source refusal offers honest Back only") {
+    ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+    const auto list = sourcesWithOneMedia("dv-p7-direct");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = {dolbyVisionVideo(7, true),
+                                 stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+    auto shell = std::make_unique<ShellRuntime>(kStart, list.string());
+    std::filesystem::path media = list;
+    media.replace_extension(".mkv");
+    // Admit a direct open of the saved source, then remove it from the store
+    // before the frame runs: there is no saved/library version list to offer.
+    REQUIRE(shell->openSavedSource(media.string()));
+    std::string removeError;
+    REQUIRE(shell->submit(ShellRuntime::CommandOp::RemoveSource, ui::RemoteKey::Enter,
+                          media.string(), removeError) != 0);
+    shell->step(kStart);
+    Application app(std::move(shell), player.binding());
+    app.step(kStart, kReady);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.recoverySheet() != nullptr);
+    CHECK(element(app.snapshot(), "recovery-retry") == nullptr);
+    CHECK(element(app.snapshot(), "recovery-versions") == nullptr);
+    REQUIRE(element(app.snapshot(), "recovery-back") != nullptr);
+    CHECK(app.snapshot().state.focusedElement == std::string(ui::RecoverySheet::kBackId));
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->recoveryActions == std::vector<std::string>{"Back"});
+    const debugapi::Element* actions = element(app.snapshot(), "playback-notice-actions");
+    REQUIRE(actions != nullptr);
+    CHECK(actions->text == "Back");
+    CHECK(actions->text.find("Versions") == std::string::npos);
+    CHECK(player.startCalls == 0);
+    CHECK(player.stopCalls == 1);
+    press(app, ui::RemoteKey::Back, 32ms);
+    CHECK(app.recoverySheet() == nullptr);
+    CHECK(player.stopCalls == 1);
+    removeSources(list);
+}
+
+TEST_CASE("Dolby Vision Profile 7 refusal also gates an already-opened attempt") {
+    ScopedEnv flag(Application::kDolbyVisionP7RawFlag, nullptr);
+    const auto list = sourcesWithOneMedia("dv-p7-opened");
+    StubPlayer player;
+    player.openState = PlayerBinding::OpenState::Opened; // no start-decision pause
+    player.probeFacts.streams = {dolbyVisionVideo(7, true),
+                                 stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    openSources(app);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.startCalls == 0);
+    CHECK(player.stopCalls == 1);
+    CHECK(app.hud() == nullptr);
+    REQUIRE(app.recoverySheet() != nullptr);
+    CHECK(app.snapshot().state.state == "recovery");
     removeSources(list);
 }
 
@@ -2450,6 +2646,190 @@ TEST_CASE("the developer flag keeps the Dolby Vision Profile 7 raw route reachab
     removeSources(list);
 }
 
+
+// ---- P0-9: subtitle options in the Subtitles pane ----
+
+TEST_CASE("subtitle options overlay changes delay, resets overrides, and persists only confirmed") {
+    const auto list = sourcesWithOneMedia("subtitle-options");
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    const std::string sourceId = sourceIdForList(list);
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    player.subtitleStyleSupported = true;
+    player.subtitleStyleReason.clear();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    std::vector<media::TrackPreference> saved;
+    app.setPreferenceSink([&](const media::TrackPreference& p) { saved.push_back(p); });
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+
+    // Select the file's subtitle stream: the chooser opens Off at row 0, the
+    // track at row 1, and the Subtitles options row after it at row 2.
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 16ms, kReady);
+    }
+    REQUIRE(app.hud()->focusedId() == "player-hud-subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(player.subtitlePicks == std::vector<int>{3});
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(saved.size() == 1); // the proven track choice itself
+    saved.clear();
+
+    // Reopen the Subtitles pane, move to Subtitles options and open it.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 112ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 128ms, kReady);
+    REQUIRE(app.hud()->subtitleOptions() != nullptr);
+    REQUIRE(app.hud()->subtitleOptions()->focusedId() == "subtitle-delay");
+
+    // Right raises Delay by 100 ms and the confirmed value is remembered with
+    // the active track, never replacing the track with another.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 144ms, kReady);
+    CHECK(player.subtitleControls.delayMs == 100);
+    REQUIRE(saved.size() == 1);
+    CHECK(saved[0].kind == media::TrackKind::Subtitle);
+    CHECK(saved[0].mediaId == mediaId);
+    CHECK(saved[0].sourceId == sourceId);
+    CHECK(saved[0].subtitleDelayMs == 100);
+    CHECK(saved[0].subtitleSizeIndex == 1);
+    CHECK(saved[0].stableTrackId == "id-sub");
+    CHECK(player.subtitlePicks == std::vector<int>{3});
+
+    // Reset clears every override while the selected track stays applied.
+    for (int i = 0; i < 4; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+        app.step(kStart + 160ms + std::chrono::milliseconds(i * 16), kReady);
+    }
+    REQUIRE(app.hud()->subtitleOptions()->focusedId() == "subtitle-reset");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 240ms, kReady);
+    CHECK(player.subtitleControls == player::SubtitleControls{});
+    REQUIRE(saved.size() == 2);
+    CHECK(saved.back().subtitleDelayMs == 0);
+    CHECK(saved.back().stableTrackId == "id-sub");
+    CHECK(player.subtitlePicks == std::vector<int>{3});
+    CHECK(player.subtitleSelection.applied == 3);
+
+    // A refused override is reported and never written or kept as the value.
+    player.refuseSubtitleControls = true;
+    saved.clear();
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted); // Background
+    app.step(kStart + 256ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted); // Offset
+    app.step(kStart + 272ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted); // Size
+    app.step(kStart + 288ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted); // Delay
+    app.step(kStart + 304ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart + 320ms, kReady);
+    CHECK(saved.empty());
+    CHECK(player.subtitleControls == player::SubtitleControls{});
+    REQUIRE(app.playbackNotice() != nullptr);
+    CHECK(app.playbackNotice()->reasonCode == "subtitle_refused");
+    CHECK(app.playbackNotice()->text.find("refused") != std::string::npos);
+    removeSources(list);
+}
+
+TEST_CASE("subtitle options rows are disabled with the renderer's visible reason") {
+    const auto list = sourcesWithOneMedia("subtitle-options-disabled");
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.resourceIdentity = mediaId;
+    player.subtitleStyleSupported = false;
+    player.subtitleStyleReason = "Bitmap subtitles have authored pixels";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(app.hud() != nullptr);
+    for (int i = 0; i < 3; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 16ms, kReady);
+    }
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.snapshot().state.ui.hudMenu == "subtitles");
+    // No track active: opens Off row 0; Down skips the track to options row 2.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 64ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(app.hud()->subtitleOptions() != nullptr);
+    const platform::AppSnapshot& snap = app.snapshot();
+    const auto text = [&](const char* id) -> std::string {
+        const std::string* value = elementText(snap, id);
+        return value ? *value : std::string();
+    };
+    CHECK(text("subtitle-delay") == "Delay: 0 ms");
+    CHECK(text("subtitle-size").find("Bitmap subtitles have authored pixels") !=
+          std::string::npos);
+    CHECK(text("subtitle-offset").find("Bitmap subtitles have authored pixels") !=
+          std::string::npos);
+    CHECK(text("subtitle-background").find("Bitmap subtitles have authored pixels") !=
+          std::string::npos);
+    // Down skips all disabled style rows straight to Reset.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 96ms, kReady);
+    CHECK(app.hud()->subtitleOptions()->focusedId() == "subtitle-reset");
+    removeSources(list);
+}
+
+TEST_CASE("saved subtitle controls are restored with the remembered track") {
+    const auto list = sourcesWithOneMedia("subtitle-controls-restore");
+    const std::string mediaId = "file:/media/film.mkv:1:2";
+    const std::string sourceId = sourceIdForList(list);
+    auto library = std::make_shared<media::LibraryStore>();
+    media::TrackPreference savedPref;
+    savedPref.profileScope = media::kLocalProfileScope;
+    savedPref.mediaId = mediaId;
+    savedPref.sourceId = sourceId;
+    savedPref.identityStrength = media::IdentityStrength::Verified;
+    savedPref.kind = media::TrackKind::Subtitle;
+    savedPref.stableTrackId = "id-sub";
+    savedPref.language = "eng";
+    savedPref.codec = "ass";
+    savedPref.selectionRevision = 4;
+    savedPref.subtitleDelayMs = 300;
+    savedPref.subtitleSizeIndex = 3;
+    savedPref.subtitleOffset = 2;
+    savedPref.subtitleBackground = 0;
+    REQUIRE(library->recordPreference(savedPref));
+
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    player.probeFacts.stableTrackIds = {"id-eng", "id-fra", "id-sub"};
+    player.probeFacts.resourceIdentity = mediaId;
+    player.subtitleStyleSupported = true;
+    player.subtitleStyleReason.clear();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    probeAttempt(app, player);
+    REQUIRE(player.subtitlePicks == std::vector<int>{3});
+    CHECK(player.subtitleControls.delayMs == 300);
+    CHECK(player.subtitleControls.sizePx() == 65);
+    CHECK(player.subtitleControls.offset == player::SubtitleOffset::Top);
+    CHECK(player.subtitleControls.background == player::SubtitleBackground::Box);
+    removeSources(list);
+}
 
 // ---- H4: typed refill hold and terminal recovery ----
 

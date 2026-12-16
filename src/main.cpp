@@ -1485,6 +1485,24 @@ int main(int argc, char** argv) {
             error = session->subtitleSelection().error;
             return off;
         };
+        playbackBinding.subtitleControls = [&] {
+            return session ? session->subtitleControls() : player::SubtitleControls{};
+        };
+        playbackBinding.subtitleStyleSupported = [&] {
+            return session && session->subtitleStyleSupported();
+        };
+        playbackBinding.subtitleStyleReason = [&] {
+            if (!session) return std::string("No subtitle track selected");
+            return session->subtitleStyleReason();
+        };
+        playbackBinding.applySubtitleControls = [&](const player::SubtitleControls& controls,
+                                                    std::string& error) {
+            if (!session) {
+                error = "no playback to change subtitle options in";
+                return false;
+            }
+            return session->setSubtitleControls(controls);
+        };
     }
     if (shellRuntime) {
         // The durable source store must be bound BEFORE the shell is handed to

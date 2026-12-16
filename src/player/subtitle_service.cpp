@@ -223,6 +223,8 @@ struct SubtitleService::Impl {
             installing = -1;
             backend = "none";
             degradation.clear();
+            styleControlsSupported = false;
+            styleControlsReason = "No subtitle track selected";
             // Off is a state, not a failure: the previous track's error is not
             // this one's.
             error = SubtitleError::None;
@@ -285,6 +287,38 @@ struct SubtitleService::Impl {
         cv.notify_all();
     }
 
+    bool requestControls(const SubtitleControls& next) {
+        SubtitleControls normalized = next;
+        normalized.normalize();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (normalized == controls) return true;
+            controls = normalized;
+            controlsDirty = true;
+        }
+        cv.notify_all();
+        return true;
+    }
+
+    void applyPendingControls() {
+        SubtitleControls target;
+        bool changed = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            target = controls;
+            changed = controlsDirty || !(target == appliedControls);
+            controlsDirty = false;
+        }
+        if (!changed) return;
+        if (!(target == appliedControls)) {
+            if (compositor.isOpen()) {
+                compositor.setControls(target);
+                composedClock.hasPresentation = false;
+            }
+            appliedControls = target;
+        }
+    }
+
     bool takeFrame(SubtitleFrame& out) {
         std::lock_guard<std::mutex> lock(mutex);
         if (!hasReady || readySerial == takenSerial) return false;
@@ -342,6 +376,9 @@ struct SubtitleService::Impl {
         out.cueStartNs = out.visible ? ready.cueStartMs * 1000000 : 0;
         out.cueEndNs = out.visible ? ready.cueEndMs * 1000000 : 0;
         out.staleRejected = staleRejected;
+        out.controls = controls;
+        out.styleControlsSupported = styleControlsSupported;
+        out.styleControlsReason = styleControlsReason;
         out.cues = cueCount.load(std::memory_order_relaxed);
         out.fonts = fonts.size();
         out.degradation = degradation;
@@ -373,7 +410,7 @@ struct SubtitleService::Impl {
             {
                 std::unique_lock<std::mutex> lock(mutex);
                 cv.wait_for(lock, std::chrono::nanoseconds(cfg.idleWaitNs),
-                            [&] { return stopping || pending.has; });
+                            [&] { return stopping || pending.has || controlsDirty; });
                 if (stopping || stop.stop_requested()) break;
             }
             pump();
@@ -390,6 +427,7 @@ struct SubtitleService::Impl {
             std::lock_guard<std::mutex> lock(mutex);
             ioState = sampled;
         }
+        applyPendingControls();
         syncSelection();
         syncIdentity();
         drainCues();
@@ -444,6 +482,12 @@ struct SubtitleService::Impl {
             failedInstall(taken, error, detail);
             return;
         }
+        SubtitleControls selectionControls;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            selectionControls = controls;
+        }
+        candidate.setControls(selectionControls);
         // A header this layer could not parse is published with the selection it
         // belongs to, never dropped: the track is drawn with the built-in style
         // and says why.
@@ -507,6 +551,16 @@ struct SubtitleService::Impl {
             // kind of fact and is published beside it.
             degradation.clear();
             if (!bitmap && !styled) degradation = "built_in_style";
+            if (bitmap) {
+                styleControlsSupported = false;
+                styleControlsReason = "Bitmap subtitles have authored pixels";
+            } else if (styled) {
+                styleControlsSupported = false;
+                styleControlsReason = "Authored ASS styling is preserved";
+            } else {
+                styleControlsSupported = true;
+                styleControlsReason.clear();
+            }
             if (!displayKnown) {
                 if (!degradation.empty()) degradation += ',';
                 degradation += "display_canvas_unknown";
@@ -522,6 +576,11 @@ struct SubtitleService::Impl {
         }
         decoder = std::move(decoderCandidate);
         compositor = std::move(candidate);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            appliedControls = selectionControls;
+            controlsDirty = false;
+        }
         cueCount.store(0, std::memory_order_relaxed);
         stream = taken.stream;
         hasStream = true;
@@ -536,6 +595,11 @@ struct SubtitleService::Impl {
     // withdrawn by admitDisable on the caller's thread.
     void installOff() {
         dropTrack();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            styleControlsSupported = false;
+            styleControlsReason = "No subtitle track selected";
+        }
         publishCleared();
     }
 
@@ -595,6 +659,8 @@ struct SubtitleService::Impl {
             installing = -1;
             backend = "none";
             degradation.clear();
+            styleControlsSupported = false;
+            styleControlsReason = "No subtitle track selected";
             error = kind;
             errorDetail = detail;
             committedStream = StreamInfo{};
@@ -853,6 +919,13 @@ struct SubtitleService::Impl {
     std::string backend = "none";
     std::string degradation;
     SubtitleKey key;
+    // P0-9 requested controls (published immediately) and the snapshot last
+    // handed to the compositor (worker-owned).
+    SubtitleControls controls;
+    SubtitleControls appliedControls;
+    bool controlsDirty = false;
+    bool styleControlsSupported = false;
+    std::string styleControlsReason = "No subtitle track selected";
     SubtitleFrame ready;
     uint64_t readySerial = 0;
     uint64_t takenSerial = 0;
@@ -905,6 +978,10 @@ bool SubtitleService::addFont(const std::string& name, const std::string& data,
 
 void SubtitleService::setClock(const SubtitleClockSample& sample) { impl_->setClock(sample); }
 
+bool SubtitleService::setControls(const SubtitleControls& controls) {
+    return impl_->requestControls(controls);
+}
+
 void SubtitleService::withdraw() { impl_->withdraw(); }
 
 void SubtitleService::present(uint64_t renderSerial) { impl_->present(renderSerial); }
@@ -954,6 +1031,18 @@ std::string subtitleStateJson(const SubtitleService::State& state) {
         {"lastCueStartNs", d.hasCueSpan ? nlohmann::json(d.lastCueStartNs)
                                         : nlohmann::json(nullptr)},
         {"lastCueEndNs", d.hasCueSpan ? nlohmann::json(d.lastCueEndNs) : nlohmann::json(nullptr)},
+    };
+    out["controls"] = {
+        {"delayMs", state.controls.delayMs},
+        {"sizeIndex", state.controls.sizeIndex},
+        {"sizePx", state.controls.sizePx()},
+        {"offset", std::string(SubtitleControls::offsetName(state.controls.offset))},
+        {"background",
+         std::string(SubtitleControls::backgroundName(state.controls.background))},
+        {"styleSupported", state.styleControlsSupported},
+        {"styleReason",
+         state.styleControlsReason.empty() ? nlohmann::json(nullptr)
+                                           : nlohmann::json(state.styleControlsReason)},
     };
     out["degradation"] = state.degradation.empty() ? nlohmann::json(nullptr)
                                                    : nlohmann::json(state.degradation);

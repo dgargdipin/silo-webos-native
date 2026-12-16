@@ -41,6 +41,8 @@ constexpr Rgb kProgressColor = theme::kProgress;
 constexpr std::string_view kRootId = "player-hud-root";
 constexpr std::string_view kPanelId = "player-hud-panel";
 constexpr std::string_view kTrackId = "player-hud-track";
+constexpr std::string_view kSkipBackId = "player-hud-skip-back";
+constexpr std::string_view kSkipForwardId = "player-hud-skip-forward";
 constexpr std::string_view kPlayId = "player-hud-play";
 constexpr std::string_view kPrevId = "player-hud-chapter-prev";
 constexpr std::string_view kNextId = "player-hud-chapter-next";
@@ -50,6 +52,7 @@ constexpr std::string_view kSubtitlesId = "player-hud-subtitles";
 constexpr std::string_view kElapsedId = "player-hud-elapsed";
 constexpr std::string_view kDurationId = "player-hud-duration";
 constexpr std::string_view kProgressId = "player-hud-progress";
+constexpr std::string_view kTickPrefix = "player-hud-chapter-tick-";
 constexpr std::string_view kChapterId = "player-hud-chapter";
 constexpr std::string_view kNextChapterId = "player-hud-next-chapter";
 constexpr std::string_view kBufferingRootId = "player-hud-buffering-root";
@@ -161,6 +164,29 @@ int PlayerHud::progressWidth() const {
     return int(std::lround(std::clamp(fraction, 0.0, 1.0) * kTrackWidth));
 }
 
+void PlayerHud::solveHudLayout() {
+    solveLayout(root_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
+    placeChapterTicks();
+}
+
+void PlayerHud::placeChapterTicks() {
+    if (!hasTimeline() || !hasChapters() || !state_.durationNs || *state_.durationNs <= 0) return;
+    const Element* track = findElement(root_, kTrackId);
+    if (!track) return;
+    const std::int64_t duration = *state_.durationNs;
+    const std::vector<player::ChapterEntry>& entries = chapters_->entries();
+    for (std::size_t i = 0; i < tickIds_.size() && i < entries.size(); ++i) {
+        Element* tick = findElement(root_, tickIds_[i]);
+        if (!tick) continue;
+        const std::int64_t start = std::clamp<std::int64_t>(entries[i].startNs, 0, duration);
+        int x = track->rect.x + int(std::lround(double(start) / double(duration) *
+                                               double(track->rect.w)));
+        x = std::clamp(x, track->rect.x, std::max(track->rect.x, track->rect.x + track->rect.w - 2));
+        tick->rect = Rect{x, track->rect.y, 2, track->rect.h};
+        tick->visible = track->visible && tick->style.visible;
+    }
+}
+
 void PlayerHud::build() {
     const bool timeline = hasTimeline();
     const bool chapters = hasChapters();
@@ -191,10 +217,14 @@ void PlayerHud::build() {
             (chapters_->entries()[next].startNs - *state_.positionNs) / kSecondNs;
     }
 
-    // Controls in Up/Down order; the timeline sits above the transport row.
+    // Controls in focus order: skip-back, play/pause, skip-forward, then the
+    // chapter controls when the file carries chapters and the track choosers
+    // when it carries those streams (P0-8). The timeline sits above the row.
     std::vector<std::string> transport;
-    if (chapters) transport.push_back(std::string(kPrevId));
+    transport.push_back(std::string(kSkipBackId));
     transport.push_back(std::string(kPlayId));
+    transport.push_back(std::string(kSkipForwardId));
+    if (chapters) transport.push_back(std::string(kPrevId));
     if (chapters) transport.push_back(std::string(kNextId));
     if (chapters) transport.push_back(std::string(kChaptersId));
     // A menu exists only for the tracks the file carries, so a file with none
@@ -203,6 +233,7 @@ void PlayerHud::build() {
     if (hasSubtitleTracks()) transport.push_back(std::string(kSubtitlesId));
 
     progressPx_ = 0;
+    tickIds_.clear();
     if (timeline) {
         timelineShown_ = true;
         // A pending seek has no verified position: the geometry stays, the
@@ -228,6 +259,26 @@ void PlayerHud::build() {
         fill.style.height = AxisSize{kTimelineHeight};
         fill.style.background = kProgressColor;
         track.children.push_back(std::move(fill));
+        // One 2 px tick per chapter start on the drawable timeline (P0-8).
+        // Layout is linear, so placeChapterTicks() assigns the exact x from the
+        // chapter start fraction after solve; the ids are stable per chapter.
+        tickIds_.clear();
+        if (chapters) {
+            const std::vector<player::ChapterEntry>& entries = chapters_->entries();
+            tickIds_.reserve(entries.size());
+            for (std::size_t i = 0; i < entries.size(); ++i) {
+                std::string id = std::string(kTickPrefix) + std::to_string(i);
+                Element tick;
+                tick.type = ElementType::Container;
+                tick.id = id;
+                tick.focusable = false;
+                tick.style.width = AxisSize{2};
+                tick.style.height = AxisSize{kTimelineHeight};
+                tick.style.background = theme::kTextPrimary;
+                track.children.push_back(std::move(tick));
+                tickIds_.push_back(std::move(id));
+            }
+        }
         row.children.push_back(std::move(track));
 
         row.children.push_back(
@@ -242,7 +293,11 @@ void PlayerHud::build() {
     bar.style.gap = kTimelineGap;
     bar.style.height = AxisSize{kTransportHeight};
     for (const std::string& id : transport) {
-        if (id == kPlayId) {
+        if (id == kSkipBackId) {
+            bar.children.push_back(button(kSkipBackId, "-10s", kButtonWidth, kTransportHeight));
+        } else if (id == kSkipForwardId) {
+            bar.children.push_back(button(kSkipForwardId, "+10s", kButtonWidth, kTransportHeight));
+        } else if (id == kPlayId) {
             bar.children.push_back(button(kPlayId, state_.paused ? "Play" : "Pause", kButtonWidth,
                                           kTransportHeight));
         } else if (id == kPrevId) {
@@ -263,7 +318,7 @@ void PlayerHud::build() {
     root_.children.push_back(std::move(panel));
 
     // The panel is solved first: focus resolves against the laid-out tree.
-    solveLayout(root_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
+    solveHudLayout();
 
     std::vector<std::string> order;
     if (timeline) order.push_back(std::string(kTrackId));
@@ -370,7 +425,7 @@ void PlayerHud::updateProgress() {
     if (Element* fill = findElement(root_, kProgressId)) fill->style.width = AxisSize{width};
     // Geometry only: the tree and the focus graph are untouched, so this is a
     // re-solve of the same elements, not a rebuild.
-    solveLayout(root_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
+    solveHudLayout();
 }
 
 void PlayerHud::setChapters(std::shared_ptr<const player::ChapterNavigation> chapters) {
@@ -413,6 +468,18 @@ bool PlayerHud::openTrackMenu(TrackMenuModel::Kind kind) {
     return true;
 }
 
+void PlayerHud::setSubtitleOptionsModel(const SubtitleOptionsModel& model) {
+    if (!subtitleOptions_) subtitleOptions_.emplace();
+    subtitleOptions_->setModel(model);
+}
+
+bool PlayerHud::openSubtitleOptions() {
+    if (!subtitleOptions_) subtitleOptions_.emplace();
+    subtitleOptions_->open();
+    subtitleOptionsOpen_ = true;
+    return true;
+}
+
 void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
     frameTime_ = now;
     if (structuralChange(state)) {
@@ -437,7 +504,8 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
             menu_.reset(); // chapters vanished under an open overlay
     }
     // An open overlay counts as activity the viewer is looking at.
-    if (visible_ && !menu_ && !trackMenuOpen_ && now - lastActivity_ >= kAutoHideDelay)
+    if (visible_ && !menu_ && !trackMenuOpen_ && !subtitleOptionsOpen_ &&
+        now - lastActivity_ >= kAutoHideDelay)
         visible_ = false;
 }
 
@@ -470,6 +538,15 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
             menu.pose = &pose;
             painter.append(trackMenu_.root(), menu);
         }
+        if (subtitleOptionsOpen_ && subtitleOptions_) {
+            PaintContext options = context;
+            options.focusedId = subtitleOptions_->focusedId();
+            const PoseSource optionsPose = [this](std::string_view id) {
+                return subtitleOptions_->pose(id, frameTime_);
+            };
+            options.pose = &optionsPose;
+            painter.append(subtitleOptions_->root(), options);
+        }
     }
     // The buffering notice is informational, not chrome: it shows while playback
     // is held even when the bottom HUD has auto-hidden.
@@ -484,6 +561,8 @@ void PlayerHud::openChapterMenu() {
 
 PlayerHud::Result PlayerHud::activate() {
     const std::string& id = focus_.focusedId();
+    if (id == kSkipBackId) return seekRelative(false);
+    if (id == kSkipForwardId) return seekRelative(true);
     if (id == kPlayId) return {Result::Kind::TogglePause, 0};
     if (id == kPrevId) return chapterIndex() > 0 ? Result{Result::Kind::PrevChapter, 0} : Result{};
     if (id == kNextId)
@@ -540,7 +619,31 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
             case TrackMenuResult::Kind::SubtitlesOff:
                 trackMenuOpen_ = false;
                 return {Result::Kind::SubtitlesOff, 0, -1};
+            case TrackMenuResult::Kind::SubtitleOptions:
+                trackMenuOpen_ = false;
+                openSubtitleOptions();
+                return {Result::Kind::SubtitleSettings, 0, -1};
             case TrackMenuResult::Kind::None:
+                return {};
+        }
+        return {};
+    }
+
+    if (subtitleOptionsOpen_ && subtitleOptions_) {
+        const SubtitleOptionsResult result = subtitleOptions_->handleKey(key, now);
+        switch (result.kind) {
+            case SubtitleOptionsResult::Kind::Back:
+                subtitleOptionsOpen_ = false;
+                return {};
+            case SubtitleOptionsResult::Kind::Changed:
+            case SubtitleOptionsResult::Kind::Reset: {
+                Result out;
+                out.kind = Result::Kind::SubtitleControlsChanged;
+                out.subtitleControls = result.controls;
+                out.resetControls = result.kind == SubtitleOptionsResult::Kind::Reset;
+                return out;
+            }
+            case SubtitleOptionsResult::Kind::None:
                 return {};
         }
         return {};

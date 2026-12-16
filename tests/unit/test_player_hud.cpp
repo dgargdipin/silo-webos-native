@@ -67,8 +67,8 @@ PlayerHudModel playing(std::string title, std::optional<int64_t> positionNs,
 // Walks the focused controls from the first one down to `id`, so the test does
 // not depend on the landing control.
 void focusControl(PlayerHud& hud, std::string_view id, FrameTime now = kStart) {
-    for (int i = 0; i < 8; ++i) hud.handleKey(RemoteKey::Up, now);
-    for (int i = 0; i < 8 && hud.focusedId() != id; ++i) hud.handleKey(RemoteKey::Down, now);
+    for (int i = 0; i < 14; ++i) hud.handleKey(RemoteKey::Up, now);
+    for (int i = 0; i < 14 && hud.focusedId() != id; ++i) hud.handleKey(RemoteKey::Down, now);
     REQUIRE(hud.focusedId() == std::string(id));
 }
 
@@ -111,10 +111,10 @@ TEST_CASE("PlayerHud: any key restarts the idle deadline") {
     PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
 
     hud.handleKey(RemoteKey::Up, frameAt(2000)); // focus move counts as activity
-    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(4000));
-    CHECK(hud.visible()); // 2 s idle
-    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(5000));
-    CHECK_FALSE(hud.visible()); // 3 s idle
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(6000));
+    CHECK(hud.visible()); // 4 s idle
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(7000));
+    CHECK_FALSE(hud.visible()); // 5 s idle
 }
 
 TEST_CASE("PlayerHud: Enter toggles the chrome") {
@@ -282,10 +282,12 @@ TEST_CASE("PlayerHud: a file without chapters has no chapter controls") {
     CHECK(element(hud, "player-hud-chapter") == nullptr);
     CHECK(hud.chapterMenu() == nullptr);
 
-    // The only controls left are the timeline and play/pause: Enter never
-    // claims a chapter action.
+    // Without chapters Enter never claims a chapter action; the transport has
+    // play/pause and the ±10 s skips only.
     for (int i = 0; i < 6; ++i) {
-        CHECK(hud.handleKey(RemoteKey::Enter, kStart).kind == Kind::TogglePause);
+        const Kind kind = hud.handleKey(RemoteKey::Enter, kStart).kind;
+        CHECK((kind == Kind::TogglePause || kind == Kind::SeekRelative ||
+               kind == Kind::None));
         hud.handleKey(RemoteKey::Down, kStart);
     }
 
@@ -629,22 +631,27 @@ TEST_CASE("PlayerHud: subtitles can be turned off from the HUD") {
     CHECK(off.streamIndex == -1);
     CHECK(hud.trackMenu() == nullptr);
 
-    // The dead "Subtitle settings" row is gone: the menu ends at the last
-    // track and no focusable element reports a settings action.
+    // The Subtitles options row follows the last track and opens the P0-9
+    // controls overlay; the old dead "Subtitle settings" wording is gone.
     hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
     focusControl(hud, "player-hud-subtitles");
     REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
     hud.handleKey(RemoteKey::Down, kStart);
+    CHECK(hud.trackMenu()->focusedRow() == 2); // Off and two tracks
     hud.handleKey(RemoteKey::Down, kStart);
-    CHECK(hud.trackMenu()->focusedRow() == 2); // Off and two tracks: nothing after them
-    CHECK(ui::findElement(hud.trackMenu()->root(), "track-row-3") == nullptr);
-    bool focusableSettings = false;
+    CHECK(hud.trackMenu()->focusedRow() == 3); // Subtitles options row
+    REQUIRE(ui::findElement(hud.trackMenu()->root(), "track-row-3") != nullptr);
+    CHECK(ui::findElement(hud.trackMenu()->root(), "track-row-3")->text == "Subtitles options");
+    bool deadSettings = false;
     ui::visitPreorder(hud.trackMenu()->root(), [&](const ui::Element& e, const ui::Element*) {
         if (e.focusable && e.text.find("Subtitle settings") != std::string::npos)
-            focusableSettings = true;
+            deadSettings = true;
     });
-    CHECK_FALSE(focusableSettings);
-    CHECK(press(hud, RemoteKey::Enter).kind != Kind::SubtitleSettings);
+    CHECK_FALSE(deadSettings);
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::SubtitleSettings);
+    REQUIRE(hud.subtitleOptions() != nullptr);
+    CHECK(hud.subtitleOptions()->focusedId() == "subtitle-delay");
+    CHECK(hud.trackMenu() == nullptr);
 }
 
 TEST_CASE("PlayerHud: an open track menu follows the session without moving focus") {
@@ -824,4 +831,102 @@ TEST_CASE("PlayerHud: a pending seek keeps timeline focus") {
     CHECK(again.kind == Kind::SeekRelative);
     CHECK(again.positionNs == PlayerHud::kSeekStepNs);
     CHECK(hud.focusedId() == "player-hud-track");
+}
+
+
+TEST_CASE("PlayerHud: skip back/forward controls step ten seconds and clamp") {
+    const int64_t duration = 100 * kSecond;
+    PlayerHud hud(playing("Movie", 30 * kSecond, duration), kStart);
+    REQUIRE(element(hud, "player-hud-skip-back") != nullptr);
+    REQUIRE(element(hud, "player-hud-skip-forward") != nullptr);
+    CHECK(element(hud, "player-hud-skip-back")->text == "-10s");
+    CHECK(element(hud, "player-hud-skip-forward")->text == "+10s");
+
+    // Transport focus order: skip-back, play, skip-forward.
+    focusControl(hud, "player-hud-skip-back");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::SeekRelative);
+    CHECK(press(hud, RemoteKey::Enter).positionNs == -PlayerHud::kSeekStepNs);
+    hud.handleKey(RemoteKey::Right, kStart);
+    CHECK(hud.focusedId() == "player-hud-play");
+    hud.handleKey(RemoteKey::Right, kStart);
+    CHECK(hud.focusedId() == "player-hud-skip-forward");
+    const auto forward = press(hud, RemoteKey::Enter);
+    CHECK(forward.kind == Kind::SeekRelative);
+    CHECK(forward.positionNs == PlayerHud::kSeekStepNs);
+
+    // Near the end the delta shortens to land exactly on the duration.
+    PlayerHud nearEnd(playing("Movie", 95 * kSecond, duration), kStart);
+    focusControl(nearEnd, "player-hud-skip-forward");
+    const auto clamped = press(nearEnd, RemoteKey::Enter);
+    CHECK(clamped.kind == Kind::SeekRelative);
+    CHECK(clamped.positionNs == 5 * kSecond);
+    PlayerHud atEnd(playing("Movie", duration, duration), kStart);
+    focusControl(atEnd, "player-hud-skip-forward");
+    CHECK(press(atEnd, RemoteKey::Enter).kind == Kind::None);
+
+    // Near the start, skip-back clamps to zero and reports nothing at zero.
+    PlayerHud nearStart(playing("Movie", 5 * kSecond, duration), kStart);
+    focusControl(nearStart, "player-hud-skip-back");
+    const auto startClamped = press(nearStart, RemoteKey::Enter);
+    CHECK(startClamped.kind == Kind::SeekRelative);
+    CHECK(startClamped.positionNs == -5 * kSecond);
+    PlayerHud atStart(playing("Movie", 0, duration), kStart);
+    focusControl(atStart, "player-hud-skip-back");
+    CHECK(press(atStart, RemoteKey::Enter).kind == Kind::None);
+}
+
+TEST_CASE("PlayerHud: auto-hide delay is five seconds") {
+    CHECK(PlayerHud::kAutoHideDelay == std::chrono::milliseconds(5000));
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(4999));
+    CHECK(hud.visible());
+    hud.update(playing("Movie", 60 * kSecond, 600 * kSecond), frameAt(5000));
+    CHECK_FALSE(hud.visible());
+}
+
+TEST_CASE("PlayerHud: chapter starts draw one 2 px tick on the timeline") {
+    PlayerHudModel model = playing("Movie", 60 * kSecond, 300 * kSecond);
+    model.chapters = numberedChapters(3); // 0, 60 s, 120 s
+    PlayerHud hud(model, kStart);
+    const ui::Element* track = element(hud, "player-hud-track");
+    REQUIRE(track != nullptr);
+
+    std::vector<const ui::Element*> ticks;
+    for (int i = 0; i < 8; ++i) {
+        const ui::Element* tick =
+            element(hud, "player-hud-chapter-tick-" + std::to_string(i));
+        if (!tick) break;
+        ticks.push_back(tick);
+    }
+    REQUIRE(ticks.size() == 3);
+    CHECK(element(hud, "player-hud-chapter-tick-3") == nullptr);
+    for (const ui::Element* tick : ticks) {
+        CHECK(tick->rect.w == 2);
+        CHECK(tick->rect.y == track->rect.y);
+        CHECK(tick->rect.h == track->rect.h);
+        CHECK(tick->visible);
+    }
+    CHECK(ticks[0]->rect.x == track->rect.x);
+    CHECK(std::abs(ticks[1]->rect.x - (track->rect.x + track->rect.w / 5)) <= 1);
+    CHECK(std::abs(ticks[2]->rect.x - (track->rect.x + 2 * track->rect.w / 5)) <= 1);
+
+    // The ticks follow a progress update without rebuilding or allocating.
+    ui::HudPlaybackState state;
+    state.title = "Movie";
+    state.durationNs = 300 * kSecond;
+    state.positionNs = 150 * kSecond;
+    hud.updatePlayback(state, frameAt(1000));
+    const ui::Element* updatedTrack = element(hud, "player-hud-track");
+    REQUIRE(updatedTrack != nullptr);
+    CHECK(std::abs(element(hud, "player-hud-chapter-tick-1")->rect.x -
+                   (updatedTrack->rect.x + updatedTrack->rect.w / 5)) <= 1);
+
+    // A file without chapters has no ticks; an unknown duration drops them
+    // with the timeline.
+    PlayerHud noChapters(playing("Movie", 60 * kSecond, 300 * kSecond), kStart);
+    CHECK(element(noChapters, "player-hud-chapter-tick-0") == nullptr);
+    state.durationNs = std::nullopt;
+    hud.updatePlayback(state, frameAt(2000));
+    CHECK(element(hud, "player-hud-track") == nullptr);
+    CHECK(element(hud, "player-hud-chapter-tick-0") == nullptr);
 }

@@ -836,3 +836,72 @@ TEST_CASE("m3 state worker treats a preference-only uncertain write as uncertain
     REQUIRE(recovered.has_value());
     CHECK(recovered->outcome == media::StateOutcome::Applied);
 }
+
+
+TEST_CASE("P0-9 subtitle controls round-trip in the preference sidecar and reset keeps the track") {
+    TempDir tmp;
+    media::LibraryStore store;
+    std::string error;
+    REQUIRE(store.load(tmp.file(), error));
+
+    media::TrackPreference subtitlePref = preference(media::TrackKind::Subtitle);
+    subtitlePref.language = "eng";
+    subtitlePref.codec = "ass";
+    subtitlePref.channelLayout.clear();
+    subtitlePref.titleHint.clear();
+    subtitlePref.stableTrackId = "sub-9";
+    subtitlePref.subtitleDelayMs = 300;
+    subtitlePref.subtitleSizeIndex = 4;
+    subtitlePref.subtitleOffset = 2;
+    subtitlePref.subtitleBackground = 0;
+    REQUIRE(store.recordPreference(subtitlePref));
+    const std::string preferencesPath = tmp.file("preferences.json");
+    REQUIRE(store.savePreferences(preferencesPath, error));
+    const std::string bytes = readFile(preferencesPath);
+    CHECK(bytes.find("\"subtitleDelayMs\": 300") != std::string::npos);
+    CHECK(bytes.find("\"subtitleSizeIndex\": 4") != std::string::npos);
+    CHECK(bytes.find("\"subtitleOffset\": 2") != std::string::npos);
+    CHECK(bytes.find("\"subtitleBackground\": 0") != std::string::npos);
+
+    media::LibraryStore loaded;
+    REQUIRE(loaded.load(tmp.file(), error));
+    REQUIRE(loaded.loadPreferences(preferencesPath, error));
+    const media::TrackPreference* stored = loaded.findPreference(
+        subtitlePref.mediaId, subtitlePref.sourceId, media::TrackKind::Subtitle,
+        media::kLocalProfileScope);
+    REQUIRE(stored != nullptr);
+    CHECK(*stored == subtitlePref);
+    CHECK(stored->stableTrackId == "sub-9");
+
+    // Reset writes the default overrides back while keeping the track record.
+    media::TrackPreference reset = *stored;
+    reset.subtitleDelayMs = 0;
+    reset.subtitleSizeIndex = 1;
+    reset.subtitleOffset = 0;
+    reset.subtitleBackground = 1;
+    REQUIRE(loaded.recordPreference(reset));
+    REQUIRE(loaded.savePreferences(preferencesPath, error));
+    media::LibraryStore afterReset;
+    REQUIRE(afterReset.load(tmp.file(), error));
+    REQUIRE(afterReset.loadPreferences(preferencesPath, error));
+    const media::TrackPreference* kept = afterReset.findPreference(
+        reset.mediaId, reset.sourceId, media::TrackKind::Subtitle, media::kLocalProfileScope);
+    REQUIRE(kept != nullptr);
+    CHECK(kept->stableTrackId == "sub-9");
+    CHECK(kept->subtitleDelayMs == 0);
+    CHECK(kept->subtitleSizeIndex == 1);
+
+    // Out-of-range overrides are refused before they can poison the sidecar.
+    media::TrackPreference bad = reset;
+    bad.subtitleDelayMs = 10'001;
+    CHECK_FALSE(afterReset.recordPreference(bad));
+    bad = reset;
+    bad.subtitleSizeIndex = 5;
+    CHECK_FALSE(afterReset.recordPreference(bad));
+    bad = reset;
+    bad.subtitleOffset = 3;
+    CHECK_FALSE(afterReset.recordPreference(bad));
+    bad = reset;
+    bad.subtitleBackground = -1;
+    CHECK_FALSE(afterReset.recordPreference(bad));
+}

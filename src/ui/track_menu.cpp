@@ -143,6 +143,16 @@ void TrackMenu::apply() {
             row.streamIndex};
         entries_.push_back(std::move(entry));
     }
+    if (subtitles) {
+        // The options row follows every track: a viewer can reach Delay, Size,
+        // Offset, Background and Reset from the Subtitles pane without adding a
+        // dead row to audio or claiming to open a sheet that did not exist.
+        Entry options;
+        options.text = "Subtitles options";
+        options.choosable = true;
+        options.choice = TrackMenuResult{TrackMenuResult::Kind::SubtitleOptions, -1};
+        entries_.push_back(std::move(options));
+    }
     rowIds_.reserve(entries_.size());
     for (std::size_t i = 0; i < entries_.size(); ++i)
         rowIds_.push_back(std::string(kRowPrefix) + std::to_string(i));

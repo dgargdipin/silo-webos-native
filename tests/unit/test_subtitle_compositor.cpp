@@ -122,6 +122,8 @@ TEST_CASE("subtitle compositor: styled ass top and bottom cues produce different
     REQUIRE(fixture.compositor.addTextChunk(bottom, fixture.error, fixture.detail));
     REQUIRE(fixture.compositor.addTextChunk(top, fixture.error, fixture.detail));
 
+    CHECK(fixture.compositor.controls().delayMs == 0);
+    CHECK(fixture.compositor.authoredStyle());
     const player::SubtitleFrame bottomFrame = fixture.compositor.render(1000000000);
     const player::SubtitleFrame topFrame = fixture.compositor.render(5000000000);
 
@@ -458,6 +460,123 @@ TEST_CASE("subtitle compositor: a cue is positioned for the display canvas") {
     CHECK(frame.width < kDisplayWidth);
     CHECK(frame.height < kDisplayHeight / 2);
     CHECK(frame.width * frame.height < kDisplayWidth * kDisplayHeight / 4);
+}
+
+
+TEST_CASE("subtitle compositor: positive delay displays plain and bitmap cues later") {
+    const std::string header = assHeader("DejaVu Sans");
+    (void)header;
+    player::SubtitleCompositor text;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    REQUIRE(text.open(Fixture::openConfig(), error, detail));
+    text.addFont("DejaVuSans.ttf", readFixture("DejaVuSans.ttf"));
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,DELAYCUE", 1000, 1000};
+    REQUIRE(text.addTextChunk(cue, error, detail));
+    REQUIRE(text.render(1000000000).visible);
+    player::SubtitleControls controls;
+    controls.delayMs = 200;
+    text.setControls(controls);
+    CHECK_FALSE(text.render(1000000000).visible);
+    CHECK_FALSE(text.render(1199000000).visible);
+    const player::SubtitleFrame shifted = text.render(1200000000);
+    REQUIRE(shifted.visible);
+    CHECK(shifted.cueStartMs == 1200);
+    CHECK(shifted.cueEndMs == 2200);
+
+    player::SubtitleCompositor bitmap;
+    REQUIRE(bitmap.open(Fixture::openConfig(), error, detail));
+    REQUIRE(bitmap.addBitmapCue(solidRect(10, 10, 20, 10, 0, 255, 0, 1000, 1000), error,
+                                detail));
+    REQUIRE(bitmap.render(1000000000).visible);
+    bitmap.setControls(controls);
+    CHECK_FALSE(bitmap.render(1000000000).visible);
+    const player::SubtitleFrame late = bitmap.render(1200000000);
+    REQUIRE(late.visible);
+    CHECK(late.cueStartMs == 1200);
+    CHECK(late.cueEndMs == 2200);
+    CHECK(late.x == 10);
+    CHECK(late.y == 10);
+}
+
+TEST_CASE("subtitle compositor: plain dialogue honours size, offset and background") {
+    player::SubtitleCompositor compositor;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    REQUIRE(compositor.open(Fixture::openConfig(), error, detail));
+    compositor.addFont("DejaVuSans.ttf", readFixture("DejaVuSans.ttf"));
+    player::SubtitleTextChunk cue{"0,0,Default,,0,0,0,,PLAIN DIALOGUE", 0, 3000};
+    REQUIRE(compositor.addTextChunk(cue, error, detail));
+    const player::SubtitleFrame base = compositor.render(1000000000);
+    REQUIRE(base.visible);
+
+    player::SubtitleControls larger;
+    larger.sizeIndex = 4; // 77 px at 1080 reference
+    larger.offset = player::SubtitleOffset::Top;
+    larger.background = player::SubtitleBackground::Box;
+    compositor.setControls(larger);
+    const player::SubtitleFrame changed = compositor.render(1000000000);
+    REQUIRE(changed.visible);
+    CHECK(changed.height > base.height);
+    CHECK(changed.y < base.y);
+    CHECK(opaquePixels(changed) > opaquePixels(base));
+
+    player::SubtitleControls none = larger;
+    none.background = player::SubtitleBackground::None;
+    compositor.setControls(none);
+    const player::SubtitleFrame bare = compositor.render(1000000000);
+    REQUIRE(bare.visible);
+    CHECK(bare.rgba != changed.rgba);
+    CHECK(opaquePixels(changed) > opaquePixels(bare));
+
+    // Lower third sits above Bottom but below Top.
+    player::SubtitleControls lower;
+    lower.offset = player::SubtitleOffset::LowerThird;
+    compositor.setControls(lower);
+    const player::SubtitleFrame middle = compositor.render(1000000000);
+    REQUIRE(middle.visible);
+    CHECK(middle.y < base.y);
+    CHECK(middle.y > changed.y);
+}
+
+TEST_CASE("subtitle compositor: authored ASS sign keeps placement and size; delay still shifts") {
+    const std::string header = assHeader("DejaVu Sans");
+    Fixture fixture(header);
+    // Dialogue and a positioned sign share one authored style record.
+    player::SubtitleTextChunk dialogue{"0,0,Default,,0,0,0,,DIALOGUE", 1000, 2000};
+    player::SubtitleTextChunk sign{"1,0,Default,,0,0,0,,{\\pos(80,60)}SIGN", 1000, 2000};
+    REQUIRE(fixture.compositor.addTextChunk(dialogue, fixture.error, fixture.detail));
+    REQUIRE(fixture.compositor.addTextChunk(sign, fixture.error, fixture.detail));
+    CHECK(fixture.compositor.authoredStyle());
+
+    const player::SubtitleFrame before = fixture.compositor.render(1500000000);
+    REQUIRE(before.visible);
+    player::SubtitleControls overrides;
+    overrides.sizeIndex = 4;
+    overrides.offset = player::SubtitleOffset::Top;
+    overrides.background = player::SubtitleBackground::Box;
+    fixture.compositor.setControls(overrides);
+    const player::SubtitleFrame after = fixture.compositor.render(1500000000);
+    REQUIRE(after.visible);
+    // Authored style/pixels are untouched by the disabled style overrides.
+    CHECK(after.x == before.x);
+    CHECK(after.y == before.y);
+    CHECK(after.width == before.width);
+    CHECK(after.height == before.height);
+    CHECK(after.rgba == before.rgba);
+
+    // Delay is a timing shift and is honoured for authored ASS too.
+    overrides.delayMs = 200;
+    fixture.compositor.setControls(overrides);
+    CHECK_FALSE(fixture.compositor.render(1050000000).visible);
+    const player::SubtitleFrame delayed = fixture.compositor.render(1300000000);
+    REQUIRE(delayed.visible);
+    CHECK(delayed.cueStartMs == 1200);
+    CHECK(delayed.cueEndMs == 3200);
+    CHECK(delayed.x == before.x);
+    CHECK(delayed.y == before.y);
+    CHECK(delayed.width == before.width);
+    CHECK(delayed.height == before.height);
 }
 
 #endif // SILO_HAVE_LIBASS

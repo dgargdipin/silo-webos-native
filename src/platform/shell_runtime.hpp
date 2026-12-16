@@ -230,6 +230,10 @@ public:
     // opens Detail for that saved/library source. Never starts a version.
     bool openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                ui::FrameTime now);
+    // True when openVersionsForSource can show a version list for this exact
+    // source. A direct-source attempt with no saved/library entry returns
+    // false so recovery offers an honest Back instead of a fake Versions action.
+    bool hasVersionsForSource(const std::string& sourceId, const std::string& uri) const;
     // Committed UTF-8 text from a platform keyboard (LG IME). Only the Search
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.

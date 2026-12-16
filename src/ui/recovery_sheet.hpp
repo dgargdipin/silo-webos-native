@@ -26,8 +26,18 @@ public:
     static constexpr std::string_view kVersionsId = "recovery-versions";
     static constexpr std::string_view kBackId = "recovery-back";
 
+    // Which actions the sheet actually offers. Refill timeout offers all three;
+    // a refused Dolby Vision P7 start offers only Versions (when alternatives
+    // exist) and Back, never a fake Retry.
+    struct Actions {
+        bool retry = true;
+        bool versions = true;
+        bool back = true;
+    };
     RecoverySheet(std::string title, std::string reason, std::string reasonCode,
                   FrameTime now);
+    RecoverySheet(std::string title, std::string reason, std::string reasonCode,
+                  FrameTime now, Actions actions);
 
     const Element& root() const { return root_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
@@ -40,6 +50,7 @@ private:
     std::string title_;
     std::string reason_;
     std::string reasonCode_;
+    Actions actions_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

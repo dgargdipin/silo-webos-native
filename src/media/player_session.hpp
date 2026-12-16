@@ -262,6 +262,14 @@ public:
     bool selectSubtitle(int streamIndex);
     bool disableSubtitles();
     const player::SelectionResult& subtitleSelection() const { return subtitleSelection_; }
+    // P0-9 subtitle controls. Delay/size/offset/background are applied through
+    // the subtitle worker; Reset clears overrides while the selected track
+    // stays untouched. Controls requested before a track is selected are kept
+    // and handed to the service when it is created.
+    bool setSubtitleControls(const player::SubtitleControls& controls);
+    const player::SubtitleControls& subtitleControls() const { return subtitleControls_; }
+    bool subtitleStyleSupported() const;
+    std::string subtitleStyleReason() const;
     // Audio selection is a transaction over the running attempt, not a flag:
     // the candidate is qualified through planPlaybackRoute (an unsupported one
     // is refused and the audio that was playing keeps playing), the pipeline is
@@ -337,6 +345,7 @@ private:
     std::unique_ptr<player::SubtitleService> subtitle_;
     std::function<void(const player::SubtitleFrame&)> subtitleOverlaySink_;
     player::SelectionResult subtitleSelection_;
+    player::SubtitleControls subtitleControls_;
     player::AudioSelectionResult audioSelection_;
 };
 

@@ -173,6 +173,14 @@ struct PlayerBinding {
     std::function<bool(int streamIndex, std::string& error)> selectAudio;
     std::function<bool(int streamIndex, std::string& error)> selectSubtitle;
     std::function<bool(std::string& error)> disableSubtitles;
+    // P0-9 subtitle controls: current values and whether the active renderer
+    // can honour style overrides (Size/Offset/Background). Absent on a stub
+    // binding: the application keeps its own values and treats a selected
+    // simple text track as supporting style overrides.
+    std::function<player::SubtitleControls()> subtitleControls;
+    std::function<bool()> subtitleStyleSupported;
+    std::function<std::string()> subtitleStyleReason;
+    std::function<bool(const player::SubtitleControls&, std::string& error)> applySubtitleControls;
     // The attempt's evidence, live or the retained terminal record.
     std::function<std::string()> evidence;
 };
@@ -430,6 +438,10 @@ private:
     void resetPreferenceTracking();
     void evaluateTrackPreferences();
     void applyRestoredSubtitle();
+    void applyRestoredSubtitleControls();
+    void syncSubtitleOptionsModel();
+    bool saveSubtitleControlsPreference(ui::FrameTime now);
+    void attachSubtitleControls(media::TrackPreference& preference) const;
     void syncPendingAudioPreference(ui::FrameTime now);
     bool observedPlaying() const;
     void saveTrackPreference(media::TrackPreference preference);
@@ -491,6 +503,10 @@ private:
     int restoredAudioIndex_ = -1;
     std::optional<int> restoredSubtitleTarget_;
     bool subtitleRestorePending_ = false;
+    std::optional<player::SubtitleControls> restoredSubtitleControls_;
+    player::SubtitleControls subtitleControls_;
+    bool subtitleControlsRestorePending_ = false;
+    bool subtitleControlsSavePending_ = false;
     bool audioPreferenceNoticeShown_ = false;
     bool subtitlePreferenceNoticeShown_ = false;
     // Captured when the start is admitted (TransportAccepted), committed only

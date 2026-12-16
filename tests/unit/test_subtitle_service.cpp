@@ -1259,3 +1259,100 @@ TEST_CASE("the published rect matches the composited bbox") {
 }
 
 #endif // SILO_HAVE_FFMPEG && SILO_HAVE_LIBASS
+
+
+TEST_CASE("subtitle service: P0-9 controls are published, clamped and keep the track on reset") {
+    ScriptedSubtitleIo io;
+    player::SubtitleService service(io, serviceConfig());
+    const player::AttemptKey key{41, 1, 0};
+    player::SubtitleControls requested;
+    requested.delayMs = 250; // normalized to 300 (100 ms steps)
+    requested.sizeIndex = 9;
+    requested.offset = player::SubtitleOffset::Top;
+    requested.background = player::SubtitleBackground::Box;
+    REQUIRE(service.setControls(requested));
+    player::SelectionResult selection;
+    REQUIRE(service.select(key, bitmapTrack(2), selection));
+    REQUIRE(waitUntil([&] { return service.state().selected == 2; }, 5000ms));
+    player::SubtitleService::State state = service.state();
+    CHECK(state.controls.delayMs == 300);
+    CHECK(state.controls.sizeIndex == 4);
+    CHECK(state.controls.sizePx() == 77);
+    CHECK(state.controls.offset == player::SubtitleOffset::Top);
+    CHECK(state.controls.background == player::SubtitleBackground::Box);
+    // A bitmap track's pixels are authored: style rows are disabled with a
+    // visible reason, while Delay and Reset remain available.
+    CHECK_FALSE(state.styleControlsSupported);
+    CHECK(state.styleControlsReason.find("Bitmap") != std::string::npos);
+
+    const nlohmann::json published =
+        nlohmann::json::parse(player::subtitleStateJson(state));
+    CHECK(published["controls"]["delayMs"] == 300);
+    CHECK(published["controls"]["sizePx"] == 77);
+    CHECK(published["controls"]["offset"] == "top");
+    CHECK(published["controls"]["background"] == "box");
+    CHECK(published["controls"]["styleSupported"] == false);
+    CHECK(published["controls"]["styleReason"].get<std::string>().find("Bitmap") !=
+          std::string::npos);
+
+    // Reset clears every override but keeps the selected track running.
+    player::SubtitleControls reset;
+    REQUIRE(service.setControls(reset));
+    REQUIRE(waitUntil(
+        [&] { return service.state().controls.delayMs == 0; }, 5000ms));
+    state = service.state();
+    CHECK(state.controls == player::SubtitleControls{});
+    CHECK(state.selected == 2);
+    CHECK(state.backend == "bitmap");
+    service.stop();
+}
+
+TEST_CASE("subtitle service: authored ASS keeps style rows disabled; plain text supports them") {
+    {
+        const std::string path = fixture("spike-subs.mkv");
+        REQUIRE_FALSE(path.empty());
+        Harness harness;
+        REQUIRE(harness.open(path, 142));
+        REQUIRE(harness.subtitle >= 0);
+        player::SubtitleService service(harness.worker, serviceConfig());
+        player::SelectionResult result;
+        REQUIRE(service.select(harness.key,
+                               *streamOf(*harness.media, player::StreamKind::Subtitle), result));
+        REQUIRE(harness.prepare());
+        REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
+        player::SubtitleService::State state = service.state();
+        CHECK_FALSE(state.styleControlsSupported);
+        CHECK(state.styleControlsReason.find("Authored ASS") != std::string::npos);
+        // Delay works for authored ASS and Reset keeps the selected subs.
+        player::SubtitleControls delay;
+        delay.delayMs = 100;
+        REQUIRE(service.setControls(delay));
+        REQUIRE(waitUntil([&] { return service.state().controls.delayMs == 100; }, 5000ms));
+        CHECK(service.state().selected == harness.subtitle);
+        REQUIRE(service.setControls(player::SubtitleControls{}));
+        REQUIRE(waitUntil([&] { return service.state().controls.delayMs == 0; }, 5000ms));
+        CHECK(service.state().selected == harness.subtitle);
+        service.stop();
+        harness.worker.close(harness.key);
+        CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+    }
+    {
+        const std::string path = fixture("spike-webvtt.mkv");
+        REQUIRE_FALSE(path.empty());
+        Harness harness;
+        REQUIRE(harness.open(path, 143));
+        REQUIRE(harness.subtitle >= 0);
+        player::SubtitleService service(harness.worker, serviceConfig());
+        player::SelectionResult result;
+        REQUIRE(service.select(harness.key,
+                               *streamOf(*harness.media, player::StreamKind::Subtitle), result));
+        REQUIRE(harness.prepare());
+        REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
+        const player::SubtitleService::State state = service.state();
+        CHECK(state.styleControlsSupported);
+        CHECK(state.styleControlsReason.empty());
+        service.stop();
+        harness.worker.close(harness.key);
+        CHECK(harness.worker.waitClosed(harness.key, 10000ms));
+    }
+}

@@ -88,6 +88,13 @@ struct TrackPreference {
     std::string titleHint;
     bool explicitOff = false;
     uint64_t selectionRevision = 0;
+    // P0-9 subtitle controls for this profile/edition. Defaults are the
+    // built-in style; Reset writes them back while keeping the track fields.
+    // Stored in the same preference sidecar; old builds ignore the extra keys.
+    int subtitleDelayMs = 0;
+    int subtitleSizeIndex = 1;
+    int subtitleOffset = 0;     // 0 Bottom, 1 Lower third, 2 Top
+    int subtitleBackground = 1; // 0 Box, 1 Shadow, 2 None
     bool operator==(const TrackPreference&) const = default;
 };
 

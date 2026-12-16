@@ -32,16 +32,22 @@ std::optional<ui::RemoteKey> RemoteInput::onKey(std::uint32_t evdevCode, bool pr
         const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(now - okDownAt_);
         return held.count() >= kLongPressMs ? ui::RemoteKey::LongPress : ui::RemoteKey::Enter;
     }
-    if (!pressed) return std::nullopt; // arrows/back act on press only
+    const bool backCode = evdevCode == KEY_BACK || evdevCode == KEY_ESC || evdevCode == KEY_EXIT;
+    if (backCode) {
+        if (!pressed) {
+            backDown_ = false;
+            return std::nullopt;
+        }
+        if (backDown_) return std::nullopt; // key repeat: one physical Back only
+        backDown_ = true;
+        return ui::RemoteKey::Back;
+    }
+    if (!pressed) return std::nullopt; // arrows act on press only
     switch (evdevCode) {
         case KEY_UP: return ui::RemoteKey::Up;
         case KEY_DOWN: return ui::RemoteKey::Down;
         case KEY_LEFT: return ui::RemoteKey::Left;
         case KEY_RIGHT: return ui::RemoteKey::Right;
-        case KEY_BACK:
-        case KEY_ESC:
-        case KEY_EXIT: // some remotes send the TV's exit key for Back
-            return ui::RemoteKey::Back;
         default: return std::nullopt;
     }
 }
@@ -49,6 +55,7 @@ std::optional<ui::RemoteKey> RemoteInput::onKey(std::uint32_t evdevCode, bool pr
 void RemoteInput::reset() {
     okDown_ = false;
     okDownAt_ = {};
+    backDown_ = false;
 }
 
 } // namespace platform

@@ -35,7 +35,12 @@ Element button(std::string id, std::string text) {
 
 RecoverySheet::RecoverySheet(std::string title, std::string reason, std::string reasonCode,
                              FrameTime now)
-    : title_(std::move(title)), reason_(std::move(reason)), reasonCode_(std::move(reasonCode)) {
+    : RecoverySheet(std::move(title), std::move(reason), std::move(reasonCode), now, Actions{}) {}
+
+RecoverySheet::RecoverySheet(std::string title, std::string reason, std::string reasonCode,
+                             FrameTime now, Actions actions)
+    : title_(std::move(title)), reason_(std::move(reason)), reasonCode_(std::move(reasonCode)),
+      actions_(actions) {
     build();
     animator_.reset(focus_.focusedId());
     (void)now;
@@ -65,21 +70,23 @@ void RecoverySheet::build() {
     panel.children.push_back(label(std::string(kTitleId), title_, 52));
     panel.children.push_back(label(std::string(kReasonId), reason_, 40));
     panel.children.push_back(label(std::string(kReasonCodeId), reasonCode_, 28));
-    panel.children.push_back(button(std::string(kRetryId), "Retry"));
-    panel.children.push_back(button(std::string(kVersionsId), "Versions"));
-    panel.children.push_back(button(std::string(kBackId), "Back"));
+    if (actions_.retry) panel.children.push_back(button(std::string(kRetryId), "Retry"));
+    if (actions_.versions) panel.children.push_back(button(std::string(kVersionsId), "Versions"));
+    if (actions_.back) panel.children.push_back(button(std::string(kBackId), "Back"));
     root_.children.push_back(std::move(panel));
 
     graph_ = FocusGraph{};
-    graph_.landingOrder = {std::string(kRetryId), std::string(kVersionsId),
-                           std::string(kBackId)};
+    if (actions_.retry) graph_.landingOrder.push_back(std::string(kRetryId));
+    if (actions_.versions) graph_.landingOrder.push_back(std::string(kVersionsId));
+    if (actions_.back) graph_.landingOrder.push_back(std::string(kBackId));
     for (std::size_t i = 0; i < graph_.landingOrder.size(); ++i) {
         if (i > 0) graph_.neighbors[graph_.landingOrder[i]].up = graph_.landingOrder[i - 1];
         if (i + 1 < graph_.landingOrder.size())
             graph_.neighbors[graph_.landingOrder[i]].down = graph_.landingOrder[i + 1];
     }
     solveLayout(root_, LayoutConstraints{theme::kCanvasWidth, theme::kCanvasHeight});
-    focus_.restore(root_, graph_, std::string(kRetryId));
+    focus_.restore(root_, graph_, graph_.landingOrder.empty() ? std::string()
+                                                              : graph_.landingOrder.front());
 }
 
 RecoverySheet::Choice RecoverySheet::handleKey(RemoteKey key, FrameTime now) {

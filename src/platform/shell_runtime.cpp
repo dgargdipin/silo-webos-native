@@ -686,6 +686,40 @@ bool ShellRuntime::openSearch() {
     return true;
 }
 
+bool ShellRuntime::hasVersionsForSource(const std::string& sourceId,
+                                       const std::string& uri) const {
+    if (uri.empty()) return false;
+    if (route_ == "detail")
+        for (const media::MediaSource& source : detailSources_)
+            if (source.uri == uri) return true;
+    std::string itemId;
+    if (library_) {
+        const std::string redacted = media::redactUri(uri);
+        for (const media::LibraryEntry& entry : library_->entries()) {
+            if (!sourceId.empty() && entry.sourceId == sourceId) {
+                itemId = entry.id;
+                break;
+            }
+        }
+        if (itemId.empty())
+            for (const media::LibraryEntry& entry : library_->entries()) {
+                if (entry.sourceUri == redacted || entry.sourceUri == uri) {
+                    itemId = entry.id;
+                    break;
+                }
+            }
+    }
+    if (itemId.empty())
+        for (const media::MediaSource& source : sourcesModel_.sources())
+            if (source.uri == uri) {
+                itemId = source.uri;
+                break;
+            }
+    if (itemId.empty()) return false;
+    const std::optional<DetailBuild> built = buildDetail(itemId);
+    return built && !built->model.versions.empty();
+}
+
 bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                          ui::FrameTime now) {
     pendingOpen_.reset();

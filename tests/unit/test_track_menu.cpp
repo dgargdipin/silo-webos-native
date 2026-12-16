@@ -168,12 +168,12 @@ TEST_CASE("TrackMenu: the subtitles menu offers Off before every track") {
     menu.update(subtitleModel(rows, /*activeIndex=*/1));
     menu.open();
 
-    // Row 0 is Off, then the file's tracks: the dead "Subtitle settings" row
-    // is gone, so nothing follows the last track.
+    // Row 0 is Off, then the file's tracks, then the Subtitles options entry.
     CHECK(rowText(menu, 0) == "Off");
     CHECK(rowText(menu, 1) == "English - SRT");
     CHECK(rowText(menu, 2) == "* English - ASS"); // activeIndex 1 is rows[1]
-    CHECK_FALSE(hasRow(menu, 3));
+    CHECK(rowText(menu, 3) == "Subtitles options");
+    CHECK_FALSE(hasRow(menu, 4));
     CHECK(ui::findElement(menu.root(), rowId(4)) == nullptr);
     CHECK(menu.focusedRow() == 2); // opens on the subtitle being shown
 
@@ -371,4 +371,21 @@ TEST_CASE("TrackMenu: opening lands focus on the row that is playing") {
         /*activeIndex=*/0));
     refusedActive.open();
     CHECK(refusedActive.focusedRow() == 1);
+}
+
+
+TEST_CASE("TrackMenu: the Subtitles options row reports the settings action") {
+    ui::TrackMenu menu;
+    menu.update(subtitleModel({audio(3, "English", "SRT")}, /*activeIndex=*/0));
+    menu.open();
+    menu.handleKey(ui::RemoteKey::Down, frameAt(0)); // options is row 2
+    CHECK(menu.focusedRow() == 2);
+    const ui::TrackMenuResult result = menu.handleKey(ui::RemoteKey::Enter, frameAt(0));
+    CHECK(result.kind == ui::TrackMenuResult::Kind::SubtitleOptions);
+    CHECK(result.streamIndex == -1);
+    // The audio menu has no options row: a track list there ends at its last row.
+    ui::TrackMenu audioMenu;
+    audioMenu.update(audioModel(englishTracks(1), 0));
+    audioMenu.open();
+    CHECK_FALSE(hasRow(audioMenu, 1));
 }

@@ -40,7 +40,7 @@ struct TrackMenuModel {
 // What the viewer chose. streamIndex is the chosen stream for Audio and
 // Subtitle and -1 for every other kind.
 struct TrackMenuResult {
-    enum class Kind { None, Audio, Subtitle, SubtitlesOff, Back };
+    enum class Kind { None, Audio, Subtitle, SubtitlesOff, SubtitleOptions, Back };
     Kind kind = Kind::None;
     int streamIndex = -1;
 };

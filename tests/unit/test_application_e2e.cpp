@@ -398,14 +398,14 @@ public:
     // The transport's play button, from wherever the chrome left focus: a seek
     // that has no verified position drops the timeline and lands on the row.
     void focusPlay() {
-        if (focus() == "player-hud-track") {
+        // Walk up to the timeline, then down past skip-back to Play.
+        for (int i = 0; i < 10 && focus() != "player-hud-track"; ++i) {
             key(ui::RemoteKey::Up);
             frame();
-            key(ui::RemoteKey::Down);
-            frame();
         }
+        REQUIRE(focus() == "player-hud-track");
         for (int i = 0; i < 4 && focus() != "player-hud-play"; ++i) {
-            key(ui::RemoteKey::Left);
+            key(ui::RemoteKey::Down);
             frame();
         }
         REQUIRE(focus() == "player-hud-play");
@@ -414,10 +414,14 @@ public:
     // The HUD's transport: Enter on the focused play button.
     void togglePause() { key(ui::RemoteKey::Enter); }
 
-    // Up onto the timeline, Right for the HUD's 10 s step: the ordinary seek.
+    // Up past the transport controls onto the timeline, Right for the HUD's
+    // 10 s step: the ordinary seek.
     void seekForward() {
-        key(ui::RemoteKey::Up);
-        frame();
+        for (int i = 0; i < 10 && focus() != "player-hud-track"; ++i) {
+            key(ui::RemoteKey::Up);
+            frame();
+        }
+        REQUIRE(focus() == "player-hud-track");
         key(ui::RemoteKey::Right);
     }
 
@@ -1130,10 +1134,18 @@ TEST_CASE("end to end: exactly one stop per attempt across transitions") {
         REQUIRE(rehearsal.session() != nullptr);
         REQUIRE(rehearsal.attemptsOpened() == 1);
         CHECK(rehearsal.sessionPhase() == media::SessionPhase::Opening);
-        // Back while the attempt owns the plane but has not played: the open is
-        // abandoned, and its late inventory cannot revive it.
+        // Each physical Back dismisses one visible layer (probing chrome, then
+        // any chrome the probe published) and leaves exactly one teardown; a
+        // late probe answer can never revive an abandoned attempt.
+        REQUIRE(rehearsal.app().hud() != nullptr);
+        CHECK(rehearsal.app().hud()->visible());
         rehearsal.key(ui::RemoteKey::Back);
         rehearsal.frame();
+        CHECK(rehearsal.teardowns() == 0);
+        for (int i = 0; i < 4 && rehearsal.session() != nullptr; ++i) {
+            rehearsal.key(ui::RemoteKey::Back);
+            rehearsal.frame();
+        }
         CHECK(rehearsal.session() == nullptr);
         CHECK(rehearsal.teardowns() == 1);
         CHECK(rehearsal.producerOpens() == 1);
@@ -1347,7 +1359,10 @@ TEST_CASE("end to end: the choosers reach the session and report back") {
     CHECK(sawSubtitles);
     CHECK_FALSE(sawSource);
 
-    // Right onto Audio, Enter: the menu shows the streams the probe published.
+    // Right past skip-forward onto Audio, Enter: the menu shows the streams
+    // the probe published.
+    rehearsal.key(ui::RemoteKey::Right);
+    rehearsal.frame();
     rehearsal.key(ui::RemoteKey::Right);
     rehearsal.frame();
     REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-audio");
@@ -1455,8 +1470,10 @@ TEST_CASE("a switch never produces a user stop or retires the checkpoint") {
     const int teardowns = rehearsal.teardowns();
     const int opens = rehearsal.producerOpens();
 
-    // Right onto Audio, Enter, down to the second track, Enter: the switch the
-    // viewer asked for.
+    // Right past skip-forward onto Audio, Enter, down to the second track,
+    // Enter: the switch the viewer asked for.
+    rehearsal.key(ui::RemoteKey::Right);
+    rehearsal.frame();
     rehearsal.key(ui::RemoteKey::Right);
     rehearsal.frame();
     REQUIRE(rehearsal.app().hud()->focusedId() == "player-hud-audio");

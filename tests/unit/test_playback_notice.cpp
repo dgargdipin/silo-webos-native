@@ -236,7 +236,8 @@ struct Scene {
     // Right from the transport lands on Audio; Enter opens the chooser, Down
     // moves to the second stream, Enter chooses it.
     void chooseSecondAudio() {
-        press(ui::RemoteKey::Right);
+        press(ui::RemoteKey::Right); // skip-forward
+        press(ui::RemoteKey::Right); // audio
         REQUIRE(app->hud()->focusedId() == "player-hud-audio");
         press(ui::RemoteKey::Enter);
         REQUIRE(app->snapshot().state.ui.hudMenu == "audio");
@@ -278,7 +279,7 @@ TEST_CASE("playback notice: a refusal survives the chooser closing and reaches t
     CHECK(player["notice"]["ageMs"].get<std::int64_t>() >= 0);
 
     // Hide the chrome by idle: the notice is still painted by the overlay.
-    scene.advance(4000);
+    scene.advance(6000);
     REQUIRE(scene.app->hud() != nullptr);
     CHECK_FALSE(scene.app->hud()->visible());
     CHECK(findNoticeElement(*scene.app, "playback-notice") != nullptr);
@@ -338,6 +339,7 @@ TEST_CASE("playback notice: a new attempt clears the previous notice") {
 
     // A fresh notice names the new attempt, never the old one.
     scene.player.refusalReason = "audio track 3 is not the routed one";
+    scene.press(ui::RemoteKey::Right);
     scene.press(ui::RemoteKey::Right);
     REQUIRE(scene.app->hud()->focusedId() == "player-hud-audio");
     scene.press(ui::RemoteKey::Enter);
@@ -402,7 +404,9 @@ TEST_CASE("playback notice: an unproven subtitle selection publishes no success"
     Scene scene("subtitle-fact");
     scene.openAndPlay();
     scene.player.admitUnprovenSubtitle = true;
-    // Right twice lands on Subtitles, Enter opens, Down reaches the stream.
+    // Right past skip-forward, audio and onto Subtitles, Enter opens, Down
+    // reaches the stream.
+    scene.press(ui::RemoteKey::Right);
     scene.press(ui::RemoteKey::Right);
     scene.press(ui::RemoteKey::Right);
     REQUIRE(scene.app->hud()->focusedId() == "player-hud-subtitles");
@@ -460,6 +464,7 @@ TEST_CASE("playback notice: restored needs proof and a persistent failure outran
     CHECK(scene.app->playbackNotice()->reasonCode == "audio_switch_failed");
     CHECK(scene.app->playbackNotice()->text.find("restored") == std::string::npos);
 
+    scene.press(ui::RemoteKey::Right); // skip-forward
     scene.press(ui::RemoteKey::Right); // Audio control
     scene.press(ui::RemoteKey::Right); // Subtitles control
     REQUIRE(scene.app->hud()->focusedId() == "player-hud-subtitles");

@@ -446,11 +446,17 @@ void Application::resetPreferenceTracking() {
     pendingAudioPreference_ = PendingAudioPreference{};
     preferenceAudio_ = PreferenceEvidence{};
     preferenceSubtitle_ = PreferenceEvidence{};
+    restoredSubtitleControls_.reset();
+    subtitleControlsRestorePending_ = false;
 }
 
 void Application::evaluateTrackPreferences() {
     preferenceAudio_ = PreferenceEvidence{};
     preferenceSubtitle_ = PreferenceEvidence{};
+    restoredSubtitleControls_.reset();
+    subtitleControlsRestorePending_ = false;
+    subtitleControls_ = player::SubtitleControls{};
+    subtitleControlsSavePending_ = false;
     audioChoiceOwed_ = probe_.audioChoiceRequired;
     audioChoiceReason_.clear();
     audioChoiceReasonText_.clear();
@@ -574,6 +580,16 @@ void Application::evaluateTrackPreferences() {
             preferenceSubtitle_.restored = true;
             preferenceSubtitle_.reason = match.reason;
             preferenceSubtitle_.explicitOff = savedSubtitle->explicitOff;
+            player::SubtitleControls restored;
+            restored.delayMs = savedSubtitle->subtitleDelayMs;
+            restored.sizeIndex = savedSubtitle->subtitleSizeIndex;
+            restored.offset = static_cast<player::SubtitleOffset>(
+                std::clamp(savedSubtitle->subtitleOffset, 0, 2));
+            restored.background = static_cast<player::SubtitleBackground>(
+                std::clamp(savedSubtitle->subtitleBackground, 0, 2));
+            restored.normalize();
+            restoredSubtitleControls_ = restored;
+            subtitleControlsRestorePending_ = true;
         } else {
             preferenceSubtitle_.restored = false;
             preferenceSubtitle_.reason =
@@ -756,6 +772,71 @@ void Application::applyRestoredSubtitle() {
         preferenceSubtitle_.restored = false;
         preferenceSubtitle_.reason = "restore-refused";
     }
+}
+
+void Application::applyRestoredSubtitleControls() {
+    if (!subtitleControlsRestorePending_) return;
+    subtitleControlsRestorePending_ = false;
+    if (!restoredSubtitleControls_) return;
+    if (restoredSubtitleTarget_ && *restoredSubtitleTarget_ < 0) return;
+    player::SubtitleControls next = *restoredSubtitleControls_;
+    next.normalize();
+    std::string error;
+    bool ok = true;
+    if (player_.applySubtitleControls) ok = player_.applySubtitleControls(next, error);
+    if (ok) subtitleControls_ = next;
+}
+
+void Application::attachSubtitleControls(media::TrackPreference& preference) const {
+    preference.subtitleDelayMs = subtitleControls_.delayMs;
+    preference.subtitleSizeIndex = subtitleControls_.sizeIndex;
+    preference.subtitleOffset = static_cast<int>(subtitleControls_.offset);
+    preference.subtitleBackground = static_cast<int>(subtitleControls_.background);
+}
+
+void Application::syncSubtitleOptionsModel() {
+    if (!hud_) return;
+    ui::SubtitleOptionsModel model;
+    model.controls = subtitleControls_;
+    const player::SelectionResult selection =
+        player_.subtitleSelection ? player_.subtitleSelection() : player::SelectionResult{};
+    const bool trackActive = selection.appliedKnown && selection.applied >= 0;
+    if (player_.subtitleStyleSupported) {
+        model.styleSupported = player_.subtitleStyleSupported();
+        model.styleReason = player_.subtitleStyleReason ? player_.subtitleStyleReason() : "";
+        if (!model.styleSupported && model.styleReason.empty())
+            model.styleReason = "Active renderer cannot change subtitle style";
+    } else if (trackActive) {
+        // A simple binding without a capability callback: a selected text track
+        // is treated as able to honour the built-in style (test doubles).
+        model.styleSupported = true;
+        model.styleReason.clear();
+    } else {
+        model.styleSupported = false;
+        model.styleReason = "No subtitle track selected";
+    }
+    hud_->setSubtitleOptionsModel(model);
+}
+
+bool Application::saveSubtitleControlsPreference(ui::FrameTime now) {
+    (void)now;
+    if (!observedPlaying() || !player_.subtitleSelection) return false;
+    const player::SelectionResult selection = player_.subtitleSelection();
+    if (!selection.appliedKnown || selection.applied < 0) return false;
+    if (pendingSourceId_.empty() || probe_.resourceIdentity.empty() ||
+        probe_.identityStrength != media::IdentityStrength::Verified)
+        return false;
+    CandidateTrack candidate;
+    if (!candidateForStreamIndex(probe_, player::StreamKind::Subtitle, selection.applied,
+                                 candidate))
+        return false;
+    media::TrackPreference preference = makeStreamPreference(
+        probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity, probe_.identityStrength,
+        media::TrackKind::Subtitle, candidate, selection.revision);
+    attachSubtitleControls(preference);
+    saveTrackPreference(std::move(preference));
+    subtitleControlsSavePending_ = false;
+    return true;
 }
 
 void Application::publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason reason,
@@ -984,12 +1065,13 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
             cancelPending("Cancelled");
             return true;
         case Phase::Probing:
-            // The attempt owns the plane before it plays: Back abandons it and
-            // nothing may reach the list underneath. An open menu (the top
-            // sheet) is dismissed first; a passive notice never blocks Back.
+            // The attempt owns the plane before it plays: Back dismisses the
+            // top sheet, then the visible interactive HUD, then abandons the
+            // attempt. A passive notice never consumes Back.
             if (!back) {
                 applyKeyToPlayer(key, now);
-            } else if (hud_ && (hud_->trackMenu() || hud_->chapterMenu())) {
+            } else if (hud_ && (hud_->visible() || hud_->trackMenu() ||
+                                hud_->chapterMenu() || hud_->subtitleOptions())) {
                 applyKeyToPlayer(key, now);
             } else {
                 cancelPending("Cancelled");
@@ -1018,6 +1100,7 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     // Back ordering lives in PlayerHud/phase handling: the top sheet, then the
     // interactive chrome, then leaving playback. A notice is passive and never
     // consumes Back; it goes away with the surface.
+    syncSubtitleOptionsModel();
     const ui::PlayerHudModel model = currentHudModel();
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
@@ -1134,9 +1217,35 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             return;
         }
         case ui::PlayerHud::Result::Kind::SubtitleSettings:
-            // No subtitle-settings sheet exists yet: the obsolete row is no
-            // longer drawn or focusable, and this action opens nothing.
+            // The HUD opened the options overlay from the Subtitles pane; the
+            // values/capabilities are pushed every frame by syncSubtitleOptionsModel.
+            syncSubtitleOptionsModel();
             return;
+        case ui::PlayerHud::Result::Kind::SubtitleControlsChanged: {
+            player::SubtitleControls next = result.subtitleControls;
+            next.normalize();
+            std::string error;
+            bool ok = true;
+            if (player_.applySubtitleControls)
+                ok = player_.applySubtitleControls(next, error);
+            if (!ok) {
+                const std::string text =
+                    error.empty() ? std::string("Subtitle controls refused")
+                                  : "Subtitle controls refused: " + error;
+                shell_->setSourceStatus(text);
+                publishNotice(PlaybackNoticeKind::Refusal,
+                              classifyCommon(PlaybackNoticeReason::SubtitleRefused, error),
+                              "subtitle.controls", text, now);
+            } else {
+                subtitleControls_ = next;
+                subtitleControlsSavePending_ = true;
+                syncSubtitleOptionsModel();
+                // Persist only once playback is observed and the chosen track is
+                // proven applied; Reset keeps that track and clears only overrides.
+                if (observedPlaying()) saveSubtitleControlsPreference(now);
+            }
+            return;
+        }
         case ui::PlayerHud::Result::Kind::Back:
             // The HUD was hidden, so Back leaves playback. The attempt's teardown
             // runs on its own thread: Back returns now and the frame loop keeps
@@ -1160,6 +1269,8 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     dismissNotice();
     resetNoticeTracking();
     resetPreferenceTracking();
+    subtitleControls_ = player::SubtitleControls{};
+    subtitleControlsSavePending_ = false;
     const PlayerBinding::OpenState state = player_.open(pendingUri_, window.windowId, error);
     hud_.reset();
     resumePrompt_.reset();
@@ -1191,7 +1302,14 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     // cancelled instead of running against the player's screen.
     shell_->playerInputChanged();
     if (state == PlayerBinding::OpenState::Opened) {
+        // A direct opened attempt still goes through the shared P7 gate before
+        // any playback is admitted; the probe facts are read only for that.
+        probe_ = player_.probe ? player_.probe() : ProbeFacts{};
+        if (hasDolbyVisionProfile7EnhancementLayer() && !dvP7RawRouteAllowed_) {
+            if (refuseUnverifiedDolbyVisionProfile7(now)) return;
+        }
         phase_ = Phase::Playing;
+        dvP7RawRoute_ = hasDolbyVisionProfile7EnhancementLayer() && dvP7RawRouteAllowed_;
         hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
         return;
     }
@@ -1303,17 +1421,40 @@ bool Application::hasDolbyVisionProfile7EnhancementLayer() const {
 
 bool Application::refuseUnverifiedDolbyVisionProfile7(ui::FrameTime now) {
     if (!hasDolbyVisionProfile7EnhancementLayer() || dvP7RawRouteAllowed_) return false;
+    if (startRefused_) return true;
     startRefused_ = true;
+    // The attempt must not stay open holding the producer or its plane while
+    // the viewer decides: refuse and retire it now. Recovery is an interactive
+    // sheet whose Versions action is offered only when the source really has a
+    // reachable version list; a direct source offers only Back.
+    const bool versionsAvailable =
+        shell_ && shell_->hasVersionsForSource(pendingSourceId_, pendingUri_);
+    recoveryReason_ = player::TerminalReason::None;
+    recoveryUri_ = pendingUri_;
+    recoverySourceId_ = pendingSourceId_;
+    recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryPositionNs_.reset();
+    std::string stopError;
+    if (player_.active && player_.active() && player_.stop) player_.stop("Refused", stopError);
     hud_.reset();
     resumePrompt_.reset();
     resumeOfferPending_ = false;
     resume_.offeredPositionNs.reset();
     resume_.decision = "refused";
+    ui::RecoverySheet::Actions actions;
+    actions.retry = false;
+    actions.versions = versionsAvailable;
+    actions.back = true;
+    recoverySheet_ = std::make_unique<ui::RecoverySheet>(
+        "Playback refused", kDolbyVisionP7RefusalText, "dolby_vision_profile7_unverified", now,
+        actions);
+    phase_ = Phase::Recovering;
     shell_->setSourceStatus(kDolbyVisionP7RefusalText);
     publishNotice(PlaybackNoticeKind::Refusal,
                   PlaybackNoticeReason::DolbyVisionProfile7Unverified,
                   "start.dolbyVisionProfile7", kDolbyVisionP7RefusalText, now,
-                  {"Versions", "Back"});
+                  versionsAvailable ? std::vector<std::string>{"Versions", "Back"}
+                                    : std::vector<std::string>{"Back"});
     return true;
 }
 
@@ -1379,13 +1520,22 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
         return true;
     }
     if (!hud_) return true;
+    const bool hadTrackMenu = hud_->trackMenu() != nullptr;
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     if (result.kind == ui::PlayerHud::Result::Kind::AudioTrack) {
         decisionAudioIndex_ = result.streamIndex;
         showStartDecision(now);
         return true;
     }
-    if (!hud_->trackMenu()) {
+    if (result.kind == ui::PlayerHud::Result::Kind::Back) {
+        // The chrome was already hidden, so this Back leaves the start decision.
+        if (resumeOfferPending_)
+            showStartDecision(now);
+        else
+            cancelPending("Cancelled");
+        return true;
+    }
+    if (hadTrackMenu && !hud_->trackMenu()) {
         // The chooser closed without a choice (Back): the resume question, when
         // it is still owed, is the screen to return to; otherwise nothing else
         // may start, so the open is cancelled.
@@ -1395,6 +1545,9 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
             cancelPending("Cancelled");
         return true;
     }
+    // Any other key (hiding the visible chrome, revealing it, opening a sheet,
+    // or moving inside an open one) belongs to the chrome and never cancels the
+    // attempt behind it.
     return true;
 }
 
@@ -1459,6 +1612,7 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
         }
     }
     applyRestoredSubtitle();
+    applyRestoredSubtitleControls();
 }
 int Application::chapterIndexForTarget(std::int64_t targetNs) const {
     if (!chapters_) return -1;
@@ -1535,6 +1689,8 @@ void Application::syncTrackModels(ui::FrameTime now) {
     syncPendingAudioPreference(now);
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Audio));
     hud_->setTrackModel(trackMenuModel(ui::TrackMenuModel::Kind::Subtitle));
+    syncSubtitleOptionsModel();
+    if (subtitleControlsSavePending_) saveSubtitleControlsPreference(now);
     // A subtitle choice is confirmed only when the session publishes it applied
     // and playback itself has been observed as advancing.
     if (subtitleNoticeTarget_ != -2 && player_.subtitleSelection) {
@@ -1571,6 +1727,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
                             probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
                             probe_.identityStrength, media::TrackKind::Subtitle, candidate,
                             selection.revision);
+                        attachSubtitleControls(preference);
                         preferenceSubtitle_.stableTrackId =
                             preference.stableTrackId.empty()
                                 ? std::optional<std::string>{}
@@ -1704,6 +1861,10 @@ void Application::syncTrackModels(ui::FrameTime now) {
 std::string Application::hudMenuName() const {
     if (recoverySheet_) return "recovery";
     if (!hud_) return "none";
+    if (const ui::SubtitleOptions* options = hud_->subtitleOptions()) {
+        (void)options;
+        return "subtitle-options";
+    }
     if (const ui::TrackMenu* tracks = hud_->trackMenu())
         return tracks->model().kind == ui::TrackMenuModel::Kind::Audio ? "audio" : "subtitles";
     if (hud_->chapterMenu()) return "chapters";
@@ -1731,6 +1892,7 @@ void Application::cancelPending(const std::string& status) {
     resumeOfferPending_ = false;
     startRefused_ = false;
     clearRecovery();
+    probe_ = ProbeFacts{};
     retryStartNs_.reset();
     retryUri_.clear();
     retrySourceId_.clear();
@@ -1748,6 +1910,7 @@ void Application::finishAttempt() {
     hud_.reset();
     resumePrompt_.reset();
     clearRecovery();
+    probe_ = ProbeFacts{};
     retryStartNs_.reset();
     retryUri_.clear();
     retrySourceId_.clear();
@@ -1839,7 +2002,12 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 openDecision(now);
                 break;
             }
+            probe_ = player_.probe ? player_.probe() : ProbeFacts{};
+            if (hasDolbyVisionProfile7EnhancementLayer() && !dvP7RawRouteAllowed_) {
+                if (refuseUnverifiedDolbyVisionProfile7(now)) break;
+            }
             phase_ = Phase::Playing;
+            dvP7RawRoute_ = hasDolbyVisionProfile7EnhancementLayer() && dvP7RawRouteAllowed_;
             hud_ = std::make_unique<ui::PlayerHud>(currentHudModel(), now);
             break;
         }
@@ -1962,6 +2130,8 @@ void Application::refreshSnapshot() {
             debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
         if (const ui::TrackMenu* menu = hud_->trackMenu())
             debugapi::appendElementTree(menu->root(), snapshot_.state.elements);
+        if (const ui::SubtitleOptions* options = hud_->subtitleOptions())
+            debugapi::appendElementTree(options->root(), snapshot_.state.elements);
     }
     // The notice is part of the overlay the viewer sees, whether or not the
     // chrome is currently visible.
