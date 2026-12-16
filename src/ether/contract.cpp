@@ -243,6 +243,19 @@ Parsed<AuthSession> parseAuthSession(const std::string& body) {
     return finish(r, std::move(out));
 }
 
+bool PlaybackCapabilities::supportsDirectPlayGrants() const {
+    if (!allowed || installationId.empty() || revision != "ether-playback-v3") {
+        return false;
+    }
+    if (std::find(protocolVersions.begin(), protocolVersions.end(), 3) == protocolVersions.end()) {
+        return false;
+    }
+    if (std::find(features.begin(), features.end(), "ether_direct_play_grants_v1") == features.end()) {
+        return false;
+    }
+    return directPlayGrantsRevision.has_value() && *directPlayGrantsRevision == 1;
+}
+
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) {
     Reader r;
     json doc;
@@ -277,6 +290,32 @@ Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) 
         }
         out.features = needStringArray(r, doc, "features");
         out.deliveries = needStringArray(r, doc, "deliveries");
+        // Additive optional direct_play_grants: {revision: <int>}. Wrong JSON
+        // types are refused like every other field; an unknown revision is
+        // kept for supportsDirectPlayGrants() to reject as unsupported.
+        if (const json* grants = optionalMember(doc, "direct_play_grants"); grants != nullptr) {
+            if (!grants->is_object()) {
+                r.fail(ContractError::WrongType, "\"direct_play_grants\" is not an object");
+            } else {
+                const auto revision = grants->find("revision");
+                if (revision == grants->end()) {
+                    r.fail(ContractError::MissingField, "missing \"direct_play_grants.revision\"");
+                } else if (!revision->is_number_integer() || revision->is_number_float()) {
+                    r.fail(ContractError::WrongType,
+                           "\"direct_play_grants.revision\" is not an integer");
+                } else if (revision->is_number_unsigned()) {
+                    const uint64_t value = revision->get<uint64_t>();
+                    if (value > static_cast<uint64_t>(INT64_MAX)) {
+                        r.fail(ContractError::UnsupportedVersion,
+                               "\"direct_play_grants.revision\" is out of range");
+                    } else {
+                        out.directPlayGrantsRevision = static_cast<int64_t>(value);
+                    }
+                } else {
+                    out.directPlayGrantsRevision = revision->get<int64_t>();
+                }
+            }
+        }
         if (!r.failed() &&
             std::find(out.deliveries.begin(), out.deliveries.end(), "original_http") == out.deliveries.end()) {
             r.fail(ContractError::NotOriginalQuality,

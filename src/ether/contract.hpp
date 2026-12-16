@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -59,6 +60,15 @@ struct PlaybackCapabilities {
     std::vector<int> protocolVersions;
     std::vector<std::string> features;
     std::vector<std::string> deliveries;
+    // Additive optional direct_play_grants: {revision: <int>}. Absent for
+    // legacy servers; present with revision != 1 means grants are unsupported,
+    // never a reason to fall back to playback/start.
+    std::optional<int64_t> directPlayGrantsRevision;
+
+    // True only when the complete frozen v1 grant negotiation is present:
+    // ether-playback-v3, allowed, installation identity, protocol 3,
+    // ether_direct_play_grants_v1 and direct_play_grants.revision == 1.
+    bool supportsDirectPlayGrants() const;
 };
 
 // One card of a Home or library row.
