@@ -16,6 +16,7 @@
 #include <cstring>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -129,14 +130,119 @@ TEST_CASE("adaptive policy: default Auto, Single override and all open guards") 
         CHECK_FALSE(p.shouldOpenLane2(0));
     }
 
-    SUBCASE("sufficient goodput headroom and runway refuses unless need is measured") {
+    SUBCASE("sufficient goodput headroom refuses; genuinely falling runway triggers") {
         AdaptiveTransportPolicy p;
         qualifyPolicy(p, 5.0 * 1024 * 1024); // 10 MiB/s >= 1.25 * 5 MiB/s
         CHECK_FALSE(p.shouldOpenLane2(0));
-        // Falling runway toward low water is an independent trigger.
-        auto c = demandContext(5.0 * 1024 * 1024, 1024 * 1024);
-        c.lowWaterBytes = 2 * 1024 * 1024;
+        // A stable low runway after a reset is not a "falling" trend.
+        auto low = demandContext(5.0 * 1024 * 1024, 1024 * 1024);
+        low.lowWaterBytes = 2 * 1024 * 1024;
+        p.setContext(low);
+        p.observeActiveSlice(2 * kSecNs, 0, 0, 0, 0);
+        CHECK_FALSE(p.shouldOpenLane2(0));
+        // Start high, then fall into low water during eligible active demand:
+        // sustained low-water active time makes the fall genuine.
+        AdaptiveTransportPolicy q;
+        qualifyPolicy(q, 5.0 * 1024 * 1024);
+        auto high = demandContext(5.0 * 1024 * 1024, 32LL * 1024 * 1024);
+        high.lowWaterBytes = 2 * 1024 * 1024;
+        q.setContext(high);
+        q.observeActiveSlice(1000, 0, 0, 0, 0);
+        q.setContext(low);
+        q.observeActiveSlice(1 * kSecNs, 0, 0, 0, kSecNs);
+        CHECK_FALSE(q.shouldOpenLane2(0)); // not yet a sustained fall
+        q.observeActiveSlice(1 * kSecNs, 0, 0, 0, 2 * kSecNs);
+        CHECK(q.shouldOpenLane2(0));
+    }
+
+    SUBCASE("samples require schedulable demand and reservation headroom at both widths") {
+        for (int which = 0; which < 2; ++which) {
+            AdaptiveTransportPolicy p;
+            qualifyPolicy(p);
+            AdaptiveTransportPolicy::Context c = demandContext(20.0 * 1024 * 1024);
+            if (which == 0) c.singleWidthSchedulable = false;
+            else c.dualWidthHeadroom = false;
+            p.setContext(c);
+            const uint64_t before = p.snapshot().singleLaneSamples;
+            p.recordSample(false, 2 * kSecNs, 20 * 1024 * 1024, 0, 0, 0);
+            p.observeActiveSlice(2 * kSecNs, 20 * 1024 * 1024, 0, 0, 0);
+            CHECK(p.snapshot().singleLaneSamples == before);
+            CHECK_FALSE(p.shouldOpenLane2(0));
+        }
+    }
+
+    SUBCASE("sustained deficit needs every matched sample below headroom") {
+        AdaptiveTransportPolicy p;
+        p.configure(TransportMode::Auto);
+        p.setEligible(true);
+        auto c = demandContext(4.0 * 1024 * 1024); // threshold 5 MiB/s
         p.setContext(c);
+        for (int i = 0; i < 3; ++i) p.noteCleanSequentialWindow();
+        // First sample 4MiB/2s = 2MiB/s, second 12MiB/2s = 6MiB/s (>5): the
+        // old mean (4MiB/s) would trigger, sustained deficit must not.
+        p.recordSample(false, 2 * kSecNs, 4 * 1024 * 1024, 0, 0, 0);
+        p.recordSample(false, 2 * kSecNs, 12 * 1024 * 1024, 0, 0, 0);
+        CHECK_FALSE(p.shouldOpenLane2(0));
+        // A high sample followed by one low is not yet sustained; two
+        // consecutive low samples make the deficit sustained.
+        p.recordSample(false, 2 * kSecNs, 4 * 1024 * 1024, 0, 0, 0);
+        CHECK_FALSE(p.shouldOpenLane2(0));
+        p.recordSample(false, 2 * kSecNs, 4 * 1024 * 1024, 0, 0, 0);
+        CHECK(p.shouldOpenLane2(0));
+    }
+
+    SUBCASE("matched dual windows require identical depth and target shape") {
+        AdaptiveTransportPolicy p;
+        qualifyPolicy(p);
+        REQUIRE(p.shouldOpenLane2(0));
+        p.onLane2Opened(0);
+        auto changed = demandContext(20.0 * 1024 * 1024);
+        changed.lookaheadDepthWindows = 3; // baseline was depth 4
+        p.setContext(changed);
+        p.recordSample(true, 2 * kSecNs, 24 * 1024 * 1024, 0, 0, 2 * kSecNs);
+        const auto s = p.snapshot();
+        CHECK_FALSE(p.lane2Active());
+        CHECK(s.state == AdaptiveTransportPolicy::State::Parked);
+        CHECK(s.lane2Parks == 1);
+        CHECK(s.lane2Keeps == 0);
+        CHECK(s.lane2Locks == 0);
+        CHECK(s.lastReason == "window_shape_mismatch");
+    }
+
+    SUBCASE("pause/seek/renewal reset partial samples and runway trend") {
+        AdaptiveTransportPolicy p;
+        qualifyPolicy(p, 5.0 * 1024 * 1024);
+        // Accumulate a partial slice, then interrupt with paused time: the
+        // paused interval must not complete or extend it.
+        auto c = demandContext(5.0 * 1024 * 1024);
+        p.setContext(c);
+        p.observeActiveSlice(kSecNs, 0, 0, 0, 0);
+        auto paused = c;
+        paused.paused = true;
+        p.setContext(paused);
+        p.observeActiveSlice(kSecNs, 20 * 1024 * 1024, 0, 0, kSecNs);
+        p.setContext(c);
+        p.observeActiveSlice(kSecNs, 0, 0, 0, 2 * kSecNs);
+        // Neither eligible second combined with paused time reaches 2 s.
+        // (Samples count is unchanged from qualification.)
+        CHECK(p.snapshot().singleLaneSamples == 2);
+        // Seek / renewal start a fresh epoch: old samples cannot qualify.
+        p.resetReadEpoch();
+        auto snap = p.snapshot();
+        CHECK(snap.cleanSequentialWindows == 0);
+        for (int i = 0; i < 3; ++i) p.noteCleanSequentialWindow();
+        p.recordSample(false, 2 * kSecNs, 20 * 1024 * 1024, 0, 0, 0);
+        // Only one fresh sample exists after the reset.
+        auto c2 = demandContext(20.0 * 1024 * 1024);
+        c2.runwayBytes = 4LL * 1024 * 1024;
+        p.setContext(c2);
+        CHECK_FALSE(p.shouldOpenLane2(0));
+        p.beginRenewal();
+        p.endRenewal();
+        for (int i = 0; i < 3; ++i) p.noteCleanSequentialWindow();
+        p.recordSample(false, 2 * kSecNs, 20 * 1024 * 1024, 0, 0, 0);
+        CHECK_FALSE(p.shouldOpenLane2(0));
+        p.recordSample(false, 2 * kSecNs, 20 * 1024 * 1024, 0, 0, 0);
         CHECK(p.shouldOpenLane2(0));
     }
 
@@ -423,6 +529,26 @@ struct AdaptiveServer {
         }
         cv.notify_all();
     }
+    // Deterministic per-offset hold gate for the fake-clock measurement
+    // windows: a fetch stays in flight until this offset is released.
+    void holdAt(int64_t start) {
+        std::lock_guard<std::mutex> lk(m);
+        holdStarts.insert(start);
+    }
+    void releaseAt(int64_t start) {
+        {
+            std::lock_guard<std::mutex> lk(m);
+            releasedStarts.insert(start);
+        }
+        cv.notify_all();
+    }
+    bool waitForStart(int64_t start, int timeoutMs = 5000) {
+        return waitFor([start](const std::vector<Request>& reqs) {
+            for (const auto& r : reqs)
+                if (r.start == start) return true;
+            return false;
+        }, timeoutMs);
+    }
     int maxConcurrentRequests() const { return maxConcurrent.load(); }
     int64_t byteLength() const { return total; }
 
@@ -513,6 +639,17 @@ private:
             std::unique_lock<std::mutex> lk(m);
             recorded.push_back(Request{path, s, e, ifMatch});
             cv.notify_all();
+            if (holdStarts.count(s) && !releasedStarts.count(s)) {
+                cv.wait_for(lk, std::chrono::seconds(10), [&] {
+                    return stop || releasedStarts.count(s);
+                });
+                if (stop) {
+                    lk.unlock();
+                    activeRequests.fetch_sub(1);
+                    ::close(fd);
+                    return;
+                }
+            }
             const bool known = renewal ? (path == "/old" || path == "/new")
                                        : (path == "/media");
             if (!known) {
@@ -641,6 +778,8 @@ private:
     bool releaseHeldFlag = false;
     bool releaseOld403Flag = false;
     bool releaseStartServed = false;
+    std::set<int64_t> holdStarts;
+    std::set<int64_t> releasedStarts;
     bool first429Done = false;
     bool old403Done = false;
 };
@@ -694,30 +833,38 @@ std::shared_ptr<player::RangeAvio::PlaybackTransportControl> activeDemandControl
 
 // Drives exactly the qualification sequence: open probe window is not counted;
 // three subsequent clean sequential windows and two 2-second single-lane
-// samples (with fake-clock active slices) are required before lane 2 opens.
+// samples measured while a fetch is genuinely in flight (held at 4 MiB and
+// 6 MiB so the fake clock advances inside the transfer). A healthy reader that
+// idles on an already-filled ready successor accumulates no sample wall time.
 bool qualifyTwoLane(player::RangeAvio& avio, AdaptiveServer& server, FakeClock& clock) {
     if (!waitStats(avio, [](const auto& s) {
             return s.windows >= 2 && s.cleanSequentialWindows >= 1;
         }))
         return false;
+    server.holdAt(4LL * 1024 * 1024);
+    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false;
+    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false; // adopts [2,4), requests [4,6)
+    if (!server.waitForStart(4LL * 1024 * 1024)) return false;
     clock.advance(2 * kSecNs);
+    server.releaseAt(4LL * 1024 * 1024);
     if (!waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 1; })) return false;
-    (void)server;
-    // Drain open window + first read-ahead window; adopting window 1 schedules
-    // window 2. Exactly kWin bytes per window.
-    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false;
-    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false;
     if (!waitStats(avio, [](const auto& s) {
             return s.windows >= 3 && s.cleanSequentialWindows >= 2;
         }))
         return false;
+    server.holdAt(6LL * 1024 * 1024);
+    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false; // adopts [4,6), requests [6,8)
+    if (!server.waitForStart(6LL * 1024 * 1024)) return false;
     clock.advance(2 * kSecNs);
+    server.releaseAt(6LL * 1024 * 1024);
     if (!waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 2; })) return false;
-    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false;
-    if (!waitStats(avio, [](const auto& s) { return s.cleanSequentialWindows >= 3; }))
+    if (!waitStats(avio, [](const auto& s) {
+            return s.windows >= 4 && s.cleanSequentialWindows >= 3;
+        }))
         return false;
-    // Lane 2 may open and immediately park/back off (e.g. a throttled first
-    // auxiliary response); qualification is complete once it has opened.
+    // Consume [4,6) and adopt [6,8): the pending successor demand at 8 MiB is
+    // genuine schedulable demand, so lane 2 may open with headroom.
+    if ((int64_t)readBytes(avio, kWin).size() != kWin) return false;
     return waitStats(avio, [](const auto& s) {
         return s.parallelReadActive || s.lane2Opens >= 1;
     });
@@ -932,6 +1079,9 @@ TEST_CASE("adaptive range-avio: out-of-order completion publishes contiguous byt
 
 TEST_CASE("adaptive range-avio: dual-lane >=15% keeps lane 2") {
     AdaptiveServer server(18LL * 1024 * 1024);
+    // Hold both pairs so each 2-second matched sample is measured while both
+    // lanes are genuinely in flight with the same depth/target shape.
+    for (int64_t off : {8LL, 10LL, 12LL, 14LL}) server.holdAt(off * 1024 * 1024);
     REQUIRE(server.start());
     FakeClock clock;
     auto control = activeDemandControl();
@@ -943,24 +1093,38 @@ TEST_CASE("adaptive range-avio: dual-lane >=15% keeps lane 2") {
     CHECK(avio.stats().cleanSequentialWindows == 0);
     CHECK(avio.stats().lane2Opens == 0);
     REQUIRE(qualifyTwoLane(avio, server, clock));
-    auto st = avio.stats();
-    const uint64_t base = st.contiguousValidatedBytes;
+    REQUIRE(server.waitForStart(8LL * 1024 * 1024));
+    REQUIRE(server.waitForStart(10LL * 1024 * 1024));
+    const uint64_t base = avio.stats().contiguousValidatedBytes;
+    // Pair 1: both lanes validate 4 MiB over a 2 s active interval (2 MiB/s)
+    // against the 1 MiB/s single-lane baseline (both below the 1.25x demand).
+    clock.advance(kSecNs);
+    server.releaseAt(8LL * 1024 * 1024);
+    REQUIRE(waitStats(avio, [&](const auto& s) {
+        return s.contiguousValidatedBytes >= base + 2LL * 1024 * 1024;
+    }));
+    clock.advance(kSecNs);
+    server.releaseAt(10LL * 1024 * 1024);
     REQUIRE(waitStats(avio, [&](const auto& s) {
         return s.contiguousValidatedBytes >= base + 4LL * 1024 * 1024;
     }));
-    clock.advance(2 * kSecNs);
     REQUIRE(waitStats(avio, [](const auto& s) { return s.dualLaneSamples >= 1; }));
-    // Free lookahead so the next pair can be dispatched.
-    REQUIRE((int64_t)readBytes(avio, 2 * kWin).size() == 2 * kWin);
-    st = avio.stats();
-    const uint64_t base2 = st.contiguousValidatedBytes;
+    REQUIRE(server.waitForStart(12LL * 1024 * 1024));
+    const uint64_t base2 = avio.stats().contiguousValidatedBytes;
+    clock.advance(kSecNs);
+    server.releaseAt(12LL * 1024 * 1024);
+    REQUIRE(waitStats(avio, [&](const auto& s) {
+        return s.contiguousValidatedBytes >= base2 + 2LL * 1024 * 1024;
+    }));
+    REQUIRE(server.waitForStart(14LL * 1024 * 1024));
+    clock.advance(kSecNs);
+    server.releaseAt(14LL * 1024 * 1024);
     REQUIRE(waitStats(avio, [&](const auto& s) {
         return s.contiguousValidatedBytes >= base2 + 4LL * 1024 * 1024;
     }));
-    clock.advance(2 * kSecNs);
     REQUIRE(waitStats(avio, [](const auto& s) { return s.dualLaneSamples >= 2; }));
     REQUIRE(waitStats(avio, [](const auto& s) { return s.lane2Keeps >= 1; }));
-    st = avio.stats();
+    const auto st = avio.stats();
     CHECK(st.parallelReadActive);
     CHECK(st.lane2Locks == 0);
     CHECK(st.lastSampleResult == "kept");
@@ -970,10 +1134,13 @@ TEST_CASE("adaptive range-avio: dual-lane >=15% keeps lane 2") {
 }
 
 TEST_CASE("adaptive range-avio: <15% gain locks the attempt to one lane and never reopens") {
-    // Hold lane2's window [10,12): only [8,10) becomes contiguous, so the
-    // dual-lane sample cannot beat the single-lane baseline by 15%.
-    AdaptiveServer server(12LL * 1024 * 1024);
-    server.holdFromOffset = 10LL * 1024 * 1024;
+    // Hold the auxiliary lane [10,12): the first dual sample validates only
+    // primary [8,10) (1 MiB/s, same as the single baseline). A second active
+    // window with the auxiliary still stalled validates nothing, so the
+    // comparable mean fails the 15% keep bar and locks lane 2 for the attempt.
+    AdaptiveServer server(18LL * 1024 * 1024);
+    server.holdAt(8LL * 1024 * 1024);
+    server.holdAt(10LL * 1024 * 1024);
     REQUIRE(server.start());
     FakeClock clock;
     auto control = activeDemandControl();
@@ -982,22 +1149,25 @@ TEST_CASE("adaptive range-avio: <15% gain locks the attempt to one lane and neve
     std::string err;
     REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
     REQUIRE(qualifyTwoLane(avio, server, clock));
+    REQUIRE(server.waitForStart(8LL * 1024 * 1024));
+    REQUIRE(server.waitForStart(10LL * 1024 * 1024));
     const uint64_t base = avio.stats().contiguousValidatedBytes;
+    clock.advance(2 * kSecNs);
+    server.releaseAt(8LL * 1024 * 1024);
     REQUIRE(waitStats(avio, [&](const auto& s) {
         return s.contiguousValidatedBytes >= base + 2LL * 1024 * 1024;
     }));
-    clock.advance(2 * kSecNs);
     REQUIRE(waitStats(avio, [](const auto& s) { return s.dualLaneSamples >= 1; }));
     clock.advance(2 * kSecNs);
     REQUIRE(waitStats(avio, [](const auto& s) { return s.lane2Locks >= 1; }));
+    server.releaseAt(10LL * 1024 * 1024);
     auto st = avio.stats();
     CHECK_FALSE(st.parallelReadActive);
     CHECK(st.lane2State == "locked");
     CHECK(st.lane2Keeps == 0);
     CHECK(st.lane2Opens == 1);
     CHECK(st.parallelReadLabel.empty());
-    // A later token rotation / seek never reopens a locked attempt.
-    server.releaseHeld();
+    // A later seek never reopens a locked attempt.
     REQUIRE(avio_seek(avio.context(), 0, SEEK_SET) == 0);
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     st = avio.stats();
@@ -1012,25 +1182,24 @@ TEST_CASE("adaptive range-avio: shared RAM cache ceiling refuses lane 2 without 
     FakeClock clock;
     auto control = activeDemandControl();
     player::RangeAvio avio;
-    // 5 MiB ceiling: single-lane current + read-ahead (4 MiB) fits, but
-    // reserving both lanes' 2 MiB windows (8 MiB total) does not.
+    // 5 MiB ceiling: current + ready + two lane reservations do not fit, so
+    // no qualification sample or lane-2 opening is admitted under pressure.
     avio.configureTransport(autoConfig(control, clock, 5LL * 1024 * 1024));
     std::string err;
     REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
     REQUIRE(waitStats(avio, [](const auto& s) {
         return s.windows >= 2 && s.cleanSequentialWindows >= 1;
     }));
-    clock.advance(2 * kSecNs);
-    REQUIRE(waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 1; }));
     REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
     REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
     REQUIRE(waitStats(avio, [](const auto& s) {
         return s.windows >= 3 && s.cleanSequentialWindows >= 2;
     }));
-    clock.advance(2 * kSecNs);
-    REQUIRE(waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 2; }));
     REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
-    REQUIRE(waitStats(avio, [](const auto& s) { return s.cleanSequentialWindows >= 3; }));
+    REQUIRE(waitStats(avio, [](const auto& s) {
+        return s.windows >= 4 && s.cleanSequentialWindows >= 3;
+    }));
+    clock.advance(2 * kSecNs);
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     const auto st = avio.stats();
     CHECK(st.lane2Opens == 0);
@@ -1042,7 +1211,7 @@ TEST_CASE("adaptive range-avio: shared RAM cache ceiling refuses lane 2 without 
 }
 
 TEST_CASE("adaptive range-avio: auxiliary 429 Retry-After parks lane 2 and honors the delay") {
-    AdaptiveServer server(18LL * 1024 * 1024);
+    AdaptiveServer server(32LL * 1024 * 1024);
     server.first429Start = 10LL * 1024 * 1024;
     REQUIRE(server.start());
     FakeClock clock;
@@ -1065,8 +1234,15 @@ TEST_CASE("adaptive range-avio: auxiliary 429 Retry-After parks lane 2 and honor
     clock.advance(4 * kSecNs);
     std::this_thread::sleep_for(std::chrono::milliseconds(80));
     CHECK(avio.stats().lane2Opens == 1);
-    // Once Retry-After elapses lane 2 may qualify again (not locked).
+    // Once Retry-After elapses lane 2 may qualify again (not locked) when a
+    // schedulable read and reservation headroom exist instead of a full
+    // lookahead; consume while waiting for that demand.
     clock.advance(1 * kSecNs);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (avio.stats().lane2Opens < 2 && std::chrono::steady_clock::now() < deadline) {
+        (void)readBytes(avio, 64 * 1024);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     REQUIRE(waitStats(avio, [](const auto& s) { return s.lane2Opens >= 2; }));
     CHECK(avio.stats().lane2Locks == 0);
 }
@@ -1180,7 +1356,7 @@ TEST_CASE("adaptive range-avio: renewal overlap fences both lanes and re-probes 
     // New URL was probed once at the current first missing byte with If-Match.
     bool sawNewProbe = false;
     for (const auto& r : server.requests()) {
-        if (r.path == "/new" && r.start == 6LL * 1024 * 1024) {
+        if (r.path == "/new" && r.start == 8LL * 1024 * 1024) {
             sawNewProbe = true;
             CHECK(r.ifMatch == kEtag);
         }
@@ -1192,16 +1368,159 @@ TEST_CASE("adaptive range-avio: renewal overlap fences both lanes and re-probes 
     CHECK_FALSE(st.parallelReadActive);
     CHECK(st.lane2State == "parked");
     CHECK(st.lane2Opens == 1);
-    // Read from the committed boundary (6 MiB): >=8 MiB must be the new URL's
-    // bytes (0x55), never the old held auxiliary generation (0xAA).
+    // Read from the committed boundary (8 MiB): every byte must be the new
+    // URL's bytes (0x55), never the old held auxiliary generation (0xAA).
     const auto got = readBytes(avio, 4LL * 1024 * 1024);
     REQUIRE((int64_t)got.size() == 4LL * 1024 * 1024);
     for (int64_t i = 0; i < (int64_t)got.size(); ++i) {
-        const int64_t fileOff = 6LL * 1024 * 1024 + i;
-        if (fileOff >= 8LL * 1024 * 1024 && got[static_cast<size_t>(i)] != 0x55)
+        const int64_t fileOff = 8LL * 1024 * 1024 + i;
+        if (got[static_cast<size_t>(i)] != 0x55)
             FAIL("stale old-generation byte published after renewal at offset " << fileOff);
     }
     server.releaseHeld();
+}
+
+TEST_CASE("adaptive range-avio: ready window counts in contiguous runway and low-water is not instant") {
+    AdaptiveServer server(12LL * 1024 * 1024);
+    REQUIRE(server.start());
+    FakeClock clock;
+    auto control = activeDemandControl();
+    player::RangeAvio avio;
+    // Low water above the single-window size but below current+ready runway:
+    // omitting the ready successor used to make runway read 2 MiB and trigger.
+    avio.configureTransport(autoConfig(control, clock, kAdaptiveSharedCacheCeilingBytes,
+                                       3LL * 1024 * 1024));
+    std::string err;
+    REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
+    REQUIRE(waitStats(avio, [](const auto& s) {
+        return s.windows >= 2 && s.cleanSequentialWindows >= 1;
+    }));
+    // Current [0,2) + ready [2,4): union runway is 4 MiB, not 2 MiB.
+    REQUIRE(waitStats(avio, [](const auto& s) {
+        return s.runwayBytes == 4LL * 1024 * 1024;
+    }));
+    // Consuming half the current window leaves pos=1 MiB with verified union
+    // through 4 MiB => 3 MiB runway (ready data still counts).
+    REQUIRE((int64_t)readBytes(avio, 1024 * 1024).size() == 1024 * 1024);
+    CHECK(avio.stats().runwayBytes == 3LL * 1024 * 1024);
+    CHECK(avio.stats().runwayBytes > 3LL * 1024 * 1024 - 1);
+    CHECK(avio.stats().cacheUsedBytes >= 4LL * 1024 * 1024);
+    clock.advance(5 * kSecNs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto st = avio.stats();
+    CHECK(st.singleLaneSamples == 0); // idle wait on full ready slot not measured
+    CHECK(st.lane2Opens == 0);
+    CHECK_FALSE(st.parallelReadActive);
+}
+
+TEST_CASE("adaptive range-avio: full lookahead pressure does not look slow or open lane 2") {
+    AdaptiveServer server(32LL * 1024 * 1024);
+    REQUIRE(server.start());
+    FakeClock clock;
+    auto control = activeDemandControl();
+    player::RangeAvio avio;
+    avio.configureTransport(autoConfig(control, clock, kAdaptiveSharedCacheCeilingBytes,
+                                       16LL * 1024 * 1024));
+    std::string err;
+    REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
+    REQUIRE(waitStats(avio, [](const auto& s) {
+        return s.windows >= 2 && s.cleanSequentialWindows >= 1;
+    }));
+    // Healthy fast server fills the ready successor; no fake-clock active time
+    // is accumulated while the reader is not demanding a new fetch.
+    clock.advance(5 * kSecNs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    CHECK(avio.stats().singleLaneSamples == 0);
+    CHECK(avio.stats().lane2Opens == 0);
+    CHECK_FALSE(avio.stats().parallelReadActive);
+    CHECK(avio.stats().cacheUsedBytes <= avio.stats().cacheCeilingBytes);
+}
+
+TEST_CASE("adaptive range-avio: dual lookahead-full idle wait is not sampled or locked") {
+    AdaptiveServer server(32LL * 1024 * 1024);
+    REQUIRE(server.start());
+    FakeClock clock;
+    auto control = activeDemandControl();
+    player::RangeAvio avio;
+    avio.configureTransport(autoConfig(control, clock));
+    std::string err;
+    REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
+    REQUIRE(qualifyTwoLane(avio, server, clock));
+    // Let the parallel scheduler fill its four-window lookahead and go idle
+    // without reader consumption; advancing the clock must not sample it.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const int64_t before = avio.stats().contiguousValidatedBytes;
+    (void)before;
+    clock.advance(5 * kSecNs);
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    const auto st = avio.stats();
+    CHECK(st.dualLaneSamples == 0);
+    CHECK(st.lane2Locks == 0);
+    CHECK(st.lane2Keeps == 0);
+    CHECK(st.lane2State == "parallel");
+}
+
+TEST_CASE("adaptive range-avio: healthy single demand at insufficient deficit keeps one lane") {
+    // Fast loopback responses measured while the fetch is in flight: single
+    // goodput is far above 1.25x demand, so two eligible samples refuse lane 2.
+    AdaptiveServer server(16LL * 1024 * 1024);
+    REQUIRE(server.start());
+    FakeClock clock;
+    auto control = std::make_shared<player::RangeAvio::PlaybackTransportControl>();
+    player::RangeAvio::PlaybackTransportControl::Activity activity;
+    activity.readDemandActive = true;
+    // 0.5 MiB/s demand vs 1 MiB/s measured single-lane goodput: healthy headroom.
+    activity.estimatedForwardDemandBytesPerSecond = 512.0 * 1024.0;
+    control->setActivity(activity);
+    player::RangeAvio avio;
+    auto cfg = autoConfig(control, clock);
+    avio.configureTransport(cfg);
+    std::string err;
+    REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
+    server.holdAt(4LL * 1024 * 1024);
+    REQUIRE(waitStats(avio, [](const auto& s) {
+        return s.windows >= 2 && s.cleanSequentialWindows >= 1;
+    }));
+    REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
+    REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
+    REQUIRE(server.waitForStart(4LL * 1024 * 1024));
+    // Each held fetch validates 2 MiB over 2 s = 1 MiB/s, above 1.25x the
+    // 0.5 MiB/s demand: neither sample is a deficit, so lane 2 must not open.
+    clock.advance(2 * kSecNs);
+    server.releaseAt(4LL * 1024 * 1024);
+    REQUIRE(waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 1; }));
+    server.holdAt(6LL * 1024 * 1024);
+    REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
+    REQUIRE(server.waitForStart(6LL * 1024 * 1024));
+    clock.advance(2 * kSecNs);
+    server.releaseAt(6LL * 1024 * 1024);
+    REQUIRE(waitStats(avio, [](const auto& s) { return s.singleLaneSamples >= 2; }));
+    // Consume so pending demand exists, then verify no lane 2 opens.
+    REQUIRE((int64_t)readBytes(avio, kWin).size() == kWin);
+    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto st = avio.stats();
+    CHECK(st.lane2Opens == 0);
+    CHECK_FALSE(st.parallelReadActive);
+    CHECK(st.singleLaneSampleBytesPerSecond >= 1024.0 * 1024.0 * 0.99);
+}
+
+TEST_CASE("adaptive range-avio: seek and renewal reset playback measurement state") {
+    AdaptiveServer server(24LL * 1024 * 1024);
+    REQUIRE(server.start());
+    FakeClock clock;
+    auto control = activeDemandControl();
+    player::RangeAvio avio;
+    avio.configureTransport(autoConfig(control, clock));
+    std::string err;
+    REQUIRE(avio.open(server.mediaUrl(), err, player::RangeAvio::RangePolicy::Strict));
+    REQUIRE(qualifyTwoLane(avio, server, clock));
+    REQUIRE(avio.stats().singleLaneSamples >= 2);
+    REQUIRE(avio_seek(avio.context(), 12LL * 1024 * 1024, SEEK_SET) == 12LL * 1024 * 1024);
+    auto st = avio.stats();
+    CHECK(st.cleanSequentialWindows == 0);
+    CHECK(st.singleLaneSampleBytesPerSecond == 0.0);
+    CHECK_FALSE(st.parallelReadActive);
+    CHECK(st.lane2State == "parked");
 }
 
 #endif // SILO_HAVE_FFMPEG && SILO_HAVE_LIBCURL

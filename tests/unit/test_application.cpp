@@ -84,6 +84,7 @@ struct StubPlayer {
     bool paused = false;
     bool playingObserved = true;
     std::string evidence = "{}";
+    int evidenceFetches = 0;
     std::vector<std::string> calls;
     std::vector<std::string> openedUris;
     int opens = 0;
@@ -230,7 +231,10 @@ struct StubPlayer {
         b.terminalReason = [this] { return terminalReason; };
         b.terminalError = [this] { return terminalErrorText; };
         b.verifiedPosition = [this] { return verifiedPosition; };
-        b.evidence = [this] { return evidence; };
+        b.evidence = [this] {
+            ++evidenceFetches;
+            return evidence;
+        };
         b.audioSelection = [this] { return audioSelection; };
         b.subtitleSelection = [this] { return subtitleSelection; };
         b.selectAudio = [this](int streamIndex, std::string& error) {
@@ -3155,5 +3159,20 @@ TEST_CASE("m1 Detail Start Over with history starts at zero once without double-
     // No preemptive clearing of the saved history.
     REQUIRE(library->find(identity) != nullptr);
     CHECK(library->find(identity)->positionNs == kStoredNs);
+    removeSources(list);
+}
+
+TEST_CASE("debug projection disabled skips full player/evidence JSON every frame") {
+    const auto list = sourcesWithOneMedia("projection-off");
+    StubPlayer player;
+    player.evidence = "{\"expensive\":\"full-evidence\"}";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setStateProjectionEnabled(false);
+    player.evidenceFetches = 0; // constructor's initial snapshot is outside the frame loop
+    openAttempt(app, player);
+    CHECK(player.evidenceFetches == 0);
+    CHECK(app.snapshot().state.player == "{}");
+    CHECK(app.snapshot().state.route == "player");
+    CHECK(app.snapshot().playerOwnsSurface);
     removeSources(list);
 }

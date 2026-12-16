@@ -3398,7 +3398,8 @@ void ShellRuntime::setPlayerDiagnostics(PlayerDiagnostics diagnostics) {
 
 void ShellRuntime::setPipelineStats(const player::PipelineStats& stats) { stats_ = stats; }
 
-debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t presentErrors) {
+debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t presentErrors,
+                                       bool includePlayer) {
     debugapi::State s;
     s.route = route_;
     s.state = route_;
@@ -3418,8 +3419,8 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.frames = frames;
     s.presentErrors = presentErrors;
     debugapi::appendElementTree(root(), s.elements);
-    s.player = playerSnapshotJson(stats_, diagnostics_);
-    if (catalogue_) {
+    if (includePlayer) s.player = playerSnapshotJson(stats_, diagnostics_);
+    if (includePlayer && catalogue_) {
         try {
             nlohmann::json player = nlohmann::json::parse(s.player);
             if (!player.is_object()) player = nlohmann::json::object();

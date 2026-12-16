@@ -378,6 +378,9 @@ public:
     // scope; a signed-in profile supplies its own stable id so one profile's
     // choice is never inherited by another (or by the local-only scope).
     void setProfileScope(std::string profileScope);
+    // Production normal launch with the debug API disabled skips building the
+    // full /state player/evidence JSON every frame; unit/default stays enabled.
+    void setStateProjectionEnabled(bool enabled) { stateProjectionEnabled_ = enabled; }
     // The list's status line: the player binding reports terminal outcomes
     // through it (playback failures, stop failures, finished, a refused track).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
@@ -478,6 +481,7 @@ private:
     // Direct-play contract/identity failures stop with named reason and
     // Retry/Versions/Back; Retry reissues the exact pinned selector.
     bool directPlayFailure(std::string& reasonCode, std::string& detail) const;
+    bool stateProjectionEnabled_ = true;
     void enterDirectPlayRecovery(const std::string& reasonCode, const std::string& detail,
                                  ui::FrameTime now);
     void applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now);

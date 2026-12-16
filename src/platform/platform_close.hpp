@@ -47,6 +47,7 @@ enum class CloseStage : std::uint8_t {
     FenceLateCallbacks,
     RequestMediaStop,
     PersistVerifiedCheckpoint,
+    StopDiagnostics,
     WaitOwningThreads,
     StopRendering,
     ReleaseMediaBinding,
@@ -112,6 +113,12 @@ struct CloseHooks {
     std::function<void()> requestMediaStop;
     // Persist only the last verified checkpoint; never a watched/failure write.
     std::function<void()> persistVerifiedCheckpoint;
+    // Bounded debug-API stop/drain: requestStop is non-blocking (cancels pending
+    // captures, closes listener); diagnosticsSettled is a non-blocking poll
+    // (no blocking join/handler drain on the frame owner). The global close
+    // deadline bounds the wait; a miss records incomplete at StopDiagnostics.
+    std::function<void()> requestDiagnosticsStop;
+    std::function<bool()> diagnosticsSettled;
     // Request bounded stop of owning workers (state worker, network/catalogue).
     // Media I/O is stopped after its owning sessions finish their teardown.
     std::function<void()> requestOwningThreadsStop;
@@ -200,6 +207,7 @@ private:
     int64_t startedNs_ = 0;
     int64_t deadlineNs_ = 0;
     bool waitStopRequested_ = false;
+    bool diagnosticsStopRequested_ = false;
     bool breakCalled_ = false;
     bool outcomeRecorded_ = false;
     CloseOutcome outcome_;

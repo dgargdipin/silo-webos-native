@@ -417,3 +417,89 @@ TEST_CASE("H5 bounded wait polls without re-running one-time stages") {
         if (line == "persist_checkpoint") ++persistCount;
     CHECK(persistCount == 1);
 }
+
+
+TEST_CASE("H5 diagnostics stop/drain has a bounded PlatformClose stage") {
+    SUBCASE("diagnostics settling inside the deadline completes orderly") {
+        FakeClock clock;
+        PlatformClose close(clock.fn(), 1000);
+        HookLog trace;
+        CloseHooks hooks = recordingHooks(trace);
+        bool settled = false;
+        int stopRequests = 0;
+        int polls = 0;
+        hooks.requestDiagnosticsStop = [&] { ++stopRequests; };
+        hooks.diagnosticsSettled = [&] {
+            ++polls;
+            return settled;
+        };
+        close.setHooks(std::move(hooks));
+        CHECK(close.requestClose(CloseReason::NativeClose));
+        close.advance();
+        CHECK(close.state() == CloseState::Closing);
+        CHECK(close.stage() == CloseStage::StopDiagnostics);
+        CHECK(stopRequests == 1);
+        CHECK(polls == 1);
+        CHECK(trace.log == std::vector<std::string>{
+                               "stop_input", "fence", "request_media_stop", "persist_checkpoint"});
+        clock.nowNs = 200;
+        close.advance(); // still polling the same non-blocking stage
+        CHECK(stopRequests == 1); // request issued once, never re-run
+        CHECK(polls == 2);
+        settled = true;
+        clock.nowNs = 250;
+        close.advance();
+        CHECK(close.state() == CloseState::Closed);
+        CHECK(trace.log == kOrderedStages);
+        CHECK(trace.lastOutcome.cleanupComplete);
+    }
+
+    SUBCASE("diagnostics missing the deadline records incomplete policy and skips destruction") {
+        FakeClock clock;
+        PlatformClose close(clock.fn(), 100);
+        HookLog trace;
+        CloseHooks hooks = recordingHooks(trace);
+        hooks.requestDiagnosticsStop = [] {};
+        hooks.diagnosticsSettled = [] { return false; };
+        close.setHooks(std::move(hooks));
+        CHECK(close.requestClose(CloseReason::NativeClose));
+        close.advance();
+        CHECK(close.state() == CloseState::Closing);
+        CHECK(close.stage() == CloseStage::StopDiagnostics);
+        clock.nowNs = 99;
+        close.advance();
+        CHECK(close.state() == CloseState::Closing);
+        clock.nowNs = 100;
+        close.advance();
+        CHECK(close.state() == CloseState::Incomplete);
+        CHECK(close.incomplete());
+        CHECK(close.terminalExitRequired());
+        CHECK(close.outcome().incompleteStage == CloseStage::StopDiagnostics);
+        CHECK_FALSE(close.outcome().cleanupComplete);
+        CHECK(std::string(closeStageName(CloseStage::StopDiagnostics)) == "stop_diagnostics");
+        // No destructive stages ran and no worker join was requested underneath
+        // a still-draining debug worker; incomplete is recorded before loop break.
+        CHECK(trace.log == std::vector<std::string>{
+                               "stop_input", "fence", "request_media_stop",
+                               "persist_checkpoint", "record:incomplete", "break_loop"});
+        CHECK(trace.records == 1);
+    }
+
+    SUBCASE("diagnostics settling exactly at the deadline is adopted first") {
+        FakeClock clock;
+        PlatformClose close(clock.fn(), 100);
+        HookLog trace;
+        CloseHooks hooks = recordingHooks(trace);
+        bool settled = false;
+        hooks.requestDiagnosticsStop = [] {};
+        hooks.diagnosticsSettled = [&] { return settled; };
+        close.setHooks(std::move(hooks));
+        CHECK(close.requestClose(CloseReason::NativeClose));
+        close.advance();
+        clock.nowNs = 100;
+        settled = true;
+        close.advance();
+        CHECK(close.state() == CloseState::Closed);
+        CHECK(trace.log == kOrderedStages);
+    }
+}

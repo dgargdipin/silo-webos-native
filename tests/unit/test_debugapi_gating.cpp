@@ -447,3 +447,151 @@ TEST_CASE("debugapi: concurrent /state polls during publishState are race-free")
     CHECK(ok.load() == 80);
     srv.stop();
 }
+
+
+TEST_CASE("debugapi: typed remote state composes on the reader without frame JSON dumping") {
+    debugapi::Config cfg;
+    cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+    debugapi::Server srv;
+    debugapi::State st = helloState();
+    st.player = "{\"schemaVersion\":1,\"session\":{\"attempt\":9}}";
+    st.remote.present = true;
+    st.remote.rawEvents = 11;
+    st.remote.semanticEvents = 7;
+    st.remote.keyboardEnters = 3;
+    st.remote.keyboardLeaves = 2;
+    st.remote.keyboardOtherSurface = 1;
+    st.remote.seats = 2;
+    st.remote.keyboards = 2;
+    st.remote.lastKeySeat = 1;
+    st.remote.keyMask = 0xFFFFFFFFu;
+    st.remote.keyboardPresent = true;
+    st.remote.recentCodes = {103, 28};
+    st.qaRefusal = "qa gate refused";
+    srv.publishState(std::move(st));
+    REQUIRE(srv.start(cfg));
+    const std::string resp =
+        httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+    REQUIRE(statusOf(resp) == 200);
+    const size_t body = resp.find("\r\n\r\n");
+    REQUIRE(body != std::string::npos);
+    const auto j = nlohmann::json::parse(resp.substr(body + 4));
+    CHECK(j["player"]["schemaVersion"] == 1);
+    CHECK(j["player"]["session"]["attempt"] == 9);
+    CHECK(j["player"]["remote"]["rawEvents"] == 11);
+    CHECK(j["player"]["remote"]["recentCodes"] == nlohmann::json::array({103, 28}));
+    CHECK(j["player"]["qaRefusal"] == "qa gate refused");
+    srv.stop();
+}
+
+TEST_CASE("debugapi: slow reader serialization never holds the frame publication lock") {
+    debugapi::Config cfg;
+    cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+    debugapi::Server srv;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    srv.setStateSerializeObserver([&] {
+        entered = true;
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    });
+    REQUIRE(srv.start(cfg));
+    srv.publishState(helloState());
+    std::string resp;
+    std::thread reader([&] {
+        resp = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+    });
+    const auto waitDeadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!entered.load() && std::chrono::steady_clock::now() < waitDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    REQUIRE(entered.load());
+    // The HTTP reader is inside slow serialization now; publication must swap
+    // the immutable snapshot immediately instead of waiting on it.
+    const auto started = std::chrono::steady_clock::now();
+    for (int i = 0; i < 20; ++i) {
+        debugapi::State next = helloState();
+        next.frames = 1000 + static_cast<uint64_t>(i);
+        srv.publishState(std::move(next));
+    }
+    const auto publishUs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - started)
+                               .count();
+    CHECK(publishUs < 200);
+    release = true;
+    reader.join();
+    CHECK(statusOf(resp) == 200);
+    srv.stop();
+}
+
+TEST_CASE("debugapi: bounded stop cancels pending capture and times out slow handler") {
+    SUBCASE("pending screenshot capture resolves promptly on requestStop") {
+        debugapi::Config cfg;
+        cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+        debugapi::Server srv;
+        std::atomic<bool> captured{false};
+        srv.setScreenshotProvider([&](std::string& out) {
+            captured = true;
+            out = "PNG";
+            return true;
+        });
+        REQUIRE(srv.start(cfg));
+        std::string resp;
+        std::thread client([&] {
+            resp = httpRequest(srv.port(), header("GET /screenshot HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+        });
+        // Wait until the handler waits for a frame-thread capture.
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        const auto started = std::chrono::steady_clock::now();
+        srv.requestStop();
+        const auto requestMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        CHECK(requestMs < 100);
+        client.join();
+        const auto totalMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::steady_clock::now() - started)
+                                 .count();
+        CHECK(totalMs < 1000); // canceled before the 2 s capture deadline
+        CHECK(statusOf(resp) == 503);
+        CHECK_FALSE(captured.load());
+        CHECK(srv.stopWithin(std::chrono::milliseconds(500)));
+        CHECK_FALSE(srv.running());
+    }
+    SUBCASE("slow handler exceeds bounded budget, then completes within a later one") {
+        debugapi::Config cfg;
+        cfg.enabled = true; cfg.token = "t"; cfg.port = 0;
+        debugapi::Server srv;
+        std::atomic<bool> entered{false};
+        std::atomic<bool> release{false};
+        srv.setStateProvider([&] {
+            entered = true;
+            while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return helloState();
+        });
+        REQUIRE(srv.start(cfg));
+        std::string resp;
+        std::thread client([&] {
+            resp = httpRequest(srv.port(), header("GET /state HTTP/1.1\r\nHost: x\r\n\r\n", "t"));
+        });
+        const auto waitDeadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (!entered.load() && std::chrono::steady_clock::now() < waitDeadline)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        REQUIRE(entered.load());
+        const auto started = std::chrono::steady_clock::now();
+        srv.requestStop();
+        CHECK_FALSE(srv.stopSettled());
+        const bool timedOut = !srv.stopWithin(std::chrono::milliseconds(80));
+        CHECK(timedOut);
+        const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+        CHECK(elapsedMs < 500);
+        CHECK_FALSE(srv.running());
+        release = true;
+        client.join();
+        CHECK(statusOf(resp) == 200);
+        CHECK(srv.stopWithin(std::chrono::milliseconds(1000)));
+        CHECK(srv.stopSettled());
+    }
+}

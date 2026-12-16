@@ -54,11 +54,20 @@ public:
         bool nearEof = false;
         bool renewing = false;
         bool cacheFull = false;
+        // Genuine schedulable read demand and reservation headroom at each
+        // width. Wall time only qualifies while both are true; idle waiting on
+        // an already-filled single-lane successor or a full dual-lane lookup
+        // is not a slow transport and must not make a healthy reader look so.
+        bool singleWidthSchedulable = true;
+        bool dualWidthHeadroom = true;
         double estimatedForwardDemandBytesPerSecond = 0.0;
         int64_t runwayBytes = 0;
         int64_t lowWaterBytes = kAdaptiveLowWaterBytes;
         uint64_t cacheUsedBytes = 0; // reservations + out-of-order + retained
         uint64_t windowBytes = static_cast<uint64_t>(kAdaptiveWindowBytes);
+        // Matched windows compare samples taken at the same lookahead depth
+        // and target window size; different values park without a win/loss.
+        int lookaheadDepthWindows = 4;
     };
 
     struct Sample {
@@ -66,6 +75,9 @@ public:
         int64_t firstHoleWaitNs = 0;
         uint64_t rebuffers = 0;
         int64_t activeNs = 0;
+        // Matched depth/target metadata (see Context).
+        int lookaheadDepthWindows = 0;
+        uint64_t windowBytes = 0;
     };
 
     struct Snapshot {
@@ -148,12 +160,15 @@ public:
 
 private:
     bool contextAllowsRead() const;
+    bool measurementEligible() const;
+    bool sameWindowShape(const Sample& a, const Sample& b) const;
     Sample meanSamples(const std::vector<Sample>& samples, size_t maxCount) const;
     void finishSingleSample(const Sample& sample, int64_t nowNs);
     void finishDualSample(const Sample& sample, bool comparable, int64_t nowNs);
     void parkLockedNoJudgment(const std::string& reason);
     void setBackoff(const std::string& reason, int64_t retryAfterMs, int64_t nowNs);
     void resetPartials();
+    void resetRunwayTrend();
 
     TransportMode mode_ = TransportMode::Auto;
     bool eligible_ = false;
@@ -184,6 +199,12 @@ private:
     uint64_t lane2Parks_ = 0;
     uint64_t backoffAttempts_ = 0;
     int64_t backoffUntilNs_ = 0;
+    // Falling-runway trend over eligible active slices only. Reset by a new
+    // read epoch, renewal/token rotation, or an ineligible interruption.
+    bool hasLastRunway_ = false;
+    bool runwayDropped_ = false;
+    int64_t lastRunwayBytes_ = 0;
+    int64_t runwayFallingNs_ = 0;
 
     // Observed active throughput across the attempt (safe measurement only).
     int64_t observedActiveNs_ = 0;

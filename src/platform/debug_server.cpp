@@ -720,8 +720,15 @@ bool Server::start(const Config& cfg) {
         return false;
     }
     boundPort_ = (uint16_t)port;
+    stopRequested_ = false;
+    stopFinalized_ = false;
+    shotStopping_ = false;
     running_ = true;
-    thread_ = std::thread([this] { impl_->svr.listen_after_bind(); });
+    threadDone_ = false;
+    thread_ = std::thread([this] {
+        impl_->svr.listen_after_bind();
+        threadDone_ = true;
+    });
     logLine("debugapi listening port " + std::to_string(boundPort_) + (cfg.bindAny() ? " (LAN)" : " (loopback)"));
     std::fprintf(stderr, "silo-debug: listening on port %u (%s)\n", boundPort_, cfg.bindAny() ? "LAN" : "loopback");
     SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiListening,
@@ -729,24 +736,80 @@ bool Server::start(const Config& cfg) {
     return true;
 }
 
-void Server::stop() {
-    if (!running_.exchange(false)) return;
-    if (impl_) impl_->svr.stop();
-    if (thread_.joinable()) thread_.join();
-    { // drain in-flight handlers before impl_ dies (screenshot waits <=2 s)
-        std::unique_lock<std::mutex> lk(inflightMutex_);
-        inflightCv_.wait(lk, [&] { return inflight_ == 0; });
+void Server::requestStop() {
+    std::lock_guard<std::mutex> life(stopMutex_);
+    if (stopRequested_) return;
+    stopRequested_ = true;
+    if (!running_.load() && !impl_) {
+        // Never started (disabled/failed bind): no listener or handler to drain.
+        stopFinalized_ = true;
+        return;
     }
+    running_.store(false);
+    // Resolve/cancel a pending /screenshot capture before any join: its HTTP
+    // handler waits on shotCv_ for up to 2 s and must wake promptly.
+    {
+        std::lock_guard<std::mutex> lk(shotMutex_);
+        shotStopping_ = true;
+        shotPending_ = false;
+        shotReady_ = false;
+        ++shotGen_;
+    }
+    shotCv_.notify_all();
+    if (impl_) impl_->svr.stop();
+}
+
+bool Server::stopSettled() const {
+    if (!stopRequested_.load() || running_.load() || !threadDone_.load()) return false;
+    std::lock_guard<std::mutex> lk(inflightMutex_);
+    return inflight_ == 0;
+}
+
+bool Server::pollStop() {
+    std::lock_guard<std::mutex> life(stopMutex_);
+    if (!stopRequested_ || running_.load() || !threadDone_.load()) return false;
+    {
+        std::lock_guard<std::mutex> lk(inflightMutex_);
+        if (inflight_ != 0) return false;
+    }
+    if (thread_.joinable()) thread_.join();
     impl_.reset();
-    logLine("debugapi stopped");
-    SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiStopped);
+    if (!stopFinalized_) {
+        stopFinalized_ = true;
+        logLine("debugapi stopped");
+        SILO_EVENT_FROM(platform::ProducerSlot::Http, platform::EventCode::DebugApiStopped);
+    }
+    return true;
+}
+
+bool Server::stopWithin(std::chrono::milliseconds budget) {
+    requestStop();
+    const auto deadline = std::chrono::steady_clock::now() + budget;
+    while (!pollStop()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void Server::stop() {
+    {
+        std::lock_guard<std::mutex> life(stopMutex_);
+        if (!running_.load() && !stopRequested_.load() && !impl_) return;
+        if (stopFinalized_ && !running_.load() && !impl_) return;
+    }
+    requestStop();
+    // Legacy unbounded drain (tests and non-platform callers). Production close
+    // uses requestStop()/pollStop() inside PlatformClose's bounded stage.
+    while (!pollStop()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
 void Server::serviceScreenshot() {
+    if (stopRequested_.load()) return;
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
-        if (!shotPending_ || shotReady_) return;
+        if (shotStopping_ || !shotPending_ || shotReady_) return;
         gen = shotPendingGen_;
     }
     if (!screenshotProvider_) return;
@@ -754,7 +817,8 @@ void Server::serviceScreenshot() {
     bool ok = screenshotProvider_(png); // frame thread: EGL-affine capture
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
-        if (!shotPending_ || shotPendingGen_ != gen) return; // superseded/timed out: discard
+        if (shotStopping_ || !shotPending_ || shotPendingGen_ != gen)
+            return; // superseded/timed out/cancelled: discard
         shotPng_ = std::move(png);
         shotOk_ = ok;
         shotReadyGen_ = gen;
@@ -764,10 +828,11 @@ void Server::serviceScreenshot() {
 }
 
 bool Server::captureViaFrameThread(std::string& pngOut) {
-    if (!screenshotProvider_) return false;
+    if (!screenshotProvider_ || stopRequested_.load()) return false;
     uint64_t gen = 0;
     {
         std::lock_guard<std::mutex> lk(shotMutex_);
+        if (shotStopping_) return false;
         gen = ++shotGen_;
         shotPendingGen_ = gen;
         shotPending_ = true;
@@ -776,8 +841,19 @@ bool Server::captureViaFrameThread(std::string& pngOut) {
         shotPng_.clear();
     }
     std::unique_lock<std::mutex> lk(shotMutex_);
-    bool ready = shotCv_.wait_for(lk, kShotDeadline, [&] { return shotReady_ && shotReadyGen_ == gen; });
-    bool ok = ready && shotOk_ && shotReadyGen_ == gen;
+    bool ready = shotCv_.wait_for(lk, kShotDeadline, [&] {
+        return (shotReady_ && shotReadyGen_ == gen) || shotStopping_ || stopRequested_.load();
+    });
+    if (!ready || shotStopping_ || stopRequested_.load()) {
+        if (shotPendingGen_ == gen) shotPending_ = false;
+        if (shotReadyGen_ == gen) {
+            shotReady_ = false;
+            shotOk_ = false;
+            shotPng_.clear();
+        }
+        return false;
+    }
+    bool ok = shotOk_ && shotReadyGen_ == gen;
     if (ok) pngOut = shotPng_;
     if (shotPendingGen_ == gen) shotPending_ = false;
     if (shotReadyGen_ == gen) {
@@ -809,18 +885,25 @@ bool Server::admissionKnown(std::uint64_t id) {
 }
 
 void Server::publishState(State state) {
+    auto snapshot = std::make_shared<const State>(std::move(state));
     std::lock_guard<std::mutex> lock(stateMutex_);
-    published_ = std::move(state);
+    published_ = std::move(snapshot);
 }
 
 std::string Server::stateJson() {
-    State s;
+    // Copy only an immutable shared snapshot (cheap, brief lock); every parse,
+    // copy of elements and serialization happens on this HTTP reader without
+    // holding the publication mutex, so a slow reader never blocks publish.
+    std::shared_ptr<const State> snapshot;
     if (stateProvider_) {
-        s = stateProvider_();
+        snapshot = std::make_shared<const State>(stateProvider_());
     } else {
         std::lock_guard<std::mutex> lock(stateMutex_);
-        s = published_;
+        snapshot = published_;
     }
+    static const State kEmptyState;
+    const State& s = snapshot ? *snapshot : kEmptyState;
+    if (stateSerializeObserver_) stateSerializeObserver_();
     using nlohmann::json;
     json elements = json::array();
     for (const Element& e : s.elements) {
@@ -835,6 +918,24 @@ std::string Server::stateJson() {
     if (!s.player.empty()) {
         try { player = json::parse(s.player); } catch (const std::exception&) {}
     }
+    // Typed frame-thread facts are merged on the reader, never by reparsing and
+    // redumping the player JSON every frame.
+    if (s.remote.present) {
+        json recent = json::array();
+        for (int code : s.remote.recentCodes) recent.push_back(code);
+        player["remote"] = {{"rawEvents", s.remote.rawEvents},
+                            {"semanticEvents", s.remote.semanticEvents},
+                            {"keyboardEnters", s.remote.keyboardEnters},
+                            {"keyboardLeaves", s.remote.keyboardLeaves},
+                            {"keyboardOtherSurface", s.remote.keyboardOtherSurface},
+                            {"seats", s.remote.seats},
+                            {"keyboards", s.remote.keyboards},
+                            {"lastKeySeat", s.remote.lastKeySeat},
+                            {"keyMask", s.remote.keyMask},
+                            {"keyboardPresent", s.remote.keyboardPresent},
+                            {"recentCodes", std::move(recent)}};
+    }
+    if (!s.qaRefusal.empty()) player["qaRefusal"] = s.qaRefusal;
     // frameBudget is the immutable snapshot the frame thread published, never a
     // traversal of live frame state from this HTTP worker. No snapshot yet =
     // null, not a zero-filled measurement.
@@ -853,8 +954,12 @@ std::string Server::stateJson() {
     json lines = json::array();
     for (const std::string& l : s.log) lines.push_back(l);
     {
-        std::lock_guard<std::mutex> lk(logMutex_);
-        for (const std::string& l : log_) lines.push_back(l);
+        std::vector<std::string> serverLog;
+        {
+            std::lock_guard<std::mutex> lk(logMutex_);
+            serverLog.assign(log_.begin(), log_.end());
+        }
+        for (const std::string& l : serverLog) lines.push_back(l);
     }
     while (lines.size() > 50) lines.erase(lines.begin());
     // Nullable on purpose: an unknown fact is null, never a comfortable zero.

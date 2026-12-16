@@ -139,22 +139,67 @@ void PlayerSession::updateAdaptiveActivity() {
     const SessionPhase p = snapshot_.phase;
     a.paused = p == SessionPhase::Paused || p == SessionPhase::Pausing;
     a.seeking = p == SessionPhase::Seeking || p == SessionPhase::Switching;
-    a.readDemandActive = (p == SessionPhase::Loading || p == SessionPhase::Starting ||
-                          p == SessionPhase::Playing) &&
-                         !a.paused && !a.seeking;
+    // Genuine sustained playback demand only. Loading/Starting are startup
+    // fill (not steady playback demand) and Draining is near EOF; counting
+    // them made startup latency look like slow sustained transport.
+    a.readDemandActive = p == SessionPhase::Playing && !a.paused && !a.seeking;
     const int64_t nearEofNs = 10LL * 1000 * 1000 * 1000;
     a.nearEof = p == SessionPhase::Draining ||
                 (snapshot_.durationNs > 0 && snapshot_.hasPosition &&
                  snapshot_.durationNs - snapshot_.positionNs <= nearEofNs);
+    if (!a.readDemandActive || p == SessionPhase::Seeking || p == SessionPhase::Switching) {
+        // Pause/seek breaks the demand meter's continuity; do not bridge a
+        // position jump into a new playback measurement. A seek also starts a
+        // new region whose local bitrate is measured afresh rather than
+        // reusing the pre-seek region's estimate.
+        demandSampleValid_ = false;
+    }
+    if (p == SessionPhase::Seeking || p == SessionPhase::Switching)
+        measuredDemandBytesPerSecond_ = 0.0;
+    if (a.readDemandActive && p == SessionPhase::Playing && snapshot_.hasPosition &&
+        snapshot_.positionVerified && snapshot_.io) {
+        const int64_t posNs = snapshot_.positionNs;
+        const uint64_t bytesRead = snapshot_.io->bytesRead;
+        if (demandSampleValid_) {
+            const int64_t dPos = posNs - demandLastPositionNs_;
+            const int64_t dBytes = bytesRead >= demandLastBytesRead_
+                                       ? static_cast<int64_t>(bytesRead - demandLastBytesRead_)
+                                       : 0;
+            if (dPos > 0 && dPos <= 5LL * 1000 * 1000 * 1000 && dBytes > 0) {
+                const double sample =
+                    static_cast<double>(dBytes) / (static_cast<double>(dPos) / 1e9);
+                if (sample > 0.0 && sample < 2e9) {
+                    measuredDemandBytesPerSecond_ =
+                        measuredDemandBytesPerSecond_ <= 0.0
+                            ? sample
+                            : measuredDemandBytesPerSecond_ * 0.75 + sample * 0.25;
+                }
+            } else if (dPos < 0 || dPos > 5LL * 1000 * 1000 * 1000) {
+                // A discontinuity not flagged by phase (late seek) restarts the
+                // local measurement instead of blending two regions.
+                measuredDemandBytesPerSecond_ = 0.0;
+            }
+        }
+        demandLastPositionNs_ = posNs;
+        demandLastBytesRead_ = bytesRead;
+        demandSampleValid_ = true;
+    }
     if (snapshot_.durationNs > 0) {
-        double bytes = 0.0;
-        if (snapshot_.directPlay.active && snapshot_.directPlay.byteLength > 0)
-            bytes = static_cast<double>(snapshot_.directPlay.byteLength);
-        else if (snapshot_.io && snapshot_.io->totalBytes > 0)
-            bytes = static_cast<double>(snapshot_.io->totalBytes);
-        if (bytes > 0.0)
-            a.estimatedForwardDemandBytesPerSecond =
-                bytes / (static_cast<double>(snapshot_.durationNs) / 1e9);
+        if (measuredDemandBytesPerSecond_ > 0.0) {
+            // Local measured demand from actual bytes read per verified media
+            // second; file-average bytes/duration is only the initial fallback
+            // before one measured playback interval exists.
+            a.estimatedForwardDemandBytesPerSecond = measuredDemandBytesPerSecond_;
+        } else {
+            double bytes = 0.0;
+            if (snapshot_.directPlay.active && snapshot_.directPlay.byteLength > 0)
+                bytes = static_cast<double>(snapshot_.directPlay.byteLength);
+            else if (snapshot_.io && snapshot_.io->totalBytes > 0)
+                bytes = static_cast<double>(snapshot_.io->totalBytes);
+            if (bytes > 0.0)
+                a.estimatedForwardDemandBytesPerSecond =
+                    bytes / (static_cast<double>(snapshot_.durationNs) / 1e9);
+        }
     }
     uint64_t retained = 0;
     if (snapshot_.bufferedVideoBytes > 0)
@@ -370,6 +415,10 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     directPlayControl_.reset();
     adaptiveControl_.reset();
     refillDeadlineActive_ = false;
+    demandSampleValid_ = false;
+    demandLastPositionNs_ = 0;
+    demandLastBytesRead_ = 0;
+    measuredDemandBytesPerSecond_ = 0.0;
 
     const media::DirectPlayBinding* directPlay =
         request.source.directPlay && request.source.directPlay->pinned()

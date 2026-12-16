@@ -688,7 +688,7 @@ player::TerminalReason Application::currentTerminalReason() const {
         if (reason != player::TerminalReason::None) return reason;
     }
     if (player_.active && player_.active()) return player::TerminalReason::None;
-    if (!player_.evidence) return player::TerminalReason::None;
+    if (!player_.evidence || !stateProjectionEnabled_) return player::TerminalReason::None;
     const std::string text = player_.evidence();
     if (text.empty()) return player::TerminalReason::None;
     nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
@@ -2433,8 +2433,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
 }
 
 void Application::refreshSnapshot() {
-    snapshot_.state = shell_->snapshot(0, 0);
-    if (player_.evidence) {
+    snapshot_.state = shell_->snapshot(0, 0, stateProjectionEnabled_);
+    if (stateProjectionEnabled_ && player_.evidence) {
         const std::string evidence = player_.evidence();
         // Retained on purpose: a terminal record must still answer after the
         // attempt is gone, so the last non-empty evidence is never cleared.

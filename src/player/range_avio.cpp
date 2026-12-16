@@ -413,6 +413,8 @@ struct RangeImpl {
     int lastAuxiliaryStatus = 0;
     // Policy observation cursors (updated under `m`).
     int64_t policyLastNowNs = 0;
+    bool policyPrevEligible = false;
+    int64_t policyIntervalMinRunway = 0;
     uint64_t policyLastContiguousBytes = 0;
     uint64_t policyLastWaitNs = 0;
     uint64_t policyLastRebuffers = 0;
@@ -1803,6 +1805,8 @@ static int driveLiveRenewal(RangeImpl* im, std::stop_token stop) {
                 im->policy.onTokenRotation();
                 im->expectedSequentialStart = im->renewal->firstMissingByte();
                 im->policyLastNowNs = 0;
+                im->policyPrevEligible = false;
+                im->policyIntervalMinRunway = 0;
                 im->grantFailure.clear();
                 im->grantTerminal = false;
                 im->transportTerminal = false;
@@ -1835,6 +1839,18 @@ static RangeAvio::PlaybackTransportControl::Activity currentActivity(RangeImpl* 
 
 static uint64_t cacheUsedLocked(RangeImpl* im, uint64_t externalRetainedBytes) {
     uint64_t used = im->window.size();
+    // The single-lane ready successor, in-flight single reservation and
+    // parallel ahead queue hold bytes in the same RAM ceiling; count every
+    // retained/reserved slot once.
+    if (!im->parallelQueue && im->inFlight) {
+        const uint64_t reserve =
+            im->size >= 0 && im->wantStart >= 0
+                ? static_cast<uint64_t>(
+                      std::max<int64_t>(0, std::min<int64_t>(kWindow, im->size - im->wantStart)))
+                : static_cast<uint64_t>(kWindow);
+        used += reserve;
+    }
+    if (im->ready && im->readyError == 0) used += im->readyBody.size();
     for (const auto& q : im->ahead) used += q.body.size();
     for (const auto& p : im->pendingWindows) used += p.second.size();
     for (const auto& r : im->reservedRanges) {
@@ -1845,26 +1861,55 @@ static uint64_t cacheUsedLocked(RangeImpl* im, uint64_t externalRetainedBytes) {
     return used;
 }
 
-static int64_t contiguousEndLocked(RangeImpl* im) {
-    int64_t end = im->pos;
-    if (!im->window.empty() && im->pos >= im->windowPos &&
-        im->pos < im->windowPos + static_cast<int64_t>(im->window.size())) {
-        end = im->windowPos + static_cast<int64_t>(im->window.size());
-    } else if (!im->window.empty()) {
-        end = im->windowPos + static_cast<int64_t>(im->window.size());
-    } else {
-        end = im->pos;
+// Common union of verified contiguous intervals: current window, ready
+// single-lane successor, parallel ahead queue, and (when requested) validated
+// out-of-order pending windows. Adjacent validated buffers merge; a hole stops
+// the span at the current read position. Ready bytes were previously omitted,
+// which made a healthy single-lane reader look one window shorter.
+static int64_t verifiedContiguousEndLocked(RangeImpl* im, bool includePending) {
+    std::vector<std::pair<int64_t, int64_t>> spans;
+    auto add = [&spans](int64_t start, int64_t size) {
+        if (size > 0) spans.emplace_back(start, start + size);
+    };
+    add(im->windowPos, static_cast<int64_t>(im->window.size()));
+    if (im->ready && im->readyError == 0 && im->readyStart >= 0)
+        add(im->readyStart, static_cast<int64_t>(im->readyBody.size()));
+    for (const auto& q : im->ahead)
+        add(q.start, static_cast<int64_t>(q.body.size()));
+    if (includePending) {
+        for (const auto& p : im->pendingWindows)
+            add(p.first, static_cast<int64_t>(p.second.size()));
     }
-    if (!im->ahead.empty())
-        end = im->ahead.back().start + static_cast<int64_t>(im->ahead.back().body.size());
-    return end;
+    if (spans.empty()) return im->pos;
+    std::sort(spans.begin(), spans.end());
+    std::vector<std::pair<int64_t, int64_t>> merged;
+    merged.reserve(spans.size());
+    for (const auto& span : spans) {
+        if (span.second <= span.first) continue;
+        if (!merged.empty() && span.first <= merged.back().second)
+            merged.back().second = std::max(merged.back().second, span.second);
+        else
+            merged.push_back(span);
+    }
+    int64_t cursor = im->pos;
+    for (const auto& span : merged) {
+        if (span.second <= cursor) continue;
+        if (span.first > cursor) break;
+        cursor = std::max(cursor, span.second);
+    }
+    if (im->size >= 0 && cursor > im->size) cursor = im->size;
+    if (cursor < im->pos) cursor = im->pos;
+    return cursor;
+}
+
+static int64_t contiguousEndLocked(RangeImpl* im) {
+    return verifiedContiguousEndLocked(im, false);
 }
 
 static int64_t runwayLocked(RangeImpl* im) {
-    int64_t end = contiguousEndLocked(im);
-    if (im->size >= 0 && end > im->size) end = im->size;
-    if (end <= im->pos) return 0;
-    return end - im->pos;
+    const int64_t end = verifiedContiguousEndLocked(im, true);
+    if (im->size >= 0 && end > im->size) return std::max<int64_t>(0, im->size - im->pos);
+    return end > im->pos ? end - im->pos : 0;
 }
 
 static int64_t earliestUncoveredLocked(RangeImpl* im) {
@@ -1935,46 +1980,142 @@ static void refreshPolicyStatsLocked(RangeImpl* im,
                                   : kAdaptiveSharedCacheCeilingBytes);
     im->stats.lastAuxiliaryStatus = im->lastAuxiliaryStatus;
     im->stats.contiguousValidatedBytes = im->contiguousValidatedBytes;
+    im->stats.runwayBytes = runwayLocked(im);
     im->stats.totalBytes = im->size;
 }
 
+// The parallel scheduler's bounded lookahead counts already-validated ahead
+// windows, validated out-of-order completions and in-flight reservations. The
+// single-lane ready successor will become one ahead window on transition.
+static constexpr int kAdaptiveMaxLookaheadWindows = 4;
+
+static int lookaheadWindowsLocked(RangeImpl* im) {
+    int count = static_cast<int>(im->ahead.size() + im->pendingWindows.size() +
+                                 im->reservedRanges.size());
+    if (!im->parallelQueue && im->ready && im->readyError == 0) ++count;
+    return count;
+}
+
+static bool primaryFetchLiveLocked(RangeImpl* im) {
+    if (!im->parallelQueue)
+        return (im->inFlight || (im->wantStart >= 0 && !im->inFlight)) && !im->ready;
+    for (const auto& entry : im->reservedRanges) {
+        if (!entry.second.auxiliary) return true;
+    }
+    return false;
+}
+
+static bool auxiliaryFetchLiveLocked(RangeImpl* im) {
+    if (im->auxInFlight || im->auxJobReady) return true;
+    for (const auto& entry : im->reservedRanges) {
+        if (entry.second.auxiliary) return true;
+    }
+    return false;
+}
+
 // Feed the policy only real active demand time and contiguous validated bytes.
-// Paused/seeking/near-EOF/renewal/cache-full intervals are never counted; if
-// lane 2 was active, such an interruption parks it without a win/loss.
+// Wall time qualifies only while there is genuine schedulable demand and
+// reservation headroom at both widths:
+//  - single width: an actual fetch is in flight (not idle waiting on an
+//    already-filled ready successor),
+//  - dual width: both lane reservations fit inside the shared RAM ceiling and
+//    the bounded four-window lookahead (while parallel, both lanes are live
+//    instead of stalled on a full lookahead).
+// Paused/seeking/near-EOF/renewal/cache-full intervals are never counted; an
+// ineligible interval closes the partial sample without recording win/loss.
 static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
     const auto act = currentActivity(im);
+    const bool nearEof =
+        act.nearEof || (im->size >= 0 && im->pos >= 0 &&
+                        im->size - im->pos <= 2LL * kWindow);
+    const bool renewing =
+        im->liveRenewal && im->renewal && im->renewal->renewalInFlight();
+    const uint64_t used = cacheUsedLocked(im, act.externalRetainedBytes);
+    const uint64_t ceiling = static_cast<uint64_t>(
+        im->policy.cacheCeilingBytes() > 0 ? im->policy.cacheCeilingBytes()
+                                           : kAdaptiveSharedCacheCeilingBytes);
+    const int lookahead = lookaheadWindowsLocked(im);
+    const bool cacheOver = used >= ceiling;
+    const bool primaryLive = primaryFetchLiveLocked(im);
+    const bool auxLive = auxiliaryFetchLiveLocked(im);
+    const bool workLive = im->parallelQueue ? (primaryLive || auxLive) : primaryLive;
+    bool schedulableWork = false;
+    if (!im->parallelQueue) {
+        schedulableWork = primaryLive;
+    } else if (workLive) {
+        // Both/one lanes are already actively transferring under valid
+        // reservations: that is genuine demand even when the bounded
+        // four-window lookahead is full (the cap only stops launching more).
+        schedulableWork = true;
+    } else if (im->size < 0 || earliestUncoveredLocked(im) < im->size) {
+        const int64_t target = earliestUncoveredLocked(im);
+        const int64_t len = im->size >= 0
+                                ? std::min<int64_t>(kWindow, im->size - target)
+                                : kWindow;
+        if (len > 0 && lookahead < kAdaptiveMaxLookaheadWindows &&
+            (lookahead == 0 || used + static_cast<uint64_t>(len) <= ceiling))
+            schedulableWork = true;
+    }
+    const bool singleSchedulable = schedulableWork;
+    const bool wantsDualOpen =
+        im->policy.state() == AdaptiveTransportPolicy::State::Parked ||
+        im->policy.state() == AdaptiveTransportPolicy::State::Backoff;
+    const bool dualHeadroom =
+        im->parallelQueue
+            ? (wantsDualOpen
+                   ? (schedulableWork &&
+                      lookahead < kAdaptiveMaxLookaheadWindows &&
+                      im->policy.cacheRoomFor(used, 1))
+                   : (workLive && used <= ceiling &&
+                      lookahead <= kAdaptiveMaxLookaheadWindows))
+            : (lookahead + 2 <= kAdaptiveMaxLookaheadWindows &&
+               im->policy.cacheRoomFor(used, 2));
+    const bool phaseAllowed = act.readDemandActive && !act.paused && !act.seeking &&
+                              !nearEof && !renewing && !cacheOver;
     AdaptiveTransportPolicy::Context ctx;
     ctx.readDemandActive = act.readDemandActive;
     ctx.paused = act.paused;
     ctx.seeking = act.seeking;
-    ctx.nearEof = act.nearEof ||
-                  (im->size >= 0 && im->pos >= 0 &&
-                   im->size - im->pos <= 2LL * kWindow);
-    ctx.renewing = im->liveRenewal && im->renewal && im->renewal->renewalInFlight();
+    ctx.nearEof = nearEof;
+    ctx.renewing = renewing;
     ctx.estimatedForwardDemandBytesPerSecond =
         act.estimatedForwardDemandBytesPerSecond > 0.0
             ? act.estimatedForwardDemandBytesPerSecond
             : im->transportConfig.estimatedForwardDemandBytesPerSecond;
     ctx.lowWaterBytes = im->transportConfig.lowWaterBytes;
-    ctx.cacheUsedBytes = cacheUsedLocked(im, act.externalRetainedBytes);
+    ctx.cacheUsedBytes = used;
     ctx.windowBytes = static_cast<uint64_t>(kWindow);
-    ctx.cacheFull = ctx.cacheUsedBytes >=
-                    static_cast<uint64_t>(im->policy.cacheCeilingBytes());
+    ctx.cacheFull = cacheOver;
+    ctx.singleWidthSchedulable = singleSchedulable;
+    ctx.dualWidthHeadroom = dualHeadroom;
+    ctx.lookaheadDepthWindows = kAdaptiveMaxLookaheadWindows;
     ctx.runwayBytes = runwayLocked(im);
-    im->policy.setContext(ctx);
 
     if (im->policyLastNowNs == 0) {
         im->policyLastNowNs = now;
+        im->policyPrevEligible = false;
+        im->policyIntervalMinRunway = ctx.runwayBytes;
         im->policyLastContiguousBytes = im->contiguousValidatedBytes;
         im->policyLastWaitNs = im->firstHoleWaitNs;
         im->policyLastRebuffers = act.rebufferCount;
     }
     int64_t dt = now - im->policyLastNowNs;
     if (dt < 0) dt = 0;
-    const bool active = ctx.readDemandActive && !ctx.paused && !ctx.seeking &&
-                        !ctx.nearEof && !ctx.renewing && !ctx.cacheFull;
+    const bool eligibleNow = phaseAllowed && singleSchedulable && dualHeadroom;
     if (dt > 0) {
-        if (active) {
+        // A seek/renewal resets policyLastNowNs to 0 above, so dt never spans a
+        // reset. If the phase became ineligible mid-interval (pause/seek/EOF),
+        // discard that interval and close the partial rather than attributing
+        // it to active transport time.
+        if (im->policyPrevEligible && phaseAllowed) {
+            AdaptiveTransportPolicy::Context observation = ctx;
+            // The interval was eligible at its start and stayed eligible; use
+            // the interval's lowest observed runway for a genuine fall check.
+            observation.singleWidthSchedulable = true;
+            observation.dualWidthHeadroom = true;
+            observation.runwayBytes =
+                std::min(im->policyIntervalMinRunway, ctx.runwayBytes);
+            im->policy.setContext(observation);
             const uint64_t bytes =
                 im->contiguousValidatedBytes >= im->policyLastContiguousBytes
                     ? im->contiguousValidatedBytes - im->policyLastContiguousBytes
@@ -1988,19 +2129,24 @@ static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
                     ? act.rebufferCount - im->policyLastRebuffers
                     : 0;
             im->policy.observeActiveSlice(dt, bytes, waitNs, reb, now);
+            im->policy.setContext(ctx);
+        } else if (!phaseAllowed) {
+            // Pause/seek/near-EOF/renewal/cache-full interrupts the partial
+            // slice and any runway trend; it never bridges into later demand.
+            im->policy.setContext(ctx);
+            im->policy.onSampleInterrupted(now);
         } else {
-            if (im->policy.lane2Active()) im->policy.onSampleInterrupted(now);
-            im->policyLastContiguousBytes = im->contiguousValidatedBytes;
-            im->policyLastWaitNs = im->firstHoleWaitNs;
-            im->policyLastRebuffers = act.rebufferCount;
+            im->policy.setContext(ctx);
         }
         im->policyLastNowNs = now;
-        if (active) {
-            im->policyLastContiguousBytes = im->contiguousValidatedBytes;
-            im->policyLastWaitNs = im->firstHoleWaitNs;
-            im->policyLastRebuffers = act.rebufferCount;
-        }
+        im->policyLastContiguousBytes = im->contiguousValidatedBytes;
+        im->policyLastWaitNs = im->firstHoleWaitNs;
+        im->policyLastRebuffers = act.rebufferCount;
+    } else {
+        im->policy.setContext(ctx);
     }
+    im->policyPrevEligible = eligibleNow;
+    im->policyIntervalMinRunway = ctx.runwayBytes;
     refreshPolicyStatsLocked(im, act.externalRetainedBytes);
 }
 
@@ -2056,6 +2202,8 @@ static bool enterParallelLocked(RangeImpl* im, int64_t now) {
         im->lane2Thread = std::thread([im] { lane2Main(im); });
     }
     im->policyLastNowNs = now;
+    im->policyPrevEligible = false;
+    im->policyIntervalMinRunway = runwayLocked(im);
     im->policyLastContiguousBytes = im->contiguousValidatedBytes;
     im->policyLastWaitNs = im->firstHoleWaitNs;
     im->policyLastRebuffers = currentActivity(im).rebufferCount;
@@ -2080,6 +2228,8 @@ static void lane2Main(RangeImpl* im) {
             im->auxJobReady = false;
             im->auxInFlight = true;
             im->auxActiveJobId = job.jobId;
+            if (im->policy.autoEnabled() && im->policy.eligible())
+                adaptiveTickLocked(im, liveNowNs(im));
         }
         std::vector<uint8_t> body;
         std::string error;
@@ -2112,12 +2262,22 @@ static void lane2Main(RangeImpl* im) {
             im->auxInFlight = false;
             const bool epochCurrent =
                 job.token == im->windowToken && job.epoch == im->readEpoch;
+            bool completedOk = false;
             if (stillCurrent && !im->shutdown && !im->grantTerminal &&
-                !im->transportTerminal && epochCurrent) {
-                if (rc == 0) {
-                    im->pendingWindows[job.start] = std::move(body);
-                    drainPendingLocked(im);
-                } else if (rc == kAuxiliaryParked) {
+                !im->transportTerminal && epochCurrent && rc == 0) {
+                im->pendingWindows[job.start] = std::move(body);
+                drainPendingLocked(im);
+                completedOk = true;
+            }
+            // Observe the live dual-lane interval before any failure parks the
+            // policy; an incomparable/aborted interval is closed, not credited.
+            if (im->policy.autoEnabled() && im->policy.eligible()) {
+                adaptiveTickLocked(im, now);
+                enforcePolicyStateLocked(im);
+            }
+            if (stillCurrent && !im->shutdown && !im->grantTerminal &&
+                !im->transportTerminal && epochCurrent && !completedOk) {
+                if (rc == kAuxiliaryParked) {
                     im->lastAuxiliaryStatus = auxStatus;
                     im->policy.onAuxiliaryFailure(auxStatus == 429 || retryAfter > 0,
                                                   retryAfter, now);
@@ -2180,6 +2340,8 @@ static int serviceLiveRenewal(RangeImpl* im, std::stop_token stop) {
                 im->policy.beginRenewal();
                 im->expectedSequentialStart = committedEnd;
                 im->policyLastNowNs = 0;
+                im->policyPrevEligible = false;
+                im->policyIntervalMinRunway = 0;
                 publishLiveStatusLocked(im, true);
                 shouldDrive = true;
             }
@@ -2341,6 +2503,8 @@ static void parallelPrefetchStep(RangeImpl* im, std::stop_token stop) {
                 }
             }
         }
+        if (pStart >= 0 && im->policy.autoEnabled() && im->policy.eligible())
+            adaptiveTickLocked(im, liveNowNs(im));
         if (pStart < 0) {
             // No dispatchable job now (lookahead/cache full or near EOF). Wait
             // briefly for the reader to consume a window or a policy tick.
@@ -2454,6 +2618,8 @@ static void prefetchMain(RangeImpl* im, std::stop_token stop) {
             token = im->wantToken;
             im->inFlight = true;
             im->abortTransfer.store(false);
+            if (im->policy.autoEnabled() && im->policy.eligible())
+                adaptiveTickLocked(im, liveNowNs(im));
         }
         std::vector<uint8_t> body;
         std::string detail;
@@ -2571,11 +2737,15 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
                 im->wantToken = im->windowToken;
                 im->cv.notify_all();
             }
+            if (im->policy.autoEnabled() && im->policy.eligible())
+                adaptiveTickLocked(im, liveNowNs(im));
             const int64_t blockBegan = steadyNs();
             im->cv.wait_for(lk, std::chrono::milliseconds(100));
             im->firstHoleWaitNs +=
                 static_cast<uint64_t>(std::max<int64_t>(0, steadyNs() - blockBegan));
         }
+        if (im->policy.autoEnabled() && im->policy.eligible())
+            adaptiveTickLocked(im, liveNowNs(im));
         im->stats.waitNs += (uint64_t)std::max<int64_t>(0, steadyNs() - waitBegan);
         // Prefetch the successor while this window is consumed (single-lane
         // path only; the parallel scheduler derives the next missing offset).
@@ -2663,6 +2833,8 @@ static int64_t seekCb(void* opaque, int64_t offset, int whence) {
                 ? absPos
                 : im->windowPos + static_cast<int64_t>(im->window.size());
         im->policyLastNowNs = 0;
+        im->policyPrevEligible = false;
+        im->policyIntervalMinRunway = 0;
         im->cv.notify_all();
     }
     if (im->liveRenewal && im->renewal) {
@@ -2770,6 +2942,8 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
     im->auxActiveJobId = 0;
     im->lastAuxiliaryStatus = 0;
     im->policyLastNowNs = 0;
+    im->policyPrevEligible = false;
+    im->policyIntervalMinRunway = 0;
     im->policyLastContiguousBytes = 0;
     im->policyLastWaitNs = 0;
     im->policyLastRebuffers = 0;
@@ -2846,6 +3020,8 @@ bool RangeAvio::open(const std::string& url, std::string& error, RangePolicy pol
             im->expectedSequentialStart == next;
         im->policy.setEligible(adaptiveEligible);
         im->policyLastNowNs = liveNowNs(im);
+        im->policyPrevEligible = false;
+        im->policyIntervalMinRunway = 0;
         im->policyLastContiguousBytes = im->contiguousValidatedBytes;
         im->policyLastWaitNs = im->firstHoleWaitNs;
         im->policyLastRebuffers = currentActivity(im).rebufferCount;
