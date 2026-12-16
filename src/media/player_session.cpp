@@ -11,6 +11,26 @@ namespace {
 
 constexpr int kTeardownTimeoutMs = 1500;
 
+std::string namedReasonCode(const std::string& error) {
+    for (const char* prefix : {"STRICT_GRANT_LENGTH_MISMATCH", "STRICT_GRANT_ETAG_MISMATCH",
+                               "STRICT_GRANT_ENCODING_MISMATCH", "STRICT_GRANT_UNTRUSTED_REDIRECT",
+                               "STRICT_GRANT_MEDIA_URL_MISMATCH", "STRICT_GRANT_MEDIA_AUTH_REFUSED",
+                               "STRICT_GRANT_HTTP_412", "STRICT_GRANT_RANGE_REFUSED",
+                               "DIRECT_PLAY_BYTES_UNVERIFIED"}) {
+        if (error.rfind(prefix, 0) == 0) return prefix;
+    }
+    return "DIRECT_PLAY_UNAVAILABLE";
+}
+
+void refreshDirectPlayClaim(SessionSnapshot& snapshot) {
+    DirectPlayEvidence& dp = snapshot.directPlay;
+    if (!dp.active) return;
+    dp.playing = dp.bytesVerified && snapshot.playingObserved && snapshot.firstFrameSeen &&
+                 dp.failureReason.empty();
+    dp.originalFileClaim = dp.playing;
+    dp.claim = dp.playing ? std::string(kDirectPlayOriginalFileClaim) : std::string();
+}
+
 // Attempt ids are process-wide, never per session: one long-lived worker
 // refuses a session id it already opened, and retained evidence refuses a
 // reused attempt, so a new PlayerSession must not restart at 1.
@@ -51,6 +71,12 @@ void PlayerSession::terminal(const std::string& why, SessionOutcome outcome) {
     snapshot_.error = why;
     snapshot_.state = outcome == SessionOutcome::Failed ? SessionState::Failed
                                                         : SessionState::Stopped;
+    if (snapshot_.directPlay.active && outcome == SessionOutcome::Failed &&
+        snapshot_.directPlay.failureReason.empty()) {
+        snapshot_.directPlay.failureReason = why;
+        snapshot_.directPlay.reasonCode = namedReasonCode(why);
+    }
+    refreshDirectPlayClaim(snapshot_);
 }
 
 void PlayerSession::terminalFailure(const std::string& why) {
@@ -179,6 +205,7 @@ void PlayerSession::publish() {
             snapshot_.state = SessionState::Playing;
             break;
     }
+    refreshDirectPlayClaim(snapshot_);
 }
 
 bool PlayerSession::open(const PlaybackRequest& request, std::string& error) {
@@ -226,6 +253,34 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     request_ = request;
     requestedAudioStream_ = audioStreamIndex;
 
+    const media::DirectPlayBinding* directPlay =
+        request.source.directPlay && request.source.directPlay->pinned()
+            ? &*request.source.directPlay
+            : nullptr;
+    if (request.source.directPlay && directPlay == nullptr) {
+        error = "STRICT_GRANT_INVALID_EXPECTATION: direct-play binding is incomplete";
+        terminalFailure(error);
+        return false;
+    }
+    if (directPlay != nullptr) {
+        if (request.source.uri != directPlay->mediaUrl) {
+            error = "STRICT_GRANT_MEDIA_URL_MISMATCH: playback URI is not the granted media URL";
+            terminalFailure(error);
+            return false;
+        }
+        DirectPlayEvidence& dp = snapshot_.directPlay;
+        dp.active = true;
+        dp.selected = true;
+        dp.selection = directPlay->selection;
+        dp.scopeKey = directPlay->scopeKey;
+        dp.itemId = directPlay->itemId;
+        dp.editionId = directPlay->editionId;
+        dp.representationId = directPlay->representationId;
+        dp.etagFingerprint = directPlay->etagFingerprint;
+        dp.byteLength = directPlay->byteLength;
+        dp.grantGeneration = directPlay->grantGeneration;
+    }
+
     const MediaSource source = SourceResolver::probe(request.source.uri);
     if (!SourceResolver::supported(source.type)) {
         error = std::string("unsupported source type: ") + SourceResolver::typeName(source.type);
@@ -247,7 +302,23 @@ bool PlayerSession::begin(const PlaybackRequest& request, int audioStreamIndex,
     key_ = player::AttemptKey{};
     key_.session = attempt;
     key_.segment = 1;
-    if (!io_.open(key_, source.uri)) {
+    bool admitted = false;
+    if (directPlay != nullptr) {
+        player::MediaOpenOptions openOptions;
+        openOptions.rangePolicy = player::RangeAvio::RangePolicy::Strict;
+        player::RangeAvio::GrantExpectations expectations;
+        expectations.mediaUrl = directPlay->mediaUrl;
+        expectations.strongEtag = directPlay->strongEtag;
+        expectations.byteLength = directPlay->byteLength;
+        expectations.contentEncoding = directPlay->contentEncoding;
+        expectations.editionId = directPlay->editionId;
+        expectations.representationId = directPlay->representationId;
+        openOptions.grant = std::move(expectations);
+        admitted = io_.openWithOptions(key_, source.uri, openOptions);
+    } else {
+        admitted = io_.open(key_, source.uri);
+    }
+    if (!admitted) {
         error = "media open was refused for this attempt";
         terminalFailure(error);
         return false;
@@ -268,8 +339,24 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
         switch (event->kind) {
             case player::IoEvent::Kind::Opened:
                 inventory_ = event->inventory;
+                if (snapshot_.directPlay.active) {
+                    snapshot_.directPlay.bytesVerified =
+                        inventory_ && inventory_->directPlayBytesVerified;
+                    if (!snapshot_.directPlay.bytesVerified) {
+                        snapshot_.directPlay.failureReason =
+                            "STRICT_GRANT_RANGE_REFUSED: bytes were not validated against the "
+                            "grant";
+                        snapshot_.directPlay.reasonCode = "DIRECT_PLAY_BYTES_UNVERIFIED";
+                        terminalFailure("DIRECT_PLAY_BYTES_UNVERIFIED: " + snapshot_.directPlay.failureReason);
+                        return;
+                    }
+                }
                 break;
             case player::IoEvent::Kind::Failed:
+                if (snapshot_.directPlay.active) {
+                    snapshot_.directPlay.failureReason = event->error;
+                    snapshot_.directPlay.reasonCode = namedReasonCode(event->error);
+                }
                 terminalFailure("media open failed: " + event->error);
                 return;
             case player::IoEvent::Kind::Cancelled:

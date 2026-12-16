@@ -52,6 +52,7 @@ const char* playbackNoticeReasonCode(PlaybackNoticeReason reason) noexcept {
         case PlaybackNoticeReason::DolbyVisionProfile7Unverified:
             return "dolby_vision_profile7_unverified";
         case PlaybackNoticeReason::RefillTimeout: return "REFILL_TIMEOUT";
+        case PlaybackNoticeReason::DirectPlayUnavailable: return "DIRECT_PLAY_UNAVAILABLE";
     }
     return "none";
 }
@@ -625,6 +626,61 @@ void Application::clearRecovery() {
     recoveryPositionNs_.reset();
 }
 
+bool Application::directPlayFailure(std::string& reasonCode, std::string& detail) const {
+    reasonCode.clear();
+    detail.clear();
+    if (!player_.evidence) return false;
+    const std::string text = player_.evidence();
+    if (text.empty()) return false;
+    const nlohmann::json parsed = nlohmann::json::parse(text, nullptr, false);
+    if (parsed.is_discarded() || !parsed.is_object()) return false;
+    const auto dp = parsed.find("directPlay");
+    if (dp == parsed.end() || !dp->is_object()) return false;
+    if (!dp->contains("stage") || !(*dp)["stage"].is_string() ||
+        (*dp)["stage"].get<std::string>() != "failed")
+        return false;
+    if (dp->contains("reasonCode") && (*dp)["reasonCode"].is_string())
+        reasonCode = (*dp)["reasonCode"].get<std::string>();
+    if (dp->contains("failureReason") && (*dp)["failureReason"].is_string())
+        detail = (*dp)["failureReason"].get<std::string>();
+    if (reasonCode.empty()) reasonCode = "DIRECT_PLAY_UNAVAILABLE";
+    return true;
+}
+
+void Application::enterDirectPlayRecovery(const std::string& reasonCode,
+                                          const std::string& detail, ui::FrameTime now) {
+    if (phase_ == Phase::Recovering || recoverySheet_) return;
+    const std::string code = reasonCode.empty() ? std::string("DIRECT_PLAY_UNAVAILABLE")
+                                                : reasonCode;
+    recoveryReason_ = player::TerminalReason::None;
+    recoveryUri_ = pendingUri_;
+    recoverySourceId_ = pendingSourceId_;
+    recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryPositionNs_.reset();
+    if (player_.verifiedPosition) recoveryPositionNs_ = player_.verifiedPosition();
+    if (!recoveryPositionNs_) {
+        const ui::PlayerHudModel model = currentHudModel();
+        if (model.positionNs) recoveryPositionNs_ = model.positionNs;
+    }
+    if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    if (player_.active && player_.active()) {
+        std::string error;
+        if (player_.stop) player_.stop("Stopped", error);
+    }
+    hud_.reset();
+    resumePrompt_.reset();
+    chapters_.reset();
+    requestedChapter_ = -1;
+    const std::string text = detail.empty() ? code : detail;
+    recoverySheet_ = std::make_unique<ui::RecoverySheet>("Direct play unavailable", text, code,
+                                                         now);
+    phase_ = Phase::Recovering;
+    shell_->setSourceStatus("Direct play unavailable: " + code);
+    publishNotice(PlaybackNoticeKind::Persistent, PlaybackNoticeReason::DirectPlayUnavailable,
+                  "playback.directPlay", "Direct play unavailable: " + code, now,
+                  {"Retry", "Versions", "Back"});
+}
+
 void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now) {
     if (phase_ == Phase::Recovering || recoverySheet_) return;
     recoveryReason_ = reason;
@@ -667,10 +723,32 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
             std::string error;
             if (player_.stop) player_.stop("Stopped", error);
         }
+        const bool directPlayRetry =
+            pendingDirectPlay_.has_value() && pendingDirectPlay_->pinned();
+        const media::DirectPlayBinding prior =
+            directPlayRetry ? *pendingDirectPlay_ : media::DirectPlayBinding{};
         clearRecovery();
         dismissNotice();
         resetNoticeTracking();
         resetPreferenceTracking();
+        if (directPlayRetry) {
+            // Exact pinned Retry: fresh authorization through the same grant
+            // service, never another edition and never an expired URL.
+            pendingUri_.clear();
+            pendingSourceId_.clear();
+            pendingDirectPlay_.reset();
+            phase_ = Phase::Idle;
+            shell_->playerInputChanged();
+            if (shell_->retryEtherDirectPlay(prior.itemId, prior.fileId)) {
+                return;
+            }
+            retryStartNs_.reset();
+            retryUri_.clear();
+            retrySourceId_.clear();
+            retryIdentity_.clear();
+            shell_->setSourceStatus("Direct play unavailable: retry could not be requested");
+            return;
+        }
         // Keep pendingUri_ and pendingSourceId_: Retry is bound to this exact
         // source/edition, never a substitute.
         if (lastWindow_.ready && !lastWindow_.windowId.empty()) {
@@ -684,14 +762,17 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
     }
     const std::string uri = recoveryUri_;
     const std::string sourceId = recoverySourceId_;
+    const bool wasDirectPlay = pendingDirectPlay_.has_value();
     if (player_.active && player_.active()) {
         std::string error;
         if (player_.stop) player_.stop("Stopped", error);
     }
     clearRecovery();
     finishAttempt();
-    if (choice == ui::RecoverySheet::Choice::Versions)
+    if (choice == ui::RecoverySheet::Choice::Versions && !wasDirectPlay)
         shell_->openVersionsForSource(sourceId, uri, now);
+    // For a direct-play attempt the Detail route stays underneath the player,
+    // so leaving the recovery sheet already returns to its version list.
 }
 
 void Application::saveTrackPreference(media::TrackPreference preference) {
@@ -1160,7 +1241,12 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     dismissNotice();
     resetNoticeTracking();
     resetPreferenceTracking();
-    const PlayerBinding::OpenState state = player_.open(pendingUri_, window.windowId, error);
+    const PlayerBinding::OpenState state = pendingDirectPlay_
+        ? (player_.openGrant
+               ? player_.openGrant(pendingUri_, window.windowId, *pendingDirectPlay_, error)
+               : (error = "direct-play binding has no production open path",
+                  PlayerBinding::OpenState::Failed))
+        : player_.open(pendingUri_, window.windowId, error);
     hud_.reset();
     resumePrompt_.reset();
     probe_ = ProbeFacts{};
@@ -1178,7 +1264,26 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     if (state == PlayerBinding::OpenState::Failed) {
         SILO_EVENT(EventCode::SessionOpenFailed,
                    {.level = Level::Warn, .evidence = Evidence::Observed});
+        if (pendingDirectPlay_) {
+            std::string code = "DIRECT_PLAY_UNAVAILABLE";
+            for (const char* prefix :
+                 {"STRICT_GRANT_MEDIA_URL_MISMATCH", "STRICT_GRANT_INVALID_EXPECTATION",
+                  "STRICT_GRANT_LENGTH_MISMATCH", "STRICT_GRANT_ETAG_MISMATCH",
+                  "STRICT_GRANT_ENCODING_MISMATCH", "STRICT_GRANT_UNTRUSTED_REDIRECT",
+                  "STRICT_GRANT_HTTP_412", "STRICT_GRANT_MEDIA_AUTH_REFUSED",
+                  "STRICT_GRANT_RANGE_REFUSED", "DIRECT_PLAY_BYTES_UNVERIFIED",
+                  "EDITION_CHANGED", "VALIDATOR_CHANGED", "LENGTH_CHANGED",
+                  "REPRESENTATION_CHANGED", "EDITION_UNAVAILABLE"}) {
+                if (error.find(prefix) != std::string::npos) {
+                    code = prefix;
+                    break;
+                }
+            }
+            enterDirectPlayRecovery(code, error, now);
+            return;
+        }
         pendingUri_.clear();
+        pendingDirectPlay_.reset();
         retryStartNs_.reset();
         retryUri_.clear();
         retrySourceId_.clear();
@@ -1236,7 +1341,9 @@ void Application::openDecision(ui::FrameTime now) {
     // edition it came from: it resumes at the last verified position without
     // asking the stored-resume question or substituting another version.
     if (retryStartNs_) {
-        const bool sameSource = pendingUri_ == retryUri_ && pendingSourceId_ == retrySourceId_;
+        const bool sameSource =
+            (pendingDirectPlay_.has_value() && pendingSourceId_ == retrySourceId_) ||
+            pendingUri_ == retryUri_;
         const bool sameEdition =
             retryIdentity_.empty() ||
             (!probe_.resourceIdentity.empty() && probe_.resourceIdentity == retryIdentity_);
@@ -1722,6 +1829,7 @@ void Application::cancelPending(const std::string& status) {
     }
     pendingUri_.clear();
     pendingSourceId_.clear();
+    pendingDirectPlay_.reset();
     hud_.reset();
     resumePrompt_.reset();
     chapters_.reset();
@@ -1766,6 +1874,7 @@ void Application::finishAttempt() {
     phase_ = Phase::Idle;
     pendingUri_.clear();
     pendingSourceId_.clear();
+    pendingDirectPlay_.reset();
     shell_->playerInputChanged();
 }
 
@@ -1788,11 +1897,14 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             pendingUri_ = open->uri;
             pendingSourceId_ =
                 open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
+            pendingDirectPlay_ = open->directPlay;
             pendingAt_ = now;
             phase_ = Phase::AwaitingWindow;
             // A signed link's path can carry credentials: status text is
             // diagnostics, so it only ever shows the redacted form.
-            shell_->setSourceStatus(kOpening + media::redactUri(pendingUri_));
+            shell_->setSourceStatus(
+                kOpening + (pendingDirectPlay_ ? std::string("Ether direct play")
+                                               : media::redactUri(pendingUri_)));
             [[fallthrough]]; // the plane may already be exported this frame
         }
         case Phase::AwaitingWindow: {
@@ -1803,8 +1915,11 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 pendingUri_ = open->uri;
                 pendingSourceId_ =
                     open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
+                pendingDirectPlay_ = open->directPlay;
                 pendingAt_ = now;
-                shell_->setSourceStatus(kOpening + media::redactUri(pendingUri_));
+                shell_->setSourceStatus(
+                    kOpening + (pendingDirectPlay_ ? std::string("Ether direct play")
+                                                   : media::redactUri(pendingUri_)));
             }
             if (!window.ready || window.windowId.empty()) {
                 const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1818,6 +1933,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                             .a = kWindowReadyTimeoutMs});
                 pendingUri_.clear();
                 pendingSourceId_.clear();
+                pendingDirectPlay_.reset();
                 phase_ = Phase::Idle;
                 break;
             }
@@ -1831,6 +1947,12 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             if (state == PlayerBinding::OpenState::Failed) {
                 SILO_EVENT(EventCode::SessionOpenFailed,
                            {.level = Level::Warn, .evidence = Evidence::Observed});
+                std::string dpCode;
+                std::string dpDetail;
+                if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail)) {
+                    enterDirectPlayRecovery(dpCode, dpDetail, now);
+                    break;
+                }
                 shell_->setSourceStatus("Cannot play: " + error);
                 finishAttempt();
                 break;
@@ -1854,7 +1976,14 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             }
             // An attempt can end on its own (natural end, failure): the
             // retained evidence must stay answerable after the plane is gone.
-            if (!player_.active()) finishAttempt();
+            if (!player_.active()) {
+                std::string dpCode;
+                std::string dpDetail;
+                if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail))
+                    enterDirectPlayRecovery(dpCode, dpDetail, now);
+                else
+                    finishAttempt();
+            }
             break;
         }
         case Phase::Recovering:

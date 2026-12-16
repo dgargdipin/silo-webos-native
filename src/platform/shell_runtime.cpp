@@ -244,6 +244,9 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     const bool wasShowingEtherDetail =
         route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
         detailItemId_ == staleDetailId;
+    cancelPendingEtherGrant();
+    etherGrantStatus_.clear();
+    etherGrantReasonCode_.clear();
     etherSettings_ = session.settings();
     catalogue_->applySession(std::move(session));
     // A new session generation fences every old-scope/credential Detail result
@@ -615,11 +618,18 @@ void ShellRuntime::cancelEtherDetailRequest() {
     etherDetailRequestId_ = 0;
 }
 
+void ShellRuntime::cancelPendingEtherGrant() {
+    if (catalogue_ && pendingEtherGrant_ && pendingEtherGrant_->requestId != 0)
+        catalogue_->cancel(pendingEtherGrant_->requestId);
+    pendingEtherGrant_.reset();
+}
+
 void ShellRuntime::clearEtherDetailTracking() {
     etherDetailContentId_.clear();
     etherDetailState_ = ether::CatalogueState::Unconfigured;
     etherDetailReasonCode_ = "unconfigured";
     etherDetailReason_.clear();
+    detailEtherFileIds_.clear();
 }
 
 void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
@@ -628,6 +638,9 @@ void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
         route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
         detailItemId_ == staleDetailId;
     etherSettings_ = next;
+    cancelPendingEtherGrant();
+    etherGrantStatus_.clear();
+    etherGrantReasonCode_.clear();
     cancelEtherDetailRequest();
     if (catalogue_) catalogue_->applySettings(etherSettings_);
     clearEtherDetailTracking();
@@ -1059,6 +1072,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         if (version.row.available && out.model.preferredVersionId.empty())
             out.model.preferredVersionId = version.row.id;
         out.model.versions.push_back(std::move(version));
+        out.etherFileIds.push_back({});
         out.sources.push_back(source);
     };
     if (entry) {
@@ -1068,12 +1082,75 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     } else if (saved) {
         addVersion(*saved);
     } else {
-        // Catalogue entries are read-only metadata in this build: the contract
-        // names file_id but no direct media URL, and a playback session is
-        // prohibited (owner ruling 13). Every edition is listed with its own
-        // facts and the explicit reason there is no Play action; a single
-        // exact edition is metadata only, never advertised as playable.
+        // Catalogue entries are read-only metadata unless the session's
+        // negotiated capabilities advertise Ether direct-play grant v1. With
+        // grants supported, concrete explicit offers become playable; legacy or
+        // unknown capabilities stay catalogue-only (never fake Play, never
+        // probe playback/start).
         if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+            const bool grantsSupported = catalogue_->directPlaySupported();
+            const std::string scopeKey = catalogue_->scope().key();
+            const auto pinIt = etherPins_.find(scopeKey + "|" + itemId);
+            const media::DirectPlayBinding* pin =
+                pinIt != etherPins_.end() && pinIt->second.scopeKey == scopeKey
+                    ? &pinIt->second
+                    : nullptr;
+            if (grantsSupported) {
+                for (const ether::MediaVersion& v : detail->versions) {
+                    ui::DetailVersion version;
+                    version.row.id = "ether:" + itemId + ":" + v.fileId;
+                    version.row.label = catalogueVersionLabel(v);
+                    if (!ether::isExplicitFileOffer(v.fileId)) {
+                        version.row.available = false;
+                        version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
+                                                 ? "ether_auto_placeholder_rejected"
+                                                 : "ether_explicit_offer_required";
+                    } else {
+                        version.row.available = true;
+                        version.row.reason.clear();
+                    }
+                    out.model.versions.push_back(std::move(version));
+                    out.etherFileIds.push_back(v.fileId);
+                    if (out.model.versions.back().row.available &&
+                        out.model.preferredVersionId.empty())
+                        out.model.preferredVersionId = out.model.versions.back().row.id;
+                }
+                if (out.model.versions.empty()) {
+                    ui::DetailVersion version;
+                    version.row.id = "ether:empty";
+                    version.row.label = "Ether catalogue has no versions";
+                    version.row.available = false;
+                    version.row.reason = "ether_catalogue_no_versions";
+                    out.model.versions.push_back(std::move(version));
+                    out.etherFileIds.push_back({});
+                }
+                if (pin != nullptr && pin->pinned()) {
+                    // Prefer the exact pinned edition for Resume/Retry so a
+                    // reranked offer list cannot substitute another release.
+                    for (std::size_t i = 0; i < out.etherFileIds.size(); ++i) {
+                        if (out.etherFileIds[i] != pin->fileId) continue;
+                        if (out.model.versions[i].row.available) {
+                            out.model.preferredVersionId = out.model.versions[i].row.id;
+                            break;
+                        }
+                    }
+                    if (library_) {
+                        if (const media::LibraryEntry* entry = library_->find(pin->identityKey())) {
+                            if (!entry->watched && entry->positionNs > 0) {
+                                out.model.resumeLabel =
+                                    std::string(ui::strings::kResumeFromPrefix) +
+                                    timestampLabel(entry->positionNs);
+                                out.model.resumePositionNs = entry->positionNs;
+                                if (entry->durationNs > 0)
+                                    out.model.progressFraction =
+                                        static_cast<float>(entry->positionNs) /
+                                        static_cast<float>(entry->durationNs);
+                            }
+                        }
+                    }
+                }
+                if (out.model.resumeLabel == "Ether catalogue") out.model.resumeLabel = "Ether direct play";
+            } else {
             const bool single = detail->versions.size() == 1;
             for (const ether::MediaVersion& v : detail->versions) {
                 ui::DetailVersion version;
@@ -1084,6 +1161,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 version.row.available = false;
                 version.row.reason = ether::kCataloguePlayReasonCode;
                 out.model.versions.push_back(std::move(version));
+                out.etherFileIds.push_back({});
             }
             if (out.model.versions.empty()) {
                 ui::DetailVersion version;
@@ -1092,6 +1170,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 version.row.available = false;
                 version.row.reason = "ether_catalogue_no_versions";
                 out.model.versions.push_back(std::move(version));
+                out.etherFileIds.push_back({});
+            }
             }
         } else {
             ui::DetailVersion version;
@@ -1106,6 +1186,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                                                                     : etherDetailReasonCode_;
             }
             out.model.versions.push_back(std::move(version));
+            out.etherFileIds.push_back({});
         }
     }
 
@@ -1148,6 +1229,9 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     const bool catalogueItem = isCatalogueItem(itemId);
     cancelEtherDetailRequest();
     if (catalogueItem) {
+        cancelPendingEtherGrant();
+        etherGrantStatus_.clear();
+        etherGrantReasonCode_.clear();
         etherDetailContentId_ = itemId;
         if (catalogue_->cachedDetail(itemId).has_value()) {
             etherDetailState_ = ether::CatalogueState::Loaded;
@@ -1166,8 +1250,10 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailItemId_ = built->model.itemId;
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
+    detailEtherFileIds_ = std::move(built->etherFileIds);
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
+    if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
     if (catalogueItem && !catalogue_->cachedDetail(itemId).has_value()) {
         etherDetailRequestId_ = catalogue_->requestDetail(itemId);
         if (etherDetailRequestId_ == 0) {
@@ -1207,6 +1293,8 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
             etherDetailReasonCode_ = result->reasonCode;
             etherDetailReason_ = result->reason;
             changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::DirectPlay) {
+            handleEtherGrantResult(*result, now, changed);
         } else if (result->kind == ether::CatalogueRequestKind::Home) {
             changed = true;
         }
@@ -1237,7 +1325,9 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
     if (!built) return; // the item vanished from both stores: keep what is shown
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
+    detailEtherFileIds_ = std::move(built->etherFileIds);
     detailScreen_->refresh(std::move(built->model), now);
+    if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
 }
 
 bool ShellRuntime::openSavedSource(const std::string& uri) {
@@ -1253,10 +1343,115 @@ bool ShellRuntime::openSavedSource(const std::string& uri) {
     return false;
 }
 
+bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::string& fileId,
+                                    const std::string& versionRowId) {
+    if (!catalogue_ || !catalogue_->directPlaySupported()) {
+        etherGrantReasonCode_ = ether::kCataloguePlayReasonCode;
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    if (!ether::isExplicitFileOffer(fileId)) {
+        etherGrantReasonCode_ = ether::isAutoPlaceholderFileId(fileId)
+                                    ? "ether_auto_placeholder_rejected"
+                                    : "ether_explicit_offer_required";
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    cancelPendingEtherGrant();
+    const std::string scopeKey = catalogue_->scope().key();
+    PendingEtherGrant pending;
+    pending.itemId = itemId;
+    pending.fileId = fileId;
+    pending.versionRowId = versionRowId;
+    const auto pinIt = etherPins_.find(scopeKey + "|" + itemId);
+    uint64_t requestId = 0;
+    if (pinIt != etherPins_.end() && pinIt->second.scopeKey == scopeKey &&
+        pinIt->second.fileId == fileId && pinIt->second.pinned()) {
+        // Exact Retry/Resume: pinned selector, never file_id, fresh authorization.
+        pending.selection = "explicit";
+        pending.exactPinned = true;
+        pending.oldGrantGeneration = pinIt->second.grantGeneration;
+        requestId = catalogue_->requestDirectPlayExactPinned(
+            itemId, pinIt->second.editionId, pinIt->second.representationId,
+            pinIt->second.byteLength, pinIt->second.strongEtag);
+    } else {
+        pending.selection = "explicit";
+        requestId = catalogue_->requestDirectPlayExplicit(itemId, fileId);
+    }
+    if (requestId == 0) {
+        etherGrantReasonCode_ = "ether_direct_play_request_refused";
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    pending.requestId = requestId;
+    pendingEtherGrant_ = std::move(pending);
+    etherGrantReasonCode_ = "pending";
+    etherGrantStatus_ = "Resolving Ether direct play\xe2\x80\xa6";
+    if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+    return true;
+}
+
+void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, ui::FrameTime now,
+                                          bool& changed) {
+    if (!catalogue_ || !pendingEtherGrant_ ||
+        result.requestId != pendingEtherGrant_->requestId)
+        return;
+    const PendingEtherGrant pending = *pendingEtherGrant_;
+    pendingEtherGrant_.reset();
+    changed = true;
+    if (result.directPlayOk && result.directPlayGrant) {
+        media::DirectPlayBinding binding;
+        if (!ether::directPlayBindingFromGrant(*result.directPlayGrant, catalogue_->scope().key(),
+                                               pending.fileId, result.directPlayGrantGeneration,
+                                               binding)) {
+            etherGrantReasonCode_ = "DIRECT_PLAY_UNAVAILABLE";
+            etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+            if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+            return;
+        }
+        media::MediaSource source;
+        source.uri = binding.mediaUrl;
+        source.type = media::SourceType::Http;
+        source.available = true;
+        source.versionId = binding.displayLabel();
+        source.sourceId = binding.identityKey();
+        source.directPlay = binding;
+        pendingOpen_ = source;
+        etherPins_[catalogue_->scope().key() + "|" + pending.itemId] = binding;
+        etherGrantStatus_.clear();
+        etherGrantReasonCode_ = "ready";
+        SILO_EVENT(EventCode::UiOpenPending,
+                   {.routeBefore = routeIdOf(route_),
+                    .a = static_cast<std::int64_t>(SourceCategory::Ether)});
+    } else {
+        etherGrantReasonCode_ = result.directPlayReasonCode.empty()
+                                    ? std::string("DIRECT_PLAY_UNAVAILABLE")
+                                    : result.directPlayReasonCode;
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+    }
+    (void)now;
+}
+
+bool ShellRuntime::retryEtherDirectPlay(const std::string& itemId, const std::string& fileId) {
+    if (!catalogue_) return false;
+    return requestEtherGrant(itemId, fileId, {});
+}
+
 bool ShellRuntime::playVersion(const std::string& versionId) {
-    for (std::size_t i = 0; i < detailVersions_.size() && i < detailSources_.size(); ++i) {
+    for (std::size_t i = 0; i < detailVersions_.size(); ++i) {
         if (detailVersions_[i].row.id != versionId) continue;
         if (!detailVersions_[i].row.available) return false;
+        if (i < detailEtherFileIds_.size() && !detailEtherFileIds_[i].empty()) {
+            // Ether catalogue row: resolve a grant off-frame; the ordinary
+            // PlayerSession open only happens after a verified grant arrives.
+            const std::string itemId = detailItemId_;
+            return requestEtherGrant(itemId, detailEtherFileIds_[i], versionId);
+        }
+        if (i >= detailSources_.size()) return false;
         pendingOpen_ = detailSources_[i];
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
@@ -1736,6 +1931,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
                         pendingOpen_.reset();
+                        cancelPendingEtherGrant();
                         cancelEtherDetailRequest();
                         clearEtherDetailTracking();
                         enterRoute(detailReturnRoute_);
@@ -1972,11 +2168,28 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
                     saveState = "durability-uncertain"; break;
             }
             node["settingsSave"] = {{"state", saveState}, {"error", settingsSaveError_}};
+            node["capabilities"] = {
+                {"known", catalogue_->capabilitiesKnown()},
+                {"directPlaySupported", catalogue_->directPlaySupported()}};
             if (!etherDetailContentId_.empty()) {
                 node["detail"] = {{"contentId", etherDetailContentId_},
                                   {"state", ether::catalogueStateName(etherDetailState_)},
                                   {"reasonCode", etherDetailReasonCode_},
                                   {"reason", etherDetailReason_}};
+            }
+            if (pendingEtherGrant_) {
+                node["directPlay"] = {
+                    {"state", "pending"},
+                    {"requestId", pendingEtherGrant_->requestId},
+                    {"itemId", pendingEtherGrant_->itemId},
+                    {"selection", pendingEtherGrant_->selection},
+                    {"exactPinned", pendingEtherGrant_->exactPinned}};
+            } else if (!etherGrantStatus_.empty()) {
+                node["directPlay"] = {{"state", "refused"},
+                                      {"reasonCode", etherGrantReasonCode_},
+                                      {"detail", etherGrantStatus_}};
+            } else if (etherGrantReasonCode_ == "ready") {
+                node["directPlay"] = {{"state", "resolved"}};
             }
             player["catalogue"] = std::move(node);
             s.player = player.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);

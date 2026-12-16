@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -249,6 +250,9 @@ public:
     // opens Detail for that saved/library source. Never starts a version.
     bool openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                ui::FrameTime now);
+    // Exact Retry after a direct-play failure: fresh authorization for the
+    // pinned edition/representation/validator, never another edition or URL.
+    bool retryEtherDirectPlay(const std::string& itemId, const std::string& fileId);
     // Committed UTF-8 text from a platform keyboard (LG IME). Only the Search
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.
@@ -335,6 +339,29 @@ private:
     std::string etherDetailReasonCode_ = "unconfigured";
     std::string etherDetailReason_;
     std::uint64_t etherDetailRequestId_ = 0;
+    // Ether direct-play grant resolution state (off-frame via CatalogueService).
+    struct PendingEtherGrant {
+        std::uint64_t requestId = 0;
+        std::string itemId;
+        std::string fileId;
+        std::string versionRowId;
+        std::string selection; // auto | explicit
+        bool exactPinned = false;
+        std::uint64_t attempt = 0;
+        std::uint64_t oldGrantGeneration = 0;
+    };
+    std::optional<PendingEtherGrant> pendingEtherGrant_;
+    std::string etherGrantStatus_;
+    std::string etherGrantReasonCode_;
+    // Last resolved pin per stable scope+item, used for exact Retry/Resume.
+    // Private transport capabilities stay in memory only; never serialized.
+    std::map<std::string, media::DirectPlayBinding> etherPins_;
+    std::vector<std::string> detailEtherFileIds_;
+    bool requestEtherGrant(const std::string& itemId, const std::string& fileId,
+                           const std::string& versionRowId);
+    void cancelPendingEtherGrant();
+    void handleEtherGrantResult(const ether::CatalogueResult& result, ui::FrameTime now,
+                                bool& changed);
     void openEtherSettings();
     void applyEtherSettings(const ether::EtherSettings& submitted);
     void applyEtherSettingsNow(const ether::EtherSettings& next);
@@ -362,6 +389,7 @@ private:
     struct DetailBuild {
         ui::DetailModel model;
         std::vector<media::MediaSource> sources;
+        std::vector<std::string> etherFileIds;
     };
     std::optional<DetailBuild> buildDetail(const std::string& itemId) const;
     ui::PoseSource poseFor(ui::FrameTime now) const;

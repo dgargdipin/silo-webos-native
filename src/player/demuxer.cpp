@@ -283,15 +283,19 @@ bool Demuxer::open(const std::string& path, std::string& error, CancelCheck canc
 }
 
 bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck cancel,
-                      std::stop_source stop) {
+                      std::stop_source stop, RangeAvio::RangePolicy policy,
+                      const RangeAvio::GrantExpectations* grant) {
     const std::string normalized = normalizeScheme(url);
     beginOpen(std::move(cancel), std::move(stop));
     source_ = normalized;
+    grantVerified_ = false;
+    grantFailure_.clear();
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
     impl_->avio->setStopToken(impl_->stop.get_token());
     std::string aerr;
-    if (!impl_->avio->open(normalized, aerr)) {
+    if (!impl_->avio->open(normalized, aerr, policy, grant)) {
+        grantFailure_ = impl_->avio->grantFailureReason();
         const bool wasCancelled = impl_->avio->cancelled();
         impl_->avio.reset();
         return failOpen(wasCancelled ? DemuxError::Cancelled : DemuxError::Open,
@@ -313,6 +317,7 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
                                    std::to_string(impl_->avio->httpCode()) + "): " +
                                    std::string(buf) + " range-avio: " + impl_->avio->lastError();
         const bool wasCancelled = impl_->avio->cancelled() || cancelled();
+        grantFailure_ = impl_->avio->grantFailureReason();
         if (fmt) { if (impl_->avio) fmt->pb = nullptr; avformat_free_context(fmt); }
         // FFmpeg may replace the buffer but the AVIOContext stays caller
         // owned: RangeAvio::close() frees the current buffer and context.
@@ -322,6 +327,8 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
     impl_->fmt = fmt;
     return finishOpen(error);
 #else
+    (void)policy;
+    (void)grant;
     return failOpen(DemuxError::Open, "openUrl: libcurl not linked (SILO_HAVE_LIBCURL)", error);
 #endif
 }
@@ -342,6 +349,10 @@ bool Demuxer::finishOpen(std::string& error) {
                       ? av_rescale_q(fmt->duration, AVRational{1, AV_TIME_BASE}, AVRational{1, 1000000000})
                       : 0;
     resourceIdentity_ = impl_->avio ? impl_->avio->resourceIdentity() : std::string();
+    if (impl_->avio) {
+        grantVerified_ = impl_->avio->grantVerified();
+        grantFailure_ = impl_->avio->grantFailureReason();
+    }
     // The weak evidence travels with its own strength word: a length-only
     // observation may support an uncertain resume offer, never a verified one.
     identityStrength_ = impl_->avio ? impl_->avio->identityStrength()

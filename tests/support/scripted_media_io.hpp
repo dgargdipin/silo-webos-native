@@ -56,6 +56,10 @@ public:
     // track revision, so its acknowledgement never carries the seek's key.
     player::AttemptKey selectKey;
     std::string lastResource;
+    // Recorded when the session opens with grant-bound options (production
+    // direct-play path). Existing probes keep calling open() via the default.
+    std::optional<player::MediaOpenOptions> lastOpenOptions;
+    int openOptionCalls = 0;
     std::optional<int64_t> seekTargetNs;
     std::optional<player::IoSelection> selection;
 
@@ -81,6 +85,12 @@ public:
             controls_.push_back(std::move(event));
         }
         return true;
+    }
+    bool openWithOptions(player::AttemptKey key, std::string resource,
+                         const player::MediaOpenOptions& options) override {
+        lastOpenOptions = options;
+        ++openOptionCalls;
+        return open(key, std::move(resource));
     }
 
     bool prepare(player::AttemptKey key, player::IoSelection requested) override {

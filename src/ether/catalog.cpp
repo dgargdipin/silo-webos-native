@@ -5,6 +5,11 @@
 #include <memory>
 #include <utility>
 
+#include <nlohmann/json.hpp>
+
+#include "media/redact.hpp"
+#include "player/artifact_hash.hpp"
+
 namespace ether {
 namespace {
 
@@ -144,8 +149,13 @@ void CatalogueService::applySession(EtherSession session) {
         pending_.clear();
         cancelled_.clear();
         results_.clear();
+        activeRenewals_.clear();
+        capabilities_.reset();
+        capabilitiesKnown_ = false;
         session_ = std::move(session);
         scope_ = nextScope;
+        status_.capabilitiesKnown = false;
+        status_.directPlaySupported = false;
         // A same-scope settings change (e.g. a new token) discards what the old
         // credential fetched; switching away leaves the old scope's bucket
         // intact under its own key.
@@ -302,6 +312,141 @@ std::uint64_t CatalogueService::requestDetail(const std::string& contentId) {
     return id;
 }
 
+std::uint64_t CatalogueService::enqueueGrantLocked(Request request) {
+    if (pending_.size() >= kMaxPending) {
+        revision_.fetch_add(1);
+        return 0;
+    }
+    request.id = nextRequestId_++;
+    request.generation = generation_;
+    request.kind = CatalogueRequestKind::DirectPlay;
+    request.scopeKey = scope_.key();
+    pending_.push_back(std::move(request));
+    return pending_.back().id;
+}
+
+std::uint64_t CatalogueService::requestDirectPlayAuto(const std::string& itemId) {
+    if (itemId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        Request request;
+        request.grantKind = Request::GrantKind::Auto;
+        request.itemId = itemId;
+        id = enqueueGrantLocked(std::move(request));
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestDirectPlayExplicit(const std::string& itemId,
+                                                          const std::string& fileId) {
+    if (itemId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        Request request;
+        request.grantKind = Request::GrantKind::Explicit;
+        request.itemId = itemId;
+        request.fileId = fileId;
+        id = enqueueGrantLocked(std::move(request));
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestDirectPlayExactPinned(
+    const std::string& itemId, const std::string& editionId, const std::string& representationId,
+    int64_t byteLength, const std::string& strongEtag) {
+    if (itemId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        Request request;
+        request.grantKind = Request::GrantKind::ExactPinned;
+        request.itemId = itemId;
+        request.editionId = editionId;
+        request.representationId = representationId;
+        request.byteLength = byteLength;
+        request.strongEtag = strongEtag;
+        id = enqueueGrantLocked(std::move(request));
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestDirectPlayRenew(uint64_t attempt,
+                                                       uint64_t oldGrantGeneration,
+                                                       const DirectPlayGrant& grant) {
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        const std::pair<uint64_t, uint64_t> key{attempt, oldGrantGeneration};
+        const auto active = activeRenewals_.find(key);
+        if (active != activeRenewals_.end()) return active->second;
+        Request request;
+        request.grantKind = Request::GrantKind::Renew;
+        request.itemId = grant.itemId;
+        request.attempt = attempt;
+        request.oldGrantGeneration = oldGrantGeneration;
+        request.renewBase = std::make_shared<const DirectPlayGrant>(grant);
+        id = enqueueGrantLocked(std::move(request));
+        if (id == 0) return 0;
+        activeRenewals_[key] = id;
+    }
+    cv_.notify_all();
+    return id;
+}
+
+bool CatalogueService::capabilitiesKnown() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return capabilitiesKnown_;
+}
+
+bool CatalogueService::directPlaySupported() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return capabilitiesKnown_ && capabilities_ && capabilities_->supportsDirectPlayGrants();
+}
+
+std::optional<PlaybackCapabilities> CatalogueService::capabilities() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!capabilities_) return std::nullopt;
+    return *capabilities_;
+}
+
+std::string CatalogueResult::directPlaySafeJson() const {
+    nlohmann::json doc{{"kind", "directPlay"},
+                       {"ok", directPlayOk},
+                       {"error", directPlayErrorKindName(directPlayError)},
+                       {"reasonCode", directPlayReasonCode},
+                       {"reason", directPlayReason == DirectPlayReason::Unknown
+                                      ? nullptr
+                                      : nlohmann::json(directPlayReasonName(directPlayReason))},
+                       {"httpStatus", directPlayHttpStatus > 0 ? nlohmann::json(directPlayHttpStatus)
+                                                              : nlohmann::json(nullptr)},
+                       {"retryable", directPlayRetryable},
+                       {"detail", directPlayDetail},
+                       {"selection", directPlaySelection},
+                       {"itemId", directPlayItemId},
+                       {"editionId", directPlayEditionId},
+                       {"representationId", directPlayRepresentationId},
+                       {"byteLength", directPlayByteLength},
+                       {"etagFingerprint", directPlayEtagFingerprint},
+                       {"contentEncoding", directPlayContentEncoding},
+                       {"grantGeneration", directPlayGrantGeneration},
+                       {"oldGrantGeneration", directPlayOldGeneration},
+                       {"attempt", directPlayAttempt}};
+    return doc.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
 void CatalogueService::cancel(std::uint64_t requestId) {
     if (requestId == 0) return;
     {
@@ -316,6 +461,12 @@ void CatalogueService::cancel(std::uint64_t requestId) {
                                           return result.requestId == requestId;
                                       }),
                        results_.end());
+        for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
+            if (it->second == requestId)
+                it = activeRenewals_.erase(it);
+            else
+                ++it;
+        }
         if (activeRequestId_ == requestId) {
             cancelled_.insert(requestId);
             activeStop_.request_stop();
@@ -330,6 +481,53 @@ std::optional<CatalogueResult> CatalogueService::poll() {
     CatalogueResult result = std::move(results_.front());
     results_.pop_front();
     return result;
+}
+
+CatalogueResult CatalogueService::directPlayResult(const Request& request,
+                                                   const DirectPlayResult& result,
+                                                   const EtherSession& session,
+                                                   uint64_t generation) const {
+    CatalogueResult out;
+    out.requestId = request.id;
+    out.generation = generation;
+    out.kind = CatalogueRequestKind::DirectPlay;
+    out.scopeKey = request.scopeKey;
+    out.directPlayOk = result.ok;
+    out.directPlayError = result.error;
+    out.directPlayReason = result.reason;
+    out.directPlayParseError = result.parseError;
+    out.directPlayHttpStatus = result.httpStatus;
+    out.directPlayRetryable = result.retryable;
+    out.directPlayReasonCode =
+        !result.problem.reason.empty()
+            ? result.problem.reason
+            : (result.reason == DirectPlayReason::Unknown
+                   ? std::string(directPlayErrorKindName(result.error))
+                   : std::string(directPlayReasonName(result.reason)));
+    out.directPlayDetail = session.redacted(media::redactText(result.detail));
+    out.directPlayAttempt = request.attempt;
+    out.directPlayOldGeneration = request.oldGrantGeneration;
+    out.directPlayGrantGeneration = request.oldGrantGeneration + 1;
+    if (result.ok) {
+        auto grant = std::make_shared<DirectPlayGrant>(result.grant);
+        out.directPlayGrant = grant;
+        out.directPlaySelection = grant->selection;
+        out.directPlayItemId = grant->itemId;
+        out.directPlayEditionId = grant->editionId;
+        out.directPlayRepresentationId = grant->representationId;
+        out.directPlayByteLength = grant->byteLength;
+        out.directPlayContentEncoding = grant->contentEncoding;
+        out.directPlayEtagFingerprint =
+            player::sha256Hex(grant->strongEtag.data(), grant->strongEtag.size()).substr(0, 16);
+        out.directPlayDeadline = result.deadline;
+    } else {
+        // Preserve the requested pin in safe form so callers can keep typed
+        // failure context without the request's bearer/secret fields.
+        out.directPlayItemId = request.itemId;
+        out.directPlaySelection =
+            request.grantKind == Request::GrantKind::Auto ? "auto" : "explicit";
+    }
+    return out;
 }
 
 CatalogueResult CatalogueService::classify(const Request& request, const HttpResponse& response,
@@ -400,6 +598,10 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
 }
 
 void CatalogueService::run() {
+    // Worker-local capability negotiation fence: one playback/capabilities
+    // exchange per applied session generation/scope, never on the frame thread.
+    uint64_t negotiatedGeneration = 0;
+    std::string negotiatedScope;
     for (;;) {
         Request request;
         EtherSession session;
@@ -417,6 +619,12 @@ void CatalogueService::run() {
             if (shuttingDown_ || request.generation != generation_ ||
                 request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
                 cancelled_.erase(request.id);
+                for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
+                    if (it->second == request.id)
+                        it = activeRenewals_.erase(it);
+                    else
+                        ++it;
+                }
                 continue;
             }
             activeStop_ = std::stop_source{};
@@ -433,6 +641,12 @@ void CatalogueService::run() {
             if (stale) {
                 if (activeRequestId_ == request.id) activeRequestId_ = 0;
                 cancelled_.erase(request.id);
+                for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
+                    if (it->second == request.id)
+                        it = activeRenewals_.erase(it);
+                    else
+                        ++it;
+                }
             }
             return stale;
         };
@@ -454,6 +668,93 @@ void CatalogueService::run() {
             caches_[request.scopeKey] = std::move(next);
             return true;
         };
+
+        // Capability negotiation: one bounded GET /api/v2/playback/capabilities
+        // per applied session generation/scope. Failure (legacy server, 404,
+        // missing/unknown grant revision, transport error) leaves the session
+        // catalogue-only and never probes playback/start.
+        if (negotiatedGeneration != request.generation ||
+            negotiatedScope != request.scopeKey) {
+            const bool ok = session.refreshCapabilities(cancel);
+            if (isStale()) continue;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shuttingDown_ && request.generation == generation_ &&
+                    request.scopeKey == scope_.key()) {
+                    session_ = session;
+                    capabilities_ =
+                        std::make_shared<const PlaybackCapabilities>(session.capabilities());
+                    capabilitiesKnown_ = true;
+                    status_.capabilitiesKnown = true;
+                    status_.directPlaySupported =
+                        ok && session.capabilities().supportsDirectPlayGrants();
+                    revision_.fetch_add(1);
+                }
+            }
+            negotiatedGeneration = request.generation;
+            negotiatedScope = request.scopeKey;
+        }
+
+        if (request.kind == CatalogueRequestKind::DirectPlay) {
+            DirectPlayClient client(session.transport(), session);
+            DirectPlayResult playResult;
+            DirectPlayReason invalidReason = DirectPlayReason::Unknown;
+            switch (request.grantKind) {
+                case Request::GrantKind::Auto:
+                    playResult = client.issueAuto(request.itemId, cancel);
+                    break;
+                case Request::GrantKind::Explicit:
+                    playResult = client.issueExplicit(request.itemId, request.fileId, cancel);
+                    break;
+                case Request::GrantKind::ExactPinned:
+                    playResult = client.issueExactPinned(
+                        request.itemId, request.editionId, request.representationId,
+                        request.byteLength, request.strongEtag, cancel);
+                    break;
+                case Request::GrantKind::Renew:
+                    if (!request.renewBase) {
+                        playResult.ok = false;
+                        playResult.error = DirectPlayErrorKind::InvalidRequest;
+                        playResult.reason = DirectPlayReason::InvalidRequest;
+                        playResult.detail = "renewal request has no base grant";
+                    } else {
+                        playResult = client.renew(*request.renewBase, cancel);
+                    }
+                    break;
+                case Request::GrantKind::None:
+                    invalidReason = DirectPlayReason::InvalidRequest;
+                    playResult.ok = false;
+                    playResult.error = DirectPlayErrorKind::InvalidRequest;
+                    playResult.reason = invalidReason;
+                    playResult.detail = "unknown direct-play request";
+                    break;
+            }
+            if (isStale()) continue;
+            CatalogueResult result =
+                directPlayResult(request, playResult, session, request.generation);
+            std::lock_guard<std::mutex> lock(mutex_);
+            activeRequestId_ = 0;
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                cancelled_.erase(request.id);
+                for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
+                    if (it->second == request.id)
+                        it = activeRenewals_.erase(it);
+                    else
+                        ++it;
+                }
+                continue;
+            }
+            for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
+                if (it->second == request.id)
+                    it = activeRenewals_.erase(it);
+                else
+                    ++it;
+            }
+            revision_.fetch_add(1);
+            results_.push_back(std::move(result));
+            continue;
+        }
 
         HttpResponse response;
         if (request.kind == CatalogueRequestKind::Home) {

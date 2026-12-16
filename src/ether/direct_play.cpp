@@ -12,6 +12,7 @@
 #include <nlohmann/json.hpp>
 
 #include "media/redact.hpp"
+#include "player/artifact_hash.hpp"
 
 namespace ether {
 namespace {
@@ -573,7 +574,14 @@ bool verifyRenewalGrant(const DirectPlayGrant& grant, const DirectPlayGrant& pre
 DirectPlayResult performPost(const Transport& transport, const EtherSession& session,
                              const std::string& path, long expectedStatus,
                              const DirectPlayRequestBody& built,
-                             const std::function<bool(const DirectPlayGrant&, std::string&)>& verify) {
+                             const std::function<bool(const DirectPlayGrant&, std::string&)>& verify,
+                             std::stop_token cancel = {}) {
+    if (cancel.stop_requested()) {
+        return redactResult(
+            refuse(DirectPlayErrorKind::TransportFailure, "direct-play request cancelled",
+                   DirectPlayReason::Unknown, 0, false),
+            session);
+    }
     if (!built.ok()) {
         return redactResult(
             refuse(DirectPlayErrorKind::InvalidRequest,
@@ -602,6 +610,7 @@ DirectPlayResult performPost(const Transport& transport, const EtherSession& ses
     request.url = checked.normalizedBaseUrl + path;
     request.body = built.body;
     request.identity = identityFrom(session.settings());
+    request.cancel = cancel;
     // perform() also adds Content-Type for a non-empty body; carrying it here
     // makes the documented header explicit for injected transports too.
     request.extraHeaders["Content-Type"] = "application/json";
@@ -609,6 +618,12 @@ DirectPlayResult performPost(const Transport& transport, const EtherSession& ses
     const auto requestStarted = std::chrono::steady_clock::now();
     const HttpResponse response = transport(request);
     const auto responseReceived = std::chrono::steady_clock::now();
+    if (cancel.stop_requested()) {
+        return redactResult(
+            refuse(DirectPlayErrorKind::TransportFailure, "direct-play request cancelled",
+                   DirectPlayReason::Unknown, 0, false),
+            session);
+    }
 
     if (response.error != HttpError::Ok && response.error != HttpError::Status) {
         const bool retryable =
@@ -811,6 +826,24 @@ bool parseRfc3339Utc(std::string_view text, int64_t& unixSeconds) {
     return true;
 }
 
+// $TERM
+bool isAutoPlaceholderFileId(std::string_view fileId) {
+    std::string value;
+    for (const char ch : fileId) {
+        const unsigned char c = static_cast<unsigned char>(ch);
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        value.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (value.empty()) return true;
+    if (value == "auto" || value == "automatic" || value == "placeholder" ||
+        value == "auto_placeholder" || value == "auto-placeholder") {
+        return true;
+    }
+    return value.rfind("auto:", 0) == 0 || value.rfind("auto-", 0) == 0 ||
+           value.rfind("auto/", 0) == 0 || value.rfind("placeholder:", 0) == 0 ||
+           value.rfind("placeholder-", 0) == 0;
+}
+
 DirectPlayRequestBody buildGrantRequest(const std::string& installationId,
                                         const DirectPlayGrantRequest& request) {
     if (installationId.empty()) {
@@ -839,6 +872,10 @@ DirectPlayRequestBody buildGrantRequest(const std::string& installationId,
                                  "explicit selection mixes file_id with pinned retry/resume fields");
         }
         if (hasFile) {
+            if (isAutoPlaceholderFileId(request.fileId)) {
+                return refuseRequest(DirectPlayRequestError::InvalidSelection,
+                                     "explicit selection cannot use an Auto/placeholder file_id");
+            }
             body["selection"] = "explicit";
             body["file_id"] = request.fileId;
         } else if (hasPinnedAny) {
@@ -1068,6 +1105,43 @@ DirectPlayParsed<DirectPlayGrant> parseDirectPlayGrantResponse(const std::string
     return parseDirectPlayGrant(body);
 }
 
+std::string directPlayEtagFingerprint(std::string_view strongEtag) {
+    if (strongEtag.empty()) return {};
+    return player::sha256Hex(strongEtag.data(), strongEtag.size()).substr(0, 16);
+}
+
+bool directPlayBindingFromGrant(const DirectPlayGrant& grant, const std::string& scopeKey,
+                                const std::string& fileId, uint64_t grantGeneration,
+                                media::DirectPlayBinding& out) {
+    out = media::DirectPlayBinding{};
+    if (grant.revision != kDirectPlayGrantRevision || scopeKey.empty() || grant.grantId.empty() ||
+        grant.kind != "direct_original" || grant.byteLength <= 0 ||
+        !isStrongEtag(grant.strongEtag) || grant.contentEncoding != "identity" ||
+        grant.mediaUrl.empty() || grant.renewalHandle.empty()) {
+        return false;
+    }
+    out.revision = grant.revision;
+    out.scopeKey = scopeKey;
+    out.itemId = grant.itemId;
+    out.selection = grant.selection;
+    out.fileId = fileId;
+    out.editionId = grant.editionId;
+    out.representationId = grant.representationId;
+    out.byteLength = grant.byteLength;
+    out.contentEncoding = grant.contentEncoding;
+    out.etagFingerprint = directPlayEtagFingerprint(grant.strongEtag);
+    out.grantId = grant.grantId;
+    out.grantGeneration = grantGeneration;
+    out.mediaUrl = grant.mediaUrl;
+    out.strongEtag = grant.strongEtag;
+    out.renewalHandle = grant.renewalHandle;
+    out.expiresAt = grant.expiresAt;
+    out.serverTime = grant.serverTime;
+    parseRfc3339Utc(grant.expiresAt, out.expiresAtUnix);
+    parseRfc3339Utc(grant.serverTime, out.serverTimeUnix);
+    return out.pinned();
+}
+
 const char* directPlayReasonName(DirectPlayReason reason) {
     if (const ReasonRow* row = rowFor(reason); row != nullptr) return row->name;
     return "UNKNOWN";
@@ -1208,7 +1282,8 @@ std::string directPlayGrantSummary(const DirectPlayGrant& grant) {
 DirectPlayClient::DirectPlayClient(Transport transport, const EtherSession& session)
     : transport_(std::move(transport)), session_(session) {}
 
-DirectPlayResult DirectPlayClient::issueAuto(const std::string& itemId) const {
+DirectPlayResult DirectPlayClient::issueAuto(const std::string& itemId,
+                                             std::stop_token cancel) const {
     DirectPlayResult refusal;
     if (!checkCapabilities(session_, refusal)) return refusal;
     DirectPlayGrantRequest request;
@@ -1220,11 +1295,13 @@ DirectPlayResult DirectPlayClient::issueAuto(const std::string& itemId) const {
         transport_, session_, kDirectPlayGrantsPath, 201, built,
         [&request](const DirectPlayGrant& grant, std::string& why) {
             return verifyIssueGrant(grant, request, why);
-        });
+        },
+        cancel);
 }
 
 DirectPlayResult DirectPlayClient::issueExplicit(const std::string& itemId,
-                                                 const std::string& fileId) const {
+                                                 const std::string& fileId,
+                                                 std::stop_token cancel) const {
     DirectPlayResult refusal;
     if (!checkCapabilities(session_, refusal)) return refusal;
     DirectPlayGrantRequest request;
@@ -1237,14 +1314,16 @@ DirectPlayResult DirectPlayClient::issueExplicit(const std::string& itemId,
         transport_, session_, kDirectPlayGrantsPath, 201, built,
         [&request](const DirectPlayGrant& grant, std::string& why) {
             return verifyIssueGrant(grant, request, why);
-        });
+        },
+        cancel);
 }
 
 DirectPlayResult DirectPlayClient::issueExactPinned(const std::string& itemId,
                                                     const std::string& editionId,
                                                     const std::string& representationId,
                                                     int64_t byteLength,
-                                                    const std::string& strongEtag) const {
+                                                    const std::string& strongEtag,
+                                                    std::stop_token cancel) const {
     DirectPlayResult refusal;
     if (!checkCapabilities(session_, refusal)) return refusal;
     DirectPlayGrantRequest request;
@@ -1260,10 +1339,12 @@ DirectPlayResult DirectPlayClient::issueExactPinned(const std::string& itemId,
         transport_, session_, kDirectPlayGrantsPath, 201, built,
         [&request](const DirectPlayGrant& grant, std::string& why) {
             return verifyIssueGrant(grant, request, why);
-        });
+        },
+        cancel);
 }
 
-DirectPlayResult DirectPlayClient::renew(const DirectPlayGrant& grant) const {
+DirectPlayResult DirectPlayClient::renew(const DirectPlayGrant& grant,
+                                         std::stop_token cancel) const {
     DirectPlayResult refusal;
     if (!checkCapabilities(session_, refusal)) return refusal;
     DirectPlayRequestBody built =
@@ -1272,7 +1353,8 @@ DirectPlayResult DirectPlayClient::renew(const DirectPlayGrant& grant) const {
         transport_, session_, kDirectPlayRenewPath, 200, built,
         [&grant](const DirectPlayGrant& renewed, std::string& why) {
             return verifyRenewalGrant(renewed, grant, why);
-        });
+        },
+        cancel);
 }
 
 } // namespace ether
