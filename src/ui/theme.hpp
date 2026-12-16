@@ -39,12 +39,41 @@ inline constexpr int kHomeThumbHeight = 200;
 inline constexpr int kHomeCardGap = 40;
 inline constexpr int kHomeCaptionTitleSize = 24;
 inline constexpr int kHomeCaptionSubtitleSize = 20;
+inline constexpr int kHomeCaptionGap = 16;
+inline constexpr int kHomeCaptionLineGap = 4;
+inline constexpr int kHomeHeaderHeight = 36;
+inline constexpr int kHomeHeaderGap = 20;
 inline constexpr int kHomeProgressHeight = 4;
 // Row band starts at 50% of the canvas height (spec P0-3).
 inline constexpr float kRowBandStartFraction = 0.50f;
 inline constexpr int kRowBandStartY = static_cast<int>(kCanvasHeight * kRowBandStartFraction);
+// Landing content vertical offset: rows begin at 596 on a 1080 canvas.
+inline constexpr int kLandingContentOffset = 56;
+inline constexpr int kHomeRowBandTopY = kRowBandStartY + kLandingContentOffset;
+inline constexpr int kHomeTopBarSlotHeight = 120; // barTopInset 56 + barHeight 64
 // Card focus scale token (ruling 11: focus is scale + lift, not colour alone).
 inline constexpr float kFocusScale = 1.05f;
+
+// Skyline top bar tokens (Apple parity spec §1.2 / P0-1).
+inline constexpr int kTopBarInsetTop = 56;
+inline constexpr int kTopBarHeight = 64;
+inline constexpr int kTopBarTabGap = 8;
+inline constexpr int kTopBarTabLabelSize = 26;
+inline constexpr int kTopBarTabPadH = 29;
+inline constexpr int kTopBarTabPadV = 12;
+inline constexpr int kTopBarIconSize = 58;
+inline constexpr int kTopBarWordmarkWidth = 96;
+
+// Focus marquee tokens (Apple parity spec §4.1-4.2 / P0-2).
+inline constexpr int kMarqueeContentWidth = 880;
+inline constexpr int kMarqueeSynopsisMaxWidth = 780;
+inline constexpr int kMarqueeEyebrowSize = 17;
+inline constexpr int kMarqueeTitleSize = 84;
+inline constexpr int kMarqueeMetaSize = 20;
+inline constexpr int kMarqueeSynopsisSize = 22;
+inline constexpr int kMarqueeTickWidth = 26;
+inline constexpr int kMarqueeTickHeight = 3;
+inline constexpr int kMarqueeBottomInset = 540;
 
 // Colours. Every surface is opaque; the video plane shows through what a
 // screen never paints.
@@ -60,5 +89,64 @@ inline constexpr Rgb kProgress{0x5A, 0x9F, 0xD4};
 // A list row the file cannot play: it carries its reason as text, and the fill
 // tells it apart from the rows that can be chosen.
 inline constexpr Rgb kRefusedRow{0x3A, 0x1F, 0x24};
+
+// Top bar surfaces and states (P0-1): resting 62% white, selected white 14%
+// capsule, focused inverted white capsule, dimmed behind content focus.
+inline constexpr Rgb kTopBarRest{28, 28, 34};
+inline constexpr Rgb kTopBarSelected{54, 56, 66};
+inline constexpr Rgb kTopBarFocused{236, 238, 244};
+inline constexpr Rgb kTopBarNormal{28, 28, 34};
+inline constexpr Rgb kTopBarDimmed{18, 18, 22};
+inline constexpr Rgb kStatusUnconfigured{120, 124, 132};
+inline constexpr Rgb kStatusLoaded{236, 238, 244};
+inline constexpr Rgb kStatusOffline{214, 86, 92};
+inline constexpr Rgb kStatusLoading{170, 176, 188};
+
+// Display presets (P0-10, ruling 11): Normal/Large text and Normal/High
+// contrast. The preset is a simple local setting; no accessibility
+// certification is claimed.
+enum class TextSizePreset { Normal, Large };
+enum class ContrastPreset { Normal, High };
+
+struct DisplaySettings {
+    TextSizePreset textSize = TextSizePreset::Normal;
+    ContrastPreset contrast = ContrastPreset::Normal;
+    bool reducedMotion = false;
+    bool operator==(const DisplaySettings&) const = default;
+};
+
+inline DisplaySettings& displaySettings() {
+    static DisplaySettings settings;
+    return settings;
+}
+
+inline void setDisplaySettings(const DisplaySettings& settings) {
+    displaySettings() = settings;
+}
+
+inline bool largeText() { return displaySettings().textSize == TextSizePreset::Large; }
+inline bool highContrast() { return displaySettings().contrast == ContrastPreset::High; }
+inline bool reducedMotion() { return displaySettings().reducedMotion; }
+
+// Multiplies the type scale for the Large text preset.
+inline int typeScale(int base) { return largeText() ? (base * 5) / 4 : base; }
+// Motion token: reduced motion collapses transitions to an immediate pose.
+inline int motionDurationMs(int base) { return reducedMotion() ? 0 : base; }
+
+inline Rgb surface() { return highContrast() ? Rgb{0, 0, 0} : kSurface; }
+inline Rgb surfaceRaised() { return highContrast() ? Rgb{24, 24, 24} : kSurfaceRaised; }
+inline Rgb button() { return highContrast() ? Rgb{32, 32, 36} : kButton; }
+inline Rgb buttonFocused() { return highContrast() ? Rgb{255, 214, 64} : kButtonFocused; }
+inline Rgb shadow() { return kShadow; }
+inline Rgb textPrimary() { return highContrast() ? Rgb{255, 255, 255} : kTextPrimary; }
+inline Rgb textMuted() { return highContrast() ? Rgb{224, 224, 224} : kTextMuted; }
+inline Rgb progress() { return highContrast() ? Rgb{255, 214, 64} : kProgress; }
+inline Rgb refusedRow() { return highContrast() ? Rgb{82, 20, 28} : kRefusedRow; }
+
+inline Rgb topBarRest() { return highContrast() ? Rgb{24, 24, 24} : kTopBarRest; }
+inline Rgb topBarSelected() { return highContrast() ? Rgb{72, 72, 84} : kTopBarSelected; }
+inline Rgb topBarFocused() { return highContrast() ? Rgb{255, 214, 64} : kTopBarFocused; }
+inline Rgb topBarNormal() { return highContrast() ? Rgb{24, 24, 24} : kTopBarNormal; }
+inline Rgb topBarDimmed() { return highContrast() ? Rgb{0, 0, 0} : kTopBarDimmed; }
 
 } // namespace ui::theme

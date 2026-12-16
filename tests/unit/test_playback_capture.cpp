@@ -136,8 +136,8 @@ TEST_CASE("no full-screen opaque clear during playback") {
     shell->step(ui::FrameTime{});
     REQUIRE(shell->snapshot(0, 0).sources.outcome == "session-only");
     platform::Application app(std::move(shell), playbackBinding());
-    // Home is the landing route: Up to the action cards, Right to the Sources
-    // card, Enter to the list, then Enter on the focused row opens it.
+    // Home is the landing route: Up into the top bar, Right to the Sources
+    // tab, Enter to the root, Down into the list, then Enter opens the row.
     const auto key = [&app](ui::RemoteKey k) {
         REQUIRE(app.submit({platform::AppCommand::Kind::Key, k, {}}).accepted);
         app.step(ui::FrameTime{}, platform::WindowState{true, "win-1"});
@@ -145,6 +145,7 @@ TEST_CASE("no full-screen opaque clear during playback") {
     key(ui::RemoteKey::Up);
     key(ui::RemoteKey::Right);
     key(ui::RemoteKey::Enter);
+    key(ui::RemoteKey::Down);
     key(ui::RemoteKey::Enter);
     REQUIRE(app.snapshot().playerOwnsSurface);
     // The screen route paints its clear first: the checker below is not vacuous.

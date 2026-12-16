@@ -281,3 +281,57 @@ TEST_CASE("es ether settings keeps exactly one focus target in the tree") {
         checkSingleFocus(screen);
     }
 }
+
+TEST_CASE("es ether settings display presets change tokens and cancel restores") {
+    const ui::theme::DisplaySettings original = ui::theme::displaySettings();
+    struct Restore {
+        ui::theme::DisplaySettings value;
+        ~Restore() { ui::theme::setDisplaySettings(value); }
+    } restore{original};
+    ui::theme::setDisplaySettings({});
+
+    EtherSettingsScreen screen;
+    press(screen, RemoteKey::Down); // token
+    press(screen, RemoteKey::Down); // save
+    press(screen, RemoteKey::Down); // text size
+    REQUIRE(screen.focusedId() == EtherSettingsScreen::kTextSizeId);
+    CHECK(elementText(screen, EtherSettingsScreen::kTextSizeId).find("Normal") !=
+          std::string::npos);
+    press(screen, RemoteKey::Enter);
+    CHECK(ui::theme::largeText());
+    CHECK(ui::theme::typeScale(20) == 25);
+    CHECK(elementText(screen, EtherSettingsScreen::kTextSizeId).find("Large") !=
+          std::string::npos);
+
+    press(screen, RemoteKey::Right);
+    REQUIRE(screen.focusedId() == EtherSettingsScreen::kContrastId);
+    press(screen, RemoteKey::Enter);
+    CHECK(ui::theme::highContrast());
+    CHECK(ui::theme::textPrimary() == ui::Rgb{255, 255, 255});
+    CHECK(elementText(screen, EtherSettingsScreen::kContrastId).find("High") !=
+          std::string::npos);
+
+    press(screen, RemoteKey::Right);
+    REQUIRE(screen.focusedId() == EtherSettingsScreen::kReduceMotionId);
+    press(screen, RemoteKey::Enter);
+    CHECK(ui::theme::reducedMotion());
+    CHECK(ui::theme::motionDurationMs(120) == 0);
+
+    // Back cancels the draft and reverts the previewed tokens.
+    const EtherSettingsScreen::Result cancelled = screen.handleKey(RemoteKey::Back, kNow);
+    CHECK(cancelled.kind == EtherSettingsScreen::Result::Kind::Cancel);
+    CHECK(ui::theme::displaySettings() == original);
+
+    // Submit keeps the previewed preset and reports it in the result.
+    EtherSettingsScreen submitScreen;
+    press(submitScreen, RemoteKey::Down);
+    press(submitScreen, RemoteKey::Down);
+    press(submitScreen, RemoteKey::Down);
+    press(submitScreen, RemoteKey::Enter); // Large
+    press(submitScreen, RemoteKey::Up);    // save
+    REQUIRE(submitScreen.focusedId() == "ether-settings-save");
+    const EtherSettingsScreen::Result submitted = submitScreen.handleKey(RemoteKey::Enter, kNow);
+    CHECK(submitted.kind == EtherSettingsScreen::Result::Kind::Submit);
+    CHECK(submitted.display.textSize == ui::theme::TextSizePreset::Large);
+    CHECK(ui::theme::largeText());
+}

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -39,7 +40,10 @@ struct DetailModel {
     std::string itemId;
     std::string title;
     std::optional<float> progressFraction; // known only when the duration is
-    std::string resumeLabel;               // empty = no resume point was stored
+    std::string resumeLabel;               // empty = no offerable resume point
+    // Exact position of the offerable checkpoint (ns). Zero lets the screen
+    // parse the timestamp already present in resumeLabel for older callers.
+    std::int64_t resumePositionNs = 0;
     std::optional<DetailProbe> probe;
     std::vector<DetailVersion> versions;
     std::string preferredVersionId; // the version Play opens; empty = none
@@ -55,6 +59,7 @@ struct DetailModel {
 class DetailScreen {
 public:
     static constexpr std::string_view kPlayId = "detail-play";
+    static constexpr std::string_view kStartOverId = "detail-start-over";
 
     DetailScreen(DetailModel model, FrameTime now);
     // Rebuilds from a newer snapshot while keeping focus when it still names a
@@ -68,9 +73,9 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
 
     struct Result {
-        enum class Kind { None, Play, Back };
+        enum class Kind { None, Play, Back, StartOver };
         Kind kind = Kind::None;
-        std::string versionId; // the exact version to start, set only for Play
+        std::string versionId; // the exact version to start, set only for Play/StartOver
     };
     Result handleKey(RemoteKey key, FrameTime now);
     // The attempt's status line (open failures, stopping), visible on Detail
@@ -81,6 +86,8 @@ public:
 private:
     void build(std::string_view focusId);
     const DetailVersion* versionFor(std::string_view versionId) const;
+    bool resumeOfferable() const;
+    std::string resumeButtonText() const;
 
     DetailModel model_;
     VersionPicker picker_;

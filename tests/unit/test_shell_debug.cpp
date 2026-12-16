@@ -41,17 +41,46 @@ const json& byId(const json& elements, const std::string& id) {
     return missing;
 }
 
-// Home is the landing route; the managed source list is behind its Sources
-// card. Every test that acts on the list walks this exact path.
+// Walk the root top bar to an item from wherever focus is on a root route.
+void focusTopBarItem(platform::ShellRuntime& rt, const std::string& id, ui::FrameTime t0) {
+    for (int i = 0; i < 8 && rt.focusedId().rfind("topbar-", 0) != 0; ++i) {
+        REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+        rt.step(t0);
+    }
+    REQUIRE(rt.focusedId().rfind("topbar-", 0) == 0);
+    const std::vector<std::string> order = {"topbar-search", "topbar-home", "topbar-sources",
+                                            "topbar-ether"};
+    for (int i = 0; i < 8 && rt.focusedId() != id; ++i) {
+        int current = 0;
+        for (int j = 0; j < (int)order.size(); ++j)
+            if (order[j] == rt.focusedId()) current = j;
+        int target = 0;
+        for (int j = 0; j < (int)order.size(); ++j)
+            if (order[j] == id) target = j;
+        REQUIRE(rt.enqueue(current < target ? ui::RemoteKey::Right : ui::RemoteKey::Left));
+        rt.step(t0);
+    }
+    REQUIRE(rt.focusedId() == id);
+}
+
+// Home is the landing route; the managed source list is the Sources tab in the
+// root top bar. Every test that acts on the list walks this exact path, then
+// steps Down from the bar into the list content.
 void openSources(platform::ShellRuntime& rt, ui::FrameTime t0) {
-    if (rt.route() == "sources") return;
-    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
-    rt.step(t0); // rail card -> action cards
-    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
-    rt.step(t0); // Add -> Sources
+    if (rt.route() == "sources") {
+        if (rt.focusedId().rfind("topbar-", 0) == 0) {
+            REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+            rt.step(t0);
+        }
+        return;
+    }
+    REQUIRE(rt.route() == "home");
+    focusTopBarItem(rt, "topbar-sources", t0);
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
     REQUIRE(rt.route() == "sources");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+    rt.step(t0);
 }
 
 // A verified state directory whose worker owns the source list. The runtime
@@ -161,15 +190,17 @@ bool openFromHome(platform::ShellRuntime& rt, const std::string& cardId, ui::Fra
         REQUIRE(pressNow(rt, ui::RemoteKey::Back, now));
         REQUIRE(rt.route() == "home");
     }
-    for (int up = 0; up < 3 && rt.focusedId() != cardId; ++up) {
-        // Out of the rails to the hero row, then down into the first rail.
-        pressNow(rt, ui::RemoteKey::Up, now);
+    if (rt.focusedId().rfind("topbar-", 0) == 0) pressNow(rt, ui::RemoteKey::Down, now);
+    for (int row = 0; row < 8 && rt.focusedId() != cardId; ++row) {
+        for (int i = 0; i < 20; ++i) pressNow(rt, ui::RemoteKey::Left, now);
+        for (int i = 0; i < 20 && rt.focusedId() != cardId; ++i) {
+            pressNow(rt, ui::RemoteKey::Right, now);
+            if (rt.focusedId() == cardId) break;
+        }
         if (rt.focusedId() == cardId) break;
-    }
-    for (int i = 0; i < 12 && rt.focusedId() != cardId; ++i) {
+        const std::string before = rt.focusedId();
         pressNow(rt, ui::RemoteKey::Down, now);
-        if (rt.focusedId() == cardId) break;
-        pressNow(rt, ui::RemoteKey::Right, now);
+        if (rt.focusedId() == before) break;
     }
     if (rt.focusedId() != cardId) return false;
     if (pressNow(rt, ui::RemoteKey::Enter, now) !=
@@ -224,17 +255,28 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
         REQUIRE(!els.empty());
         CHECK(els[0]["id"] == "home-root");
         CHECK(els[0]["parentId"].is_null());
-        CHECK(byId(els, "home-hero-title")["parentId"] == "home-hero");
-        CHECK(byId(els, "home-add")["type"] == "button");
-        CHECK(byId(els, "home-sources")["type"] == "button");
-        CHECK(byId(els, "home-hero-subtitle")["text"] ==
+        CHECK(byId(els, "topbar-slot")["parentId"] == "home-root");
+        CHECK(byId(els, "topbar")["parentId"] == "topbar-slot");
+        CHECK(byId(els, "topbar-wordmark")["text"] == "SILO");
+        CHECK(byId(els, "topbar-wordmark")["type"] == "label");
+        CHECK(byId(els, "topbar-search")["text"] == "Search");
+        CHECK(byId(els, "topbar-home")["text"] == "Home");
+        CHECK(byId(els, "topbar-sources")["text"] == "Sources");
+        CHECK(byId(els, "topbar-ether")["text"] == "Ether");
+        CHECK(byId(els, "topbar")["rect"]["y"] == 56);
+        CHECK(byId(els, "topbar")["rect"]["h"] == 64);
+        CHECK(byId(els, "topbar")["rect"]["x"] == 88);
+        CHECK(byId(els, "home-marquee-title")["parentId"] == "home-marquee");
+        CHECK(byId(els, "home-marquee-title")["text"] == "");
+        CHECK(byId(els, "home-marquee-synopsis")["text"] ==
               "No titles yet. Add a source to get started.");
+        CHECK(byId(els, "home-add")["type"] == "button");
+        CHECK(byId(els, "home-add")["text"] == "+ Add source");
+        CHECK(byId(els, "home-sources").is_null());
     }
-    // The managed list is one route away, and the gate describes that too.
-    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
-    rt.step(t0);
-    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
-    rt.step(t0);
+    // The managed list is one route away in the top bar, and the gate
+    // describes that too.
+    openSources(rt, t0);
     srv.publishState(rt.snapshot(0, 0));
     res = cli.Get("/state");
     REQUIRE(res);
@@ -248,6 +290,9 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
     CHECK(els[0]["id"] == "sources-root");
     CHECK(els[0]["parentId"].is_null());
     CHECK(els[0]["rect"] == json{{"x", 0}, {"y", 0}, {"w", 1920}, {"h", 1080}});
+    CHECK(byId(els, "topbar-slot")["parentId"] == "sources-root");
+    CHECK(byId(els, "topbar")["parentId"] == "topbar-slot");
+    CHECK(byId(els, "topbar-sources")["text"] == "Sources");
     CHECK(byId(els, "sources-title")["parentId"] == "sources-root");
     CHECK(byId(els, "sources-list")["parentId"] == "sources-root");
     CHECK(byId(els, "source-add")["parentId"] == "sources-list");
@@ -256,7 +301,7 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
     CHECK(byId(els, "source-add")["type"] == "button");
     CHECK(byId(els, "sources-title")["type"] == "label");
     CHECK(byId(els, "source-add")["rect"]["x"] == 88);
-    CHECK(byId(els, "source-add")["rect"]["y"] == 160);
+    CHECK(byId(els, "source-add")["rect"]["y"] == 216);
     CHECK(byId(els, "source-add")["rect"]["w"] == 1744);
     CHECK(byId(els, "source-add")["rect"]["h"] == 72);
     CHECK(byId(els, "source-add")["visible"] == true);
@@ -453,21 +498,17 @@ TEST_CASE("m3 home is the landing route and the source list is one Back away") {
     platform::ShellRuntime rt(t0, sourcesPath.string());
     CHECK(rt.route() == "home");
     CHECK(rt.focusedId() == "home-ra-0"); // newest saved source first
-    CHECK(ui::findElement(rt.root(), "home-hero-title") != nullptr);
+    CHECK(ui::findElement(rt.root(), "home-marquee-title") != nullptr);
+    CHECK(ui::findElement(rt.root(), "topbar") != nullptr);
     {
         const auto st = rt.snapshot(0, 0);
         CHECK(st.route == "home");
         CHECK(st.focusedElement == "home-ra-0");
         CHECK(st.rails == std::vector<std::string>{"home-ra-rail"});
     }
-    // The list is managed behind the Sources card; Back returns to the rail
-    // that opened it, with the card still focused.
-    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
-    rt.step(t0);
-    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
-    rt.step(t0);
-    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
-    rt.step(t0);
+    // The list is managed through the Sources tab; Back returns to Home's
+    // content bookmark with the card still focused.
+    openSources(rt, t0);
     REQUIRE(rt.route() == "sources");
     CHECK(rt.focusedId() == "source-0");
     REQUIRE(rt.enqueue(ui::RemoteKey::Down));
@@ -482,8 +523,8 @@ TEST_CASE("m3 home is the landing route and the source list is one Back away") {
     REQUIRE(rt.enqueue(ui::RemoteKey::Back));
     rt.step(t0);
     CHECK(rt.route() == "home");
-    CHECK(rt.focusedId() == "home-sources"); // where the viewer left it
-    CHECK(ui::findElement(rt.root(), "home-hero-title") != nullptr);
+    CHECK(rt.focusedId() == "home-ra-0"); // the Home bookmark
+    CHECK(ui::findElement(rt.root(), "home-marquee-title") != nullptr);
 
     // Empty home: the honest empty state and the add entry, nothing invented.
     const fs::path emptyPath = fs::temp_directory_path() / "silo-route-empty.json";
@@ -492,7 +533,7 @@ TEST_CASE("m3 home is the landing route and the source list is one Back away") {
     CHECK(emptyRt.route() == "home");
     CHECK(emptyRt.focusedId() == ui::HomeScreen::kAddCardId);
     CHECK(emptyRt.snapshot(0, 0).rails.empty());
-    CHECK(ui::findElement(emptyRt.root(), "home-hero-subtitle")->text.find("Add a source") !=
+    CHECK(ui::findElement(emptyRt.root(), "home-marquee-synopsis")->text.find("Add a source") !=
           std::string::npos);
     REQUIRE(emptyRt.enqueue(ui::RemoteKey::Enter));
     emptyRt.step(t0);
@@ -700,6 +741,7 @@ TEST_CASE("m3 route change cancels commands admitted before it") {
     std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}]}";
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
+    openSources(rt, t0);
 
     std::string error;
     std::uint64_t generation = 0;
@@ -981,8 +1023,9 @@ TEST_CASE("m3 a command queued for the source list never acts on the add screen"
     openSources(rt, t0);
     // Fill one frame's budget on the list, then queue the activation that opens
     // the add screen, then a key that was meant for the list.
-    for (int i = 0; i < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
-        REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    for (int i = 0; i + 1 < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
+        REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+    REQUIRE(rt.enqueue(ui::RemoteKey::Up)); // reaches the add row on the first frame
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     std::string error;
     const std::uint64_t stale =
@@ -1654,20 +1697,11 @@ TEST_CASE("m3 a deleted link leaves history that names the obstruction") {
 
 namespace {
 
-// Walks Home's action cards to the stable Search card and opens the route.
+// Opens Search from the root top bar (the only Search action in P0-1).
 bool enterSearchFromHome(platform::ShellRuntime& rt, ui::FrameTime now) {
     if (rt.route() == "search") return true;
-    if (rt.route() != "home") return false;
-    for (int i = 0; i < 6 && rt.focusedId() != ui::HomeScreen::kAddCardId; ++i) {
-        if (rt.focusedId() == ui::HomeScreen::kSourcesCardId)
-            pressNow(rt, ui::RemoteKey::Left, now);
-        else
-            pressNow(rt, ui::RemoteKey::Up, now);
-    }
-    REQUIRE(rt.focusedId() == ui::HomeScreen::kAddCardId);
-    REQUIRE(pressNow(rt, ui::RemoteKey::Left, now) ==
-            platform::ShellRuntime::CommandResult::State::Applied);
-    REQUIRE(rt.focusedId() == "home-search");
+    if (rt.route() != "home" && rt.route() != "sources") return false;
+    focusTopBarItem(rt, "topbar-search", now);
     REQUIRE(pressNow(rt, ui::RemoteKey::Enter, now) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     return rt.route() == "search";
@@ -1693,26 +1727,31 @@ TEST_CASE("m3 search is one move from home and back returns to the origin") {
     platform::ShellRuntime rt(t0);
     REQUIRE(rt.route() == "home");
     CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
-    const ui::Element* card = ui::findElement(rt.root(), "home-search");
+    const ui::Element* card = ui::findElement(rt.root(), "topbar-search");
     REQUIRE(card != nullptr);
     CHECK(card->text == "Search");
     CHECK(card->focusable);
     CHECK(card->visible);
 
-    // One Left from empty Home's Add card reaches the Search card; Enter opens
-    // the route and Back returns to the card the viewer came from.
+    // Up from the empty Home Add entry enters the bar on selected Home; Left
+    // reaches the Search action. Enter pushes Search and Back restores that
+    // exact bar action.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-home");
     REQUIRE(pressNow(rt, ui::RemoteKey::Left, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(rt.focusedId() == "home-search");
+    CHECK(rt.focusedId() == "topbar-search");
     REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "search");
     CHECK(rt.snapshot(0, 0).route == "search");
+    CHECK(ui::findElement(rt.root(), "topbar") == nullptr); // pushed route: no bar
     CHECK(rt.focusedId().rfind("search-key-", 0) == 0);
     REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "home");
-    CHECK(rt.focusedId() == ui::HomeScreen::kAddCardId);
+    CHECK(rt.focusedId() == "topbar-search");
 
     // Opened from Detail, Back returns to Detail rather than a hard-coded Home.
     namespace fs = std::filesystem;
@@ -1826,30 +1865,27 @@ TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session
     platform::ShellRuntime rt(t0);
     REQUIRE(rt.route() == "home");
     CHECK(rt.etherProfileScope() == "local-only");
-    const ui::Element* etherButton = ui::findElement(rt.root(), "home-ether-settings");
+    const ui::Element* etherButton = ui::findElement(rt.root(), "topbar-ether");
     REQUIRE(etherButton != nullptr);
     CHECK(etherButton->text == "Ether");
     CHECK(etherButton->focusable);
+    CHECK(elementTextIn(rt, "topbar-ether-status") == "not configured");
     CHECK(elementTextIn(rt, "home-ether-status") ==
           "Ether: not configured (base URL is empty)");
 
-    // Add -> Right -> Sources -> Right -> Ether settings -> Enter.
-    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
-            platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(rt.focusedId() == ui::HomeScreen::kSourcesCardId);
-    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
-            platform::ShellRuntime::CommandResult::State::Applied);
-    CHECK(rt.focusedId() == "home-ether-settings");
+    // Top bar Home -> Sources -> Ether action pushes settings.
+    focusTopBarItem(rt, "topbar-ether", t0);
     REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "ether-settings");
+    CHECK(ui::findElement(rt.root(), "topbar") == nullptr);
     CHECK(rt.focusedId() == "ether-settings-url");
 
-    // Cancel returns to Home where the viewer left it.
+    // Cancel returns to the exact bar action that opened it.
     REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "home");
-    CHECK(rt.focusedId() == ui::HomeScreen::kSourcesCardId);
+    CHECK(rt.focusedId() == "topbar-ether");
 
     // Submit through the route calls the persistence sink (no network here).
     bool saved = false;
@@ -1862,9 +1898,8 @@ TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session
     initial.baseUrl = "http://127.0.0.1:1";
     initial.token = "route-token";
     rt.setEtherSession(ether::EtherSession(ether::Transport{}, initial));
-    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
-            platform::ShellRuntime::CommandResult::State::Applied);
-    REQUIRE(rt.focusedId() == "home-ether-settings");
+    focusTopBarItem(rt, "topbar-ether", t0);
+    REQUIRE(rt.focusedId() == "topbar-ether");
     REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     REQUIRE(rt.route() == "ether-settings");
@@ -1876,6 +1911,7 @@ TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session
     REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "topbar-ether");
     CHECK(saved);
     CHECK(savedSettings.baseUrl == "http://127.0.0.1:1");
     CHECK(savedSettings.token == "route-token");
@@ -2006,4 +2042,181 @@ TEST_CASE("m3 /state republishes the state-store diagnostic unchanged") {
     REQUIRE(res);
     CHECK(json::parse(res->body)["stateStore"]["candidates"] == first["candidates"]);
     srv.stop();
+}
+
+TEST_CASE("p0-1 root top bar focus order, dim state, Bookmarks and Back chain") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-p0-topbar.json";
+    std::ofstream(sourcesPath)
+        << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"}],\"selected\":0}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.route() == "home");
+    REQUIRE(rt.focusedId() == "home-ra-0");
+
+    const ui::Element* topbar = ui::findElement(rt.root(), "topbar");
+    REQUIRE(topbar != nullptr);
+    CHECK(topbar->rect == ui::Rect{88, 56, 1744, 64});
+    const ui::Element* wordmark = ui::findElement(rt.root(), "topbar-wordmark");
+    REQUIRE(wordmark != nullptr);
+    CHECK(wordmark->text == "SILO");
+    CHECK_FALSE(wordmark->focusable);
+    const auto dimBackground = topbar->style.background;
+    REQUIRE(dimBackground.has_value());
+    CHECK(*dimBackground == ui::theme::topBarDimmed());
+    CHECK(ui::findElement(rt.root(), "home-hero") == nullptr);
+    CHECK(ui::validateElementIds(rt.root()));
+
+    // Focus order: Up enters the selected Home tab; Left/Right walk the bar
+    // without wrapping and the bar paints its normal (undimmed) surface.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-home");
+    topbar = ui::findElement(rt.root(), "topbar");
+    REQUIRE(topbar != nullptr);
+    CHECK(topbar->style.background == ui::theme::topBarNormal());
+    const std::string marqueeBefore =
+        ui::findElement(rt.root(), "home-marquee-title")->text;
+    CHECK(pressNow(rt, ui::RemoteKey::Left, t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-search");
+    CHECK(pressNow(rt, ui::RemoteKey::Left, t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-search"); // clamps
+    for (const char* expected : {"topbar-home", "topbar-sources", "topbar-ether"}) {
+        REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+                platform::ShellRuntime::CommandResult::State::Applied);
+        CHECK(rt.focusedId() == expected);
+    }
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-ether"); // clamps
+    // The marquee retained its last preview while focus was in the bar.
+    CHECK(ui::findElement(rt.root(), "home-marquee-title")->text == marqueeBefore);
+
+    // Down returns to the Home content bookmark.
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    focusTopBarItem(rt, "topbar-home", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "home-ra-0");
+
+    // Sources root: Enter switches in place; Up from the first content row
+    // returns to the selected Sources tab; Back returns to the Home bookmark.
+    focusTopBarItem(rt, "topbar-sources", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "sources");
+    CHECK(rt.focusedId() == "topbar-sources");
+    CHECK(ui::findElement(rt.root(), "topbar") != nullptr);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "source-0");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "source-add");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-sources");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "home-ra-0");
+
+    // Pushed Search has no top bar and Back restores the invoking bar action.
+    focusTopBarItem(rt, "topbar-search", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "search");
+    CHECK(ui::findElement(rt.root(), "topbar") == nullptr);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "home");
+    CHECK(rt.focusedId() == "topbar-search");
+
+    // Back on Home (bar focused or not) requests platform exit.
+    focusTopBarItem(rt, "topbar-home", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.exitRequested());
+    CHECK(rt.route() == "home");
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("p0-2 Home marquee follows focus and is retained while the bar is focused") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-p0-marquee.json";
+    std::ofstream(sourcesPath)
+        << "{\"version\":1,\"sources\":[{\"uri\":\"http://host/one.mkv\"},"
+           "{\"uri\":\"http://host/two.mkv\"}],\"selected\":1}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    REQUIRE(rt.focusedId() == "home-ra-0");
+    const std::string first = ui::findElement(rt.root(), "home-marquee-title")->text;
+    CHECK_FALSE(first.empty());
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "home-ra-1");
+    const std::string second = ui::findElement(rt.root(), "home-marquee-title")->text;
+    CHECK(second != first);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Up, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "topbar-home");
+    CHECK(ui::findElement(rt.root(), "home-marquee-title")->text == second);
+    CHECK_FALSE(ui::findElement(rt.root(), "home-marquee")->focusable);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
+}
+
+TEST_CASE("p0-7 Detail offers Resume only for an offerable checkpoint and keeps Start Over") {
+    namespace fs = std::filesystem;
+    const fs::path sourcesPath = fs::temp_directory_path() / "silo-p0-resume.json";
+    const std::string uri = "http://host/film.mkv";
+    std::ofstream(sourcesPath) << "{\"version\":1,\"sources\":[{\"uri\":\"" << uri
+                               << "\"}],\"selected\":0}";
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0, sourcesPath.string());
+    auto library = std::make_shared<media::LibraryStore>();
+    // Below Application::kResumeOfferMinNs (10 s): not offerable.
+    library->recordProgress("film", "Film", media::redactUri(uri),
+                            media::IdentityStrength::Verified, 5'000'000'000LL,
+                            100LL * 60'000'000'000LL, 1000);
+    rt.setLibrary(library);
+    REQUIRE(rt.focusedId() == "home-cw-0");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "detail");
+    CHECK(elementTextIn(rt, "detail-resume") == "No resume point");
+    CHECK(elementTextIn(rt, "detail-play") == "Play");
+    CHECK(ui::findElement(rt.root(), "detail-start-over") == nullptr);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Back, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "home");
+
+    // 41:12 verified, unwatched: offerable; label uses H:MM:SS and Start Over
+    // sits beside Play without any direct-to-resume shortcut.
+    auto offered = std::make_shared<media::LibraryStore>();
+    offered->recordProgress("film", "Film", media::redactUri(uri),
+                            media::IdentityStrength::Verified,
+                            41LL * 60'000'000'000LL + 12LL * 1'000'000'000LL,
+                            100LL * 60'000'000'000LL, 2000);
+    rt.setLibrary(offered);
+    REQUIRE(rt.focusedId() == "home-cw-0");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "detail");
+    CHECK(elementTextIn(rt, "detail-play") == "Resume 0:41:12");
+    REQUIRE(ui::findElement(rt.root(), "detail-start-over") != nullptr);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Right, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "detail-start-over");
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    const auto started = rt.takePendingOpen();
+    REQUIRE(started.has_value());
+    CHECK(started->uri == uri);
+    std::error_code ec;
+    fs::remove(sourcesPath, ec);
 }

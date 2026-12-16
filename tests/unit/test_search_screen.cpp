@@ -232,6 +232,9 @@ TEST_CASE("m3 search commits non-ascii utf-8 intact and refuses invalid committe
     REQUIRE(matched.size() == 1);
     CHECK(elementText(screen, matched[0]).find("Amélie") != std::string::npos);
 
+    // Scope copy says honestly what the local search covers.
+    CHECK(elementText(screen, "search-scope").find("cached Ether") != std::string::npos);
+
     // Invalid UTF-8 is refused, visible, and leaves the query untouched.
     const std::string bad = std::string("bad\xFF", 4);
     error.clear();

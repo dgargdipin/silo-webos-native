@@ -224,11 +224,12 @@ struct Scene {
         frame();
     }
     void openAndPlay() {
-        press(ui::RemoteKey::Up);
-        press(ui::RemoteKey::Right);
-        press(ui::RemoteKey::Enter);
+        press(ui::RemoteKey::Up);    // Home content -> top bar
+        press(ui::RemoteKey::Right); // Home tab -> Sources tab
+        press(ui::RemoteKey::Enter); // enter Sources root
+        press(ui::RemoteKey::Down);  // bar -> first list item
         REQUIRE(app->snapshot().state.route == "sources");
-        press(ui::RemoteKey::Enter);
+        press(ui::RemoteKey::Enter); // open the focused source
         frame(); // poll reports the probe inventory and playback begins
         REQUIRE(app->hud() != nullptr);
     }

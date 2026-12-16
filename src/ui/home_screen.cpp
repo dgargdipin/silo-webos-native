@@ -1,45 +1,116 @@
 #include "ui/home_screen.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
+#include <set>
 #include <string_view>
 
 #include "ui/layout.hpp"
+#include "ui/strings.hpp"
 #include "ui/theme.hpp"
+#include "ui/top_bar.hpp"
 
 namespace ui {
 namespace {
 
-// M2 Home constants: 88 px safe-x, 516 px hero in the spec, shortened here to
-// keep the hero and both rails inside 1080 rows.
-constexpr int kSafeX = 88;
-constexpr int kTopPadding = 32;
-constexpr int kHeroHeight = 300;
-constexpr int kAddCardWidth = 208;
-constexpr int kRailTitleHeight = 32;
-constexpr int kRailGap = 8;
-constexpr int kRowGap = 24; // hero-to-rails and rail-to-rail spacing
-// Progress bar sits inside the card art: 10 px side insets, 8 px bottom inset.
+constexpr int kSafeX = theme::kSafeMargin;
+constexpr int kTopPad = 0;
 constexpr int kProgressInsetX = 10;
 constexpr int kProgressInsetY = 8;
-constexpr int kCaptionGap = 4;
-// FocusAnimator eases neutral -> 1.06 (ui/focus.cpp); Home remaps that to the
-// theme token so cards settle at kFocusScale without a second animator.
-constexpr float kAnimatorFocusScale = 1.06f;
-// shortcut: CW thumb progress fill keeps the old 200 px card basis because
-// tests/unit/test_application.cpp:1338 asserts the 41.2% fill is 82 px; scale
-// it to the thumb's inner width once that test moves to the 360 px card.
-constexpr int kProgressBasisWidth = 200;
+int captionHeight() {
+    return theme::kHomeCaptionGap + theme::typeScale(theme::kHomeCaptionTitleSize) +
+           theme::kHomeCaptionLineGap + theme::typeScale(theme::kHomeCaptionSubtitleSize);
+}
+constexpr int kMarqueeHeight = theme::kHomeRowBandTopY - theme::kHomeTopBarSlotHeight;
+constexpr int kRowsBandHeight =
+    theme::kCanvasHeight - theme::kHomeRowBandTopY;
+constexpr int kRowGap = 24;
 constexpr std::string_view kCwPrefix = "home-cw-";
 constexpr std::string_view kRaPrefix = "home-ra-";
+constexpr std::string_view kEtherPrefix = "home-ether-";
+constexpr std::string_view kMarqueeEmptySpacerId = "home-marquee-spacer";
+constexpr int kMaxEtherRowCards = 20;
 
-int cardWidth(int railIndex) {
-    return railIndex == 0 ? theme::kHomeThumbWidth : theme::kHomePosterWidth;
+std::string upperAscii(std::string text) {
+    for (char& c : text)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return text;
 }
 
-int cardHeight(int railIndex) {
-    return railIndex == 0 ? theme::kHomeThumbHeight : theme::kHomePosterHeight;
+std::string railTitle(HomeRowKind kind) {
+    switch (kind) {
+        case HomeRowKind::ContinueWatching: return std::string(strings::kContinueWatching);
+        case HomeRowKind::RecentlyAdded: return std::string(strings::kRecentlyAdded);
+        case HomeRowKind::Ether: break;
+    }
+    return std::string(strings::kEtherCatalogueFallback);
+}
+
+std::string resumeCaption(const HomeCard& card) {
+    if (card.positionSeconds > 0 && card.durationSeconds > card.positionSeconds) {
+        const int remaining = card.durationSeconds - card.positionSeconds;
+        const int minutes = std::max(1, (remaining + 59) / 60);
+        return std::to_string(minutes) + "m left";
+    }
+    if (card.progressFraction) {
+        const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
+        const long long percent = std::llround(fraction * 100.0f);
+        return std::to_string(percent) + "% watched";
+    }
+    return {};
+}
+
+std::string cardSecondLine(const HomeCard& card) {
+    if (!card.subtitle.empty()) return card.subtitle;
+    return resumeCaption(card);
+}
+
+std::string marqueeMeta(const HomeCard& card, const std::string& second) {
+    std::vector<std::string> parts;
+    if (!card.badge.empty()) parts.push_back(card.badge);
+    if (card.year > 0) parts.push_back(std::to_string(card.year));
+    if (!card.contentType.empty()) parts.push_back(card.contentType);
+    if (card.runtimeMinutes > 0) parts.push_back(std::to_string(card.runtimeMinutes) + "m");
+    if (!card.seriesLabel.empty()) parts.push_back(card.seriesLabel);
+    if (card.positionSeconds > 0 && card.durationSeconds > 0) {
+        parts.push_back("Resume");
+        const std::string caption = resumeCaption(card);
+        if (!caption.empty()) parts.push_back(caption);
+    } else if (!second.empty()) {
+        parts.push_back(second);
+    }
+    std::string out;
+    for (const std::string& part : parts) {
+        if (part.empty()) continue;
+        if (!out.empty()) out += " \xC2\xB7 ";
+        out += part;
+    }
+    return out;
+}
+
+int cardWidthFor(bool thumbnail) {
+    return thumbnail ? theme::kHomeThumbWidth : theme::kHomePosterWidth;
+}
+
+int cardHeightFor(bool thumbnail) {
+    return thumbnail ? theme::kHomeThumbHeight : theme::kHomePosterHeight;
+}
+
+int stripHeightFor(bool thumbnail) {
+    return cardHeightFor(thumbnail) + captionHeight();
+}
+
+int rowHeightFor(const HomeRow& row) {
+    return theme::typeScale(theme::kHomeHeaderHeight) + theme::kHomeHeaderGap +
+           stripHeightFor(row.thumbnail);
+}
+
+int windowFor(int start, int index, int count, int visible) {
+    if (index < start) start = index;
+    if (index >= start + visible) start = index - visible + 1;
+    return std::clamp(start, 0, std::max(0, count - visible));
 }
 
 Element label(std::string id, std::string text, int height) {
@@ -51,304 +122,644 @@ Element label(std::string id, std::string text, int height) {
     return e;
 }
 
-// Window start that keeps `index` inside `visible` cards, clamped to the rail.
-int windowFor(int start, int index, int count, int visible) {
-    if (index < start) start = index;
-    if (index >= start + visible) start = index - visible + 1;
-    return std::clamp(start, 0, std::max(0, count - visible));
-}
-
 } // namespace
 
 HomeScreen::HomeScreen(HomeModel model, FrameTime now) : model_(std::move(model)) {
     (void)now;
-    Position start;
-    if (!model_.continueWatching.empty()) {
-        start = {0, 0};
-    } else if (!model_.recentlyAdded.empty()) {
-        start = {1, 0};
+    rebuildRows();
+    focusAdd_ = rows_.empty();
+    focusRowId_.clear();
+    focusCardId_.clear();
+    focusedRowIndex_ = -1;
+    focusedCardIndex_ = -1;
+    if (!rows_.empty()) {
+        const HomeRow& first = rows_.front();
+        focusAdd_ = false;
+        focusRowId_ = focusRowKey(0);
+        focusCardId_ = first.cards.front().id;
+        focusedRowIndex_ = 0;
+        focusedCardIndex_ = 0;
+        focusedElementId_ = cardElementId(0, 0);
+    } else {
+        focusedElementId_ = std::string(kAddCardId);
     }
-    build(start);
+    seedPreviewFromFocus();
+    build();
     animator_.reset(focus_.focusedId());
+}
+
+std::string HomeScreen::focusRowKey(int rowIndex) const {
+    const HomeRow& row = rows_[rowIndex];
+    switch (row.kind) {
+        case HomeRowKind::ContinueWatching: return "cw";
+        case HomeRowKind::RecentlyAdded: return "ra";
+        case HomeRowKind::Ether: return "ether:" + row.sectionId;
+    }
+    return {};
+}
+
+void HomeScreen::rebuildRows() {
+    rows_.clear();
+    if (!model_.continueWatching.empty()) {
+        HomeRow row;
+        row.kind = HomeRowKind::ContinueWatching;
+        row.title = railTitle(row.kind);
+        row.cards = model_.continueWatching;
+        row.thumbnail = true;
+        rows_.push_back(std::move(row));
+    }
+    if (!model_.recentlyAdded.empty()) {
+        HomeRow row;
+        row.kind = HomeRowKind::RecentlyAdded;
+        row.title = railTitle(row.kind);
+        row.cards = model_.recentlyAdded;
+        row.thumbnail = false;
+        rows_.push_back(std::move(row));
+    }
+    for (const HomeRow& section : model_.etherSections) {
+        if (section.cards.empty()) continue;
+        HomeRow row;
+        row.kind = HomeRowKind::Ether;
+        row.sectionId = section.sectionId;
+        row.title = section.title.empty() ? std::string(strings::kEtherCatalogueFallback)
+                                          : section.title;
+        row.thumbnail = section.thumbnail;
+        std::set<std::string> seen;
+        for (const HomeCard& card : section.cards) {
+            if (card.id.empty() || !seen.insert(card.id).second) continue;
+            row.cards.push_back(card);
+            if (row.cards.size() >= kMaxEtherRowCards) break;
+        }
+        if (!row.cards.empty()) rows_.push_back(std::move(row));
+    }
+    windowStart_.assign(rows_.size(), 0);
+    rememberedCardId_.assign(rows_.size(), {});
+}
+
+void HomeScreen::seedPreviewFromFocus() {
+    if (focusAdd_ || focusedRowIndex_ < 0 || focusedRowIndex_ >= (int)rows_.size()) return;
+    const HomeCard* card = focusedCard();
+    if (!card) return;
+    hasPreview_ = true;
+    previewRowId_ = focusRowId_;
+    previewCardId_ = card->id;
 }
 
 void HomeScreen::refresh(HomeModel model, FrameTime now) {
     (void)now;
+    const FocusSnapshot before = snapshotFocus();
+    std::vector<std::vector<std::string>> oldOrder;
+    oldOrder.reserve(rows_.size());
+    for (const HomeRow& row : rows_) {
+        std::vector<std::string> ids;
+        for (const HomeCard& card : row.cards) ids.push_back(card.id);
+        oldOrder.push_back(std::move(ids));
+    }
     model_ = std::move(model);
-    build(position()); // restore() falls back to the Add card when the card is gone
+    rebuildRows();
+    reconcileAfterRefresh(before, oldOrder);
+    seedPreviewFromFocus();
+    build();
     animator_.reset(focus_.focusedId());
 }
 
+void HomeScreen::reconcileAfterRefresh(
+    const FocusSnapshot& before,
+    const std::vector<std::vector<std::string>>& oldCardOrder) {
+    focusAdd_ = false;
+    focusRowId_.clear();
+    focusCardId_.clear();
+    focusedRowIndex_ = -1;
+    focusedCardIndex_ = -1;
+    if (rows_.empty()) {
+        focusAdd_ = true;
+        focusedElementId_ = std::string(kAddCardId);
+        hasPreview_ = false;
+        return;
+    }
+    if (before.add) {
+        // Before any navigation an empty Home that gains content lands on the
+        // first card, matching cold entry.
+        focusRowId_ = focusRowKey(0);
+        focusCardId_ = rows_[0].cards.front().id;
+        focusedRowIndex_ = 0;
+        focusedCardIndex_ = 0;
+        focusedElementId_ = cardElementId(0, 0);
+        return;
+    }
+    int rowIndex = -1;
+    for (int r = 0; r < (int)rows_.size(); ++r)
+        if (focusRowKey(r) == before.rowId) {
+            rowIndex = r;
+            break;
+        }
+    if (rowIndex >= 0) {
+        const HomeRow& row = rows_[rowIndex];
+        int cardIndex = -1;
+        for (int c = 0; c < (int)row.cards.size(); ++c)
+            if (row.cards[c].id == before.cardId) {
+                cardIndex = c;
+                break;
+            }
+        if (cardIndex < 0 && !row.cards.empty()) {
+            // Nearest surviving neighbour in the same shelf using the prior
+            // order: search forward from the old position, then backward.
+            static const std::vector<std::string> kEmptyPrior;
+            const std::vector<std::string>& prior =
+                before.rowIndex >= 0 && before.rowIndex < (int)oldCardOrder.size()
+                    ? oldCardOrder[before.rowIndex]
+                    : kEmptyPrior;
+            const int oldIndex = std::clamp(before.cardIndex, 0,
+                                            std::max(0, (int)prior.size() - 1));
+            for (int i = oldIndex; i < (int)prior.size() && cardIndex < 0; ++i) {
+                if (prior[i] == before.cardId) continue;
+                for (int c = 0; c < (int)row.cards.size(); ++c)
+                    if (row.cards[c].id == prior[i]) {
+                        cardIndex = c;
+                        break;
+                    }
+            }
+            for (int i = oldIndex - 1; i >= 0 && cardIndex < 0; --i) {
+                for (int c = 0; c < (int)row.cards.size(); ++c)
+                    if (row.cards[c].id == prior[i]) {
+                        cardIndex = c;
+                        break;
+                    }
+            }
+            if (cardIndex < 0)
+                cardIndex = std::clamp(before.cardIndex, 0, (int)row.cards.size() - 1);
+        }
+        if (cardIndex >= 0) {
+            focusedRowIndex_ = rowIndex;
+            focusedCardIndex_ = cardIndex;
+        }
+    }
+    if (focusedRowIndex_ < 0) {
+        // The shelf vanished: nearest nonempty shelf fallback by row order.
+        const int candidate = std::clamp(before.rowIndex, 0, (int)rows_.size() - 1);
+        focusedRowIndex_ = candidate;
+        focusedCardIndex_ = 0;
+    }
+    focusRowId_ = focusRowKey(focusedRowIndex_);
+    focusCardId_ = rows_[focusedRowIndex_].cards[focusedCardIndex_].id;
+    focusedElementId_ = cardElementId(focusedRowIndex_, focusedCardIndex_);
+}
+
+std::vector<std::string> HomeScreen::visibleRailIds() const {
+    std::vector<std::string> rails;
+    rails.reserve(rows_.size());
+    for (int r = 0; r < (int)rows_.size(); ++r) rails.push_back(railId(r));
+    return rails;
+}
+
+std::string HomeScreen::previewRowTitle() const {
+    if (!hasPreview_) return {};
+    for (const HomeRow& row : rows_) {
+        bool match = false;
+        switch (row.kind) {
+            case HomeRowKind::ContinueWatching: match = previewRowId_ == "cw"; break;
+            case HomeRowKind::RecentlyAdded: match = previewRowId_ == "ra"; break;
+            case HomeRowKind::Ether: match = previewRowId_ == "ether:" + row.sectionId; break;
+        }
+        if (match) return row.title;
+    }
+    return {};
+}
+
 FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
+    if (theme::reducedMotion()) {
+        return FocusPose{id == focusedElementId_ ? theme::kFocusScale : 1.0f,
+                         id == focusedElementId_ ? 8.0f : 0.0f,
+                         id == focusedElementId_ ? 8.0f : 0.0f};
+    }
     FocusPose pose = animator_.pose(id, now);
+    constexpr float kAnimatorFocusScale = 1.06f;
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
     pose.scale = 1.0f + t * (theme::kFocusScale - 1.0f);
     return pose;
 }
 
-int HomeScreen::visibleCards(int railIndex) {
+int HomeScreen::visibleCards(int railIndex) { return visibleCardsFor(railIndex == 0); }
+
+int HomeScreen::visibleCardsFor(bool thumbnail) {
     constexpr int kContentWidth = theme::kCanvasWidth - 2 * theme::kSafeMargin;
     return std::max(1, (kContentWidth + theme::kHomeCardGap) /
-                           (cardWidth(railIndex) + theme::kHomeCardGap));
+                           (cardWidthFor(thumbnail) + theme::kHomeCardGap));
 }
 
-std::vector<std::string> HomeScreen::visibleRailIds() const {
-    std::vector<std::string> rails;
-    if (!model_.continueWatching.empty()) rails.push_back("home-cw-rail");
-    if (!model_.recentlyAdded.empty()) rails.push_back("home-ra-rail");
-    return rails;
+std::string HomeScreen::railId(int rowIndex) const {
+    const HomeRow& row = rows_[rowIndex];
+    switch (row.kind) {
+        case HomeRowKind::ContinueWatching: return "home-cw-rail";
+        case HomeRowKind::RecentlyAdded: return "home-ra-rail";
+        case HomeRowKind::Ether: return "home-ether-rail-" + row.sectionId;
+    }
+    return "home-ether-rail";
 }
 
-std::string HomeScreen::elementId(int railIndex, int index) {
-    return std::string(railIndex == 0 ? kCwPrefix : kRaPrefix) + std::to_string(index);
+std::string HomeScreen::titleId(int rowIndex) const {
+    const HomeRow& row = rows_[rowIndex];
+    switch (row.kind) {
+        case HomeRowKind::ContinueWatching: return "home-cw-title";
+        case HomeRowKind::RecentlyAdded: return "home-ra-title";
+        case HomeRowKind::Ether: return "home-ether-title-" + row.sectionId;
+    }
+    return "home-ether-title";
 }
 
-std::string HomeScreen::elementIdFor(Position position) {
-    if (position.rail == kActionRail) return std::string(kAddCardId);
-    if (position.rail == kSourcesRail) return std::string(kSourcesCardId);
-    return elementId(position.rail, position.index);
+std::string HomeScreen::cardsId(int rowIndex) const {
+    const HomeRow& row = rows_[rowIndex];
+    switch (row.kind) {
+        case HomeRowKind::ContinueWatching: return "home-cw-cards";
+        case HomeRowKind::RecentlyAdded: return "home-ra-cards";
+        case HomeRowKind::Ether: return "home-ether-cards-" + row.sectionId;
+    }
+    return "home-ether-cards";
 }
 
-const std::vector<HomeCard>& HomeScreen::rail(int railIndex) const {
-    return railIndex == 0 ? model_.continueWatching : model_.recentlyAdded;
+std::string HomeScreen::cardElementId(int rowIndex, int cardIndex) const {
+    const HomeRow& row = rows_[rowIndex];
+    switch (row.kind) {
+        case HomeRowKind::ContinueWatching:
+            return std::string(kCwPrefix) + std::to_string(cardIndex);
+        case HomeRowKind::RecentlyAdded:
+            return std::string(kRaPrefix) + std::to_string(cardIndex);
+        case HomeRowKind::Ether: {
+            int sectionIndex = 0;
+            for (int r = 0; r < rowIndex; ++r)
+                if (rows_[r].kind == HomeRowKind::Ether) ++sectionIndex;
+            return std::string(kEtherPrefix) + std::to_string(sectionIndex) + "-" +
+                   std::to_string(cardIndex);
+        }
+    }
+    return {};
 }
 
 HomeScreen::Position HomeScreen::position() const {
-    const std::string& id = focus_.focusedId();
-    if (id == kAddCardId) return {};
-    if (id == kSourcesCardId) return {kSourcesRail, 0};
-    struct Prefix {
-        std::string_view text;
-        int rail;
-    };
-    for (const Prefix& prefix : {Prefix{kCwPrefix, 0}, Prefix{kRaPrefix, 1}}) {
-        if (id.rfind(prefix.text, 0) != 0) continue;
-        const char* first = id.data() + prefix.text.size();
-        const char* last = id.data() + id.size();
-        int index = -1;
-        const auto [end, error] = std::from_chars(first, last, index);
-        if (error == std::errc{} && end == last && index < (int)rail(prefix.rail).size())
-            return {prefix.rail, index};
-    }
-    return {}; // the Add card
+    return Position{focusedRowIndex_, focusedCardIndex_};
 }
 
 HomeScreen::Position HomeScreen::step(Position from, RemoteKey key) const {
-    const auto& cw = model_.continueWatching;
-    const auto& ra = model_.recentlyAdded;
-    if (from.rail < 0) {
-        // The action cards sit above the rails; Left/Right walk between them.
-        if (key == RemoteKey::Right && from.rail == kActionRail) return {kSourcesRail, 0};
-        if (key == RemoteKey::Left && from.rail == kSourcesRail) return {kActionRail, 0};
-        // Down enters the first rail that has data.
-        if (key == RemoteKey::Down) {
-            if (!cw.empty()) return {0, 0};
-            if (!ra.empty()) return {1, 0};
-        }
+    if (from.row < 0) {
+        if (key == RemoteKey::Up) return from; // handled as TopBar by caller
+        if (key == RemoteKey::Down && !rows_.empty()) return {0, 0};
         return from;
     }
-    const int count = (int)rail(from.rail).size();
+    const HomeRow& row = rows_[from.row];
     switch (key) {
         case RemoteKey::Left:
-            return from.index > 0 ? Position{from.rail, from.index - 1} : from;
+            return from.index > 0 ? Position{from.row, from.index - 1} : from;
         case RemoteKey::Right:
-            return from.index + 1 < count ? Position{from.rail, from.index + 1} : from;
+            return from.index + 1 < (int)row.cards.size()
+                       ? Position{from.row, from.index + 1}
+                       : from;
         case RemoteKey::Up:
-            if (from.rail == 0) return {}; // Continue Watching sits under the action cards
-            return cw.empty() ? Position{} : Position{0, std::min(from.index, (int)cw.size() - 1)};
+            if (from.row <= 0) return from;
+            {
+                const int targetRow = from.row - 1;
+                int index = from.index;
+                const std::string& remembered = rememberedCardId_[targetRow];
+                if (!remembered.empty()) {
+                    const auto& cards = rows_[targetRow].cards;
+                    for (int c = 0; c < (int)cards.size(); ++c)
+                        if (cards[c].id == remembered) {
+                            index = c;
+                            return {targetRow, index};
+                        }
+                }
+                return {targetRow, std::clamp(index, 0,
+                                              std::max(0, (int)rows_[targetRow].cards.size() - 1))};
+            }
         case RemoteKey::Down:
-            if (from.rail == 1 || ra.empty()) return from; // the bottom rail clamps
-            return {1, std::min(from.index, (int)ra.size() - 1)};
+            if (from.row + 1 >= (int)rows_.size()) return from;
+            {
+                const int targetRow = from.row + 1;
+                int index = from.index;
+                const std::string& remembered = rememberedCardId_[targetRow];
+                if (!remembered.empty()) {
+                    const auto& cards = rows_[targetRow].cards;
+                    for (int c = 0; c < (int)cards.size(); ++c)
+                        if (cards[c].id == remembered) {
+                            index = c;
+                            return {targetRow, index};
+                        }
+                }
+                return {targetRow, std::clamp(index, 0,
+                                              std::max(0, (int)rows_[targetRow].cards.size() - 1))};
+            }
         default:
             return from;
     }
 }
 
-std::string HomeScreen::neighborId(Position from, RemoteKey key) const {
-    const Position to = step(from, key);
-    if (to == from) return {};
-    if (to.rail < 0) return elementIdFor(to);
-    const int shown = std::min((int)rail(to.rail).size(),
-                               windowStart_[to.rail] + visibleCards(to.rail));
-    return to.index >= windowStart_[to.rail] && to.index < shown ? elementId(to.rail, to.index)
-                                                                 : std::string();
+const HomeCard* HomeScreen::focusedCard() const {
+    if (focusAdd_ || focusedRowIndex_ < 0 || focusedRowIndex_ >= (int)rows_.size()) return nullptr;
+    const HomeRow& row = rows_[focusedRowIndex_];
+    if (focusedCardIndex_ < 0 || focusedCardIndex_ >= (int)row.cards.size()) return nullptr;
+    return &row.cards[focusedCardIndex_];
 }
 
-Element HomeScreen::cardElement(int railIndex, int index, const HomeCard& card) const {
-    const int width = cardWidth(railIndex);
-    Element e;
-    e.type = ElementType::Button;
-    e.id = elementId(railIndex, index);
-    e.text = card.title;
-    e.focusable = true;
-    e.style.width = AxisSize{width};
-    e.style.height = AxisSize{cardHeight(railIndex)};
-    e.style.flow = Flow::Column;
-    // Title is the button text; the caption block starts below the title line
-    // and the progress bar is anchored to the bottom inset via the spacer.
-    e.style.padding = Insets{kProgressInsetX, theme::kHomeCaptionTitleSize + kCaptionGap,
-                             kProgressInsetX, kProgressInsetY};
-    e.style.gap = kCaptionGap;
-    if (!card.subtitle.empty())
-        e.children.push_back(
-            label(e.id + "-subtitle", card.subtitle, theme::kHomeCaptionSubtitleSize));
-    if (!card.badge.empty())
-        e.children.push_back(label(e.id + "-badge", card.badge, theme::kHomeCaptionSubtitleSize));
+const HomeCard* HomeScreen::previewCard() const {
+    if (!hasPreview_) return nullptr;
+    for (const HomeRow& row : rows_) {
+        bool match = false;
+        switch (row.kind) {
+            case HomeRowKind::ContinueWatching: match = previewRowId_ == "cw"; break;
+            case HomeRowKind::RecentlyAdded: match = previewRowId_ == "ra"; break;
+            case HomeRowKind::Ether: match = previewRowId_ == "ether:" + row.sectionId; break;
+        }
+        if (!match) continue;
+        for (const HomeCard& card : row.cards)
+            if (card.id == previewCardId_) return &card;
+    }
+    return nullptr;
+}
+
+HomeScreen::FocusSnapshot HomeScreen::snapshotFocus() const {
+    FocusSnapshot snapshot;
+    snapshot.add = focusAdd_;
+    snapshot.rowId = focusRowId_;
+    snapshot.cardId = focusCardId_;
+    snapshot.rowIndex = focusedRowIndex_;
+    snapshot.cardIndex = focusedCardIndex_;
+    return snapshot;
+}
+
+Element HomeScreen::marqueeElement() const {
+    Element marquee;
+    marquee.id = "home-marquee";
+    marquee.type = ElementType::Container;
+    marquee.focusable = false;
+    marquee.style.flow = Flow::Column;
+    marquee.style.height = AxisSize{kMarqueeHeight};
+    marquee.style.padding = Insets{0, 0, 0, 56};
+    marquee.style.gap = 0;
+    marquee.style.background = theme::surface();
+
+    if (!model_.etherStatus.empty()) {
+        Element status = label("home-ether-status", model_.etherStatus, theme::typeScale(24));
+        status.style.width = AxisSize{theme::kMarqueeContentWidth};
+        marquee.children.push_back(std::move(status));
+    }
+
+    Element spacer;
+    spacer.id = std::string(kMarqueeEmptySpacerId);
+    marquee.children.push_back(std::move(spacer));
+
+    Element tick;
+    tick.id = "home-marquee-tick";
+    tick.type = ElementType::Container;
+    tick.style.width = AxisSize{theme::kMarqueeTickWidth};
+    tick.style.height = AxisSize{theme::kMarqueeTickHeight};
+    tick.style.background = theme::textPrimary();
+    marquee.children.push_back(std::move(tick));
+
+    const HomeCard* card = previewCard();
+    const std::string eyebrow = card ? upperAscii(previewRowTitle()) : std::string();
+    const std::string second = card ? cardSecondLine(*card) : std::string();
+    const std::string meta = card ? marqueeMeta(*card, second) : std::string();
+
+    Element eyebrowLabel = label("home-marquee-eyebrow", eyebrow,
+                                 theme::typeScale(theme::kMarqueeEyebrowSize));
+    eyebrowLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
+    marquee.children.push_back(std::move(eyebrowLabel));
+
+    Element title = label("home-marquee-title", card ? card->title : std::string(),
+                          theme::typeScale(theme::kMarqueeTitleSize));
+    title.style.width = AxisSize{theme::kMarqueeContentWidth};
+    marquee.children.push_back(std::move(title));
+
+    Element metaLabel = label("home-marquee-meta", meta, theme::typeScale(theme::kMarqueeMetaSize));
+    metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
+    marquee.children.push_back(std::move(metaLabel));
+
+    const std::string synopsis =
+        card ? card->overview
+             : (rows_.empty() ? std::string(strings::kHomeEmpty) : std::string());
+    Element synopsisLabel =
+        label("home-marquee-synopsis", synopsis, theme::typeScale(theme::kMarqueeSynopsisSize * 2));
+    synopsisLabel.style.width = AxisSize{theme::kMarqueeSynopsisMaxWidth};
+    marquee.children.push_back(std::move(synopsisLabel));
+    return marquee;
+}
+
+Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& card) const {
+    const HomeRow& row = rows_[rowIndex];
+    const int width = cardWidthFor(row.thumbnail);
+    const int height = cardHeightFor(row.thumbnail);
+    const std::string id = cardElementId(rowIndex, cardIndex);
+
+    Element slot;
+    slot.type = ElementType::Button;
+    slot.id = id;
+    slot.text = card.title;
+    slot.focusable = true;
+    slot.style.width = AxisSize{width};
+    slot.style.height = AxisSize{height};
+    slot.style.flow = Flow::Column;
+    slot.style.padding = Insets{kProgressInsetX, 0, kProgressInsetX, kProgressInsetY};
+    slot.style.gap = 0;
+    slot.style.background = theme::surfaceRaised();
+
+    if (!card.badge.empty()) {
+        Element badge = label(id + "-badge", card.badge, theme::typeScale(theme::kTextCaption));
+        slot.children.push_back(std::move(badge));
+    }
     if (card.progressFraction) {
         Element spacer;
-        spacer.id = e.id + "-spacer";
-        e.children.push_back(std::move(spacer));
+        spacer.id = id + "-spacer";
+        slot.children.push_back(std::move(spacer));
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
-        const int track = std::min(kProgressBasisWidth, width - 2 * kProgressInsetX);
+        const int usable = std::max(0, width - 2 * kProgressInsetX);
         Element bar;
-        bar.id = e.id + "-progress";
-        bar.style.width = AxisSize{(int)std::lround(fraction * track)};
+        bar.id = id + "-progress";
+        bar.style.width = AxisSize{static_cast<int>(std::lround(fraction * usable))};
         bar.style.height = AxisSize{theme::kHomeProgressHeight};
-        bar.style.background = theme::kProgress;
-        e.children.push_back(std::move(bar));
+        bar.style.background = theme::progress();
+        slot.children.push_back(std::move(bar));
     }
-    return e;
+
+    Element column;
+    column.id = id + "-col";
+    column.style.flow = Flow::Column;
+    column.style.gap = 0;
+    column.style.width = AxisSize{width};
+    column.style.height = AxisSize{stripHeightFor(row.thumbnail)};
+    column.children.push_back(std::move(slot));
+
+    Element caption;
+    caption.id = id + "-caption";
+    caption.style.flow = Flow::Column;
+    caption.style.height = AxisSize{captionHeight()};
+    caption.style.padding = Insets{0, theme::kHomeCaptionGap, 0, 0};
+    caption.style.gap = theme::kHomeCaptionLineGap;
+    caption.children.push_back(label(id + "-title", card.title, theme::typeScale(theme::kHomeCaptionTitleSize)));
+    const std::string second = cardSecondLine(card);
+    if (!second.empty()) {
+        Element sub = label(id + "-subtitle", second, theme::typeScale(theme::kHomeCaptionSubtitleSize));
+        sub.style.background.reset();
+        caption.children.push_back(std::move(sub));
+    }
+    column.children.push_back(std::move(caption));
+    return column;
 }
 
-void HomeScreen::appendRail(int railIndex, std::string_view title) {
-    const auto& cards = rail(railIndex);
-    const std::string prefix(railIndex == 0 ? kCwPrefix : kRaPrefix);
-
-    Element railBox;
-    railBox.id = prefix + "rail";
-    railBox.style.flow = Flow::Column;
-    railBox.style.gap = kRailGap;
-    railBox.style.height = AxisSize{kRailTitleHeight + kRailGap + cardHeight(railIndex)};
-    railBox.children.push_back(label(prefix + "title", std::string(title), kRailTitleHeight));
-
-    Element row;
-    row.id = prefix + "cards";
-    row.style.flow = Flow::Row;
-    row.style.gap = theme::kHomeCardGap;
-    row.style.height = AxisSize{cardHeight(railIndex)};
-    row.style.clipChildren = true;
-
-    const int end = std::min((int)cards.size(), windowStart_[railIndex] + visibleCards(railIndex));
-    for (int i = windowStart_[railIndex]; i < end; ++i) {
-        row.children.push_back(cardElement(railIndex, i, cards[i]));
-        const std::string id = elementId(railIndex, i);
-        graph_.landingOrder.push_back(id);
-        const Position position{railIndex, i};
-        graph_.neighbors[id] = Neighbors{neighborId(position, RemoteKey::Up),
-                                         neighborId(position, RemoteKey::Down),
-                                         neighborId(position, RemoteKey::Left),
-                                         neighborId(position, RemoteKey::Right)};
-    }
-    railBox.children.push_back(std::move(row));
-    root_.children.push_back(std::move(railBox));
-}
-
-void HomeScreen::build(Position target) {
-    const int counts[2] = {(int)model_.continueWatching.size(), (int)model_.recentlyAdded.size()};
-    for (int railIndex = 0; railIndex < 2; ++railIndex) {
-        const int visible = visibleCards(railIndex);
-        windowStart_[railIndex] =
-            std::clamp(windowStart_[railIndex], 0, std::max(0, counts[railIndex] - visible));
-        if (target.rail == railIndex)
-            windowStart_[railIndex] =
-                windowFor(windowStart_[railIndex], target.index, counts[railIndex], visible);
-    }
-
+void HomeScreen::build() {
     root_ = Element{};
     root_.id = "home-root";
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{kSafeX, kTopPadding, kSafeX, 0};
-    root_.style.gap = kRowGap;
+    root_.style.padding = Insets{kSafeX, kTopPad, kSafeX, 0};
+    root_.style.gap = 0;
 
-    const HomeCard* hero = target.rail >= 0 && target.index < (int)rail(target.rail).size()
-                               ? &rail(target.rail)[target.index]
-                               : nullptr;
+    Element slot;
+    slot.id = std::string(kTopBarSlotId);
+    slot.style.flow = Flow::Row;
+    slot.style.height = AxisSize{theme::kHomeTopBarSlotHeight};
+    slot.style.padding = Insets{0, theme::kTopBarInsetTop, 0, 0};
+    slot.style.gap = 0;
+    root_.children.push_back(std::move(slot));
 
-    Element heroRow;
-    heroRow.id = "home-hero-row";
-    heroRow.style.flow = Flow::Row;
-    heroRow.style.height = AxisSize{kHeroHeight};
-    heroRow.style.gap = kRowGap;
-    Element heroArea;
-    heroArea.id = "home-hero"; // never focusable: its focus stays settled
-    heroArea.style.flow = Flow::Column;
-    heroArea.style.gap = 8;
-    heroArea.children.push_back(label("home-hero-title", hero ? hero->title : "Your library", 48));
-    heroArea.children.push_back(
-        label("home-hero-subtitle",
-              hero ? hero->subtitle
-                   : (counts[0] == 0 && counts[1] == 0
-                          ? "No titles yet. Add a source to get started."
-                          : "Choose a title or add a source."),
-              32));
-    heroRow.children.push_back(std::move(heroArea));
+    root_.children.push_back(marqueeElement());
 
-    Element add;
-    add.type = ElementType::Button;
-    add.id = std::string(kAddCardId);
-    add.text = "+ Add source";
-    add.focusable = true;
-    add.style.width = AxisSize{kAddCardWidth};
-    add.style.height = AxisSize{kHeroHeight};
-    heroRow.children.push_back(std::move(add));
-
-    Element sources;
-    sources.type = ElementType::Button;
-    sources.id = std::string(kSourcesCardId);
-    sources.text = "Sources";
-    sources.focusable = true;
-    sources.style.width = AxisSize{kAddCardWidth};
-    sources.style.height = AxisSize{kHeroHeight};
-    heroRow.children.push_back(std::move(sources));
-    root_.children.push_back(std::move(heroRow));
+    Element rows;
+    rows.id = "home-rows";
+    rows.style.flow = Flow::Column;
+    rows.style.height = AxisSize{kRowsBandHeight};
+    rows.style.gap = kRowGap;
+    rows.style.clipChildren = true;
 
     graph_ = FocusGraph{};
-    graph_.landingOrder.push_back(std::string(kAddCardId));
-    graph_.landingOrder.push_back(std::string(kSourcesCardId));
-    const Position addPosition;
-    graph_.neighbors[std::string(kAddCardId)] =
-        Neighbors{neighborId(addPosition, RemoteKey::Up), neighborId(addPosition, RemoteKey::Down),
-                  neighborId(addPosition, RemoteKey::Left), neighborId(addPosition, RemoteKey::Right)};
-    const Position sourcesPosition{kSourcesRail, 0};
-    graph_.neighbors[std::string(kSourcesCardId)] =
-        Neighbors{neighborId(sourcesPosition, RemoteKey::Up),
-                  neighborId(sourcesPosition, RemoteKey::Down),
-                  neighborId(sourcesPosition, RemoteKey::Left),
-                  {}};
-    if (counts[0] > 0) appendRail(0, "Continue Watching");
-    if (counts[1] > 0) appendRail(1, "Recently Added");
+    if (rows_.empty()) {
+        Element add;
+        add.type = ElementType::Button;
+        add.id = std::string(kAddCardId);
+        add.text = std::string(strings::kAddSource);
+        add.focusable = true;
+        add.style.width = AxisSize{260};
+        add.style.height = AxisSize{64};
+        add.style.background = theme::surfaceRaised();
+        rows.children.push_back(std::move(add));
+        graph_.landingOrder.push_back(std::string(kAddCardId));
+    } else {
+        const int focusedRow = std::clamp(focusedRowIndex_, 0, (int)rows_.size() - 1);
+        if (focusedCardIndex_ >= 0 && focusedRow < (int)rows_.size() &&
+            focusedCardIndex_ < (int)rows_[focusedRow].cards.size()) {
+            rememberedCardId_[focusedRow] = rows_[focusedRow].cards[focusedCardIndex_].id;
+        }
+        const HomeRow& row = rows_[focusedRow];
+        const int visible = visibleCardsFor(row.thumbnail);
+        const int count = (int)row.cards.size();
+        windowStart_[focusedRow] =
+            windowFor(windowStart_[focusedRow], focusedCardIndex_, count, visible);
 
+        Element rowBox;
+        rowBox.id = railId(focusedRow);
+        rowBox.style.flow = Flow::Column;
+        rowBox.style.gap = theme::kHomeHeaderGap;
+        rowBox.style.height = AxisSize{rowHeightFor(row)};
+
+        Element title = label(titleId(focusedRow), row.title,
+                              theme::typeScale(theme::kHomeHeaderHeight));
+        rowBox.children.push_back(std::move(title));
+
+        Element strip;
+        strip.id = cardsId(focusedRow);
+        strip.style.flow = Flow::Row;
+        strip.style.gap = theme::kHomeCardGap;
+        strip.style.height = AxisSize{stripHeightFor(row.thumbnail)};
+        strip.style.clipChildren = true;
+
+        const int start = std::clamp(windowStart_[focusedRow], 0, std::max(0, count - 1));
+        const int end = std::min(count, start + visible);
+        for (int i = start; i < end; ++i) {
+            const std::string id = cardElementId(focusedRow, i);
+            strip.children.push_back(cardElement(focusedRow, i, row.cards[i]));
+            graph_.landingOrder.push_back(id);
+            Neighbors neighbors;
+            if (i > 0) neighbors.left = cardElementId(focusedRow, i - 1);
+            if (i + 1 < count) neighbors.right = cardElementId(focusedRow, i + 1);
+            graph_.neighbors[id] = std::move(neighbors);
+        }
+        rowBox.children.push_back(std::move(strip));
+        rows.children.push_back(std::move(rowBox));
+
+        // A non-focusable header peek of the next shelf keeps the vertical
+        // scroll legible without painting its cards outside the viewport.
+        for (int r = focusedRow + 1; r < (int)rows_.size(); ++r) {
+            Element peek;
+            peek.id = railId(r);
+            peek.style.flow = Flow::Column;
+            peek.style.height = AxisSize{theme::typeScale(theme::kHomeHeaderHeight)};
+            peek.children.push_back(
+                label(titleId(r), rows_[r].title, theme::typeScale(theme::kHomeHeaderHeight)));
+            rows.children.push_back(std::move(peek));
+            break;
+        }
+    }
+
+    root_.children.push_back(std::move(rows));
     solveLayout(root_, LayoutConstraints{1920, 1080});
-    focus_.restore(root_, graph_, elementIdFor(target));
+    focus_.restore(root_, graph_, focusedElementId_);
+}
+
+void HomeScreen::applyPosition(Position target) {
+    if (target.row < 0) {
+        focusAdd_ = true;
+        focusRowId_.clear();
+        focusCardId_.clear();
+        focusedRowIndex_ = -1;
+        focusedCardIndex_ = -1;
+        focusedElementId_ = std::string(kAddCardId);
+        return;
+    }
+    const int row = std::clamp(target.row, 0, (int)rows_.size() - 1);
+    const int card = std::clamp(target.index, 0, (int)rows_[row].cards.size() - 1);
+    focusAdd_ = false;
+    focusedRowIndex_ = row;
+    focusedCardIndex_ = card;
+    focusRowId_ = focusRowKey(row);
+    focusCardId_ = rows_[row].cards[card].id;
+    focusedElementId_ = cardElementId(row, card);
+    rememberedCardId_[row] = focusCardId_;
+    hasPreview_ = true;
+    previewRowId_ = focusRowId_;
+    previewCardId_ = focusCardId_;
 }
 
 HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Enter: {
-            const Position at = position();
-            if (at.rail == kActionRail) return {Result::Kind::AddSource, {}};
-            if (at.rail == kSourcesRail) return {Result::Kind::Sources, {}};
-            const HomeCard& card = rail(at.rail)[at.index];
-            // An entry without an identity cannot be opened, so nothing is claimed.
-            if (card.id.empty()) return {};
-            return {Result::Kind::Open, card.id};
+            if (focusAdd_) return {Result::Kind::AddSource, {}};
+            const HomeCard* card = focusedCard();
+            if (!card || card->id.empty()) return {};
+            return {Result::Kind::Open, card->id};
         }
         case RemoteKey::Back:
             return {Result::Kind::Back, {}};
         case RemoteKey::Up:
+            if (focusAdd_ || focusedRowIndex_ <= 0) return {Result::Kind::TopBar, {}};
+            break;
         case RemoteKey::Down:
+            if (focusAdd_) return {};
+            break;
         case RemoteKey::Left:
-        case RemoteKey::Right: {
-            const Position from = position();
-            const Position to = step(from, key);
-            if (to == from) return {}; // clamped edge
-            build(to);
-            animator_.retarget(focus_.focusedId(), now);
-            return {};
-        }
+        case RemoteKey::Right:
+            if (focusAdd_) return {};
+            break;
         default:
             return {};
     }
+    const Position from = position();
+    const Position to = step(from, key);
+    if (to == from) return {};
+    applyPosition(to);
+    build();
+    if (theme::reducedMotion()) {
+        animator_.reset(focusedElementId_);
+    } else {
+        animator_.retarget(focus_.focusedId(), now);
+    }
+    return {};
 }
 
 } // namespace ui

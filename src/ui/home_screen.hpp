@@ -15,11 +15,36 @@ namespace ui {
 // known resume position over duration; nullopt means the progress is unknown,
 // which must not be drawn as a 0% bar.
 struct HomeCard {
-    std::string id; // caller identity, returned by Open
+    std::string id; // caller identity, returned by Open (stable across reorder)
     std::string title;
-    std::string subtitle; // "S2 E4" or a duration
+    std::string subtitle; // second caption line when supplied by the caller
     std::optional<float> progressFraction;
     std::string badge; // empty = no badge
+    // Optional facts for the text-first marquee/caption (P0-3/P0-4). Empty or
+    // zero means unknown and is never fabricated.
+    std::string posterUrl;
+    std::string backdropUrl;
+    std::string logoUrl;
+    std::string stillUrl;
+    std::string overview;
+    int year = 0;
+    int runtimeMinutes = 0;
+    std::string contentType; // movie, series, episode
+    std::string seriesLabel;
+    int positionSeconds = 0;
+    int durationSeconds = 0;
+};
+
+enum class HomeRowKind { ContinueWatching, RecentlyAdded, Ether };
+
+// One horizontal shelf. Local rails are built from continueWatching and
+// recentlyAdded; Ether sections keep the server's identity/label/order.
+struct HomeRow {
+    HomeRowKind kind = HomeRowKind::Ether;
+    std::string sectionId;
+    std::string title;
+    std::vector<HomeCard> cards;
+    bool thumbnail = false;
 };
 
 // Immutable Home snapshot. The caller orders Continue Watching and removes
@@ -28,70 +53,102 @@ struct HomeCard {
 struct HomeModel {
     std::vector<HomeCard> continueWatching;
     std::vector<HomeCard> recentlyAdded;
+    std::vector<HomeRow> etherSections;
+    std::string etherStatus; // optional catalogue status line ("home-ether-status")
 };
 
-// Home route: a hero for the focused card over two horizontal rails of poster
-// cards. It performs no I/O, owns no playback and persists nothing; the caller
+// Home route: a passive focus marquee over a vertically virtualized row band.
+// It performs no I/O, owns no playback and persists nothing; the caller
 // performs whatever the returned action names.
 class HomeScreen {
 public:
-    // Always-present action cards: the add-source route and the source list
-    // (where links are managed). Neither is a rail.
+    // Empty-state action card: the add-source route. Kept only when Home has no
+    // rows, giving an empty installation an explicit honest entry point.
     static constexpr std::string_view kAddCardId = "home-add";
+    // Historical action-card id kept for source compatibility; Home no longer
+    // pins a Sources card (Sources lives in the root top bar).
     static constexpr std::string_view kSourcesCardId = "home-sources";
     // Cards per rail that fit the 1744 px content width for that rail's card
     // token; a longer rail scrolls with focus.
     static int visibleCards(int railIndex);
+    static int visibleCardsFor(bool thumbnail);
 
     struct Result {
-        enum class Kind { None, Open, AddSource, Sources, Back };
+        enum class Kind { None, Open, AddSource, Sources, Back, TopBar };
         Kind kind = Kind::None;
         std::string id; // the card id, set only for Open
     };
 
     HomeScreen(HomeModel model, FrameTime now);
     // Rebuilds the rails from a newer snapshot while keeping the focused card
-    // when it still exists. Returning from a route must not move the viewer.
+    // by stable identity when it still exists (falling back to its nearest
+    // surviving neighbour, then the next nonempty shelf, then Add source).
     void refresh(HomeModel model, FrameTime now);
-    // The rails actually drawn, in screen order (empty when their data is).
+    // The rails actually backed by data, in screen order.
     std::vector<std::string> visibleRailIds() const;
+    // Row title/eyebrow for the currently previewed card (empty when Home has
+    // no content).
+    std::string previewRowTitle() const;
 
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
-    const std::string& focusedId() const { return focus_.focusedId(); }
+    const std::string& focusedId() const { return focusedElementId_; }
     FocusPose pose(std::string_view id, FrameTime now) const;
 
     Result handleKey(RemoteKey key, FrameTime now);
 
 private:
-    // rail: -1 is the Add card, -2 the Sources card, 0 Continue Watching,
-    // 1 Recently Added.
-    static constexpr int kActionRail = -1;
-    static constexpr int kSourcesRail = -2;
     struct Position {
-        int rail = kActionRail;
+        int row = -1; // -1 = empty-state Add source action
         int index = 0;
         bool operator==(const Position&) const = default;
     };
+    struct FocusSnapshot {
+        bool add = true;
+        std::string rowId;
+        std::string cardId;
+        int rowIndex = -1;
+        int cardIndex = -1;
+    };
 
-    const std::vector<HomeCard>& rail(int railIndex) const;
-    static std::string elementId(int railIndex, int index);
-    static std::string elementIdFor(Position position);
+    void rebuildRows();
+    void reconcileAfterRefresh(const FocusSnapshot& before,
+                               const std::vector<std::vector<std::string>>& oldCardOrder);
     Position position() const;
-    // Where a directional key lands; `from` when the edge clamps.
     Position step(Position from, RemoteKey key) const;
-    // The tree neighbour for a key, empty when it is not in the window.
-    std::string neighborId(Position from, RemoteKey key) const;
-    Element cardElement(int railIndex, int index, const HomeCard& card) const;
-    void appendRail(int railIndex, std::string_view title);
-    void build(Position target);
+    std::string cardElementId(int rowIndex, int cardIndex) const;
+    std::string focusRowKey(int rowIndex) const;
+    std::string railId(int rowIndex) const;
+    std::string titleId(int rowIndex) const;
+    std::string cardsId(int rowIndex) const;
+    Element cardElement(int rowIndex, int cardIndex, const HomeCard& card) const;
+    Element marqueeElement() const;
+    Element rowElement(int rowIndex, int windowStart) const;
+    void build();
+    void seedPreviewFromFocus();
+    void applyPosition(Position target);
+    FocusSnapshot snapshotFocus() const;
+    const HomeCard* focusedCard() const;
+    const HomeCard* previewCard() const;
 
     HomeModel model_;
+    std::vector<HomeRow> rows_;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;
     FocusAnimator animator_;
-    int windowStart_[2] = {0, 0};
+    std::vector<int> windowStart_;
+    std::vector<std::string> rememberedCardId_;
+    bool focusAdd_ = true;
+    std::string focusRowId_;
+    std::string focusCardId_;
+    std::string focusedElementId_;
+    int focusedRowIndex_ = -1;
+    int focusedCardIndex_ = -1;
+    // Marquee retains its last previewed card while focus is elsewhere.
+    bool hasPreview_ = false;
+    std::string previewRowId_;
+    std::string previewCardId_;
 };
 
 } // namespace ui

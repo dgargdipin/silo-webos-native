@@ -242,6 +242,8 @@ public:
         frame();
         key(ui::RemoteKey::Enter);
         frame();
+        key(ui::RemoteKey::Down);
+        frame();
         REQUIRE(route() == "sources");
     }
 

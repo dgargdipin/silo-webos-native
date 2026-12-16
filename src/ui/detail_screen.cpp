@@ -1,9 +1,12 @@
 #include "ui/detail_screen.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <string>
 
 #include "ui/layout.hpp"
+#include "ui/strings.hpp"
 #include "ui/theme.hpp"
 
 namespace ui {
@@ -44,6 +47,42 @@ std::string trackCount(int count, const char* singular) {
     return std::to_string(count) + " " + singular + "s";
 }
 
+std::int64_t parseResumePosition(std::string_view label) {
+    // Accepts the local checkpoint wording ("Resume from 41:12",
+    // "Resume from 1:02:33") when the caller did not supply nanoseconds.
+    const std::size_t space = label.find_last_of(' ');
+    if (space != std::string_view::npos) label = label.substr(space + 1);
+    std::int64_t parts[3] = {0, 0, 0};
+    int count = 0;
+    std::size_t start = 0;
+    while (start <= label.size() && count < 3) {
+        const std::size_t colon = label.find(':', start);
+        const std::size_t end = colon == std::string_view::npos ? label.size() : colon;
+        if (end == start) return 0;
+        std::int64_t value = 0;
+        for (std::size_t i = start; i < end; ++i) {
+            if (label[i] < '0' || label[i] > '9') return 0;
+            value = value * 10 + (label[i] - '0');
+        }
+        parts[count++] = value;
+        if (colon == std::string_view::npos) break;
+        start = colon + 1;
+    }
+    if (count == 2) return (parts[0] * 60 + parts[1]) * 1'000'000'000LL;
+    if (count == 3) return (parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1'000'000'000LL;
+    return 0;
+}
+
+std::string hmsLabel(std::int64_t positionNs) {
+    const std::int64_t seconds = positionNs > 0 ? positionNs / 1'000'000'000LL : 0;
+    char text[32];
+    std::snprintf(text, sizeof text, "%lld:%02lld:%02lld",
+                  static_cast<long long>(seconds / 3600),
+                  static_cast<long long>((seconds % 3600) / 60),
+                  static_cast<long long>(seconds % 60));
+    return text;
+}
+
 } // namespace
 
 DetailScreen::DetailScreen(DetailModel model, FrameTime now)
@@ -61,6 +100,18 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
     animator_.reset(focus_.focusedId());
 }
 
+bool DetailScreen::resumeOfferable() const {
+    return model_.linkProblem.empty() && !model_.resumeLabel.empty();
+}
+
+std::string DetailScreen::resumeButtonText() const {
+    if (!resumeOfferable()) return std::string(strings::kPlay);
+    std::int64_t position = model_.resumePositionNs;
+    if (position <= 0) position = parseResumePosition(model_.resumeLabel);
+    if (position <= 0) return std::string(strings::kResumePrefix) + "0:00:00";
+    return std::string(strings::kResumePrefix) + hmsLabel(position);
+}
+
 void DetailScreen::build(std::string_view focusId) {
     std::vector<VersionRow> rows;
     rows.reserve(model_.versions.size());
@@ -73,7 +124,7 @@ void DetailScreen::build(std::string_view focusId) {
     root_.style.padding = Insets{kSafeX, kTopPadding, kSafeX, 0};
     root_.style.gap = kSectionGap;
 
-    root_.children.push_back(label("detail-title", model_.title, kTitleHeight));
+    root_.children.push_back(label("detail-title", model_.title, theme::typeScale(kTitleHeight)));
 
     // Resume state: the stored point when there is one, otherwise the fact
     // that nothing is stored. Neither is presented as "not started".
@@ -83,18 +134,20 @@ void DetailScreen::build(std::string_view focusId) {
     progress.style.gap = 8;
     // A named obstruction replaces the resume line: a position that cannot be
     // carried to this release is not offered, and the reason is on screen.
-    const std::string resumeText = !model_.linkProblem.empty()
-                                       ? model_.linkProblem
-                                       : model_.resumeLabel.empty() ? "No resume point"
-                                                                   : model_.resumeLabel;
-    progress.children.push_back(label("detail-resume", resumeText, kLineHeight));
+    const std::string resumeText =
+        !model_.linkProblem.empty()
+            ? model_.linkProblem
+            : model_.resumeLabel.empty() ? std::string(strings::kNoResumePoint)
+                                         : model_.resumeLabel;
+    progress.children.push_back(
+        label("detail-resume", resumeText, theme::typeScale(kLineHeight)));
     if (model_.progressFraction) {
         const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
         Element bar;
         bar.id = "detail-progress";
         bar.style.width = AxisSize{static_cast<int>(fraction * 1200.0f)};
         bar.style.height = AxisSize{kProgressHeight};
-        bar.style.background = theme::kProgress;
+        bar.style.background = theme::progress();
         progress.children.push_back(std::move(bar));
     }
     root_.children.push_back(std::move(progress));
@@ -105,16 +158,29 @@ void DetailScreen::build(std::string_view focusId) {
     actions.style.flow = Flow::Row;
     actions.style.gap = 24;
     actions.style.height = AxisSize{kActionHeight};
-    if (!model_.preferredVersionId.empty()) {
+    const bool canPlay = !model_.preferredVersionId.empty();
+    const bool offerResume = resumeOfferable();
+    if (canPlay) {
         Element play;
         play.type = ElementType::Button;
         play.id = std::string(kPlayId);
-        play.text = model_.resumeLabel.empty() ? "Play" : "Resume";
+        play.text = resumeButtonText();
         play.focusable = true;
-        play.style.width = AxisSize{240};
+        play.style.width = AxisSize{280};
         play.style.height = AxisSize{kActionHeight};
         actions.children.push_back(std::move(play));
         graph_.landingOrder.push_back(std::string(kPlayId));
+    }
+    if (canPlay && offerResume) {
+        Element startOver;
+        startOver.type = ElementType::Button;
+        startOver.id = std::string(kStartOverId);
+        startOver.text = std::string(strings::kStartOver);
+        startOver.focusable = true;
+        startOver.style.width = AxisSize{220};
+        startOver.style.height = AxisSize{kActionHeight};
+        actions.children.push_back(std::move(startOver));
+        graph_.landingOrder.push_back(std::string(kStartOverId));
     }
     root_.children.push_back(std::move(actions));
 
@@ -133,7 +199,7 @@ void DetailScreen::build(std::string_view focusId) {
         section.children.push_back(label("detail-probe-video",
                                          std::string(probe.videoCodec.empty() ? "codec unknown"
                                                                               : probe.videoCodec) +
-                                             " · " + resolution,
+                                             " \xC2\xB7 " + resolution,
                                          kLineHeight));
         section.children.push_back(
             label("detail-probe-audio", trackCount(probe.audioTracks, "audio track"), kLineHeight));
@@ -174,11 +240,18 @@ void DetailScreen::build(std::string_view focusId) {
     root_.children.push_back(std::move(versions));
     root_.children.push_back(label("detail-status", status_, kLineHeight));
 
-    // The action sits above the list; the list walk is the picker's order.
-    if (!model_.preferredVersionId.empty()) {
+    // The action row sits above the list; Down from either action walks the
+    // list in the picker's order.
+    if (canPlay) {
         const std::optional<int> first = picker_.nextSelectable(-1, 1);
+        const std::string firstId = first ? VersionPicker::rowId(*first) : std::string();
         Neighbors& play = graph_.neighbors[std::string(kPlayId)];
-        play = Neighbors{{}, first ? VersionPicker::rowId(*first) : std::string(), {}, {}};
+        play = Neighbors{{}, firstId, {}, {}};
+        if (offerResume) play.right = std::string(kStartOverId);
+        if (offerResume) {
+            Neighbors& startOver = graph_.neighbors[std::string(kStartOverId)];
+            startOver = Neighbors{{}, firstId, std::string(kPlayId), {}};
+        }
         if (first) {
             Neighbors& row = graph_.neighbors[VersionPicker::rowId(*first)];
             row.up = std::string(kPlayId);
@@ -204,8 +277,9 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Enter: {
             const std::string& id = focus_.focusedId();
-            if (id == kPlayId)
-                return {Result::Kind::Play, model_.preferredVersionId};
+            if (id == kPlayId) return {Result::Kind::Play, model_.preferredVersionId};
+            if (id == kStartOverId && resumeOfferable())
+                return {Result::Kind::StartOver, model_.preferredVersionId};
             const int index = versionIndex(id);
             if (const std::optional<std::string> selected = picker_.selectedId(index);
                 selected.has_value() && versionFor(*selected) != nullptr)
@@ -215,8 +289,13 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
         case RemoteKey::Back:
             return {Result::Kind::Back, {}};
         case RemoteKey::Up:
-        case RemoteKey::Down: {
-            const Direction direction = key == RemoteKey::Up ? Direction::Up : Direction::Down;
+        case RemoteKey::Down:
+        case RemoteKey::Left:
+        case RemoteKey::Right: {
+            const Direction direction = key == RemoteKey::Up      ? Direction::Up
+                                        : key == RemoteKey::Down  ? Direction::Down
+                                        : key == RemoteKey::Left  ? Direction::Left
+                                                                  : Direction::Right;
             if (!focus_.move(root_, graph_, direction)) return {};
             animator_.retarget(focus_.focusedId(), now);
             return {};

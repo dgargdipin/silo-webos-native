@@ -1,8 +1,10 @@
 #include "platform/shell_runtime.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <set>
+#include <string>
 
 #include <nlohmann/json.hpp>
 
@@ -12,7 +14,9 @@
 #include "ui/element.hpp"
 #include "ui/exit_confirm.hpp"
 #include "ui/layout.hpp"
+#include "ui/strings.hpp"
 #include "ui/theme.hpp"
+#include "ui/top_bar.hpp"
 
 namespace debugapi {
 
@@ -138,9 +142,44 @@ std::int64_t steadyNsNow() {
 // screen. One spelling: nothing durable exists for it to be written to.
 constexpr const char* kSessionOnlyReason = "session only: nothing durable was written";
 constexpr const char* kSessionOnlyStatus = "This change is for this session only";
-const std::string kHomeSearchFocusedId = "home-search";
-const std::string kHomeEtherSettingsFocusedId = "home-ether-settings";
-constexpr std::string_view kHomeEtherPrefix = "home-ether-";
+// Must match Application::kResumeOfferMinNs (owner ruling 8 / P0-7): a
+// checkpoint is offerable at or above 10 seconds for a known, unwatched
+// identity. Kept here because application.hpp includes this header.
+constexpr std::int64_t kResumeOfferMinNs = 10'000'000'000LL;
+
+std::string lowerAscii(std::string text) {
+    for (char& c : text)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return text;
+}
+
+bool droppedEtherSection(const ether::HomeSection& section) {
+    const std::string type = lowerAscii(section.sectionType);
+    return type == "continue_watching" || type == "returning_shows";
+}
+
+std::string etherSectionTitle(const ether::HomeSection& section) {
+    auto fallback = [&section]() {
+        std::string type = section.sectionType;
+        for (char& c : type)
+            if (c == '_') c = ' ';
+        const std::string lower = lowerAscii(type);
+        if (type.empty() || lower == "continue watching" || lower == "returning shows")
+            return std::string(ui::strings::kEtherCatalogueFallback);
+        return type;
+    };
+    if (section.title.empty()) return fallback();
+    const std::string lower = lowerAscii(section.title);
+    if (lower == "continue watching" || lower == "continue_watching" ||
+        lower == "returning shows" || lower == "returning_shows")
+        return fallback();
+    return section.title;
+}
+
+bool resumeOfferable(const media::LibraryEntry& entry) {
+    return entry.identityStrength != media::IdentityStrength::Unknown && !entry.watched &&
+           entry.positionNs >= kResumeOfferMinNs;
+}
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
         case SubtitlePath::EmbeddedText: return "embedded-text";
@@ -194,9 +233,9 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
     etherSettings_ = catalogue_->settings();
     lastCatalogueRevision_ = catalogue_->revision();
     homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
-    sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now);
+    sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now, true);
     searchScreen_ = std::make_unique<ui::SearchScreen>(searchItems(), now);
-    rebuildHomeRoot();
+    invalidateChrome();
 }
 
 void ShellRuntime::setEtherSession(ether::EtherSession session) {
@@ -206,7 +245,9 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     lastCatalogueRevision_ = 0; // force the next step/frame to rebuild
     const ui::FrameTime now = std::chrono::steady_clock::now();
     refreshHome(now);
+    refreshSearch();
     if (detailScreen_) refreshDetail(now);
+    invalidateChrome();
 }
 
 void ShellRuntime::setEtherSettingsSink(
@@ -224,17 +265,11 @@ const ui::Element& ShellRuntime::activeRoot() const {
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
     if (route_ == "search" && searchScreen_) return searchScreen_->root();
     if (route_ == "ether-settings" && etherSettingsScreen_) return etherSettingsScreen_->root();
-    if (route_ == "sources") return sourcesScreen_->root();
-    return homeRoot_.id.empty() ? homeScreen_->root() : homeRoot_;
-}
-
-std::string ShellRuntime::homeFocusedId() const {
-    if (homeEtherSettingsFocused_) return kHomeEtherSettingsFocusedId;
-    if (homeSearchFocused_) return kHomeSearchFocusedId;
-    if (homeEtherFocused_ && homeEtherIndex_ >= 0 &&
-        homeEtherIndex_ < static_cast<int>(homeEtherCards_.size()))
-        return std::string(kHomeEtherPrefix) + std::to_string(homeEtherIndex_);
-    return homeScreen_->focusedId();
+    if (isRootRoute()) {
+        ensureChrome();
+        return chromeRoot_;
+    }
+    return homeScreen_->root();
 }
 
 const std::string& ShellRuntime::activeFocusedId() const {
@@ -243,13 +278,13 @@ const std::string& ShellRuntime::activeFocusedId() const {
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
     if (route_ == "ether-settings" && etherSettingsScreen_) return etherSettingsScreen_->focusedId();
-    if (route_ == "sources") return sourcesScreen_->focusedId();
+    if (route_ == "sources") {
+        if (topBarFocused_) return topBarFocusId_;
+        return sourcesScreen_->focusedId();
+    }
     if (route_ == "home") {
-        // Dynamic Home entries keep their own stable ids; a static string is
-        // returned through a small per-runtime cache below.
-        static thread_local std::string cached;
-        cached = homeFocusedId();
-        return cached;
+        if (topBarFocused_) return topBarFocusId_;
+        return homeScreen_->focusedId();
     }
     return homeScreen_->focusedId();
 }
@@ -267,7 +302,7 @@ void ShellRuntime::setLibrary(std::shared_ptr<const media::LibraryStore> library
     // Continue Watching leads. Later updates keep the card the viewer is on.
     if (first) {
         homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
-        rebuildHomeRoot();
+        invalidateChrome();
     } else {
         refreshHome(now);
     }
@@ -291,7 +326,12 @@ ui::HomeModel ShellRuntime::homeModel() const {
             ui::HomeCard card;
             card.id = entry.id;
             card.title = entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
-            card.subtitle = timestampLabel(entry.positionNs);
+            // Local Continue Watching cards carry the exact observed position
+            // and duration; Home derives "%@ left" / "<n>% watched" from them.
+            card.positionSeconds =
+                static_cast<int>(entry.positionNs / 1'000'000'000LL);
+            card.durationSeconds =
+                entry.durationNs > 0 ? static_cast<int>(entry.durationNs / 1'000'000'000LL) : 0;
             if (entry.durationNs > 0)
                 card.progressFraction =
                     static_cast<float>(entry.positionNs) / static_cast<float>(entry.durationNs);
@@ -310,6 +350,50 @@ ui::HomeModel ShellRuntime::homeModel() const {
         if (!it->available) card.subtitle = "unavailable";
         model.recentlyAdded.push_back(std::move(card));
     }
+    // Read-only Ether Home rows: preserve server section identity, label and
+    // order; drop server watch-state rows (ruling 12) and never label a server
+    // row Continue Watching. Deduplication is per row only (P0-4).
+    model.etherStatus = catalogueStatusText();
+    if (catalogue_) {
+        if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
+            for (const ether::HomeSection& section : page->sections) {
+                if (droppedEtherSection(section)) continue;
+                ui::HomeRow row;
+                row.kind = ui::HomeRowKind::Ether;
+                row.sectionId = section.id.empty() ? section.sectionType : section.id;
+                if (row.sectionId.empty()) row.sectionId = "section";
+                row.title = etherSectionTitle(section);
+                row.thumbnail = false;
+                std::set<std::string> seen;
+                for (const ether::TitleCard& item : section.items) {
+                    if (item.contentId.empty() || !seen.insert(item.contentId).second) continue;
+                    ui::HomeCard card;
+                    card.id = item.contentId;
+                    card.title = item.title.empty() ? item.contentId : item.title;
+                    card.overview = item.overview;
+                    card.year = item.year;
+                    card.runtimeMinutes = item.runtimeMinutes;
+                    card.contentType = item.type;
+                    card.posterUrl = item.posterUrl;
+                    card.backdropUrl = item.backdropUrl;
+                    card.logoUrl = item.logoUrl;
+                    card.stillUrl = item.stillUrl;
+                    card.positionSeconds = static_cast<int>(item.positionSeconds);
+                    card.durationSeconds = static_cast<int>(item.durationSeconds);
+                    if (item.durationSeconds > 0 && item.positionSeconds > 0)
+                        card.progressFraction = static_cast<float>(
+                            item.positionSeconds / item.durationSeconds);
+                    if (item.year > 0)
+                        card.subtitle = std::to_string(item.year);
+                    else if (!item.type.empty())
+                        card.subtitle = item.type;
+                    row.cards.push_back(std::move(card));
+                    if (row.cards.size() >= 20) break;
+                }
+                if (!row.cards.empty()) model.etherSections.push_back(std::move(row));
+            }
+        }
+    }
     // No rail is built from rank: the saved model carries no ranking and the
     // catalogue is not connected, so a "Top 10" would be a made-up order.
     return model;
@@ -318,7 +402,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
 void ShellRuntime::refreshHome(ui::FrameTime now) {
     if (!homeScreen_) return;
     homeScreen_->refresh(homeModel(), now);
-    rebuildHomeRoot();
+    invalidateChrome();
 }
 
 std::string ShellRuntime::catalogueStatusText() const {
@@ -340,128 +424,75 @@ std::string ShellRuntime::catalogueStatusText() const {
     return "Ether: offline";
 }
 
-void ShellRuntime::rebuildHomeRoot() {
-    if (!homeScreen_) return;
-    homeRoot_ = homeScreen_->root();
-    homeEtherCards_.clear();
-    if (catalogue_) {
-        if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
-            std::set<std::string> seen;
-            for (const ether::HomeSection& section : page->sections) {
-                for (const ether::TitleCard& item : section.items) {
-                    if (item.contentId.empty() || !seen.insert(item.contentId).second) continue;
-                    ui::HomeCard card;
-                    card.id = item.contentId;
-                    card.title = item.title;
-                    if (item.year > 0) card.subtitle = std::to_string(item.year);
-                    if (!item.type.empty()) {
-                        if (!card.subtitle.empty()) card.subtitle += " ";
-                        card.subtitle += item.type;
-                    }
-                    homeEtherCards_.push_back(std::move(card));
-                }
-            }
-        }
-    }
-    if (homeEtherFocused_ && homeEtherCards_.empty()) homeEtherFocused_ = false;
-    if (homeEtherIndex_ >= static_cast<int>(homeEtherCards_.size()))
-        homeEtherIndex_ = std::max(0, static_cast<int>(homeEtherCards_.size()) - 1);
-
-    if (ui::Element* hero = ui::findElement(homeRoot_, "home-hero")) {
-        ui::Element row;
-        row.id = "home-search-row";
-        row.style.flow = ui::Flow::Row;
-        row.style.height = ui::AxisSize{144};
-        ui::Element spacer;
-        spacer.id = "home-search-spacer";
-        spacer.style.height = ui::AxisSize{144};
-        row.children.push_back(std::move(spacer));
-        ui::Element search;
-        search.type = ui::ElementType::Button;
-        search.id = "home-search";
-        search.text = "Search";
-        search.focusable = true;
-        search.style.width = ui::AxisSize{208};
-        search.style.height = ui::AxisSize{144};
-        row.children.push_back(std::move(search));
-        ui::Element etherButton;
-        etherButton.type = ui::ElementType::Button;
-        etherButton.id = "home-ether-settings";
-        etherButton.text = "Ether";
-        etherButton.focusable = true;
-        etherButton.style.width = ui::AxisSize{208};
-        etherButton.style.height = ui::AxisSize{144};
-        row.children.push_back(std::move(etherButton));
-        hero->children.push_back(std::move(row));
-    }
-
-    // The read-only Ether catalogue: a status line in every state and a rail
-    // of its titles when loaded. It is always additive to the local links.
-    ui::Element section;
-    section.id = "home-ether-section";
-    section.style.flow = ui::Flow::Column;
-    section.style.gap = 8;
-    ui::Element status;
-    status.type = ui::ElementType::Label;
-    status.id = "home-ether-status";
-    status.text = catalogueStatusText();
-    status.style.height = ui::AxisSize{32};
-    section.children.push_back(std::move(status));
-    if (!homeEtherCards_.empty()) {
-        ui::Element rail;
-        rail.id = "home-ether-rail";
-        rail.style.flow = ui::Flow::Column;
-        rail.style.gap = 8;
-        rail.style.height = ui::AxisSize{280};
-        ui::Element title;
-        title.type = ui::ElementType::Label;
-        title.id = "home-ether-title";
-        title.text = "Ether catalogue";
-        title.style.height = ui::AxisSize{32};
-        rail.children.push_back(std::move(title));
-        ui::Element cards;
-        cards.id = "home-ether-cards";
-        cards.style.flow = ui::Flow::Row;
-        cards.style.gap = 24;
-        cards.style.height = ui::AxisSize{240};
-        cards.style.clipChildren = true;
-        for (std::size_t i = 0; i < homeEtherCards_.size() && i < 7; ++i) {
-            const ui::HomeCard& card = homeEtherCards_[i];
-            ui::Element button;
-            button.type = ui::ElementType::Button;
-            button.id = std::string(kHomeEtherPrefix) + std::to_string(i);
-            button.text = card.title;
-            button.focusable = true;
-            button.style.width = ui::AxisSize{200};
-            button.style.height = ui::AxisSize{240};
-            button.style.flow = ui::Flow::Column;
-            button.style.padding = ui::Insets{0, 168, 0, 0};
-            button.style.gap = 4;
-            if (!card.subtitle.empty()) {
-                ui::Element sub;
-                sub.type = ui::ElementType::Label;
-                sub.id = button.id + "-subtitle";
-                sub.text = card.subtitle;
-                sub.style.height = ui::AxisSize{24};
-                button.children.push_back(std::move(sub));
-            }
-            cards.children.push_back(std::move(button));
-        }
-        rail.children.push_back(std::move(cards));
-        section.children.push_back(std::move(rail));
-    }
-    homeRoot_.children.push_back(std::move(section));
-    ui::solveLayout(homeRoot_, ui::LayoutConstraints{1920, 1080});
+std::string ShellRuntime::selectedTabId() const {
+    return route_ == "sources" ? std::string(ui::kTopBarSourcesId)
+                               : std::string(ui::kTopBarHomeId);
 }
 
-bool ShellRuntime::isCatalogueFocused() const {
-    return homeEtherFocused_ && homeEtherIndex_ >= 0 &&
-           homeEtherIndex_ < static_cast<int>(homeEtherCards_.size());
+ui::TopBarState ShellRuntime::topBarState() const {
+    ui::TopBarState state;
+    state.selectedTab = route_ == "sources" ? "sources" : "home";
+    state.focusedId = topBarFocused_ ? topBarFocusId_ : std::string();
+    state.dimmed = !topBarFocused_;
+    ether::CatalogueState status = ether::CatalogueState::Unconfigured;
+    if (catalogue_) status = catalogue_->status().state;
+    switch (status) {
+        case ether::CatalogueState::Unconfigured:
+            state.etherState = std::string(ui::strings::kTopBarEtherNotConfigured);
+            state.etherStateColor = ui::theme::kStatusUnconfigured;
+            break;
+        case ether::CatalogueState::Loading:
+            state.etherState = std::string(ui::strings::kTopBarEtherLoading);
+            state.etherStateColor = ui::theme::kStatusLoading;
+            break;
+        case ether::CatalogueState::Loaded:
+            state.etherState = std::string(ui::strings::kTopBarEtherLoaded);
+            state.etherStateColor = ui::theme::kStatusLoaded;
+            break;
+        case ether::CatalogueState::Unauthorized:
+            state.etherState = std::string(ui::strings::kTopBarEtherUnauthorized);
+            state.etherStateColor = ui::theme::kStatusOffline;
+            break;
+        case ether::CatalogueState::Offline:
+            state.etherState = std::string(ui::strings::kTopBarEtherOffline);
+            state.etherStateColor = ui::theme::kStatusOffline;
+            break;
+    }
+    return state;
+}
+
+void ShellRuntime::ensureChrome() const {
+    if (!isRootRoute() || chromeValid_) return;
+    const ui::Element& base =
+        route_ == "sources" ? sourcesScreen_->root() : homeScreen_->root();
+    chromeRoot_ = base;
+    if (ui::Element* slot = ui::findElement(chromeRoot_, ui::kTopBarSlotId)) {
+        slot->children.clear();
+        slot->children.push_back(ui::buildTopBar(topBarState()));
+    }
+    ui::solveLayout(chromeRoot_,
+                    ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
+    chromeValid_ = true;
+}
+
+void ShellRuntime::focusTopBar() {
+    topBarFocused_ = true;
+    topBarFocusId_ = selectedTabId();
+    invalidateChrome();
+}
+
+void ShellRuntime::backToHomeBookmark() {
+    enterRoute("home");
+    topBarFocused_ = homeBookmarkTopBar_;
+    topBarFocusId_ = topBarFocused_ ? homeBookmarkTopBarId_ : selectedTabId();
+    invalidateChrome();
 }
 
 void ShellRuntime::openEtherSettings() {
-    if (route_ != "home") return;
+    if (!isRootRoute()) return;
     etherSettingsReturnRoute_ = route_;
+    etherSettingsReturnViaBar_ = topBarFocused_;
+    etherSettingsBarFocusId_ = topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarEtherId);
     etherSettingsScreen_ = std::make_unique<ui::EtherSettingsScreen>(etherSettings_);
     enterRoute("ether-settings");
 }
@@ -481,113 +512,90 @@ void ShellRuntime::applyEtherSettings(const ether::EtherSettings& submitted) {
     if (etherSettingsSink_) etherSettingsSink_(etherSettings_);
     const ui::FrameTime now = std::chrono::steady_clock::now();
     refreshHome(now);
+    refreshSearch();
     if (detailScreen_) refreshDetail(now);
+    invalidateChrome();
 }
 
-bool ShellRuntime::handleHomeKey(ui::RemoteKey key, ui::FrameTime now,
-                                 ui::HomeScreen::Result& out) {
-    (void)now;
-    if (homeSearchFocused_) {
-        switch (key) {
-            case ui::RemoteKey::Enter:
-                // HomeScreen keeps the card the viewer came from; leaving the
-                // search card clears the overlay so Back restores that card.
-                homeSearchFocused_ = false;
-                openSearch();
-                out = {};
-                return true;
-            case ui::RemoteKey::Right:
-                homeSearchFocused_ = false;
-                homeEtherSettingsFocused_ = true;
-                out = {};
-                return true;
-            case ui::RemoteKey::Back:
-            case ui::RemoteKey::Left:
-                homeSearchFocused_ = false;
-                out = {};
-                return true;
-            default:
-                return true; // Up/Down clamp on the search card
-        }
-    }
-    if (homeEtherSettingsFocused_) {
-        switch (key) {
-            case ui::RemoteKey::Enter:
-                homeEtherSettingsFocused_ = false;
-                openEtherSettings();
-                out = {};
-                return true;
-            case ui::RemoteKey::Left:
-                homeEtherSettingsFocused_ = false;
-                homeSearchFocused_ = true;
-                out = {};
-                return true;
-            case ui::RemoteKey::Back:
-            case ui::RemoteKey::Right:
-                homeEtherSettingsFocused_ = false;
-                out = {};
-                return true;
-            default:
-                return true;
-        }
-    }
-    if (isCatalogueFocused()) {
-        const int count = static_cast<int>(homeEtherCards_.size());
-        switch (key) {
-            case ui::RemoteKey::Left:
-                if (homeEtherIndex_ > 0) --homeEtherIndex_;
-                return true;
-            case ui::RemoteKey::Right:
-                if (homeEtherIndex_ + 1 < count) ++homeEtherIndex_;
-                return true;
-            case ui::RemoteKey::Enter:
-                out = {ui::HomeScreen::Result::Kind::Open,
-                       homeEtherCards_[homeEtherIndex_].id};
-                return true;
-            case ui::RemoteKey::Up:
-            case ui::RemoteKey::Back:
-                homeEtherFocused_ = false;
-                out = {};
-                return true;
-            default:
-                return true; // Down clamps on the bottom Ether rail
-        }
-    }
-    const std::string& focus = homeScreen_->focusedId();
-    if (focus == ui::HomeScreen::kAddCardId && key == ui::RemoteKey::Left) {
-        homeSearchFocused_ = true; // one move from empty Home's focused Add card
-        out = {};
-        return true;
-    }
-    if (focus == ui::HomeScreen::kSourcesCardId && key == ui::RemoteKey::Down) {
-        homeSearchFocused_ = true;
-        out = {};
-        return true;
-    }
-    if (focus == ui::HomeScreen::kSourcesCardId && key == ui::RemoteKey::Right) {
-        homeEtherSettingsFocused_ = true;
-        out = {};
-        return true;
-    }
-    // Enter the Ether rail from the bottom of the non-Ether Home view only
-    // when a catalogue title exists, so an empty/unconfigured Home behaves
-    // exactly as before.
-    if (!homeEtherCards_.empty() && key == ui::RemoteKey::Down) {
-        const ui::HomeModel model = homeModel();
-        const bool onAction = focus == ui::HomeScreen::kAddCardId ||
-                              focus == ui::HomeScreen::kSourcesCardId;
-        const bool atBottomRail =
-            focus.rfind("home-ra-", 0) == 0 ||
-            (model.recentlyAdded.empty() && focus.rfind("home-cw-", 0) == 0);
-        const bool noRails = model.continueWatching.empty() && model.recentlyAdded.empty();
-        if ((onAction && noRails) || atBottomRail) {
-            homeEtherFocused_ = true;
-            homeEtherIndex_ = 0;
-            out = {};
+bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
+    if (!isRootRoute()) return false;
+    if (!topBarFocused_) {
+        if (key == ui::RemoteKey::Up && route_ == "sources" && sourcesScreen_ &&
+            sourcesScreen_->focusedId() == ui::SourcesScreen::kAddRowId) {
+            focusTopBar();
             return true;
         }
+        return false;
     }
-    return false;
+    const std::string barIds[] = {std::string(ui::kTopBarSearchId),
+                                  std::string(ui::kTopBarHomeId),
+                                  std::string(ui::kTopBarSourcesId),
+                                  std::string(ui::kTopBarEtherId)};
+    int current = 0;
+    for (int i = 0; i < 4; ++i)
+        if (barIds[i] == topBarFocusId_) current = i;
+    if (topBarFocusId_.rfind("topbar-", 0) != 0) {
+        topBarFocusId_ = selectedTabId();
+        current = topBarFocusId_ == ui::kTopBarSearchId ? 0
+                  : topBarFocusId_ == ui::kTopBarSourcesId ? 2
+                  : topBarFocusId_ == ui::kTopBarEtherId   ? 3
+                                                           : 1;
+    }
+    switch (key) {
+        case ui::RemoteKey::Left:
+            if (current > 0) topBarFocusId_ = barIds[current - 1];
+            invalidateChrome();
+            return true;
+        case ui::RemoteKey::Right:
+            if (current < 3) topBarFocusId_ = barIds[current + 1];
+            invalidateChrome();
+            return true;
+        case ui::RemoteKey::Down:
+            topBarFocused_ = false;
+            invalidateChrome();
+            return true;
+        case ui::RemoteKey::Up:
+            return true;
+        case ui::RemoteKey::Back:
+            if (route_ == "home") {
+                // Owner ruling 9 + H5: native Exit confirmation, Cancel restores.
+                if (!exitConfirmed_) exitConfirm_ = std::make_unique<ui::ExitConfirm>(now);
+            } else if (route_ == "sources") {
+                backToHomeBookmark();
+            }
+            return true;
+        case ui::RemoteKey::Enter: {
+            const std::string id = topBarFocusId_;
+            if (id == ui::kTopBarSearchId) {
+                searchReturnRoute_ = route_;
+                searchReturnViaBar_ = true;
+                searchReturnBarFocusId_ = id;
+                refreshSearch();
+                enterRoute("search");
+            } else if (id == ui::kTopBarHomeId) {
+                if (route_ != "home") enterRoute("home");
+                topBarFocused_ = true;
+                topBarFocusId_ = std::string(ui::kTopBarHomeId);
+                invalidateChrome();
+            } else if (id == ui::kTopBarSourcesId) {
+                if (route_ != "sources") {
+                    enterRoute("sources");
+                    // Back from the Sources root returns to Home's content
+                    // bookmark rather than a transient tab focus.
+                    homeBookmarkTopBar_ = false;
+                }
+                topBarFocused_ = true;
+                topBarFocusId_ = std::string(ui::kTopBarSourcesId);
+                invalidateChrome();
+            } else if (id == ui::kTopBarEtherId) {
+                topBarFocusId_ = std::string(ui::kTopBarEtherId);
+                openEtherSettings();
+            }
+            return true;
+        }
+        default:
+            return true;
+    }
 }
 
 std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
@@ -598,7 +606,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
         item.key = "source:" + sourceId;
         item.title = media::displayTitle(source.uri);
-        item.detail = std::string("saved source - ") +
+        item.detail = std::string(ui::strings::kLocalScope) + " saved source - " +
                       media::SourceResolver::typeName(source.type);
         if (!source.versionId.empty()) item.detail += " - " + source.versionId;
         if (!source.available) {
@@ -613,10 +621,50 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             ui::SearchItem item;
             item.key = "library:" + entry.id;
             item.title = entry.title.empty() ? media::displayTitle(entry.sourceUri) : entry.title;
-            item.detail = "library";
+            item.detail = std::string(ui::strings::kLocalScope) + " library";
             if (!entry.sourceUri.empty()) item.detail += " - " + media::redactUri(entry.sourceUri);
             if (entry.watched) item.detail += " - watched";
             items.push_back(std::move(item));
+        }
+    }
+    // Cached Ether Home/Detail titles are searchable locally as ether:<id>
+    // (P0-10). No server-wide query is issued; the scope label says cached.
+    if (catalogue_) {
+        std::set<std::string> seenEther;
+        auto addEther = [&](const std::string& contentId, const std::string& title, int year,
+                            const std::string& type) {
+            if (contentId.empty() || !seenEther.insert(contentId).second) return;
+            ui::SearchItem item;
+            item.key = "ether:" + contentId;
+            item.title = title.empty() ? contentId : title;
+            item.detail = std::string(ui::strings::kRemoteScope);
+            if (year > 0) item.detail += " - " + std::to_string(year);
+            if (!type.empty()) item.detail += " - " + type;
+            items.push_back(std::move(item));
+        };
+        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+            for (const ether::HomeSection& section : home->sections) {
+                for (const ether::TitleCard& card : section.items) {
+                    if (card.contentId.empty() || seenEther.count(card.contentId) != 0) continue;
+                    std::string title = card.title;
+                    int year = card.year;
+                    std::string type = card.type;
+                    if (const std::optional<ether::ItemDetail> detail =
+                            catalogue_->cachedDetail(card.contentId)) {
+                        if (!detail->title.empty()) title = detail->title;
+                        if (detail->year > 0) year = detail->year;
+                        if (!detail->type.empty()) type = detail->type;
+                    }
+                    addEther(card.contentId, title, year, type);
+                }
+            }
+        }
+        if (!etherDetailContentId_.empty()) {
+            if (const std::optional<ether::ItemDetail> detail =
+                    catalogue_->cachedDetail(etherDetailContentId_)) {
+                addEther(detail->contentId.empty() ? etherDetailContentId_ : detail->contentId,
+                         detail->title, detail->year, detail->type);
+            }
         }
     }
     return items;
@@ -629,8 +677,11 @@ void ShellRuntime::refreshSearch() {
 
 bool ShellRuntime::openSearch() {
     if (!searchScreen_) return false;
-    if (route_ != "home" && route_ != "detail") return false;
+    if (route_ != "home" && route_ != "detail" && route_ != "sources") return false;
     searchReturnRoute_ = route_;
+    searchReturnViaBar_ = isRootRoute() && topBarFocused_;
+    searchReturnBarFocusId_ = searchReturnViaBar_ ? topBarFocusId_ : std::string();
+    refreshSearch();
     enterRoute("search");
     return true;
 }
@@ -683,7 +734,7 @@ bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std:
 
 bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
     if (!searchScreen_ || route_ != "search") {
-        error = "Search is not open";
+        error = std::string(ui::strings::kSearchNotOpen);
         return false;
     }
     return searchScreen_->commitText(text, error);
@@ -697,19 +748,28 @@ bool ShellRuntime::openSearchResult(const std::string& key, ui::FrameTime now) {
                 source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
             if (sourceId != expectedId) continue;
             if (!openSavedSource(source.uri)) {
-                searchScreen_->setStatus("That source is unavailable");
+                searchScreen_->setStatus(std::string(ui::strings::kSearchUnavailable));
                 return false;
             }
             searchScreen_->setStatus("");
             return true;
         }
-        searchScreen_->setStatus("That source is no longer saved");
+        searchScreen_->setStatus(std::string(ui::strings::kSearchGone));
         return false;
     }
     if (key.rfind("library:", 0) == 0) {
         const std::string itemId = key.substr(8);
         if (!openDetail(itemId, now)) {
-            searchScreen_->setStatus("That title is no longer in the library");
+            searchScreen_->setStatus(std::string(ui::strings::kSearchLibraryGone));
+            return false;
+        }
+        searchScreen_->setStatus("");
+        return true;
+    }
+    if (key.rfind("ether:", 0) == 0) {
+        const std::string contentId = key.substr(6);
+        if (!openDetail(contentId, now)) {
+            searchScreen_->setStatus(std::string(ui::strings::kSearchEtherGone));
             return false;
         }
         searchScreen_->setStatus("");
@@ -769,10 +829,14 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         if (entry->positionNs > 0 && entry->durationNs > 0)
             out.model.progressFraction = static_cast<float>(entry->positionNs) /
                                          static_cast<float>(entry->durationNs);
-        // A resume point is offered only for a link that is still saved: the
-        // position cannot be carried to a different release.
-        if (!entry->watched && entry->positionNs > 0 && entryLink)
-            out.model.resumeLabel = "Resume from " + timestampLabel(entry->positionNs);
+        // A resume point is offered only for a link that is still saved and a
+        // checkpoint that meets the exact offer rule (known identity, not
+        // watched, position >= kResumeOfferMinNs): P0-7.
+        if (entryLink && linkProblem.empty() && resumeOfferable(*entry)) {
+            out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
+                                    timestampLabel(entry->positionNs);
+            out.model.resumePositionNs = entry->positionNs;
+        }
         if (!linkProblem.empty()) out.model.linkProblem = linkProblem;
     } else {
         for (const media::MediaSource& source : sourcesModel_.sources())
@@ -804,11 +868,14 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 const std::string path = media::redactUri(saved->uri);
                 for (const media::LibraryEntry& e : library_->entries()) {
                     if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
-                    if (e.positionNs <= 0 || e.watched) break;
                     if (e.durationNs > 0)
                         out.model.progressFraction =
                             static_cast<float>(e.positionNs) / static_cast<float>(e.durationNs);
-                    out.model.resumeLabel = "Resume from " + timestampLabel(e.positionNs);
+                    if (resumeOfferable(e)) {
+                        out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
+                                                timestampLabel(e.positionNs);
+                        out.model.resumePositionNs = e.positionNs;
+                    }
                     break;
                 }
             }
@@ -839,15 +906,16 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         // Catalogue entries are read-only metadata in this build: the contract
         // names file_id but no direct media URL, and a playback session is
         // prohibited (owner ruling 13). Every edition is listed with its own
-        // facts and the explicit reason there is no Play action; only a single
-        // exact edition is labelled available to try.
+        // facts and the explicit reason there is no Play action; a single
+        // exact edition is metadata only, never advertised as playable.
         if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
             const bool single = detail->versions.size() == 1;
             for (const ether::MediaVersion& v : detail->versions) {
                 ui::DetailVersion version;
                 version.row.id = "ether:" + itemId + ":" + v.fileId;
                 version.row.label = catalogueVersionLabel(v);
-                if (single) version.row.label += " (available to try)";
+                if (single)
+                    version.row.label += " (" + std::string(ui::strings::kMetadataOnly) + ")";
                 version.row.available = false;
                 version.row.reason = ether::kCataloguePlayReasonCode;
                 out.model.versions.push_back(std::move(version));
@@ -981,6 +1049,7 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
     }
     if (changed) {
         refreshHome(now);
+        refreshSearch();
         if (route_ == "detail" && detailScreen_ && !etherDetailContentId_.empty())
             refreshDetail(now);
     }
@@ -988,6 +1057,7 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
 
 void ShellRuntime::refreshCatalogueViews(ui::FrameTime now) {
     refreshHome(now);
+    refreshSearch();
     if (route_ == "detail" && detailScreen_ && !etherDetailContentId_.empty())
         refreshDetail(now);
 }
@@ -1119,6 +1189,7 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
         sourcesScreen_->refresh(now);
         refreshHome(now);
         refreshSearch();
+        invalidateChrome();
         if (pending.focusRow >= 0) sourcesScreen_->focusRow(pending.focusRow, now);
     }
     const std::int64_t count = static_cast<std::int64_t>(sourcesModel_.sources().size());
@@ -1172,6 +1243,7 @@ void ShellRuntime::settleRecovery() {
 void ShellRuntime::setSourceStatus(const std::string& text) {
     sourcesScreen_->setStatus(text);
     if (detailScreen_) detailScreen_->setStatus(text);
+    invalidateChrome();
 }
 
 const std::string& ShellRuntime::sourceStatus() const { return sourcesScreen_->status(); }
@@ -1182,12 +1254,15 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (exitConfirm_) {
         return [this, now](std::string_view id) { return exitConfirm_->pose(id, now); };
     }
-    if (route_ == "home") {
+    if (isRootRoute()) {
         return [this, now](std::string_view id) {
-            if (id == kHomeSearchFocusedId || id == kHomeEtherSettingsFocusedId ||
-                id.rfind(kHomeEtherPrefix, 0) == 0)
-                return ui::FocusPose{1.06f, 8.0f, 8.0f};
-            return homeScreen_->pose(id, now);
+            if (id.rfind("topbar-", 0) == 0) {
+                if (topBarFocused_ && id == topBarFocusId_)
+                    return ui::FocusPose{ui::theme::kFocusScale, 4.0f, 4.0f};
+                return ui::FocusPose{};
+            }
+            if (route_ == "home") return homeScreen_->pose(id, now);
+            return sourcesScreen_->pose(id, now);
         };
     }
     if (route_ == "detail")
@@ -1217,6 +1292,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     ui::PaintContext context;
     context.focusedId = focusedId();
     context.engine = textEngine_;
+    context.text = ui::theme::textPrimary();
     const ui::PoseSource pose = poseFor(now);
     context.pose = &pose;
     painter_.beginFrame();
@@ -1360,7 +1436,14 @@ void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, s
 void ShellRuntime::enterRoute(std::string route) {
     if (route_ == route) return;
     const RouteId previous = routeIdOf(route_);
+    if (route_ == "home") {
+        homeBookmarkTopBar_ = topBarFocused_;
+        homeBookmarkTopBarId_ =
+            topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarHomeId);
+    }
     route_ = std::move(route);
+    if (route_ != "home" && route_ != "sources") topBarFocused_ = false;
+    chromeValid_ = false;
     ++routeGeneration_; // queued work for the old screen must not run here
     SILO_EVENT(EventCode::UiRouteChanged,
                {.routeBefore = previous,
@@ -1415,11 +1498,22 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     etherSettingsScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::EtherSettingsScreen::Result::Kind::Submit) {
                     etherSettingsScreen_.reset();
+                    ui::theme::setDisplaySettings(r.display);
                     applyEtherSettings(r.settings);
                     enterRoute(etherSettingsReturnRoute_);
+                    if (isRootRoute() && etherSettingsReturnViaBar_) {
+                        topBarFocused_ = true;
+                        topBarFocusId_ = etherSettingsBarFocusId_;
+                    }
+                    invalidateChrome();
                 } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::Cancel) {
                     etherSettingsScreen_.reset();
                     enterRoute(etherSettingsReturnRoute_);
+                    if (isRootRoute() && etherSettingsReturnViaBar_) {
+                        topBarFocused_ = true;
+                        topBarFocusId_ = etherSettingsBarFocusId_;
+                    }
+                    invalidateChrome();
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
@@ -1432,12 +1526,16 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     const int focusRow = static_cast<int>(sourcesModel_.sources().size());
                     addScreen_.reset();
                     enterRoute(addReturnRoute_);
+                    topBarFocused_ = false;
+                    invalidateChrome();
                     admitSource(CommandOp::AddSource, r.uri, cmd.id, focusRow);
                     return;
                 }
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
                     addScreen_.reset();
                     enterRoute(addReturnRoute_);
+                    topBarFocused_ = false;
+                    invalidateChrome();
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
@@ -1446,8 +1544,12 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 const ui::DetailScreen::Result r = detailScreen_->handleKey(cmd.key, now);
                 switch (r.kind) {
                     case ui::DetailScreen::Result::Kind::Play:
-                        // The row names the exact version: play that one or
-                        // report the refusal, never a substitute.
+                    case ui::DetailScreen::Result::Kind::StartOver:
+                        // The row names the exact version: play/start that one
+                        // or report the refusal, never a substitute. Play with
+                        // an offerable checkpoint still goes through the
+                        // ResumePrompt decision; there is no direct-to-resume
+                        // shortcut here.
                         if (!playVersion(r.versionId)) {
                             if (pendingOpen_) {
                                 SILO_EVENT(EventCode::UiOpenCancelled,
@@ -1465,6 +1567,8 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                             etherDetailRequestId_ = 0;
                         }
                         enterRoute(detailReturnRoute_);
+                        if (isRootRoute()) topBarFocused_ = false;
+                        invalidateChrome();
                         break;
                     case ui::DetailScreen::Result::Kind::None:
                         break;
@@ -1473,8 +1577,11 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 return;
             }
             if (route_ == "home" && homeScreen_) {
-                ui::HomeScreen::Result r;
-                if (!handleHomeKey(cmd.key, now, r)) r = homeScreen_->handleKey(cmd.key, now);
+                if (handleRootChromeKey(cmd.key, now)) {
+                    finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                    return;
+                }
+                const ui::HomeScreen::Result r = homeScreen_->handleKey(cmd.key, now);
                 switch (r.kind) {
                     case ui::HomeScreen::Result::Kind::Open:
                         if (!openDetail(r.id, now))
@@ -1482,11 +1589,15 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::HomeScreen::Result::Kind::AddSource:
                         addReturnRoute_ = "home";
+                        addReturnFocusId_ = std::string(ui::HomeScreen::kAddCardId);
                         addScreen_ = std::make_unique<ui::AddSourceScreen>();
                         enterRoute("add-source");
                         break;
                     case ui::HomeScreen::Result::Kind::Sources:
                         enterRoute("sources");
+                        break;
+                    case ui::HomeScreen::Result::Kind::TopBar:
+                        focusTopBar();
                         break;
                     case ui::HomeScreen::Result::Kind::Back:
                         // Home is the landing route: Back opens the native
@@ -1497,6 +1608,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     case ui::HomeScreen::Result::Kind::None:
                         break;
                 }
+                invalidateChrome();
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
@@ -1513,6 +1625,11 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         }
                         pendingOpen_.reset();
                         enterRoute(searchReturnRoute_);
+                        if (isRootRoute()) {
+                            topBarFocused_ = searchReturnViaBar_;
+                            if (topBarFocused_) topBarFocusId_ = searchReturnBarFocusId_;
+                        }
+                        invalidateChrome();
                         break;
                     case ui::SearchScreen::Result::Kind::None:
                         break;
@@ -1520,19 +1637,24 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
+            if (handleRootChromeKey(cmd.key, now)) {
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             switch (sourcesScreen_->handleKey(cmd.key, now)) {
                 case ui::SourcesScreen::Action::Back:
-                    // Back returns to Home, which is the route that opened the
-                    // list. A pending open must never start after Back.
+                    // Sources root Back returns to Home with its bookmark; a
+                    // pending open must never start after Back.
                     if (pendingOpen_) {
                         SILO_EVENT(EventCode::UiOpenCancelled,
                                    {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
                     }
                     pendingOpen_.reset();
-                    enterRoute("home");
+                    backToHomeBookmark();
                     break;
                 case ui::SourcesScreen::Action::AddSource:
                     addReturnRoute_ = "sources";
+                    addReturnFocusId_ = std::string(ui::SourcesScreen::kAddRowId);
                     addScreen_ = std::make_unique<ui::AddSourceScreen>();
                     enterRoute("add-source");
                     break;
@@ -1573,6 +1695,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 case ui::SourcesScreen::Action::None:
                     break;
             }
+            invalidateChrome();
             finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
             return;
         }
@@ -1646,10 +1769,7 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.focusedElement = focusedId();
     // The rails actually drawn on Home, in screen order; no other route has
     // rails, so it publishes none rather than a stale list.
-    if (route_ == "home" && homeScreen_) {
-        s.rails = homeScreen_->visibleRailIds();
-        if (!homeEtherCards_.empty()) s.rails.push_back("home-ether-rail");
-    }
+    if (route_ == "home" && homeScreen_) s.rails = homeScreen_->visibleRailIds();
     s.width = 1920;
     s.height = 1080;
     s.frames = frames;
