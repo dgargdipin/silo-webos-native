@@ -16,11 +16,13 @@
 #include <linux/input.h>
 #include <nlohmann/json.hpp>
 
+#include "media/sources_model.hpp"
 #include "media/state_worker.hpp"
 #include "platform/application.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/remote_input.hpp"
 #include "platform/shell_runtime.hpp"
+#include "ui/version_picker.hpp"
 
 using namespace std::chrono_literals;
 using nlohmann::json;
@@ -2548,14 +2550,15 @@ TEST_CASE("m3 stale Detail does not offer a source removed by a newer commit") {
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
     REQUIRE(rt.route() == "detail");
-    REQUIRE(ui::findElement(rt.root(), "version-row-0") != nullptr);
+    const std::string goneRow = ui::VersionPicker::rowIdFor(media::sourceIdFor(gone));
+    REQUIRE(ui::findElement(rt.root(), goneRow) != nullptr);
     REQUIRE(ui::findElement(rt.root(), "detail-play") != nullptr);
 
     // The source this Detail describes is removed while the route stays open.
     REQUIRE(mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, gone, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "detail");
-    REQUIRE(ui::findElement(rt.root(), "version-row-0") == nullptr);
+    REQUIRE(ui::findElement(rt.root(), goneRow) == nullptr);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
     REQUIRE(ui::findElement(rt.root(), "detail-resume") != nullptr);
     CHECK(ui::findElement(rt.root(), "detail-resume")->text.find("no longer saved") !=

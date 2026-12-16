@@ -53,7 +53,7 @@ STEPS = [
 ]
 
 FOCUSED = (0x31, 0x54, 0x71, 255)
-CLEAR = (0x12, 0x34, 0x56, 255)
+CLEAR = (18, 18, 22, 255)
 
 
 class Failure(Exception):
