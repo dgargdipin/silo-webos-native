@@ -323,19 +323,26 @@ def run_flow(api, uri, allow_session_only, require_freetype=False):
     on_home = st.get("route") == "home"
     if on_home:
         # Home lists the link as a Recently Added card; opening it reaches the
-        # Detail screen, where Play starts the attempt. Walk focus onto the card
-        # that names this link instead of assuming a row id exists.
-        want = [e.get("id") for e in st.get("elements", [])
-                if str(e.get("id", "")).startswith("home-ra-")
-                and uri.split("?")[0].split("/")[-1] in str(e.get("text", ""))]
-        expect(bool(want), "the added link is not on the home screen", st)
-        card = want[0]
-        for _ in range(14):
-            if api.state().get("focusedElement") == card:
-                break
-            api.key("down")
-        expect(api.state().get("focusedElement") == card,
-               "the home card for the added link cannot be focused", api.state())
+        # Detail screen, where Play starts the attempt. Rails are virtualized,
+        # so first move focus into the lower Recently Added rail, then walk
+        # right until the card naming this link is materialized and focused.
+        basename = uri.split("?")[0].split("/")[-1]
+        card = None
+        for _ in range(40):
+            st_now = api.state()
+            want = [e.get("id") for e in st_now.get("elements", [])
+                    if str(e.get("id", "")).startswith("home-ra-")
+                    and basename in str(e.get("text", ""))]
+            if want:
+                card = want[0]
+                if st_now.get("focusedElement") == card:
+                    break
+            fid = str(st_now.get("focusedElement", ""))
+            api.key("right" if fid.startswith("home-ra-") else "down")
+        st_now = api.state()
+        expect(card is not None, "the added link is not on the home screen", st_now)
+        expect(st_now.get("focusedElement") == card,
+               "the home card for the added link cannot be focused", st_now)
     else:
         expect("source-0" in ids, "added source row is missing", st)
 
