@@ -29,6 +29,17 @@ Element label(std::string id, std::string text, int height) {
 
 std::string rowId(int index) { return std::string(kRowPrefix) + std::to_string(index); }
 
+std::string sourceKey(const media::MediaSource& source) {
+    return source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
+}
+
+int sourceIndexFor(const std::vector<media::MediaSource>& sources, std::string_view sourceId) {
+    if (sourceId.empty()) return -1;
+    for (int i = 0; i < (int)sources.size(); ++i)
+        if (sourceKey(sources[i]) == sourceId) return i;
+    return -1;
+}
+
 // Local stand-in for the shared media::redactUri helper (T9 lane); switch to
 // that helper once it lands. Credentials and query/fragment are dropped so a
 // signed URL never reaches element text or /state.
@@ -95,9 +106,11 @@ SourcesScreen::SourcesScreen(media::SourcesModel& model, FrameTime now, bool res
 void SourcesScreen::build(int focusRow) {
     const auto& sources = model_.sources();
     const int count = (int)sources.size();
-    const bool recovery = recoveryIndex_ >= 0 && recoveryIndex_ < count;
+    if (!recoverySourceId_.empty() && recoveryIndex() < 0) recoverySourceId_.clear();
+    const int recoveryRow = recoveryIndex();
+    const bool recovery = !recoverySourceId_.empty() && recoveryRow >= 0 && recoveryRow < count;
     const int rows = recovery ? kVisibleRows - 1 : kVisibleRows;
-    windowStart_ = windowFor(windowStart_, recovery ? recoveryIndex_ : focusRow, count, rows);
+    windowStart_ = windowFor(windowStart_, recovery ? recoveryRow : focusRow, count, rows);
 
     root_ = Element{};
     root_.id = "sources-root";
@@ -175,13 +188,21 @@ void SourcesScreen::build(int focusRow) {
         // unavailable marking but not the focus pose.
         focus_.restore(root_, graph_,
                        focus_.focusedId() == std::string(kRemoveId) ? kRemoveId : kRetryId);
-        model_.select(recoveryIndex_);
+        model_.select(recoveryRow);
     } else if (focusRow >= 0 && focusRow < count) {
         focus_.restore(root_, graph_, rowId(focusRow));
         const int focused = focusedIndex();
         if (focused >= 0) model_.select(focused); // selection mirrors focus
     } else {
         focus_.reconcile(root_, graph_);
+    }
+    const int landed = focusedIndex();
+    if (recovery) {
+        focusedSourceId_ = recoverySourceId_;
+    } else if (landed >= 0 && landed < count) {
+        focusedSourceId_ = sourceKey(sources[landed]);
+    } else {
+        focusedSourceId_.clear();
     }
 }
 
@@ -200,11 +221,23 @@ int SourcesScreen::focusedIndex() const {
     }
 }
 
+int SourcesScreen::recoveryIndex() const {
+    if (recoverySourceId_.empty()) return -1;
+    return sourceIndexFor(model_.sources(), recoverySourceId_);
+}
+
 void SourcesScreen::refresh(FrameTime now) {
     (void)now;
     const auto& sources = model_.sources();
-    if (recoveryIndex_ >= (int)sources.size()) recoveryIndex_ = -1; // that row is gone
-    const int keep = focusedIndex() >= 0 ? focusedIndex() : model_.selectedIndex();
+    if (!recoverySourceId_.empty() && recoveryIndex() < 0)
+        recoverySourceId_.clear(); // armed target disappeared: never retarget
+    // Keep focus on the same stable source when an earlier row moves it.
+    int keep = focusedIndex() >= 0 ? focusedIndex() : model_.selectedIndex();
+    if (!focusedSourceId_.empty()) {
+        const int found = sourceIndexFor(sources, focusedSourceId_);
+        if (found >= 0) keep = found;
+    }
+    if (!recoverySourceId_.empty() && recoveryIndex() >= 0) keep = recoveryIndex();
     build(initialRow(sources, keep));
     animator_.reset(focus_.focusedId());
 }
@@ -217,15 +250,23 @@ void SourcesScreen::focusRow(int index, FrameTime now) {
 
 void SourcesScreen::closeRecovery(FrameTime now) {
     (void)now;
-    if (recoveryIndex_ < 0) return;
-    const int row = recoveryIndex_;
-    recoveryIndex_ = -1;
-    build(initialRow(model_.sources(), row));
+    if (recoverySourceId_.empty()) return;
+    const int row = recoveryIndex();
+    recoverySourceId_.clear();
+    build(initialRow(model_.sources(), row >= 0 ? row : model_.selectedIndex()));
     animator_.reset(focus_.focusedId());
 }
 
 SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
-    if (recoveryIndex_ >= 0) return handleRecoveryKey(key, now);
+    if (!recoverySourceId_.empty()) {
+        if (recoveryIndex() < 0) {
+            recoverySourceId_.clear();
+            build(initialRow(model_.sources(), model_.selectedIndex()));
+            animator_.reset(focus_.focusedId());
+        } else {
+            return handleRecoveryKey(key, now);
+        }
+    }
     const auto& sources = model_.sources();
     switch (key) {
         case RemoteKey::Up:
@@ -256,8 +297,9 @@ SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
             const int index = focusedIndex();
             if (index < 0 || index >= (int)sources.size()) return Action::None;
             if (!sources[index].available) {
-                // Unavailable: recover it instead of opening the media.
-                recoveryIndex_ = index;
+                // Unavailable: arm recovery on this stable source id, never a
+                // row index that an earlier removal could shift.
+                recoverySourceId_ = sourceKey(sources[index]);
                 build(index);
                 animator_.retarget(focus_.focusedId(), now);
                 return Action::None;
@@ -288,9 +330,9 @@ SourcesScreen::Action SourcesScreen::handleRecoveryKey(RemoteKey key, FrameTime 
         case RemoteKey::Enter:
             return focus_.focusedId() == std::string(kRemoveId) ? Action::Remove : Action::Retry;
         case RemoteKey::Back: {
-            const int row = recoveryIndex_;
-            recoveryIndex_ = -1;
-            build(row);
+            const int row = recoveryIndex();
+            recoverySourceId_.clear();
+            build(initialRow(model_.sources(), row));
             animator_.retarget(focus_.focusedId(), now);
             return Action::None;
         }

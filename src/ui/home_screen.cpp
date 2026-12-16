@@ -507,6 +507,11 @@ Element HomeScreen::marqueeElement() const {
         saveStatus.style.width = AxisSize{theme::kMarqueeContentWidth};
         marquee.children.push_back(std::move(saveStatus));
     }
+    if (!model_.homeStatus.empty()) {
+        Element homeStatus = label("home-status", model_.homeStatus, theme::typeScale(20));
+        homeStatus.style.width = AxisSize{theme::kMarqueeContentWidth};
+        marquee.children.push_back(std::move(homeStatus));
+    }
 
     Element spacer;
     spacer.id = std::string(kMarqueeEmptySpacerId);

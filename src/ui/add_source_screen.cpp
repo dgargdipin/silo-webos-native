@@ -117,6 +117,12 @@ AddSourceScreen::Result AddSourceScreen::handleKey(RemoteKey key, FrameTime now)
     }
 }
 
+void AddSourceScreen::setStatus(const std::string& text) {
+    if (status_ == text) return;
+    status_ = text;
+    if (Element* e = findElement(root_, "add-source-status")) e->text = status_;
+}
+
 void AddSourceScreen::rebuild() {
     root_ = Element{};
     root_.id = "add-source-root";
@@ -145,6 +151,13 @@ void AddSourceScreen::rebuild() {
     actions.children.push_back(actionButton(kSaveId, "Save"));
     actions.children.push_back(actionButton(kCancelId, "Cancel"));
     root_.children.push_back(std::move(actions));
+
+    Element status;
+    status.type = ElementType::Label;
+    status.id = "add-source-status";
+    status.text = status_;
+    status.style.height = AxisSize{32};
+    root_.children.push_back(std::move(status));
 
     solveLayout(root_, LayoutConstraints{1920, 1080});
     actionsFocus_.reconcile(root_, actionsGraph_);

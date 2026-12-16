@@ -59,6 +59,8 @@ constexpr std::string_view kBufferingRootId = "player-hud-buffering-root";
 constexpr std::string_view kBufferingId = "player-hud-buffering";
 constexpr int kBufferingWidth = 320;
 constexpr int kBufferingHeight = 64;
+constexpr int kScrubMarkerWidth = 4;
+constexpr int kScrubLabelWidth = 260;
 // Top-centre band: the panel lives at the bottom and forced subtitles are
 // normally bottom-anchored, so the notice sits clear of both. No subtitle rect
 // is consulted here; if a subtitle ever occupies this band, it is the one place
@@ -167,6 +169,106 @@ int PlayerHud::progressWidth() const {
 void PlayerHud::solveHudLayout() {
     solveLayout(root_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
     placeChapterTicks();
+    if (scrubActive_) updateScrubElements();
+}
+
+FocusPose PlayerHud::pose(std::string_view id, FrameTime now) const {
+    // While a sheet/menu/options layer is on top, the chrome underneath keeps
+    // no lifted focus pose: exactly one visible focus indicator remains.
+    if (hasTopLayer()) return FocusPose{};
+    return animator_.pose(id, now);
+}
+
+bool PlayerHud::hasTopLayer() const {
+    return trackMenuOpen_ || subtitleOptionsOpen_ || menu_.has_value();
+}
+
+std::string PlayerHud::topLayerName() const {
+    if (trackMenuOpen_)
+        return trackMenu_.model().kind == TrackMenuModel::Kind::Audio ? "audio" : "subtitles";
+    if (subtitleOptionsOpen_ && subtitleOptions_) return "subtitle-options";
+    if (menu_) return "chapters";
+    return "none";
+}
+
+std::string PlayerHud::activeFocusedId() const {
+    if (!visible_) return {};
+    if (trackMenuOpen_) return trackMenu_.focusedId();
+    if (subtitleOptionsOpen_ && subtitleOptions_) return subtitleOptions_->focusedId();
+    if (menu_) return menu_->focusedId();
+    return focus_.focusedId();
+}
+
+std::string PlayerHud::underlyingFocusedId() const {
+    if (!visible_ || hasTopLayer()) return {};
+    return focus_.focusedId();
+}
+
+bool PlayerHud::beginScrub() {
+    if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0 || !state_.positionNs)
+        return false;
+    scrubActive_ = true;
+    scrubPreview_ = std::clamp(*state_.positionNs, std::int64_t{0}, *state_.durationNs);
+    updateScrubElements();
+    return true;
+}
+
+void PlayerHud::clearScrub() {
+    if (!scrubActive_ && !scrubPreview_) return;
+    scrubActive_ = false;
+    scrubPreview_.reset();
+    updateScrubElements();
+}
+
+void PlayerHud::updateScrubPreview(bool forward) {
+    if (!scrubActive_ || !scrubPreview_ || !state_.durationNs || *state_.durationNs <= 0) return;
+    const std::int64_t raw =
+        forward ? *scrubPreview_ + kSeekStepNs : *scrubPreview_ - kSeekStepNs;
+    scrubPreview_ = std::clamp(raw, std::int64_t{0}, *state_.durationNs);
+    updateScrubElements();
+}
+
+void PlayerHud::updateScrubElements() {
+    Element* marker = findElement(root_, kScrubMarkerId);
+    Element* label = findElement(root_, kScrubPreviewId);
+    const bool show = scrubActive_ && scrubPreview_ && hasTimeline() && state_.durationNs &&
+                      *state_.durationNs > 0;
+    if (marker) {
+        marker->style.visible = show;
+        if (!show) marker->visible = false;
+    }
+    if (label) {
+        label->style.visible = show;
+        if (!show) {
+            label->visible = false;
+            label->text.clear();
+        }
+    }
+    if (!show) return;
+    const Element* track = findElement(root_, kTrackId);
+    if (!track) return;
+    const double fraction =
+        std::clamp(double(*scrubPreview_) / double(*state_.durationNs), 0.0, 1.0);
+    const int at = track->rect.x + int(std::lround(fraction * double(track->rect.w)));
+    const int markerX = std::clamp(at - kScrubMarkerWidth / 2, track->rect.x,
+                                   std::max(track->rect.x,
+                                            track->rect.x + track->rect.w - kScrubMarkerWidth));
+    if (marker) {
+        marker->rect = Rect{markerX, track->rect.y, kScrubMarkerWidth, track->rect.h};
+        marker->clip = track->clip;
+        marker->visible = track->visible && marker->style.visible;
+    }
+    if (label) {
+        const std::string text =
+            "Preview " + player::chapterTimestampLabel(*scrubPreview_);
+        if (label->text != text) label->text = text;
+        const int x = std::clamp(markerX + kScrubMarkerWidth / 2 - kScrubLabelWidth / 2, 8,
+                                 kCanvasWidth - kScrubLabelWidth - 8);
+        const int y = std::max(8, track->rect.y - kTimelineHeight - 8);
+        label->rect = Rect{x, y, kScrubLabelWidth, kTimelineHeight};
+        label->clip = track->clip;
+        label->visible = track->visible && label->style.visible;
+    }
 }
 
 void PlayerHud::placeChapterTicks() {
@@ -278,6 +380,27 @@ void PlayerHud::build() {
                 track.children.push_back(std::move(tick));
                 tickIds_.push_back(std::move(id));
             }
+        }
+        // Local scrub preview marker and target label. They are laid out here
+        // and placed explicitly by updateScrubElements() while armed; hidden
+        // elements draw nothing and consume no focus.
+        {
+            Element marker;
+            marker.type = ElementType::Container;
+            marker.id = std::string(kScrubMarkerId);
+            marker.focusable = false;
+            marker.style.width = AxisSize{kScrubMarkerWidth};
+            marker.style.height = AxisSize{kTimelineHeight};
+            marker.style.background = theme::kProgress;
+            marker.style.visible = false;
+            track.children.push_back(std::move(marker));
+            Element preview = label(std::string(kScrubPreviewId), {}, kTimelineHeight);
+            preview.focusable = false;
+            preview.style.width = AxisSize{kScrubLabelWidth};
+            preview.style.height = AxisSize{kTimelineHeight};
+            preview.style.background = theme::kSurfaceRaised;
+            preview.style.visible = false;
+            track.children.push_back(std::move(preview));
         }
         row.children.push_back(std::move(track));
 
@@ -503,9 +626,18 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
         else
             menu_.reset(); // chapters vanished under an open overlay
     }
-    // An open overlay counts as activity the viewer is looking at.
-    if (visible_ && !menu_ && !trackMenuOpen_ && !subtitleOptionsOpen_ &&
-        now - lastActivity_ >= kAutoHideDelay)
+    if (scrubActive_) {
+        if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0) {
+            clearScrub();
+        } else if (scrubPreview_) {
+            scrubPreview_ = std::clamp(*scrubPreview_, std::int64_t{0}, *state_.durationNs);
+            updateScrubElements();
+        }
+    }
+    // Paused playback, an armed scrub, an open sheet/track menu/options and an
+    // open chapter list never auto-hide the action UI.
+    if (visible_ && !state_.paused && !scrubActive_ && !menu_ && !trackMenuOpen_ &&
+        !subtitleOptionsOpen_ && now - lastActivity_ >= kAutoHideDelay)
         visible_ = false;
 }
 
@@ -525,7 +657,11 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
 
 void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) const {
     if (visible_) {
-        painter.append(root_, context);
+        PaintContext chrome = context;
+        chrome.focusedId = underlyingFocusedId();
+        static const PoseSource neutralPose = [](std::string_view) { return FocusPose{}; };
+        if (hasTopLayer()) chrome.pose = &neutralPose;
+        painter.append(root_, chrome);
         if (trackMenuOpen_) {
             // The track menu is a mode of the chrome, painted over it: its own
             // focus and easing ride the same frame, sampled at the time this
@@ -580,9 +716,12 @@ PlayerHud::Result PlayerHud::activate() {
                    ? Result{Result::Kind::OpenTrackMenu, 0, -1}
                    : Result{};
     }
-    // The timeline carries no action of its own: Enter there dismisses the
-    // chrome, which is the only way Enter hides a revealed HUD.
-    visible_ = false;
+    // The timeline carries no playback action of its own: Enter arms the
+    // explicit local scrub preview instead of hiding the chrome or seeking.
+    if (id == kTrackId) {
+        beginScrub();
+        return {};
+    }
     return {};
 }
 
@@ -678,6 +817,45 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
     const auto move = [&](Direction direction) {
         if (focus_.move(root_, graph_, direction)) animator_.retarget(focus_.focusedId(), now);
     };
+
+    if (scrubActive_) {
+        // Armed scrub preview owns the timeline keys: Left/Right move only the
+        // local preview, OK commits exactly one seek, Back discards it and
+        // returns to the HUD without any seek.
+        switch (key) {
+            case RemoteKey::Left:
+                updateScrubPreview(false);
+                return {};
+            case RemoteKey::Right:
+                updateScrubPreview(true);
+                return {};
+            case RemoteKey::Enter: {
+                const std::optional<std::int64_t> target = scrubPreview_;
+                const bool supported = target && hasTimeline() && state_.durationNs &&
+                                       *state_.durationNs > 0;
+                const std::optional<std::int64_t> observed = state_.positionNs;
+                clearScrub();
+                if (!supported) return {};
+                if (observed && *observed == *target) return {};
+                return {Result::Kind::SeekTo, *target};
+            }
+            case RemoteKey::Back:
+                clearScrub();
+                return {};
+            case RemoteKey::Up:
+                clearScrub();
+                move(Direction::Up);
+                return {};
+            case RemoteKey::Down:
+                clearScrub();
+                move(Direction::Down);
+                return {};
+            case RemoteKey::LongPress:
+                return {};
+        }
+        return {};
+    }
+
     switch (key) {
         case RemoteKey::Up:
             move(Direction::Up);
@@ -686,18 +864,25 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
             move(Direction::Down);
             return {};
         case RemoteKey::Left:
-            if (focus_.focusedId() == kTrackId)
-                return seekRelative(false);
+            if (focus_.focusedId() == kTrackId) {
+                // Directional traversal never seeks: on the timeline it arms
+                // the local preview and steps the preview only.
+                if (beginScrub()) updateScrubPreview(false);
+                return {};
+            }
             move(Direction::Left);
             return {};
         case RemoteKey::Right:
-            if (focus_.focusedId() == kTrackId)
-                return seekRelative(true);
+            if (focus_.focusedId() == kTrackId) {
+                if (beginScrub()) updateScrubPreview(true);
+                return {};
+            }
             move(Direction::Right);
             return {};
         case RemoteKey::Enter:
             return activate();
         case RemoteKey::Back:
+            clearScrub();
             visible_ = false;
             return {};
         case RemoteKey::LongPress:

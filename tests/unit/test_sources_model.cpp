@@ -185,3 +185,20 @@ TEST_CASE("m3 a link's scheme case cannot create a duplicate source") {
     CHECK(model.remove("HtTp://host/movie.mkv"));
     CHECK(model.sources().empty());
 }
+
+
+TEST_CASE("m3 sources model removes by stable id rather than a row index") {
+    media::SourcesModel model;
+    std::string error;
+    REQUIRE(model.add("http://host/a.mkv", error));
+    REQUIRE(model.add("http://host/b.mkv", error));
+    const std::string b = model.sources()[1].sourceId;
+    const std::string a = model.sources()[0].sourceId;
+    REQUIRE_FALSE(a.empty());
+    REQUIRE_FALSE(b.empty());
+    REQUIRE(model.removeById(a));
+    REQUIRE(model.sources().size() == 1);
+    CHECK(model.sources()[0].sourceId == b);
+    CHECK_FALSE(model.removeById(a)); // gone: never removes the surviving row
+    CHECK(model.sources().size() == 1);
+}

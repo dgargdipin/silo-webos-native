@@ -76,13 +76,43 @@ std::string timestampLabel(std::int64_t positionNs) {
     return text;
 }
 
-// The saved model's exact identity for one version: its own version id when it
-// carries one, otherwise the identity observed for its bytes, otherwise the
-// delivery path it was saved as.
+// Stable identity of one saved link: its opaque source id (derived from the
+// exact URI), never a row index, redacted label or mutable delivery path.
+std::string sourceStableId(const media::MediaSource& source) {
+    return source.sourceId.empty() ? media::sourceIdFor(source.uri) : source.sourceId;
+}
+
+std::string sourceIdForUri(const std::string& uri) {
+    return media::sourceIdFor(media::SourceResolver::normalizeScheme(uri));
+}
+
+const media::MediaSource* findSourceById(const std::vector<media::MediaSource>& sources,
+                                         const std::string& sourceId) {
+    if (sourceId.empty()) return nullptr;
+    for (const media::MediaSource& source : sources) {
+        if (sourceStableId(source) == sourceId) return &source;
+    }
+    return nullptr;
+}
+
+const media::MediaSource* findSourceByKey(const std::vector<media::MediaSource>& sources,
+                                          const std::string& key) {
+    if (key.empty()) return nullptr;
+    if (const media::MediaSource* byId = findSourceById(sources, key)) return byId;
+    const std::string normalized = media::SourceResolver::normalizeScheme(key);
+    for (const media::MediaSource& source : sources) {
+        if (source.uri == key || source.uri == normalized) return &source;
+    }
+    for (const media::MediaSource& source : sources) {
+        if (source.versionId == key || source.resourceIdentity == key) return &source;
+    }
+    return nullptr;
+}
+
+// The saved model's exact identity for one version: the stable saved-source id,
+// never a list ordinal or a label that two signed links can share.
 std::string versionIdentity(const media::MediaSource& source) {
-    if (!source.versionId.empty()) return source.versionId;
-    if (!source.resourceIdentity.empty()) return source.resourceIdentity;
-    return source.uri;
+    return sourceStableId(source);
 }
 
 // What distinguishes one saved version from another: the version id when the
@@ -482,6 +512,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // row Continue Watching. Deduplication is per row only (P0-4).
     model.etherStatus = catalogueStatusText();
     model.etherSaveStatus = etherSettingsSaveText();
+    model.homeStatus = homeStatus_;
     if (catalogue_) {
         if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
             for (const ether::HomeSection& section : page->sections) {
@@ -938,10 +969,12 @@ bool ShellRuntime::openSearch() {
 
 bool ShellRuntime::hasVersionsForSource(const std::string& sourceId,
                                        const std::string& uri) const {
-    if (uri.empty()) return false;
+    if (sourceId.empty() && uri.empty()) return false;
     if (route_ == "detail")
-        for (const media::MediaSource& source : detailSources_)
-            if (source.uri == uri) return true;
+        for (const media::MediaSource& source : detailSources_) {
+            if (!sourceId.empty() && sourceStableId(source) == sourceId) return true;
+            if (sourceId.empty() && !uri.empty() && source.uri == uri) return true;
+        }
     std::string itemId;
     if (library_) {
         const std::string redacted = media::redactUri(uri);
@@ -951,20 +984,25 @@ bool ShellRuntime::hasVersionsForSource(const std::string& sourceId,
                 break;
             }
         }
-        if (itemId.empty())
+        if (itemId.empty() && (sourceId.empty() || !uri.empty()))
             for (const media::LibraryEntry& entry : library_->entries()) {
-                if (entry.sourceUri == redacted || entry.sourceUri == uri) {
+                if (!entry.sourceId.empty() && !sourceId.empty() && entry.sourceId != sourceId)
+                    continue;
+                if ((entry.sourceUri == redacted || entry.sourceUri == uri) &&
+                    (sourceId.empty() || entry.sourceId.empty())) {
                     itemId = entry.id;
                     break;
                 }
             }
     }
     if (itemId.empty())
-        for (const media::MediaSource& source : sourcesModel_.sources())
-            if (source.uri == uri) {
+        for (const media::MediaSource& source : sourcesModel_.sources()) {
+            if ((!sourceId.empty() && sourceStableId(source) == sourceId) ||
+                (sourceId.empty() && !uri.empty() && source.uri == uri)) {
                 itemId = source.uri;
                 break;
             }
+        }
     if (itemId.empty()) return false;
     const std::optional<DetailBuild> built = buildDetail(itemId);
     return built && !built->model.versions.empty();
@@ -980,12 +1018,14 @@ bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std:
         if (detailScreen_->focusedId() == std::string(ui::DetailScreen::kPlayId))
             detailScreen_->handleKey(ui::RemoteKey::Down, now);
     };
-    if (route_ == "detail" && detailScreen_ && !uri.empty()) {
-        for (const media::MediaSource& source : detailSources_)
-            if (source.uri == uri) {
+    if (route_ == "detail" && detailScreen_ && (!uri.empty() || !sourceId.empty())) {
+        for (const media::MediaSource& source : detailSources_) {
+            if ((!sourceId.empty() && sourceStableId(source) == sourceId) ||
+                (sourceId.empty() && !uri.empty() && source.uri == uri)) {
                 focusVersions();
                 return true;
             }
+        }
     }
     std::string itemId;
     if (library_) {
@@ -996,20 +1036,23 @@ bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std:
                 break;
             }
         }
-        if (itemId.empty())
+        if (itemId.empty() && !uri.empty())
             for (const media::LibraryEntry& entry : library_->entries()) {
-                if (!uri.empty() && (entry.sourceUri == redacted || entry.sourceUri == uri)) {
+                if ((entry.sourceId.empty() || sourceId.empty()) &&
+                    (entry.sourceUri == redacted || entry.sourceUri == uri)) {
                     itemId = entry.id;
                     break;
                 }
             }
     }
     if (itemId.empty()) {
-        for (const media::MediaSource& source : sourcesModel_.sources())
-            if (!uri.empty() && source.uri == uri) {
+        for (const media::MediaSource& source : sourcesModel_.sources()) {
+            if ((!sourceId.empty() && sourceStableId(source) == sourceId) ||
+                (sourceId.empty() && !uri.empty() && source.uri == uri)) {
                 itemId = source.uri;
                 break;
             }
+        }
     }
     if (itemId.empty() || !openDetail(itemId, now)) return false;
     focusVersions();
@@ -1077,7 +1120,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     if (entry) {
         if (!entry->sourceId.empty()) {
             for (const media::MediaSource& source : sourcesModel_.sources())
-                if (source.sourceId == entry->sourceId) { entryLink = &source; break; }
+                if (sourceStableId(source) == entry->sourceId) { entryLink = &source; break; }
             if (!entryLink) linkProblem = "the link this item was watched from is no longer saved";
         } else {
             int matches = 0;
@@ -1147,20 +1190,36 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         } else {
             out.model.itemId = saved->uri;
             out.model.title = media::displayTitle(saved->uri);
-            // A saved source may already have progress recorded for its bytes.
+            // A saved source may already have progress recorded for its bytes:
+            // resolve it by stable source id first, falling back to a legacy
+            // record only when it carries no source id.
             if (library_) {
+                const std::string savedId = sourceStableId(*saved);
                 const std::string path = media::redactUri(saved->uri);
+                const media::LibraryEntry* matched = nullptr;
                 for (const media::LibraryEntry& e : library_->entries()) {
-                    if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
-                    if (e.durationNs > 0)
-                        out.model.progressFraction =
-                            static_cast<float>(e.positionNs) / static_cast<float>(e.durationNs);
-                    if (resumeOfferable(e)) {
-                        out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
-                                                timestampLabel(e.positionNs);
-                        out.model.resumePositionNs = e.positionNs;
+                    if (!e.sourceId.empty() && e.sourceId == savedId) {
+                        matched = &e;
+                        break;
                     }
-                    break;
+                }
+                if (matched == nullptr) {
+                    for (const media::LibraryEntry& e : library_->entries()) {
+                        if (!e.sourceId.empty()) continue;
+                        if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
+                        matched = &e;
+                        break;
+                    }
+                }
+                if (matched != nullptr) {
+                    if (matched->durationNs > 0)
+                        out.model.progressFraction = static_cast<float>(matched->positionNs) /
+                                                     static_cast<float>(matched->durationNs);
+                    if (resumeOfferable(*matched)) {
+                        out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
+                                                timestampLabel(matched->positionNs);
+                        out.model.resumePositionNs = matched->positionNs;
+                    }
                 }
             }
         }
@@ -1480,7 +1539,19 @@ void ShellRuntime::refreshCatalogueViews(ui::FrameTime now) {
 void ShellRuntime::refreshDetail(ui::FrameTime now) {
     if (!detailScreen_ || detailItemId_.empty()) return;
     std::optional<DetailBuild> built = buildDetail(detailItemId_);
-    if (!built) return; // the item vanished from both stores: keep what is shown
+    if (!built) {
+        // The saved/library item vanished from the latest committed snapshot:
+        // keep the route honest and offer no stale version that could play it.
+        detailVersions_.clear();
+        detailSources_.clear();
+        detailEtherFileIds_.clear();
+        ui::DetailModel gone;
+        gone.itemId = detailItemId_;
+        gone.title = media::displayTitle(detailItemId_);
+        gone.linkProblem = "This title is no longer saved";
+        detailScreen_->refresh(std::move(gone), now);
+        return;
+    }
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailEtherFileIds_ = std::move(built->etherFileIds);
@@ -1818,6 +1889,7 @@ bool ShellRuntime::playVersion(const std::string& versionId) {
             return requestEtherGrant(itemId, detailEtherFileIds_[i], versionId);
         }
         if (i >= detailSources_.size()) return false;
+        if (sourceStableId(detailSources_[i]) != versionId) return false;
         pendingOpen_ = detailSources_[i];
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
@@ -1841,34 +1913,60 @@ void ShellRuntime::setSourceStore(media::StateWorker* store) {
     refreshSearch();
 }
 
-void ShellRuntime::admitSource(CommandOp op, std::string uri, std::uint64_t commandId,
-                               int focusRow, PendingSource::After after) {
+void ShellRuntime::admitSource(CommandOp op, std::string uri, PendingSource pending) {
     const ui::FrameTime now = std::chrono::steady_clock::now();
+    const std::uint64_t commandId = pending.commandId;
     if (sourceStore_ == nullptr) {
         // No store bound: nothing can be written, so the change applies in
         // memory and every answer says session-only. This is the only path that
         // mutates the model here, and it touches no filesystem.
         media::SourcesModel next = sourcesModel_;
         std::string error;
-        const bool ok = op == CommandOp::AddSource ? next.add(uri, error) : next.remove(uri);
+        bool ok = false;
+        if (op == CommandOp::AddSource) {
+            ok = next.add(uri, error);
+            if (ok && pending.focusSourceId.empty()) pending.focusSourceId = sourceIdForUri(uri);
+        } else {
+            ok = next.removeById(uri);
+            if (!ok) {
+                // Callers pass the stable source id; accept an exact saved URI
+                // only as a compatibility fallback, never an index.
+                if (const media::MediaSource* target =
+                        findSourceByKey(next.sources(), uri)) {
+                    ok = next.removeById(sourceStableId(*target));
+                }
+            }
+            if (!ok && error.empty()) error = "source is not registered";
+        }
         if (!ok) {
             if (error.empty()) error = "source is not registered";
+            if (pending.fromAddForm && activeAddCommandId_ == commandId && addScreen_) {
+                activeAddCommandId_ = 0;
+                addScreen_->setStatus("Could not add source: " + error);
+            }
             sourcesScreen_->setStatus(error);
+            lastSourceOutcome_ = SourceOutcome::Rejected;
+            lastSourceError_ = error;
+            reportedSourceOutcome_ = true;
+            homeStatus_ = error;
+            refreshHome(now);
             SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
             finishCommand(commandId, CommandResult::State::Rejected, error, routeGeneration_);
             return;
         }
         adoptSourceCommit(media::SourceCommit{0, SourceOutcome::SessionOnly, kSessionOnlyReason,
                                              std::make_shared<const media::SourcesModel>(next)},
-                          PendingSource{commandId, focusRow, after}, now);
+                          pending, now);
         return;
     }
     // The worker performs the write; this thread only records which command the
-    // answer belongs to.
+    // answer belongs to and the stable target it acts on.
     const std::uint64_t requestId =
         op == CommandOp::AddSource ? sourceStore_->addSource(std::move(uri))
                                    : sourceStore_->removeSource(std::move(uri));
-    pendingSources_[requestId] = PendingSource{commandId, focusRow, after};
+    pendingSources_[requestId] = pending;
+    if (pending.fromAddForm && activeAddCommandId_ == commandId && addScreen_)
+        addScreen_->setStatus("Adding source\xe2\x80\xa6");
     markAwaitingStore(commandId);
 }
 
@@ -1883,16 +1981,21 @@ void ShellRuntime::clearAwaitingStore(std::uint64_t commandId) {
                          awaitingStore_.end());
 }
 
-void ShellRuntime::admitReload(std::uint64_t commandId) {
+void ShellRuntime::admitReload(std::uint64_t commandId, std::string targetSourceId) {
+    const ui::FrameTime now = std::chrono::steady_clock::now();
     if (sourceStore_ == nullptr) {
         const std::string reason = "session only: no stored sources to re-probe";
         sourcesScreen_->setStatus(reason);
         finishCommand(commandId, CommandResult::State::Rejected, reason, routeGeneration_);
         return;
     }
-    pendingSources_[sourceStore_->load()] =
-        PendingSource{commandId, -1, PendingSource::After::SettleRecovery};
+    PendingSource pending;
+    pending.commandId = commandId;
+    pending.after = PendingSource::After::SettleRecovery;
+    pending.targetSourceId = std::move(targetSourceId);
+    pendingSources_[sourceStore_->load()] = std::move(pending);
     markAwaitingStore(commandId);
+    (void)now;
 }
 
 void ShellRuntime::adoptSourceCommits(ui::FrameTime now) {
@@ -1917,57 +2020,122 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
         // an uncertain commit carries the state the store was re-read to hold.
         sourcesModel_ = *commit.sources;
         sourcesScreen_->refresh(now);
-        refreshHome(now);
         refreshSearch();
         invalidateChrome();
-        if (pending.focusRow >= 0) sourcesScreen_->focusRow(pending.focusRow, now);
+        if (route_ == "detail" && detailScreen_) refreshDetail(now);
     }
     const std::int64_t count = static_cast<std::int64_t>(sourcesModel_.sources().size());
+    std::string outcomeStatus;
+    bool addFormSucceeded = false;
     switch (commit.outcome) {
         case SourceOutcome::Applied:
-            sourcesScreen_->setStatus("");
+            outcomeStatus.clear();
+            addFormSucceeded = true;
             SILO_EVENT(EventCode::StateSourcesApplied, {.a = count});
-            finishCommand(pending.commandId, CommandResult::State::Applied, {}, routeGeneration_);
             break;
         case SourceOutcome::SessionOnly:
-            sourcesScreen_->setStatus(kSessionOnlyStatus);
+            outcomeStatus = kSessionOnlyStatus;
+            addFormSucceeded = true;
             SILO_EVENT(EventCode::StateSourcesSessionOnly, {.a = count});
-            finishCommand(pending.commandId, CommandResult::State::SessionOnly, commit.error,
-                          routeGeneration_);
             break;
         case SourceOutcome::DurabilityUncertain:
             // The change may already be on disk, so the list keeps it and the
             // store refuses the next mutation until it is reconciled.
-            sourcesScreen_->setStatus(commit.error);
+            outcomeStatus = commit.error;
             SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
-            finishCommand(pending.commandId, CommandResult::State::DurabilityUncertain,
-                          commit.error, routeGeneration_);
             break;
         case SourceOutcome::Rejected:
-            sourcesScreen_->setStatus(commit.error);
+            outcomeStatus = commit.error;
             SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
-            finishCommand(pending.commandId, CommandResult::State::Rejected, commit.error,
-                          routeGeneration_);
             break;
     }
-    if (pending.after == PendingSource::After::SettleRecovery &&
-        commit.outcome != SourceOutcome::Rejected)
-        settleRecovery();
+    sourcesScreen_->setStatus(outcomeStatus);
+    homeStatus_ = outcomeStatus;
+    if (route_ == "detail" && detailScreen_ && !outcomeStatus.empty())
+        detailScreen_->setStatus(outcomeStatus);
+    if (commit.sources) {
+        // Rebuild Home after the status is known so an invoker on Home shows it.
+        refreshHome(now);
+        if (pending.focusSourceId.empty() == false &&
+            (commit.outcome == SourceOutcome::Applied ||
+             commit.outcome == SourceOutcome::SessionOnly)) {
+            const auto& sources = sourcesModel_.sources();
+            for (std::size_t i = 0; i < sources.size(); ++i) {
+                if (sourceStableId(sources[i]) != pending.focusSourceId) continue;
+                sourcesScreen_->focusRow(static_cast<int>(i), now);
+                break;
+            }
+        }
+    }
+
+    // An add submitted from the form keeps the form and its typed draft until
+    // the durable result lands; a refusal leaves both on screen to retry.
+    if (pending.fromAddForm && activeAddCommandId_ == pending.commandId && addScreen_) {
+        if (addFormSucceeded) {
+            activeAddCommandId_ = 0;
+            const std::string returnRoute =
+                pending.addReturnRoute.empty() ? addReturnRoute_ : pending.addReturnRoute;
+            addScreen_.reset();
+            enterRoute(returnRoute);
+            topBarFocused_ = false;
+            invalidateChrome();
+            if (!pending.focusSourceId.empty()) {
+                const auto& sources = sourcesModel_.sources();
+                for (std::size_t i = 0; i < sources.size(); ++i) {
+                    if (sourceStableId(sources[i]) != pending.focusSourceId) continue;
+                    sourcesScreen_->focusRow(static_cast<int>(i), now);
+                    break;
+                }
+            }
+        } else {
+            activeAddCommandId_ = 0;
+            const std::string reason =
+                commit.error.empty() ? std::string("source was refused") : commit.error;
+            addScreen_->setStatus("Could not add source: " + reason);
+        }
+    }
+
+    if (pending.after == PendingSource::After::SettleRemoval) {
+        const media::MediaSource* target =
+            findSourceById(sourcesModel_.sources(), pending.targetSourceId);
+        if (target == nullptr) sourcesScreen_->closeRecovery(now);
+    } else if (pending.after == PendingSource::After::SettleRecovery &&
+               commit.outcome != SourceOutcome::Rejected) {
+        settleRecovery(pending.targetSourceId, now);
+    }
+
+    CommandResult::State finishState = CommandResult::State::Applied;
+    switch (commit.outcome) {
+        case SourceOutcome::Applied: finishState = CommandResult::State::Applied; break;
+        case SourceOutcome::SessionOnly: finishState = CommandResult::State::SessionOnly; break;
+        case SourceOutcome::DurabilityUncertain:
+            finishState = CommandResult::State::DurabilityUncertain;
+            break;
+        case SourceOutcome::Rejected: finishState = CommandResult::State::Rejected; break;
+    }
+    finishCommand(pending.commandId, finishState, commit.error, routeGeneration_);
 }
 
-void ShellRuntime::settleRecovery() {
-    const int index = sourcesScreen_->recoveryIndex();
-    const auto& sources = sourcesModel_.sources();
-    if (index < 0 || index >= (int)sources.size()) {
-        sourcesScreen_->closeRecovery(std::chrono::steady_clock::now());
+void ShellRuntime::settleRecovery(const std::string& targetSourceId, ui::FrameTime now) {
+    const media::MediaSource* target =
+        findSourceById(sourcesModel_.sources(), targetSourceId);
+    if (target == nullptr) {
+        sourcesScreen_->closeRecovery(now);
+        sourcesScreen_->setStatus("Source is no longer saved");
+        homeStatus_ = sourcesScreen_->status();
+        if (route_ == "home") refreshHome(now);
         return;
     }
-    if (sources[index].available) {
-        sourcesScreen_->closeRecovery(std::chrono::steady_clock::now());
+    if (target->available) {
+        sourcesScreen_->closeRecovery(now);
         sourcesScreen_->setStatus("");
+        homeStatus_.clear();
+        if (route_ == "home") refreshHome(now);
         return;
     }
     sourcesScreen_->setStatus("Still unavailable: retry again or remove it");
+    homeStatus_ = sourcesScreen_->status();
+    if (route_ == "home") refreshHome(now);
 }
 
 void ShellRuntime::setSourceStatus(const std::string& text) {
@@ -2254,19 +2422,38 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 return;
             }
             if (addScreen_) {
+                if (activeAddCommandId_ != 0) {
+                    if (cmd.key == ui::RemoteKey::Back) {
+                        activeAddCommandId_ = 0;
+                        addScreen_.reset();
+                        enterRoute(addReturnRoute_);
+                        topBarFocused_ = false;
+                        invalidateChrome();
+                        finishCommand(cmd.id, CommandResult::State::Applied, {},
+                                      routeGeneration_);
+                        return;
+                    }
+                    finishCommand(cmd.id, CommandResult::State::NoEffect,
+                                  "source save is pending", routeGeneration_);
+                    return;
+                }
                 const ui::AddSourceScreen::Result r = addScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Submit) {
-                    // Admission only: the store's committed answer finishes the
-                    // command, which may land on a later frame.
-                    const int focusRow = static_cast<int>(sourcesModel_.sources().size());
-                    addScreen_.reset();
-                    enterRoute(addReturnRoute_);
-                    topBarFocused_ = false;
-                    invalidateChrome();
-                    admitSource(CommandOp::AddSource, r.uri, cmd.id, focusRow);
+                    // Admission only: the form and its typed draft stay on
+                    // screen until the store's durable answer lands. A refusal
+                    // keeps them open with the reason visible to retry.
+                    PendingSource pending;
+                    pending.commandId = cmd.id;
+                    pending.focusSourceId = sourceIdForUri(r.uri);
+                    pending.fromAddForm = true;
+                    pending.addReturnRoute = addReturnRoute_;
+                    activeAddCommandId_ = cmd.id;
+                    addScreen_->setStatus("Adding source\xe2\x80\xa6");
+                    admitSource(CommandOp::AddSource, r.uri, std::move(pending));
                     return;
                 }
                 if (r.kind == ui::AddSourceScreen::Result::Kind::Cancel) {
+                    activeAddCommandId_ = 0;
                     addScreen_.reset();
                     enterRoute(addReturnRoute_);
                     topBarFocused_ = false;
@@ -2409,21 +2596,41 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     break;
                 }
                 case ui::SourcesScreen::Action::Retry: {
-                    admitReload(cmd.id);
+                    // Confirm against the latest committed snapshot by stable
+                    // source id; a vanished row is closed/refused, not retried
+                    // against whichever source now occupies its old index.
+                    const std::string targetId = sourcesScreen_->recoverySourceId();
+                    if (findSourceById(sourcesModel_.sources(), targetId) == nullptr) {
+                        sourcesScreen_->closeRecovery(now);
+                        sourcesScreen_->setStatus("Source is no longer saved");
+                        homeStatus_ = sourcesScreen_->status();
+                        refreshHome(now);
+                        finishCommand(cmd.id, CommandResult::State::Rejected,
+                                      "source is no longer saved", routeGeneration_);
+                        return;
+                    }
+                    admitReload(cmd.id, targetId);
                     return;
                 }
                 case ui::SourcesScreen::Action::Remove: {
-                    const int index = sourcesScreen_->recoveryIndex();
-                    if (index < 0 || index >= (int)sourcesModel_.sources().size()) {
+                    // The armed confirmation targets one stable source id. Keep
+                    // the confirmation until the store answers; confirm against
+                    // the latest committed snapshot and refuse if it vanished.
+                    const std::string targetId = sourcesScreen_->recoverySourceId();
+                    if (findSourceById(sourcesModel_.sources(), targetId) == nullptr) {
+                        sourcesScreen_->closeRecovery(now);
+                        sourcesScreen_->setStatus("Source is no longer saved");
+                        homeStatus_ = sourcesScreen_->status();
+                        refreshHome(now);
                         finishCommand(cmd.id, CommandResult::State::Rejected,
-                                      "no recovery row", routeGeneration_);
+                                      "source is no longer saved", routeGeneration_);
                         return;
                     }
-                    // The action set acted on one row: close it either way and
-                    // let the store's answer finish the command.
-                    const std::string uri = sourcesModel_.sources()[index].uri;
-                    sourcesScreen_->closeRecovery(now);
-                    admitSource(CommandOp::RemoveSource, uri, cmd.id);
+                    PendingSource pending;
+                    pending.commandId = cmd.id;
+                    pending.after = PendingSource::After::SettleRemoval;
+                    pending.targetSourceId = targetId;
+                    admitSource(CommandOp::RemoveSource, targetId, std::move(pending));
                     return;
                 }
                 case ui::SourcesScreen::Action::None:
@@ -2444,12 +2651,30 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
             }
             return;
         }
-        case CommandOp::AddSource:
+        case CommandOp::AddSource: {
+            PendingSource pending;
+            pending.commandId = cmd.id;
+            pending.focusSourceId = sourceIdForUri(cmd.uri);
+            admitSource(CommandOp::AddSource, cmd.uri, std::move(pending));
+            return;
+        }
         case CommandOp::RemoveSource: {
-            const int focusRow = cmd.op == CommandOp::AddSource
-                                     ? static_cast<int>(sourcesModel_.sources().size())
-                                     : -1;
-            admitSource(cmd.op, cmd.uri, cmd.id, focusRow);
+            const media::MediaSource* target = findSourceByKey(sourcesModel_.sources(), cmd.uri);
+            if (target == nullptr) {
+                const std::string reason =
+                    "no such source: " + media::redactText(cmd.uri);
+                sourcesScreen_->setStatus(reason);
+                homeStatus_ = reason;
+                refreshHome(now);
+                finishCommand(cmd.id, CommandResult::State::Rejected, reason,
+                              routeGeneration_);
+                return;
+            }
+            const std::string targetId = sourceStableId(*target);
+            PendingSource pending;
+            pending.commandId = cmd.id;
+            pending.targetSourceId = targetId;
+            admitSource(CommandOp::RemoveSource, targetId, std::move(pending));
             return;
         }
     }
@@ -2502,6 +2727,13 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.route = route_;
     s.state = route_;
     s.focusedElement = focusedId();
+    if (exitConfirm_) {
+        s.ui.topLayer = "exit-confirm";
+        s.ui.topLayerFocus = exitConfirm_->focusedId();
+    } else {
+        s.ui.topLayer = "none";
+        s.ui.topLayerFocus.clear();
+    }
     // The rails actually drawn on Home, in screen order; no other route has
     // rails, so it publishes none rather than a stale list.
     if (route_ == "home" && homeScreen_) s.rails = homeScreen_->visibleRailIds();

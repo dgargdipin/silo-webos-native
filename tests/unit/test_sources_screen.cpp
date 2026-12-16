@@ -287,3 +287,43 @@ TEST_CASE("m3 sources screen redacts credentials and query parameters") {
     CHECK(signedRow->text.find("abc123") == std::string::npos);
     CHECK(ui::findElement(screen.root(), "source-1")->text == "http://host/plain.mkv");
 }
+
+
+TEST_CASE("m3 sources screen arms recovery by stable source id across row shifts") {
+    TempModel tmp({"/nonexistent/silo-a.mkv", "/nonexistent/silo-b.mkv",
+                   "http://host/c.mkv"}, 1);
+    const ui::FrameTime t0{};
+    ui::SourcesScreen screen(tmp.model, t0);
+    REQUIRE(screen.focusedId() == "source-1");
+    REQUIRE(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    REQUIRE(screen.recoveryIndex() == 1);
+    const std::string armedId = tmp.model.sources()[1].sourceId;
+    REQUIRE_FALSE(armedId.empty());
+    CHECK(screen.recoverySourceId() == armedId);
+
+    // The earlier row is removed by a newer committed snapshot: the armed
+    // confirmation still names the same stable source at its new index.
+    REQUIRE(tmp.model.remove(tmp.model.sources()[0].uri));
+    screen.refresh(t0);
+    CHECK(screen.recoverySourceId() == armedId);
+    CHECK(screen.recoveryIndex() == 0);
+    CHECK(screen.focusedId() == std::string(ui::SourcesScreen::kRetryId));
+    CHECK(tmp.model.sources()[0].sourceId == armedId);
+
+    // Moving the focus to Remove and activating it returns Remove for that
+    // same armed target, not for whichever row now occupies index 0 or 1.
+    CHECK(screen.handleKey(ui::RemoteKey::Down, t0) == ui::SourcesScreen::Action::None);
+    CHECK(screen.focusedId() == std::string(ui::SourcesScreen::kRemoveId));
+    CHECK(screen.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::Remove);
+
+    // If the armed target itself disappears, the confirmation closes instead
+    // of retargeting a surviving source by index.
+    ui::SourcesScreen second(tmp.model, t0);
+    REQUIRE(second.focusedId() == "source-0");
+    REQUIRE(second.handleKey(ui::RemoteKey::Enter, t0) == ui::SourcesScreen::Action::None);
+    const std::string targetId = tmp.model.sources()[0].sourceId;
+    REQUIRE(tmp.model.removeById(targetId));
+    second.refresh(t0);
+    CHECK(second.recoverySourceId().empty());
+    CHECK(second.recoveryIndex() == -1);
+}

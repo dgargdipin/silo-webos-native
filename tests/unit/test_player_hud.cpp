@@ -117,12 +117,20 @@ TEST_CASE("PlayerHud: any key restarts the idle deadline") {
     CHECK_FALSE(hud.visible()); // 5 s idle
 }
 
-TEST_CASE("PlayerHud: Enter toggles the chrome") {
+TEST_CASE("PlayerHud: Enter on the timeline arms preview instead of hiding") {
     PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
 
     focusControl(hud, "player-hud-track");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::None);
-    CHECK_FALSE(hud.visible()); // Enter on the timeline dismisses it
+    CHECK(hud.visible());
+    CHECK(hud.scrubbing());
+    // Back discards the armed preview and returns to the HUD without a seek.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.scrubbing());
+    CHECK(hud.visible());
+    CHECK(hud.focusedId() == "player-hud-track");
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.visible());
 
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::None);
     CHECK(hud.visible()); // Enter brings it back, keeping the focus
@@ -158,31 +166,43 @@ TEST_CASE("PlayerHud: Back decides from what is on screen, not key timing") {
     CHECK_FALSE(hud.visible());
 }
 
-TEST_CASE("PlayerHud: relative seek is clamped to the observed bounds") {
+TEST_CASE("PlayerHud: explicit scrub preview and commit are clamped and issue one seek") {
     const int64_t duration = 100 * kSecond;
 
     PlayerHud atStart(playing("Movie", 0, duration), kStart);
     focusControl(atStart, "player-hud-track");
-    CHECK(press(atStart, RemoteKey::Left).kind == Kind::None); // nothing before 0
-    const auto forward = press(atStart, RemoteKey::Right);
-    CHECK(forward.kind == Kind::SeekRelative);
+    CHECK(press(atStart, RemoteKey::Left).kind == Kind::None); // preview stays at 0
+    CHECK(atStart.scrubbing());
+    CHECK(atStart.scrubPreviewNs() == 0);
+    CHECK(press(atStart, RemoteKey::Right).kind == Kind::None);
+    CHECK(atStart.scrubPreviewNs() == PlayerHud::kSeekStepNs);
+    const auto forward = press(atStart, RemoteKey::Enter);
+    CHECK(forward.kind == Kind::SeekTo);
     CHECK(forward.positionNs == PlayerHud::kSeekStepNs);
+    CHECK_FALSE(atStart.scrubbing());
 
     PlayerHud nearEnd(playing("Movie", 95 * kSecond, duration), kStart);
     focusControl(nearEnd, "player-hud-track");
-    const auto clamped = press(nearEnd, RemoteKey::Right);
-    CHECK(clamped.kind == Kind::SeekRelative);
-    CHECK(clamped.positionNs == 5 * kSecond); // stops at the duration, not past it
+    CHECK(press(nearEnd, RemoteKey::Right).kind == Kind::None);
+    CHECK(nearEnd.scrubPreviewNs() == duration); // stops at the duration, not past it
+    const auto clamped = press(nearEnd, RemoteKey::Enter);
+    CHECK(clamped.kind == Kind::SeekTo);
+    CHECK(clamped.positionNs == duration);
 
     PlayerHud atEnd(playing("Movie", duration, duration), kStart);
     focusControl(atEnd, "player-hud-track");
     CHECK(press(atEnd, RemoteKey::Right).kind == Kind::None);
+    CHECK(atEnd.scrubPreviewNs() == duration);
+    CHECK(press(atEnd, RemoteKey::Enter).kind == Kind::None); // no seek for the same point
+    CHECK_FALSE(atEnd.scrubbing());
 
     PlayerHud backwards(playing("Movie", 25 * kSecond, duration), kStart);
     focusControl(backwards, "player-hud-track");
-    const auto back = press(backwards, RemoteKey::Left);
-    CHECK(back.kind == Kind::SeekRelative);
-    CHECK(back.positionNs == -PlayerHud::kSeekStepNs);
+    CHECK(press(backwards, RemoteKey::Left).kind == Kind::None);
+    CHECK(backwards.scrubPreviewNs() == 15 * kSecond);
+    const auto back = press(backwards, RemoteKey::Enter);
+    CHECK(back.kind == Kind::SeekTo);
+    CHECK(back.positionNs == 15 * kSecond);
 }
 
 TEST_CASE("PlayerHud: an unknown duration shows no timeline and invents no seek") {
@@ -822,14 +842,15 @@ TEST_CASE("PlayerHud: a pending seek keeps timeline focus") {
     CHECK(press(hud, RemoteKey::Right).kind == Kind::None); // nothing to step from
     CHECK(hud.focusedId() == "player-hud-track");          // focus did not move
 
-    // The seek lands: the same control seeks again instead of moving focus.
+    // The seek lands: the same control arms preview from the verified point.
     pending.positionNs = 200 * kSecond;
     hud.updatePlayback(pending, frameAt(300));
     CHECK(element(hud, "player-hud-elapsed")->text == "0:03:20");
     CHECK(hud.focusedId() == "player-hud-track");
     const PlayerHud::Result again = press(hud, RemoteKey::Right);
-    CHECK(again.kind == Kind::SeekRelative);
-    CHECK(again.positionNs == PlayerHud::kSeekStepNs);
+    CHECK(again.kind == Kind::None);
+    CHECK(hud.scrubbing());
+    CHECK(hud.scrubPreviewNs() == 210 * kSecond);
     CHECK(hud.focusedId() == "player-hud-track");
 }
 
@@ -929,4 +950,105 @@ TEST_CASE("PlayerHud: chapter starts draw one 2 px tick on the timeline") {
     hud.updatePlayback(state, frameAt(2000));
     CHECK(element(hud, "player-hud-track") == nullptr);
     CHECK(element(hud, "player-hud-chapter-tick-0") == nullptr);
+}
+
+
+TEST_CASE("PlayerHud: traversal and scrub preview issue no seeks until one explicit commit") {
+    PlayerHudModel model = playing("Movie", 60 * kSecond, 600 * kSecond);
+    model.chapters = numberedChapters(3);
+    PlayerHud hud(model, kStart);
+    hud.setTrackModel(audioTracks(2));
+
+    // Traversing every HUD control by direction never emits a media seek.
+    const std::vector<RemoteKey> directions = {RemoteKey::Down, RemoteKey::Right,
+                                               RemoteKey::Right, RemoteKey::Left,
+                                               RemoteKey::Up, RemoteKey::Left};
+    for (RemoteKey key : directions) {
+        const PlayerHud::Result result = press(hud, key);
+        CHECK(result.kind != Kind::SeekRelative);
+        CHECK(result.kind != Kind::SeekTo);
+    }
+
+    focusControl(hud, "player-hud-track");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::None);
+    REQUIRE(hud.scrubbing());
+    // The local marker and label are visible while previewing; no media
+    // command is produced by any traversal step.
+    const ui::Element* marker = element(hud, PlayerHud::kScrubMarkerId);
+    const ui::Element* preview = element(hud, PlayerHud::kScrubPreviewId);
+    REQUIRE(marker != nullptr);
+    REQUIRE(preview != nullptr);
+    CHECK(marker->visible);
+    CHECK(preview->visible);
+    CHECK(preview->text.find("Preview") != std::string::npos);
+
+    for (int i = 0; i < 3; ++i)
+        CHECK(press(hud, RemoteKey::Right).kind == Kind::None);
+    CHECK(hud.scrubPreviewNs() == 90 * kSecond);
+    CHECK(hud.scrubbing());
+    // OK commits exactly one absolute seek to the displayed preview.
+    const PlayerHud::Result commit = press(hud, RemoteKey::Enter);
+    CHECK(commit.kind == Kind::SeekTo);
+    CHECK(commit.positionNs == 90 * kSecond);
+    CHECK_FALSE(hud.scrubbing());
+    CHECK_FALSE(marker->visible);
+    CHECK_FALSE(preview->visible);
+
+    // Back discards a later preview without emitting a seek or closing the HUD.
+    focusControl(hud, "player-hud-track");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::None);
+    CHECK(press(hud, RemoteKey::Right).kind == Kind::None);
+    CHECK(hud.scrubbing());
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.scrubbing());
+    CHECK(hud.visible());
+    CHECK(hud.focusedId() == "player-hud-track");
+}
+
+TEST_CASE("PlayerHud: paused, scrubbing and sheets never auto-hide the HUD") {
+    PlayerHudModel paused = playing("Movie", 60 * kSecond, 600 * kSecond);
+    paused.paused = true;
+    PlayerHud pausedHud(paused, kStart);
+    pausedHud.update(paused, frameAt(int(PlayerHud::kAutoHideDelay.count()) + 1000));
+    CHECK(pausedHud.visible());
+
+    PlayerHud scrubbing(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    focusControl(scrubbing, "player-hud-track");
+    REQUIRE(press(scrubbing, RemoteKey::Enter).kind == Kind::None);
+    CHECK(scrubbing.scrubbing());
+    scrubbing.update(playing("Movie", 60 * kSecond, 600 * kSecond),
+                     frameAt(int(PlayerHud::kAutoHideDelay.count()) + 1000));
+    CHECK(scrubbing.visible());
+    CHECK(scrubbing.scrubbing());
+
+    PlayerHud sheet(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    sheet.setTrackModel(audioTracks(2));
+    focusControl(sheet, "player-hud-audio");
+    REQUIRE(press(sheet, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    sheet.update(playing("Movie", 60 * kSecond, 600 * kSecond),
+                 frameAt(int(PlayerHud::kAutoHideDelay.count()) + 1000));
+    CHECK(sheet.visible());
+    CHECK(sheet.trackMenu() != nullptr);
+}
+
+TEST_CASE("PlayerHud: a top layer owns focus and suppresses the chrome underneath") {
+    PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
+    hud.setTrackModel(audioTracks(3));
+    hud.setTrackModel(subtitleTracks(2, 0));
+    focusControl(hud, "player-hud-audio");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenTrackMenu);
+    REQUIRE(hud.trackMenu() != nullptr);
+    CHECK(hud.hasTopLayer());
+    CHECK(hud.topLayerName() == "audio");
+    CHECK(hud.activeFocusedId() == hud.trackMenu()->focusedId());
+    CHECK(hud.activeFocusedId() != "player-hud-audio");
+    // The chrome underneath has no lifted focus while the menu owns input.
+    const FrameTime settled = frameAt(200);
+    CHECK(hud.pose("player-hud-audio", settled).liftPx == 0.0f);
+    CHECK(press(hud, RemoteKey::Down).kind == Kind::None);
+    CHECK(hud.trackMenu()->pose(hud.trackMenu()->focusedId(), settled).liftPx > 0.0f);
+    // Keys go to the menu, not the suppressed HUD control.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK_FALSE(hud.hasTopLayer());
+    CHECK(hud.activeFocusedId() == "player-hud-audio");
 }

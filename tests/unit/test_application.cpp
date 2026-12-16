@@ -560,17 +560,24 @@ TEST_CASE("player Enter reaches HUD and transport") {
     app.step(kStart, kReady);
     CHECK(player.calls.back() == "resume");
     CHECK_FALSE(player.paused);
-    // Up past the skip-back control reaches the timeline and Right seeks
-    // through it.
+    // Up past the skip-back control reaches the timeline. Direction only
+    // updates the visible scrub preview; OK commits exactly one seek.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
     app.step(kStart, kReady);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Up, {}}).accepted);
     app.step(kStart, kReady);
     REQUIRE(app.hud()->focusedId() == "player-hud-track");
+    CHECK(player.seekTarget == -1);
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(player.seekTarget == -1); // preview only, no speculative seek
+    CHECK(app.hud()->scrubbing());
+    CHECK(app.hud()->scrubPreviewNs() == 70'000'000'000LL);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
     app.step(kStart, kReady);
     CHECK(player.calls.back() == "seek");
     CHECK(player.seekTarget == 70'000'000'000LL); // observed position + 10s step
+    CHECK_FALSE(app.hud()->scrubbing());
     // Back closes the chrome first, then leaves playback.
     REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Back, {}}).accepted);
     app.step(kStart, kReady);

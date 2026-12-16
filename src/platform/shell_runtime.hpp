@@ -308,6 +308,7 @@ private:
     std::atomic<bool> closing_{false};
     std::string sourcesPath_;
     media::SourcesModel sourcesModel_;
+    std::string homeStatus_;
     std::shared_ptr<const media::LibraryStore> library_;
     // The landing screen and the managed list both stay alive while another
     // route is on top, which is what keeps their focus where the viewer left it.
@@ -475,19 +476,27 @@ private:
     // for the previous screen.
     void enterRoute(std::string route);
     // The store a source mutation waits on: which command its committed answer
-    // finishes, where focus lands after an add, and any follow-up it owes.
+    // finishes, stable focus/target ids, and any follow-up it owes.
     struct PendingSource {
-        enum class After { None, SettleRecovery };
+        enum class After { None, SettleRecovery, SettleRemoval };
         std::uint64_t commandId = 0;
-        int focusRow = -1;
+        // Stable source id to focus after an add (never an old row index).
+        std::string focusSourceId;
         After after = After::None;
+        // Stable target of a recovery Retry/Remove confirmation.
+        std::string targetSourceId;
+        // An add submitted from the Add-source form: the form and its draft
+        // stay until the durable result lands, and a refusal keeps it open.
+        bool fromAddForm = false;
+        std::string addReturnRoute;
     };
+    // Command currently owning the add-source form, 0 when none is pending.
+    std::uint64_t activeAddCommandId_ = 0;
     // Admits one source mutation to the store (or, with no store bound, applies
     // it in memory as session-only). Frame thread; never writes.
-    void admitSource(CommandOp op, std::string uri, std::uint64_t commandId, int focusRow = -1,
-                     PendingSource::After after = PendingSource::After::None);
-    // Admits a re-read of the stored list (recovery retry).
-    void admitReload(std::uint64_t commandId);
+    void admitSource(CommandOp op, std::string uri, PendingSource pending);
+    // Admits a re-read of the stored list (recovery retry) for one stable row.
+    void admitReload(std::uint64_t commandId, std::string targetSourceId);
     // The store's answers for mutations admitted here: the visible list, the
     // status line and the command result change only here.
     void adoptSourceCommits(ui::FrameTime now);
@@ -498,9 +507,10 @@ private:
     // another thread reads it.
     void markAwaitingStore(std::uint64_t commandId);
     void clearAwaitingStore(std::uint64_t commandId);
-    // After a retry: close the recovery actions when the row is usable again,
-    // otherwise keep them (with the reason) reachable.
-    void settleRecovery();
+    // After a retry: close the recovery actions when the stable target is
+    // usable again, close/refuse when it disappeared, otherwise keep them (with
+    // the reason) reachable.
+    void settleRecovery(const std::string& targetSourceId, ui::FrameTime now);
     void finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
                        std::uint64_t generation);
     // Single admission FIFO: guarded by commandMutex_, drained front-first by

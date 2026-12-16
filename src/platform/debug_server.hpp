@@ -120,9 +120,15 @@ struct ChapterState {
 
 struct UiState {
     bool hudVisible = false;
-    // The overlay the player has open: "none", "chapters", "audio" or
-    // "subtitles". Null-equivalent states stay "none", never guessed.
+    // The overlay the player has open: "none", "chapters", "audio",
+    // "subtitles", "subtitle-options" or "recovery".
     std::string hudMenu = "none";
+    // The top input layer that actually owns keys/focus: "none", "hud",
+    // "chapters", "audio", "subtitles", "subtitle-options", "recovery",
+    // "resume" or "exit-confirm". Its focus is published in topLayerFocus (and
+    // focusedElement), never the suppressed layer underneath.
+    std::string topLayer = "none";
+    std::string topLayerFocus;
     std::optional<ChapterState> chapter; // null when the attempt has no chapters
 };
 

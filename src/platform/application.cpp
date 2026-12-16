@@ -2260,6 +2260,8 @@ void Application::refreshSnapshot() {
     snapshot_.playerOwnsSurface = phase_ == Phase::Probing || phase_ == Phase::Deciding ||
                                   phase_ == Phase::Playing || phase_ == Phase::Recovering;
     if (!snapshot_.playerOwnsSurface) return;
+    snapshot_.state.ui.topLayer = "none";
+    snapshot_.state.ui.topLayerFocus.clear();
     // The player owns the surface, so the elements of the screen underneath are
     // not what a device script can see or reach: publish the overlay's own tree.
     snapshot_.state.elements.clear();
@@ -2289,10 +2291,22 @@ void Application::refreshSnapshot() {
                                                           : "audio";
     if (recoverySheet_) {
         snapshot_.state.focusedElement = recoverySheet_->focusedId();
+        snapshot_.state.ui.topLayer = "recovery";
+        snapshot_.state.ui.topLayerFocus = recoverySheet_->focusedId();
     } else if (resumePrompt_) {
         snapshot_.state.focusedElement = resumePrompt_->focusedId();
+        snapshot_.state.ui.topLayer = "resume";
+        snapshot_.state.ui.topLayerFocus = resumePrompt_->focusedId();
+    } else if (hud_ && hud_->hasTopLayer()) {
+        snapshot_.state.focusedElement = hud_->activeFocusedId();
+        snapshot_.state.ui.topLayer = hud_->topLayerName();
+        snapshot_.state.ui.topLayerFocus = hud_->activeFocusedId();
+    } else if (hud_ && hud_->visible()) {
+        snapshot_.state.focusedElement = hud_->activeFocusedId();
+        snapshot_.state.ui.topLayer = "hud";
+        snapshot_.state.ui.topLayerFocus = snapshot_.state.focusedElement;
     } else {
-        snapshot_.state.focusedElement = hud_ && hud_->visible() ? hud_->focusedId() : std::string();
+        snapshot_.state.focusedElement.clear();
     }
 }
 
