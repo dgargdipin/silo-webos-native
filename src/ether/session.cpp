@@ -196,6 +196,117 @@ bool saveSettingsFile(const std::string& path, const EtherSettings& settings, st
     return false;
 }
 
+const char* settingsWriteOutcomeName(SettingsWriteOutcome outcome) {
+    switch (outcome) {
+        case SettingsWriteOutcome::Applied: return "applied";
+        case SettingsWriteOutcome::SessionOnly: return "session-only";
+        case SettingsWriteOutcome::DurabilityUncertain: return "durability-uncertain";
+        case SettingsWriteOutcome::Failed: return "failed";
+    }
+    return "failed";
+}
+
+namespace {
+
+SettingsWriteOutcome writeSettingsChecked(const std::string& path, const EtherSettings& settings,
+                                          std::string& error) {
+    error.clear();
+    if (path.empty()) {
+        error = "no durable state directory";
+        return SettingsWriteOutcome::SessionOnly;
+    }
+    // Never replace a settings document that could not be read/validated: the
+    // existing load failure must stay visible instead of being overwritten.
+    const media::StoreRead existing = media::readJsonStore(path);
+    if (existing.status != media::StoreStatus::Absent) {
+        if (existing.status != media::StoreStatus::Ok) {
+            error = std::string("refusing to overwrite unreadable Ether settings file: ") +
+                    (existing.error.empty() ? media::storeStatusName(existing.status) : existing.error);
+            return SettingsWriteOutcome::Failed;
+        }
+        const SettingsLoad parsed = settingsFromJson(existing.document);
+        if (!parsed.ok) {
+            error = "refusing to overwrite invalid Ether settings file: " + parsed.reason;
+            return SettingsWriteOutcome::Failed;
+        }
+    }
+    const media::StoreWrite write = media::writeJsonStoreAtomic(path, settingsToJson(settings));
+    if (write.status == media::StoreStatus::Ok) return SettingsWriteOutcome::Applied;
+    if (write.status == media::StoreStatus::DurabilityUncertain) {
+        error = write.error.empty() ? "ether settings directory barrier failed" : write.error;
+        return SettingsWriteOutcome::DurabilityUncertain;
+    }
+    error = write.error.empty() ? "ether settings write failed" : write.error;
+    return SettingsWriteOutcome::Failed;
+}
+
+} // namespace
+
+SettingsWriter::SettingsWriter(std::string path) : path_(std::move(path)) {
+    thread_ = std::thread([this] { run(); });
+}
+
+SettingsWriter::~SettingsWriter() {
+    requestStop();
+    if (thread_.joinable()) thread_.join();
+}
+
+std::uint64_t SettingsWriter::save(const EtherSettings& settings) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (shuttingDown_ || pending_.size() >= kMaxPending) return 0;
+    Request request;
+    request.id = nextId_++;
+    request.settings = settings;
+    const std::uint64_t id = request.id;
+    pending_.push_back(std::move(request));
+    cv_.notify_one();
+    return id;
+}
+
+std::optional<SettingsWriteResult> SettingsWriter::poll() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (results_.empty()) return std::nullopt;
+    SettingsWriteResult result = std::move(results_.front());
+    results_.pop_front();
+    return result;
+}
+
+void SettingsWriter::requestStop() {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        shuttingDown_ = true;
+    }
+    cv_.notify_all();
+}
+
+bool SettingsWriter::joinIfStopped() {
+    if (!exited_.load()) return false;
+    if (thread_.joinable()) thread_.join();
+    return true;
+}
+
+void SettingsWriter::run() {
+    for (;;) {
+        Request request;
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait(lock, [this] { return shuttingDown_ || !pending_.empty(); });
+            if (pending_.empty()) {
+                exited_.store(true);
+                return;
+            }
+            request = std::move(pending_.front());
+            pending_.pop_front();
+        }
+        SettingsWriteResult result;
+        result.id = request.id;
+        result.outcome = writeSettingsChecked(path_, request.settings, result.error);
+        std::lock_guard<std::mutex> lock(mutex_);
+        results_.push_back(std::move(result));
+        while (results_.size() > kMaxRetainedResults) results_.pop_front();
+    }
+}
+
 EtherSession::EtherSession(Transport transport, EtherSettings settings)
     : transport_(std::move(transport)) {
     applySettings(settings);

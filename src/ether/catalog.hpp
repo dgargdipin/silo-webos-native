@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <deque>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -112,6 +113,10 @@ public:
     std::string redacted(std::string_view text) const;
     std::string description() const;
     std::uint64_t revision() const;
+    // Session generation: incremented for every applied session/settings
+    // change (including a same-scope credential replacement). Every result
+    // names both this generation and its own request id.
+    std::uint64_t generation() const;
 
     // Enqueues one documented request. Returns 0 when unconfigured or the
     // queue is full; the status then says why.
@@ -142,6 +147,9 @@ private:
         bool haveHome = false;
         std::size_t homeCount = 0;
         std::map<std::string, ItemDetail> details;
+        bool capabilitiesKnown = false;
+        HomeCapabilities capabilities;
+        bool sectionItemLimitUnsupported = false;
     };
 
     void run();
@@ -155,13 +163,16 @@ private:
     std::condition_variable cv_;
     std::deque<Request> pending_;
     std::deque<CatalogueResult> results_;
-    std::map<std::string, ScopeCache> caches_;
+    // Immutable per-scope snapshots: the worker copies outside the lock and
+    // swaps the shared_ptr under it, so frame-thread reads never copy or parse
+    // a catalogue document while holding the mutex.
+    std::map<std::string, std::shared_ptr<const ScopeCache>> caches_;
     EtherSession session_;
     CatalogueScope scope_ = CatalogueScope::localOnlyScope();
     CatalogueStatus status_;
     std::uint64_t generation_ = 1;
     std::uint64_t nextRequestId_ = 1;
-    std::uint64_t revision_ = 0;
+    std::atomic<std::uint64_t> revision_{0};
     std::uint64_t activeRequestId_ = 0;
     std::set<std::uint64_t> cancelled_;
     std::stop_source activeStop_;

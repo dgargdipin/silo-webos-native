@@ -32,6 +32,8 @@ enum class HttpError {
     TooManyRedirects,
     Transport,        // DNS/TCP/TLS failure, or a build without libcurl
     Status,           // the server answered non-2xx; branch on `problem`
+    InvalidUrl,       // malformed URL or unsupported scheme/userinfo
+    UnsafeRedirect,   // downgrade, cross-origin or malformed redirect
 };
 
 // The two response families of docs/ether/api.md §8, keyed by status so a
@@ -86,9 +88,31 @@ struct HttpResponse {
     bool ok() const { return error == HttpError::Ok; }
 };
 
+// Parsed absolute http(s) URL used by the redirect policy. `port` is the
+// effective port (default 80/443); `pathAndQuery` excludes any fragment.
+struct ParsedHttpUrl {
+    std::string scheme; // lowercase "http" or "https"
+    std::string host;   // lowercase host without brackets
+    int port = 0;       // effective port
+    std::string pathAndQuery;
+};
+
+// Refuses malformed URLs, unsafe schemes and userinfo. Callers validate the
+// initial request URL; redirects also go through redirectTargetAllowed().
+bool parseHttpUrl(const std::string& url, ParsedHttpUrl& out, std::string& error);
+
+// Strict redirect policy: only the same host is ever followed, HTTPS never
+// downgrades to HTTP, and the sole cross-scheme hop allowed is HTTP -> HTTPS
+// to the same host on the same port (or the default 80 -> 443 upgrade). All
+// cross-origin redirects are refused, so Authorization and custom headers can
+// never be forwarded to another origin.
+bool redirectTargetAllowed(const ParsedHttpUrl& from, const ParsedHttpUrl& to,
+                           std::string& error);
+
 // Blocking. `cancel` may be triggered from any thread through its stop_source;
 // an in-flight transfer then ends within about a second. TLS certificate
-// verification is never disabled and only http/https is followed.
+// verification is never disabled; redirects are followed manually under the
+// policy above, and only http/https URLs are sent.
 HttpResponse perform(const HttpRequest& request, const HttpLimits& limits = {}, std::stop_token cancel = {});
 
 } // namespace ether

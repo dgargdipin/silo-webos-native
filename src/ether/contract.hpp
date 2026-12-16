@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,6 +51,16 @@ struct AuthSession {
     AuthUser user;
 };
 
+// GET /api/v2/home/capabilities (api.md §5.1): advertised row limits.
+struct HomeCapabilities {
+    std::string state;
+    bool allowed = false;
+    int sectionItemLimitMax = 0;
+    int rowItemLimitMax = 0;
+    int includeItemsMax = 0;
+    bool collectionRows = false;
+};
+
 // GET /api/v2/playback/capabilities.
 struct PlaybackCapabilities {
     std::string revision; // "ether-playback-v3"
@@ -59,6 +70,15 @@ struct PlaybackCapabilities {
     std::vector<int> protocolVersions;
     std::vector<std::string> features;
     std::vector<std::string> deliveries;
+    // Additive optional direct_play_grants: {revision: <int>}. Absent for
+    // legacy servers; present with revision != 1 means grants are unsupported,
+    // never a reason to fall back to playback/start.
+    std::optional<int64_t> directPlayGrantsRevision;
+
+    // True only when the complete frozen v1 grant negotiation is present:
+    // ether-playback-v3, allowed, installation identity, protocol 3,
+    // ether_direct_play_grants_v1 and direct_play_grants.revision == 1.
+    bool supportsDirectPlayGrants() const;
 };
 
 // One card of a Home or library row.
@@ -74,6 +94,19 @@ struct TitleCard {
     std::string backdropUrl;
     std::string logoUrl;
     std::string stillUrl;
+    // Optional rich metadata (P0-5). Absent members read as empty/zero; a
+    // present member of the wrong JSON type refuses the whole document.
+    std::string seriesId;
+    std::string seriesTitle;
+    int seasonNumber = 0;
+    int episodeNumber = 0;
+    std::vector<std::string> genres;
+    std::string contentRating;
+    double ratingImdb = 0;
+    double ratingTmdb = 0;
+    std::string itemSource;
+    std::vector<std::string> overlaySummary;
+    std::string progressUpdatedAt;
     bool played = false;
     bool inProgress = false;
     double positionSeconds = 0;
@@ -86,6 +119,8 @@ struct HomeSection {
     std::string sectionType;
     bool featured = false;
     int itemLimit = 0;
+    int totalCount = 0;
+    bool hasMore = false;
     std::vector<TitleCard> items;
 };
 
@@ -115,6 +150,10 @@ struct ItemDetail {
     std::string type;
     std::string overview;
     int year = 0;
+    int runtimeMinutes = 0;
+    std::vector<std::string> genres;
+    std::string contentRating;
+    std::string releaseDate;
     std::vector<MediaVersion> versions;
     bool played = false;
     bool inProgress = false;
@@ -184,6 +223,7 @@ struct ApiProblem {
 };
 
 Parsed<AuthSession> parseAuthSession(const std::string& body);
+Parsed<HomeCapabilities> parseHomeCapabilities(const std::string& body);
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body);
 Parsed<HomePage> parseHomePage(const std::string& body);
 Parsed<ItemDetail> parseItemDetail(const std::string& body);

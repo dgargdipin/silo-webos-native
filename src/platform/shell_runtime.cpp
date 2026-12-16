@@ -240,8 +240,24 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
 
 void ShellRuntime::setEtherSession(ether::EtherSession session) {
     if (!catalogue_) catalogue_ = std::make_unique<ether::CatalogueService>();
+    const std::string staleDetailId = etherDetailContentId_;
+    const bool wasShowingEtherDetail =
+        route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
+        detailItemId_ == staleDetailId;
     etherSettings_ = session.settings();
     catalogue_->applySession(std::move(session));
+    // A new session generation fences every old-scope/credential Detail result
+    // and clears the stale Detail tracking (never leave old-scope metadata on
+    // screen under the new connection).
+    cancelEtherDetailRequest();
+    clearEtherDetailTracking();
+    if (wasShowingEtherDetail) {
+        detailScreen_.reset();
+        detailItemId_.clear();
+        detailVersions_.clear();
+        detailSources_.clear();
+        enterRoute(detailReturnRoute_);
+    }
     lastCatalogueRevision_ = 0; // force the next step/frame to rebuild
     const ui::FrameTime now = std::chrono::steady_clock::now();
     refreshHome(now);
@@ -253,6 +269,53 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
 void ShellRuntime::setEtherSettingsSink(
     std::function<void(const ether::EtherSettings&)> sink) {
     etherSettingsSink_ = std::move(sink);
+}
+
+void ShellRuntime::setEtherSettingsPersistence(std::string path) {
+    settingsPersistenceConfigured_ = true;
+    settingsWriter_ = std::make_unique<ether::SettingsWriter>(std::move(path));
+    activeSettingsSaveId_ = 0;
+    settingsSavePending_ = false;
+    pendingEtherSettings_ = {};
+    settingsSaveState_ = EtherSettingsSaveState::Idle;
+    settingsSaveError_.clear();
+}
+
+EtherSettingsSaveStatus ShellRuntime::etherSettingsSaveStatus() const {
+    return EtherSettingsSaveStatus{settingsSaveState_, settingsSaveError_};
+}
+
+std::string ShellRuntime::etherSettingsSaveText() const {
+    const auto sanitize = [this](std::string text) {
+        for (const std::string* secret : {&etherSettings_.token, &pendingEtherSettings_.token}) {
+            if (secret->empty()) continue;
+            std::size_t at = 0;
+            while ((at = text.find(*secret, at)) != std::string::npos) {
+                text.replace(at, secret->size(), "***");
+                at += 3;
+            }
+        }
+        return media::redactText(text);
+    };
+    switch (settingsSaveState_) {
+        case EtherSettingsSaveState::Idle:
+            return {};
+        case EtherSettingsSaveState::Saving:
+            return "Saving Ether settings...";
+        case EtherSettingsSaveState::Saved:
+            return "Ether settings saved";
+        case EtherSettingsSaveState::Failed:
+            return "Ether settings not saved: " +
+                   sanitize(settingsSaveError_.empty() ? std::string("write failed")
+                                                       : settingsSaveError_);
+        case EtherSettingsSaveState::SessionOnly:
+            return "Ether settings applied for this session only (not saved): " +
+                   sanitize(settingsSaveError_.empty() ? std::string("no durable state directory")
+                                                       : settingsSaveError_);
+        case EtherSettingsSaveState::DurabilityUncertain:
+            return "Ether settings may not be durable: " + sanitize(settingsSaveError_);
+    }
+    return {};
 }
 
 std::string ShellRuntime::etherProfileScope() const {
@@ -354,6 +417,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // order; drop server watch-state rows (ruling 12) and never label a server
     // row Continue Watching. Deduplication is per row only (P0-4).
     model.etherStatus = catalogueStatusText();
+    model.etherSaveStatus = etherSettingsSaveText();
     if (catalogue_) {
         if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
             for (const ether::HomeSection& section : page->sections) {
@@ -378,6 +442,12 @@ ui::HomeModel ShellRuntime::homeModel() const {
                     card.backdropUrl = item.backdropUrl;
                     card.logoUrl = item.logoUrl;
                     card.stillUrl = item.stillUrl;
+                    if (!item.seriesTitle.empty()) card.seriesLabel = item.seriesTitle;
+                    if (item.seasonNumber > 0 && item.episodeNumber > 0) {
+                        if (!card.seriesLabel.empty()) card.seriesLabel += " ";
+                        card.seriesLabel += "S" + std::to_string(item.seasonNumber) + " E" +
+                                            std::to_string(item.episodeNumber);
+                    }
                     card.positionSeconds = static_cast<int>(item.positionSeconds);
                     card.durationSeconds = static_cast<int>(item.durationSeconds);
                     if (item.durationSeconds > 0 && item.positionSeconds > 0)
@@ -499,22 +569,117 @@ void ShellRuntime::openEtherSettings() {
 
 void ShellRuntime::applyEtherSettings(const ether::EtherSettings& submitted) {
     ether::EtherSettings next = etherSettings_;
+    const ether::SettingsCheck previousCheck = ether::checkSettings(next);
     next.baseUrl = submitted.baseUrl;
     next.token = submitted.token;
     if (submitted.baseUrl.empty()) next.token.clear();
-    etherSettings_ = next;
-    if (catalogue_) catalogue_->applySettings(etherSettings_);
-    lastCatalogueRevision_ = 0;
+    const ether::SettingsCheck nextCheck = ether::checkSettings(next);
+    if (previousCheck.ok && nextCheck.ok &&
+        previousCheck.normalizedBaseUrl != nextCheck.normalizedBaseUrl) {
+        // A different server never reuses another server's persisted scope ids
+        // (server/account/profile), or a cached profile could cross origins.
+        next.serverId.clear();
+        next.accountId.clear();
+        next.profileId.clear();
+    }
+    const ui::FrameTime now = std::chrono::steady_clock::now();
+    if (settingsPersistenceConfigured_) {
+        // Never write settings on the frame thread: enqueue the bounded atomic
+        // writer and publish a visible pending state until its result lands.
+        const std::uint64_t id = settingsWriter_ ? settingsWriter_->save(next) : 0;
+        pendingEtherSettings_ = next;
+        if (id == 0) {
+            activeSettingsSaveId_ = 0;
+            settingsSavePending_ = false;
+            settingsSaveState_ = EtherSettingsSaveState::Failed;
+            settingsSaveError_ = "Ether settings save queue is full";
+        } else {
+            activeSettingsSaveId_ = id;
+            settingsSavePending_ = true;
+            settingsSaveState_ = EtherSettingsSaveState::Saving;
+            settingsSaveError_.clear();
+        }
+        refreshHome(now);
+        invalidateChrome();
+        return;
+    }
+    // Legacy synchronous callback path (tests or an embedding without a
+    // durable state directory). The production main.cpp binds persistence.
+    applyEtherSettingsNow(next);
+}
+
+void ShellRuntime::cancelEtherDetailRequest() {
+    if (catalogue_ && etherDetailRequestId_ != 0) {
+        catalogue_->cancel(etherDetailRequestId_);
+    }
     etherDetailRequestId_ = 0;
+}
+
+void ShellRuntime::clearEtherDetailTracking() {
+    etherDetailContentId_.clear();
     etherDetailState_ = ether::CatalogueState::Unconfigured;
     etherDetailReasonCode_ = "unconfigured";
     etherDetailReason_.clear();
+}
+
+void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
+    const std::string staleDetailId = etherDetailContentId_;
+    const bool wasShowingEtherDetail =
+        route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
+        detailItemId_ == staleDetailId;
+    etherSettings_ = next;
+    cancelEtherDetailRequest();
+    if (catalogue_) catalogue_->applySettings(etherSettings_);
+    clearEtherDetailTracking();
+    lastCatalogueRevision_ = 0;
+    if (wasShowingEtherDetail) {
+        detailScreen_.reset();
+        detailItemId_.clear();
+        detailVersions_.clear();
+        detailSources_.clear();
+        enterRoute(detailReturnRoute_);
+    }
     if (etherSettingsSink_) etherSettingsSink_(etherSettings_);
     const ui::FrameTime now = std::chrono::steady_clock::now();
     refreshHome(now);
     refreshSearch();
     if (detailScreen_) refreshDetail(now);
     invalidateChrome();
+}
+
+void ShellRuntime::applyEtherSettingsSaveUpdates(ui::FrameTime now) {
+    if (!settingsWriter_) return;
+    while (std::optional<ether::SettingsWriteResult> result = settingsWriter_->poll()) {
+        if (!settingsSavePending_ || result->id != activeSettingsSaveId_) continue;
+        settingsSavePending_ = false;
+        activeSettingsSaveId_ = 0;
+        const ether::EtherSettings applied = pendingEtherSettings_;
+        pendingEtherSettings_ = {};
+        switch (result->outcome) {
+            case ether::SettingsWriteOutcome::Applied:
+                settingsSaveState_ = EtherSettingsSaveState::Saved;
+                settingsSaveError_.clear();
+                applyEtherSettingsNow(applied);
+                break;
+            case ether::SettingsWriteOutcome::SessionOnly:
+                settingsSaveState_ = EtherSettingsSaveState::SessionOnly;
+                settingsSaveError_ = result->error;
+                applyEtherSettingsNow(applied);
+                break;
+            case ether::SettingsWriteOutcome::DurabilityUncertain:
+                settingsSaveState_ = EtherSettingsSaveState::DurabilityUncertain;
+                settingsSaveError_ = result->error;
+                applyEtherSettingsNow(applied);
+                break;
+            case ether::SettingsWriteOutcome::Failed:
+                settingsSaveState_ = EtherSettingsSaveState::Failed;
+                settingsSaveError_ = result->error.empty() ? "ether settings write failed"
+                                                           : result->error;
+                refreshHome(now);
+                invalidateChrome();
+                break;
+        }
+    }
 }
 
 bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
@@ -1015,10 +1180,7 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     if (!catalogue_) return false;
     const bool catalogueItem = isCatalogueItem(itemId);
-    if (catalogue_ && etherDetailRequestId_ != 0) {
-        catalogue_->cancel(etherDetailRequestId_);
-        etherDetailRequestId_ = 0;
-    }
+    cancelEtherDetailRequest();
     if (catalogueItem) {
         etherDetailContentId_ = itemId;
         if (catalogue_->cachedDetail(itemId).has_value()) {
@@ -1031,10 +1193,7 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
             etherDetailReason_.clear();
         }
     } else {
-        etherDetailContentId_.clear();
-        etherDetailState_ = ether::CatalogueState::Unconfigured;
-        etherDetailReasonCode_ = "unconfigured";
-        etherDetailReason_.clear();
+        clearEtherDetailTracking();
     }
     std::optional<DetailBuild> built = buildDetail(itemId);
     if (!built) return false;
@@ -1064,10 +1223,20 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
     if (!catalogue_) return;
     bool changed = false;
     const std::string currentScope = catalogue_->scope().key();
+    const std::uint64_t currentGeneration = catalogue_->generation();
     while (std::optional<ether::CatalogueResult> result = catalogue_->poll()) {
-        if (result->scopeKey != currentScope) continue; // another scope never lands here
+        // Both the scope key and session generation must match, so a same-scope
+        // credential replacement cannot let an old result land.
+        if (result->scopeKey != currentScope || result->generation != currentGeneration)
+            continue;
         if (result->kind == ether::CatalogueRequestKind::Detail) {
-            if (result->contentId != etherDetailContentId_) continue;
+            // A Detail result belongs to the exact request id still awaited
+            // for the current catalogue item.
+            if (etherDetailRequestId_ == 0 ||
+                result->requestId != etherDetailRequestId_ ||
+                result->contentId != etherDetailContentId_)
+                continue;
+            etherDetailRequestId_ = 0;
             etherDetailState_ = result->state;
             etherDetailReasonCode_ = result->reasonCode;
             etherDetailReason_ = result->reason;
@@ -1344,14 +1513,19 @@ void ShellRuntime::stopAcceptingCommands() { closing_.store(true); }
 void ShellRuntime::requestNetworkStop() {
     closing_.store(true);
     if (catalogue_) catalogue_->requestStop();
+    if (settingsWriter_) settingsWriter_->requestStop();
 }
 
 bool ShellRuntime::shutdownSettled() const {
-    return !catalogue_ || catalogue_->stopped();
+    return (!catalogue_ || catalogue_->stopped()) &&
+           (!settingsWriter_ || settingsWriter_->stopped());
 }
 
 bool ShellRuntime::joinShutdownIfStopped() {
-    return !catalogue_ || catalogue_->joinIfStopped();
+    bool done = true;
+    if (catalogue_ && !catalogue_->joinIfStopped()) done = false;
+    if (settingsWriter_ && !settingsWriter_->joinIfStopped()) done = false;
+    return done;
 }
 
 std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
@@ -1596,10 +1770,8 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
                         pendingOpen_.reset();
-                        if (catalogue_ && etherDetailRequestId_ != 0) {
-                            catalogue_->cancel(etherDetailRequestId_);
-                            etherDetailRequestId_ = 0;
-                        }
+                        cancelEtherDetailRequest();
+                        clearEtherDetailTracking();
                         enterRoute(detailReturnRoute_);
                         if (isRootRoute()) topBarFocused_ = false;
                         invalidateChrome();
@@ -1765,6 +1937,7 @@ void ShellRuntime::step(ui::FrameTime now) {
     // A source mutation's result is the store's, not this thread's guess: adopt
     // whatever the worker committed before this frame's commands run.
     adoptSourceCommits(now);
+    applyEtherSettingsSaveUpdates(now);
     applyCatalogueUpdates(now);
     // Bounded per-frame work. Each command leaves the queue under the mutex and
     // is applied without it (callbacks may call back into the runtime); work
@@ -1822,6 +1995,17 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
                 {"count", status.count},
                 {"scopeKey", status.scope.key()},
             };
+            const char* saveState = "idle";
+            switch (settingsSaveState_) {
+                case EtherSettingsSaveState::Idle: saveState = "idle"; break;
+                case EtherSettingsSaveState::Saving: saveState = "saving"; break;
+                case EtherSettingsSaveState::Saved: saveState = "saved"; break;
+                case EtherSettingsSaveState::Failed: saveState = "failed"; break;
+                case EtherSettingsSaveState::SessionOnly: saveState = "session-only"; break;
+                case EtherSettingsSaveState::DurabilityUncertain:
+                    saveState = "durability-uncertain"; break;
+            }
+            node["settingsSave"] = {{"state", saveState}, {"error", settingsSaveError_}};
             if (!etherDetailContentId_.empty()) {
                 node["detail"] = {{"contentId", etherDetailContentId_},
                                   {"state", ether::catalogueStateName(etherDetailState_)},
