@@ -2422,3 +2422,146 @@ TEST_CASE("p0-7 Detail offers Resume only for an offerable checkpoint and keeps 
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }
+
+
+TEST_CASE("m3 armed removal cannot retarget when an earlier row disappears") {
+    namespace fs = std::filesystem;
+    const std::string a = "/nonexistent/silo-arm-a.mkv";
+    const std::string b = "/nonexistent/silo-arm-b.mkv";
+    const std::string c = "http://host/c.mkv";
+    const std::string seeded = "{\"version\":1,\"sources\":[{\"uri\":\"" + a +
+                               "\"},{\"uri\":\"" + b + "\"},{\"uri\":\"" + c + "\"}],\"selected\":1}";
+    const ui::FrameTime t0{};
+    BoundSources bound("arm-shift", seeded);
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
+    openSources(rt, t0);
+    REQUIRE(rt.focusedId() == "source-1");
+    // Arm recovery on the second row (b). It is unavailable.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == std::string(ui::SourcesScreen::kRetryId));
+    REQUIRE(ui::findElement(rt.root(), ui::SourcesScreen::kRemoveId) != nullptr);
+
+    // Remove the earlier row a through the committed store; the armed action
+    // stays bound to b, which shifts to row 0. c is now row 1.
+    CHECK(mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, a, t0) ==
+          platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.focusedId() == std::string(ui::SourcesScreen::kRetryId));
+    CHECK(ui::findElement(rt.root(), "source-0")->text.find("b.mkv") != std::string::npos);
+
+    // Choose Remove on the still-armed confirmation: it deletes b, not c.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == std::string(ui::SourcesScreen::kRemoveId));
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    media::SourcesModel reloaded;
+    std::string error;
+    REQUIRE(reloaded.load(bound.sourcesPath(), error));
+    REQUIRE(reloaded.sources().size() == 1);
+    CHECK(reloaded.sources()[0].uri == c);
+    CHECK(ui::findElement(rt.root(), "source-0") != nullptr);
+    CHECK(ui::findElement(rt.root(), "source-0")->text == c);
+}
+
+TEST_CASE("m3 a refused source add keeps the form, draft and reason on Home origin") {
+    namespace fs = std::filesystem;
+    const ui::FrameTime t0{};
+    BoundSources bound("add-form-fail");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
+    REQUIRE(rt.route() == "home");
+    REQUIRE(rt.focusedId() == std::string(ui::HomeScreen::kAddCardId));
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "add-source");
+
+    // Type "/a": syntactically a valid absolute path, but the store rejects it
+    // because no such file exists. Remote-only scan over the text grid.
+    const auto pressKey = [&](ui::RemoteKey key) {
+        REQUIRE(rt.enqueue(key));
+        rt.step(t0);
+    };
+    const auto focusKey = [&](const std::string& id) {
+        for (int i = 0; i < 6; ++i) pressKey(ui::RemoteKey::Up);
+        for (int row = 0; row < 3; ++row) {
+            for (int c = 0; c < ui::TextEntry::kColumns; ++c) pressKey(ui::RemoteKey::Left);
+            for (int col = 0; col < ui::TextEntry::kColumns; ++col) {
+                if (rt.focusedId() == id) return true;
+                pressKey(ui::RemoteKey::Right);
+            }
+            if (row + 1 < 3) pressKey(ui::RemoteKey::Down);
+        }
+        return rt.focusedId() == id;
+    };
+    const auto typeChar = [&](char c) {
+        const std::string id = std::string("text-entry-key-") + c;
+        const std::string toggle = (c >= 'a' && c <= 'z') ? "text-entry-key-shift"
+                                                          : "text-entry-key-symbols";
+        for (int i = 0; i < 3 && ui::findElement(rt.root(), id) == nullptr; ++i) {
+            REQUIRE(focusKey(toggle));
+            pressKey(ui::RemoteKey::Enter);
+        }
+        REQUIRE(ui::findElement(rt.root(), id) != nullptr);
+        REQUIRE(focusKey(id));
+        pressKey(ui::RemoteKey::Enter);
+    };
+    typeChar('/');
+    typeChar('a');
+    for (int i = 0; i < 5 && rt.focusedId() != "add-source-save"; ++i)
+        pressKey(ui::RemoteKey::Down);
+    REQUIRE(rt.focusedId() == "add-source-save");
+    const std::string before = ui::findElement(rt.root(), "text-entry-value")->text;
+
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Rejected);
+    // The invoker form is still on screen, the typed draft is intact, and the
+    // failure reason is legible without leaving the exact invoker.
+    CHECK(rt.route() == "add-source");
+    REQUIRE(ui::findElement(rt.root(), "text-entry-value") != nullptr);
+    CHECK(ui::findElement(rt.root(), "text-entry-value")->text == before);
+    CHECK(before.find("/a") != std::string::npos);
+    REQUIRE(ui::findElement(rt.root(), "add-source-status") != nullptr);
+    CHECK(ui::findElement(rt.root(), "add-source-status")->text.find("Could not add") !=
+          std::string::npos);
+    CHECK(ui::findElement(rt.root(), "add-source-status")->text.find("not available") !=
+          std::string::npos);
+    CHECK(rt.focusedId() == "add-source-save");
+}
+
+TEST_CASE("m3 stale Detail does not offer a source removed by a newer commit") {
+    const ui::FrameTime t0{};
+    const std::string gone = "http://host/gone.mkv";
+    const std::string kept = "http://host/kept.mkv";
+    BoundSources bound("detail-stale",
+                       "{\"version\":1,\"sources\":[{\"uri\":\"" + gone +
+                           "\"},{\"uri\":\"" + kept + "\"}],\"selected\":1}");
+    platform::ShellRuntime rt(t0, bound.sourcesPath());
+    bound.bind(rt);
+    REQUIRE(rt.route() == "home");
+    // Recently Added is newest first: kept is card 0, gone is card 1.
+    REQUIRE(rt.focusedId() == "home-ra-0");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Right));
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == "home-ra-1");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(ui::findElement(rt.root(), "version-row-0") != nullptr);
+    REQUIRE(ui::findElement(rt.root(), "detail-play") != nullptr);
+
+    // The source this Detail describes is removed while the route stays open.
+    REQUIRE(mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, gone, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.route() == "detail");
+    REQUIRE(ui::findElement(rt.root(), "version-row-0") == nullptr);
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    REQUIRE(ui::findElement(rt.root(), "detail-resume") != nullptr);
+    CHECK(ui::findElement(rt.root(), "detail-resume")->text.find("no longer saved") !=
+          std::string::npos);
+    // Enter cannot play the removed source.
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+}

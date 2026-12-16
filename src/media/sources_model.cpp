@@ -186,6 +186,18 @@ bool SourcesModel::remove(const std::string& uri) {
     return true;
 }
 
+bool SourcesModel::removeById(const std::string& sourceId) {
+    if (sourceId.empty()) return false;
+    const auto it = std::find_if(sources_.begin(), sources_.end(), [&](const MediaSource& s) {
+        const std::string id = s.sourceId.empty() ? sourceIdFor(s.uri) : s.sourceId;
+        return id == sourceId;
+    });
+    if (it == sources_.end()) return false;
+    sources_.erase(it);
+    select(selected_); // re-clamp after removal
+    return true;
+}
+
 const MediaSource* SourcesModel::selected() const {
     if (selected_ < 0 || selected_ >= (int)sources_.size()) return nullptr;
     return &sources_[selected_];

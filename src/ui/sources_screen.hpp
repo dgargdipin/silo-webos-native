@@ -37,8 +37,13 @@ public:
     // the model selection is kept equal to it on every move.
     int focusedIndex() const;
     // Row whose recovery actions are open, -1 when the actions are closed.
-    int recoveryIndex() const { return recoveryIndex_; }
-    // Closes the recovery actions and returns focus to that row.
+    // Computed from the stable source id, never remembered as an index: an
+    // earlier row disappearing cannot retarget the confirmation.
+    int recoveryIndex() const;
+    // Stable id of the source the recovery actions were armed on, empty when
+    // closed.
+    const std::string& recoverySourceId() const { return recoverySourceId_; }
+    // Closes the recovery actions and returns focus to that source's row.
     void closeRecovery(FrameTime now);
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
     // Rebuild rows after the model changes (keeps focus when possible).
@@ -67,7 +72,8 @@ private:
     FocusController focus_;
     FocusAnimator animator_;
     int windowStart_ = 0;
-    int recoveryIndex_ = -1;
+    std::string recoverySourceId_;
+    std::string focusedSourceId_;
     bool reserveTopBar_ = false;
 };
 

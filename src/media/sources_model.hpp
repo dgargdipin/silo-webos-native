@@ -52,6 +52,9 @@ public:
     // and overflow. Returns false with a reason.
     bool add(const std::string& uri, std::string& error);
     bool remove(const std::string& uri);
+    // Remove by opaque stable source id (a digest of the exact URI), never by
+    // row index or a redacted label.
+    bool removeById(const std::string& sourceId);
 
     const std::vector<MediaSource>& sources() const { return sources_; }
     int selectedIndex() const { return selected_; }

@@ -491,15 +491,41 @@ void StateWorker::executeAddSource(const std::string& uri, StateResult& out) {
 void StateWorker::executeRemoveSource(const std::string& key, StateResult& out) {
     if (sourcesUnavailable(out)) return;
     auto candidate = std::make_shared<SourcesModel>(*sources_);
-    std::string matchedUri;
-    for (const MediaSource& source : candidate->sources()) {
-        if (source.uri == key ||
-            (!key.empty() && (source.versionId == key || source.resourceIdentity == key))) {
-            matchedUri = source.uri;
-            break;
+    // Prefer the opaque stable source id, then the exact saved URI, then legacy
+    // version/resource aliases. An index is never a target; a missing id is
+    // refused rather than deleting whichever source occupies a row now.
+    const MediaSource* matched = nullptr;
+    if (!key.empty()) {
+        for (const MediaSource& source : candidate->sources()) {
+            const std::string id = source.sourceId.empty() ? sourceIdFor(source.uri)
+                                                           : source.sourceId;
+            if (id == key) {
+                matched = &source;
+                break;
+            }
         }
     }
-    if (matchedUri.empty() || !candidate->remove(matchedUri)) {
+    if (matched == nullptr) {
+        for (const MediaSource& source : candidate->sources()) {
+            if (source.uri == SourceResolver::normalizeScheme(key)) {
+                matched = &source;
+                break;
+            }
+        }
+    }
+    if (matched == nullptr && !key.empty()) {
+        for (const MediaSource& source : candidate->sources()) {
+            if (source.versionId == key || source.resourceIdentity == key) {
+                matched = &source;
+                break;
+            }
+        }
+    }
+    const std::string matchedId =
+        matched != nullptr
+            ? (matched->sourceId.empty() ? sourceIdFor(matched->uri) : matched->sourceId)
+            : std::string();
+    if (matched == nullptr || !candidate->removeById(matchedId)) {
         reject(out, StoreStatus::Ok, "no such source: " + redactText(key));
         return;
     }

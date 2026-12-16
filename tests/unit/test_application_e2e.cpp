@@ -414,15 +414,19 @@ public:
     // The HUD's transport: Enter on the focused play button.
     void togglePause() { key(ui::RemoteKey::Enter); }
 
-    // Up past the transport controls onto the timeline, Right for the HUD's
-    // 10 s step: the ordinary seek.
+    // Up past the transport controls onto the timeline, arm the explicit
+    // scrub preview, step Right once and commit with OK: exactly one seek.
     void seekForward() {
         for (int i = 0; i < 10 && focus() != "player-hud-track"; ++i) {
             key(ui::RemoteKey::Up);
             frame();
         }
         REQUIRE(focus() == "player-hud-track");
-        key(ui::RemoteKey::Right);
+        key(ui::RemoteKey::Enter); // arm preview
+        frame();
+        key(ui::RemoteKey::Right); // local preview target only
+        frame();
+        key(ui::RemoteKey::Enter); // commit one seek
     }
 
     // Back while the chrome is up hides it.

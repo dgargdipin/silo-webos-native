@@ -105,6 +105,10 @@ public:
     // Idle time after which the chrome hides itself. The caller drives it with
     // the FrameTime it hands to update(); no clock is read here.
     static constexpr std::chrono::milliseconds kAutoHideDelay{5000};
+    // Visible local scrub preview: a marker on the rail and a target label.
+    // Neither is a focus target nor a media command until OK commits it.
+    static constexpr std::string_view kScrubMarkerId = "player-hud-scrub-marker";
+    static constexpr std::string_view kScrubPreviewId = "player-hud-scrub-preview";
 
     // Starts revealed, so playback opens with chrome and hides it after the
     // idle deadline.
@@ -115,7 +119,21 @@ public:
     // the focus graph and shown even when the bottom chrome is hidden.
     const Element& bufferingNotice() const { return bufferingNotice_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
+    // The top layer that owns input and the one focus it exposes, or the HUD
+    // control when no overlay is open. The underlying HUD focus is suppressed
+    // while a sheet/track menu/options/chapter menu is on top.
+    bool hasTopLayer() const;
+    std::string topLayerName() const;
+    std::string activeFocusedId() const;
+    std::string underlyingFocusedId() const;
     bool visible() const { return visible_; }
+    // Explicit scrub preview: armed on the focused timeline, stepped locally
+    // by Left/Right with no media command, committed exactly once by OK, and
+    // discarded by Back. No SeekRelative is emitted while arming/previewing.
+    bool scrubbing() const { return scrubActive_; }
+    std::optional<std::int64_t> scrubPreviewNs() const {
+        return scrubActive_ ? scrubPreview_ : std::nullopt;
+    }
     // The open chapter list, or null. The caller paints it over the HUD.
     const ChapterMenu* chapterMenu() const { return menu_ ? &*menu_ : nullptr; }
     // The open track menu, or null. appendTo() paints it over the chrome, so a
@@ -125,7 +143,7 @@ public:
     const SubtitleOptions* subtitleOptions() const {
         return subtitleOptionsOpen_ && subtitleOptions_ ? &*subtitleOptions_ : nullptr;
     }
-    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+    FocusPose pose(std::string_view id, FrameTime now) const;
 
     // Replaces the model and hides the HUD once it has been idle for
     // kAutoHideDelay. Only keys count as activity, so a per-frame update of an
@@ -195,6 +213,10 @@ private:
     bool structuralChange(const HudPlaybackState& state) const;
     void updateClockLabels();
     void updateProgress();
+    bool beginScrub();
+    void clearScrub();
+    void updateScrubPreview(bool forward);
+    void updateScrubElements();
 
     HudPlaybackState state_;
     std::shared_ptr<const player::ChapterNavigation> chapters_;
@@ -228,6 +250,10 @@ private:
     // only when the drawn digits change.
     std::int64_t drawnRemainingSecond_ = -1;
     bool visible_ = true;
+    // Local preview target while scrub mode is armed; never sent as a seek
+    // until OK commits it.
+    bool scrubActive_ = false;
+    std::optional<std::int64_t> scrubPreview_;
 };
 
 } // namespace ui

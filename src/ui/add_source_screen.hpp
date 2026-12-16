@@ -29,6 +29,11 @@ public:
     const std::string& focusedId() const;
 
     Result handleKey(RemoteKey key, FrameTime now);
+    // Result of an asynchronous submit owned by the caller (saving, refused,
+    // session-only). Shown inline without clearing the typed value.
+    void setStatus(const std::string& text);
+    const std::string& status() const { return status_; }
+    const std::string& draft() const { return entry_.value(); }
 
 private:
     enum class Area { Grid, Actions };
@@ -37,6 +42,7 @@ private:
     Result submit();
 
     TextEntry entry_;
+    std::string status_;
     Area area_ = Area::Grid;
     Element root_;
     FocusGraph actionsGraph_;

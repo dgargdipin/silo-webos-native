@@ -57,6 +57,9 @@ struct HomeModel {
     std::vector<HomeRow> etherSections;
     std::string etherStatus; // optional catalogue status line ("home-ether-status")
     std::string etherSaveStatus; // optional async settings save status ("home-ether-save-status")
+    // Visible outcome of the last source edit initiated from Home (for example
+    // a refused add/remove): the invoker must be able to show the result.
+    std::string homeStatus; // optional source outcome line ("home-status")
 };
 
 // Home route: a passive focus marquee over a vertically virtualized row band.
