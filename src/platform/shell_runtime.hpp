@@ -95,6 +95,20 @@ struct ProbeSummary {
     int chapterCount = 0;
 };
 
+// Visible outcome of the asynchronous Ether settings save (M4).
+enum class EtherSettingsSaveState {
+    Idle,
+    Saving,
+    Saved,
+    Failed,
+    SessionOnly,
+    DurabilityUncertain,
+};
+struct EtherSettingsSaveStatus {
+    EtherSettingsSaveState state = EtherSettingsSaveState::Idle;
+    std::string error;
+};
+
 // Frame-owned shell session. enqueue() is the only cross-thread entry
 // (bounded FIFO); step() drains it on the frame thread. The Home route is the
 // landing screen; the Sources screen (where links are managed) is reached from
@@ -134,6 +148,11 @@ public:
     // Persists the owner's settings (and keeps profile scope current) without
     // the runtime touching the filesystem itself.
     void setEtherSettingsSink(std::function<void(const ether::EtherSettings&)> sink);
+    // Binds the off-frame atomic settings writer used by the Settings route.
+    // An empty path means session-only persistence (the change applies in
+    // memory and the durability warning is visible).
+    void setEtherSettingsPersistence(std::string path);
+    EtherSettingsSaveStatus etherSettingsSaveStatus() const;
     // Stable profile scope for the catalogue/track records: local-only while
     // Ether is unconfigured, otherwise {server, account, profile}.
     std::string etherProfileScope() const;
@@ -287,6 +306,13 @@ private:
     std::unique_ptr<ether::CatalogueService> catalogue_;
     ether::EtherSettings etherSettings_;
     std::function<void(const ether::EtherSettings&)> etherSettingsSink_;
+    std::unique_ptr<ether::SettingsWriter> settingsWriter_;
+    bool settingsPersistenceConfigured_ = false;
+    std::uint64_t activeSettingsSaveId_ = 0;
+    bool settingsSavePending_ = false;
+    ether::EtherSettings pendingEtherSettings_;
+    EtherSettingsSaveState settingsSaveState_ = EtherSettingsSaveState::Idle;
+    std::string settingsSaveError_;
     std::unique_ptr<ui::EtherSettingsScreen> etherSettingsScreen_;
     std::string etherSettingsReturnRoute_ = "home";
     bool etherSettingsReturnViaBar_ = true;
@@ -311,6 +337,11 @@ private:
     std::uint64_t etherDetailRequestId_ = 0;
     void openEtherSettings();
     void applyEtherSettings(const ether::EtherSettings& submitted);
+    void applyEtherSettingsNow(const ether::EtherSettings& next);
+    void applyEtherSettingsSaveUpdates(ui::FrameTime now);
+    std::string etherSettingsSaveText() const;
+    void cancelEtherDetailRequest();
+    void clearEtherDetailTracking();
     void applyCatalogueUpdates(ui::FrameTime now);
     void refreshCatalogueViews(ui::FrameTime now);
     std::string catalogueStatusText() const;

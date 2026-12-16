@@ -172,6 +172,108 @@ std::string optionalString(const json& obj, const char* name) {
     return v != nullptr && v->is_string() ? v->get<std::string>() : std::string();
 }
 
+// Strict optional members: absent is empty, but a present member of the wrong
+// JSON type refuses the document (P0-5 contract rule).
+std::string optString(Reader& r, const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return {};
+    if (!v->is_string()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not a string");
+        return {};
+    }
+    return v->get<std::string>();
+}
+
+int optInt(Reader& r, const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return 0;
+    if (!v->is_number_integer()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not an integer");
+        return 0;
+    }
+    return v->get<int>();
+}
+
+double optDouble(Reader& r, const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return 0.0;
+    if (!v->is_number()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not a number");
+        return 0.0;
+    }
+    return v->get<double>();
+}
+
+bool optBool(Reader& r, const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return false;
+    if (!v->is_boolean()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not a boolean");
+        return false;
+    }
+    return v->get<bool>();
+}
+
+std::vector<std::string> optStringArray(Reader& r, const json& obj, const char* name) {
+    std::vector<std::string> out;
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return out;
+    if (!v->is_array()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not an array");
+        return out;
+    }
+    for (const json& entry : *v) {
+        if (!entry.is_string()) {
+            r.fail(ContractError::WrongType, quoted(name) + " holds a non-string entry");
+            return {};
+        }
+        out.push_back(entry.get<std::string>());
+    }
+    return out;
+}
+
+const json* optObject(Reader& r, const json& obj, const char* name) {
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return nullptr;
+    if (!v->is_object()) {
+        r.fail(ContractError::WrongType, quoted(name) + " is not an object");
+        return nullptr;
+    }
+    return v;
+}
+
+// overlay_summary is a read-only badge/metadata list. The server has shipped
+// both an array of strings and a string-valued object; both are accepted and a
+// wrong member type still refuses the document.
+std::vector<std::string> optStringListOrObject(Reader& r, const json& obj, const char* name) {
+    std::vector<std::string> out;
+    const json* v = optionalMember(obj, name);
+    if (v == nullptr) return out;
+    if (v->is_array()) {
+        for (const json& entry : *v) {
+            if (!entry.is_string()) {
+                r.fail(ContractError::WrongType, quoted(name) + " holds a non-string entry");
+                return {};
+            }
+            out.push_back(entry.get<std::string>());
+        }
+        return out;
+    }
+    if (v->is_object()) {
+        for (const auto& [key, value] : v->items()) {
+            (void)key;
+            if (!value.is_string()) {
+                r.fail(ContractError::WrongType, quoted(name) + " holds a non-string value");
+                return {};
+            }
+            out.push_back(value.get<std::string>());
+        }
+        return out;
+    }
+    r.fail(ContractError::WrongType, quoted(name) + " is not an array or object of strings");
+    return {};
+}
+
 bool decode(Reader& r, const std::string& body, json& out) {
     out = json::parse(body, nullptr, false);
     if (out.is_discarded()) {
@@ -256,6 +358,21 @@ bool PlaybackCapabilities::supportsDirectPlayGrants() const {
     return directPlayGrantsRevision.has_value() && *directPlayGrantsRevision == 1;
 }
 
+Parsed<HomeCapabilities> parseHomeCapabilities(const std::string& body) {
+    Reader r;
+    json doc;
+    HomeCapabilities out;
+    if (decode(r, body, doc)) {
+        out.state = optString(r, doc, "state");
+        out.allowed = optBool(r, doc, "allowed");
+        out.sectionItemLimitMax = optInt(r, doc, "section_item_limit_max");
+        out.rowItemLimitMax = optInt(r, doc, "row_item_limit_max");
+        out.includeItemsMax = optInt(r, doc, "include_items_max");
+        out.collectionRows = optBool(r, doc, "collection_rows");
+    }
+    return finish(r, std::move(out));
+}
+
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) {
     Reader r;
     json doc;
@@ -336,44 +453,65 @@ Parsed<HomePage> parseHomePage(const std::string& body) {
                 r.fail(ContractError::WrongType, "\"sections\" is not an array");
             } else {
                 for (const json& entry : *sections) {
+                    if (r.failed()) break;
+                    if (!entry.is_object()) {
+                        r.fail(ContractError::WrongType, "a section entry is not an object");
+                        break;
+                    }
                     HomeSection section;
                     section.id = needString(r, entry, "id");
                     section.title = needString(r, entry, "title", false);
                     section.sectionType = needString(r, entry, "section_type");
-                    section.featured = optionalBool(entry, "featured");
-                    const json* limit = optionalMember(entry, "item_limit");
-                    section.itemLimit = limit != nullptr && limit->is_number_integer() ? limit->get<int>() : 0;
+                    section.featured = optBool(r, entry, "featured");
+                    section.itemLimit = optInt(r, entry, "item_limit");
+                    section.totalCount = optInt(r, entry, "total_count");
+                    section.hasMore = optBool(r, entry, "has_more");
                     const json* items = member(r, entry, "items");
                     if (items != nullptr) {
                         if (!items->is_array()) {
                             r.fail(ContractError::WrongType, "\"items\" is not an array");
                         } else {
                             for (const json& card : *items) {
+                                if (r.failed()) break;
+                                if (!card.is_object()) {
+                                    r.fail(ContractError::WrongType, "a card entry is not an object");
+                                    break;
+                                }
                                 TitleCard item;
                                 item.contentId = needString(r, card, "content_id");
                                 item.title = needString(r, card, "title", false);
                                 item.type = needString(r, card, "type");
-                                item.overview = optionalString(card, "overview");
-                                item.playContentId = optionalString(card, "play_content_id");
-                                item.posterUrl = optionalString(card, "poster_url");
-                                item.backdropUrl = optionalString(card, "backdrop_url");
-                                item.logoUrl = optionalString(card, "logo_url");
-                                item.stillUrl = optionalString(card, "still_url");
-                                if (const json* state = optionalMember(card, "user_state"); state != nullptr) {
-                                    item.played = optionalBool(*state, "played");
+                                item.overview = optString(r, card, "overview");
+                                item.year = optInt(r, card, "year");
+                                item.runtimeMinutes = optInt(r, card, "runtime");
+                                item.genres = optStringArray(r, card, "genres");
+                                item.ratingTmdb = optDouble(r, card, "rating_tmdb");
+                                item.ratingImdb = optDouble(r, card, "rating_imdb");
+                                item.contentRating = optString(r, card, "content_rating");
+                                item.playContentId = optString(r, card, "play_content_id");
+                                item.posterUrl = optString(r, card, "poster_url");
+                                item.backdropUrl = optString(r, card, "backdrop_url");
+                                item.logoUrl = optString(r, card, "logo_url");
+                                item.stillUrl = optString(r, card, "still_url");
+                                item.seriesId = optString(r, card, "series_id");
+                                item.seriesTitle = optString(r, card, "series_title");
+                                item.seasonNumber = optInt(r, card, "season_number");
+                                item.episodeNumber = optInt(r, card, "episode_number");
+                                item.itemSource = optString(r, card, "item_source");
+                                item.inProgress = item.itemSource == "in_progress";
+                                item.overlaySummary = optStringListOrObject(r, card, "overlay_summary");
+                                item.progressUpdatedAt = optString(r, card, "progress_updated_at");
+                                if (const json* state = optObject(r, card, "user_state")) {
+                                    item.played = optBool(r, *state, "played");
                                 }
-                                const json* source = optionalMember(card, "item_source");
-                                item.inProgress = source != nullptr && source->is_string() &&
-                                                 source->get<std::string>() == "in_progress";
-                                item.positionSeconds = optionalDouble(card, "position_seconds");
-                                item.durationSeconds = optionalDouble(card, "duration_seconds");
+                                item.positionSeconds = optDouble(r, card, "position_seconds");
+                                item.durationSeconds = optDouble(r, card, "duration_seconds");
+                                if (r.failed()) break;
                                 section.items.push_back(std::move(item));
                             }
                         }
                     }
-                    if (r.failed()) {
-                        break;
-                    }
+                    if (r.failed()) break;
                     out.sections.push_back(std::move(section));
                 }
             }
@@ -390,13 +528,16 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         out.contentId = needString(r, doc, "content_id");
         out.title = needString(r, doc, "title", false);
         out.type = needString(r, doc, "type");
-        out.overview = optionalString(doc, "overview");
-        const json* year = optionalMember(doc, "year");
-        out.year = year != nullptr && year->is_number_integer() ? year->get<int>() : 0;
-        if (const json* data = optionalMember(doc, "user_data"); data != nullptr) {
-            out.played = optionalBool(*data, "played");
-            out.inProgress = optionalBool(*data, "is_in_progress");
-            out.positionSeconds = optionalDouble(*data, "position_seconds");
+        out.overview = optString(r, doc, "overview");
+        out.year = optInt(r, doc, "year");
+        out.runtimeMinutes = optInt(r, doc, "runtime");
+        out.genres = optStringArray(r, doc, "genres");
+        out.contentRating = optString(r, doc, "content_rating");
+        out.releaseDate = optString(r, doc, "release_date");
+        if (const json* data = optObject(r, doc, "user_data")) {
+            out.played = optBool(r, *data, "played");
+            out.inProgress = optBool(r, *data, "is_in_progress");
+            out.positionSeconds = optDouble(r, *data, "position_seconds");
         }
         const json* versions = member(r, doc, "versions");
         if (versions != nullptr) {
@@ -404,20 +545,23 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
                 r.fail(ContractError::WrongType, "\"versions\" is not an array");
             } else {
                 for (const json& entry : *versions) {
-                    MediaVersion version;
-                    version.fileId = needString(r, entry, "file_id");
-                    version.resolution = optionalString(entry, "resolution");
-                    version.videoCodec = optionalString(entry, "codec_video");
-                    version.audioCodec = optionalString(entry, "codec_audio");
-                    version.container = optionalString(entry, "container");
-                    version.fileName = optionalString(entry, "file_name");
-                    version.hdr = optionalBool(entry, "hdr");
-                    version.durationSeconds = static_cast<int64_t>(optionalDouble(entry, "duration"));
-                    version.fileSize = static_cast<int64_t>(optionalDouble(entry, "file_size"));
-                    version.bitrateKbps = static_cast<int>(optionalDouble(entry, "bitrate"));
-                    if (r.failed()) {
+                    if (r.failed()) break;
+                    if (!entry.is_object()) {
+                        r.fail(ContractError::WrongType, "a version entry is not an object");
                         break;
                     }
+                    MediaVersion version;
+                    version.fileId = needString(r, entry, "file_id");
+                    version.resolution = optString(r, entry, "resolution");
+                    version.videoCodec = optString(r, entry, "codec_video");
+                    version.audioCodec = optString(r, entry, "codec_audio");
+                    version.container = optString(r, entry, "container");
+                    version.fileName = optString(r, entry, "file_name");
+                    version.hdr = optBool(r, entry, "hdr");
+                    version.durationSeconds = static_cast<int64_t>(optDouble(r, entry, "duration"));
+                    version.fileSize = static_cast<int64_t>(optDouble(r, entry, "file_size"));
+                    version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
+                    if (r.failed()) break;
                     out.versions.push_back(std::move(version));
                 }
             }

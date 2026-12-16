@@ -1,6 +1,8 @@
 #include <doctest.h>
 
+#include <algorithm>
 #include <fstream>
+#include <functional>
 #include <sstream>
 #include <string>
 
@@ -80,9 +82,19 @@ TEST_CASE("ether fixtures parse as the documented contract") {
         CHECK(section.sectionType == "continue_watching");
         REQUIRE(section.items.size() == 2);
         CHECK(section.items[0].inProgress);
+        CHECK(section.items[0].itemSource == "in_progress");
         CHECK(section.items[0].positionSeconds == doctest::Approx(1830.5));
         CHECK(section.items[0].durationSeconds == doctest::Approx(8280));
+        CHECK(section.items[0].year == 2019);
+        CHECK(section.items[0].runtimeMinutes == 138);
+        CHECK(section.items[0].genres == std::vector<std::string>{"Drama"});
+        CHECK(section.items[0].ratingTmdb == doctest::Approx(7.4));
         CHECK(section.items[1].stillUrl.empty() == false);
+        CHECK(section.items[1].seriesId == "00000000000000010000000000001001");
+        CHECK(section.items[1].seriesTitle == "Sanitized Series");
+        CHECK(section.items[1].seasonNumber == 2);
+        CHECK(section.items[1].episodeNumber == 4);
+        CHECK(section.items[1].itemSource == "next_up");
     }
 
     SUBCASE("item detail") {
@@ -95,6 +107,10 @@ TEST_CASE("ether fixtures parse as the documented contract") {
         CHECK(version.container == "mkv");
         CHECK(version.hdr);
         CHECK(version.durationSeconds == 8280);
+        CHECK(parsed.value.runtimeMinutes == 138);
+        CHECK(parsed.value.genres == std::vector<std::string>{"Drama"});
+        CHECK(parsed.value.contentRating == "PG-13");
+        CHECK(parsed.value.releaseDate == "2019-03-01");
     }
 
     SUBCASE("original playback plan") {
@@ -219,6 +235,7 @@ TEST_CASE("ether contract refuses unknown versions and malformed bodies") {
         for (const char* body : {"", "{", "not json", "[]", "{\"a\":}", "null"}) {
             CHECK(ether::parseAuthSession(body).error == ether::ContractError::Malformed);
             CHECK(ether::parsePlaybackCapabilities(body).error == ether::ContractError::Malformed);
+            CHECK(ether::parseHomeCapabilities(body).error == ether::ContractError::Malformed);
             CHECK(ether::parseHomePage(body).error == ether::ContractError::Malformed);
             CHECK(ether::parseItemDetail(body).error == ether::ContractError::Malformed);
             CHECK(ether::parseOriginalPlaybackPlan(body).error == ether::ContractError::Malformed);
@@ -421,5 +438,148 @@ TEST_CASE("ether contract refuses an inconsistent plan document") {
         const auto parsed = ether::parseOriginalPlaybackPlan(doc.dump());
         CHECK(parsed.error == ether::ContractError::NotOriginalQuality);
         CHECK(parsed.detail.find("abc") == std::string::npos);
+    }
+}
+
+
+TEST_CASE("p0-4 home capabilities parse strictly") {
+    const auto parsed = ether::parseHomeCapabilities(
+        R"({"state":"available","allowed":true,"section_item_limit_max":100,)"
+        R"("row_item_limit_max":80,"include_items_max":4,"collection_rows":true})");
+    REQUIRE(parsed.ok());
+    CHECK(parsed.value.state == "available");
+    CHECK(parsed.value.allowed);
+    CHECK(parsed.value.sectionItemLimitMax == 100);
+    CHECK(parsed.value.rowItemLimitMax == 80);
+    CHECK(parsed.value.includeItemsMax == 4);
+    CHECK(parsed.value.collectionRows);
+
+    // Absent optional members read as defaults; a present wrong type refuses.
+    const auto empty = ether::parseHomeCapabilities("{}");
+    REQUIRE(empty.ok());
+    CHECK(empty.value.sectionItemLimitMax == 0);
+    CHECK_FALSE(empty.value.allowed);
+
+    CHECK(ether::parseHomeCapabilities(R"({"section_item_limit_max":"100"})").error ==
+          ether::ContractError::WrongType);
+    CHECK(ether::parseHomeCapabilities(R"({"allowed":"yes"})").error ==
+          ether::ContractError::WrongType);
+    CHECK(ether::parseHomeCapabilities(R"({"collection_rows":1})").error ==
+          ether::ContractError::WrongType);
+}
+
+TEST_CASE("p0-5 optional card, section and detail metadata stays strict") {
+    SUBCASE("absent optional metadata is accepted with defaults") {
+        json home = json::parse(mustFixture("home-sections.json"));
+        json& card = home["sections"][0]["items"][0];
+        for (const char* field : {"year", "runtime", "genres", "rating_tmdb", "rating_imdb",
+                                  "content_rating", "series_id", "series_title", "season_number",
+                                  "episode_number", "item_source", "overlay_summary",
+                                  "progress_updated_at"})
+            card.erase(field);
+        const auto parsed = ether::parseHomePage(home.dump());
+        REQUIRE(parsed.ok());
+        CHECK(parsed.value.sections[0].items[0].year == 0);
+        CHECK(parsed.value.sections[0].items[0].runtimeMinutes == 0);
+        CHECK(parsed.value.sections[0].items[0].genres.empty());
+        CHECK(parsed.value.sections[0].items[0].overlaySummary.empty());
+        CHECK_FALSE(parsed.value.sections[0].items[0].inProgress);
+
+        json detail = json::parse(mustFixture("item-detail.json"));
+        for (const char* field : {"runtime", "genres", "content_rating", "release_date"})
+            detail.erase(field);
+        const auto parsedDetail = ether::parseItemDetail(detail.dump());
+        REQUIRE(parsedDetail.ok());
+        CHECK(parsedDetail.value.runtimeMinutes == 0);
+        CHECK(parsedDetail.value.genres.empty());
+        CHECK(parsedDetail.value.contentRating.empty());
+        CHECK(parsedDetail.value.releaseDate.empty());
+    }
+
+    SUBCASE("new optional metadata parses when present") {
+        json home = json::parse(mustFixture("home-sections.json"));
+        json& card = home["sections"][0]["items"][0];
+        card["rating_imdb"] = 7.1;
+        card["content_rating"] = "PG-13";
+        card["progress_updated_at"] = "2026-12-14T00:00:00Z";
+        card["overlay_summary"] = json::array({"4K", "Dolby Vision"});
+        home["sections"][0]["has_more"] = true;
+        const auto parsed = ether::parseHomePage(home.dump());
+        REQUIRE(parsed.ok());
+        CHECK(parsed.value.sections[0].totalCount == 2);
+        CHECK(parsed.value.sections[0].hasMore);
+        CHECK(parsed.value.sections[0].items[0].ratingImdb == doctest::Approx(7.1));
+        CHECK(parsed.value.sections[0].items[0].contentRating == "PG-13");
+        CHECK(parsed.value.sections[0].items[0].progressUpdatedAt == "2026-12-14T00:00:00Z");
+        CHECK(parsed.value.sections[0].items[0].overlaySummary ==
+              std::vector<std::string>{"4K", "Dolby Vision"});
+
+        // The object spelling of overlay_summary is accepted too, with every
+        // value string-typed.
+        card["overlay_summary"] = json{{"resolution", "2160p"}, {"audio", "Atmos"}};
+        const auto objectParsed = ether::parseHomePage(home.dump());
+        REQUIRE(objectParsed.ok());
+        const auto& overlay = objectParsed.value.sections[0].items[0].overlaySummary;
+        CHECK(overlay.size() == 2);
+        CHECK(std::find(overlay.begin(), overlay.end(), "2160p") != overlay.end());
+        CHECK(std::find(overlay.begin(), overlay.end(), "Atmos") != overlay.end());
+    }
+
+    SUBCASE("wrong-type optional metadata refuses the document") {
+        const json baseHome = json::parse(mustFixture("home-sections.json"));
+        const struct {
+            const char* name;
+            std::function<void(json&)> mutate;
+        } homeCases[] = {
+            {"year", [](json& d) { d["sections"][0]["items"][0]["year"] = "2019"; }},
+            {"runtime", [](json& d) { d["sections"][0]["items"][0]["runtime"] = "138"; }},
+            {"genres", [](json& d) { d["sections"][0]["items"][0]["genres"] = "Drama"; }},
+            {"genres entry", [](json& d) { d["sections"][0]["items"][0]["genres"] = {1}; }},
+            {"rating_tmdb", [](json& d) { d["sections"][0]["items"][0]["rating_tmdb"] = "7.4"; }},
+            {"rating_imdb", [](json& d) { d["sections"][0]["items"][0]["rating_imdb"] = true; }},
+            {"content_rating", [](json& d) { d["sections"][0]["items"][0]["content_rating"] = 13; }},
+            {"series_title", [](json& d) { d["sections"][0]["items"][1]["series_title"] = 5; }},
+            {"season_number", [](json& d) { d["sections"][0]["items"][1]["season_number"] = "2"; }},
+            {"episode_number", [](json& d) { d["sections"][0]["items"][1]["episode_number"] = 4.5; }},
+            {"overlay_summary", [](json& d) { d["sections"][0]["items"][0]["overlay_summary"] = 42; }},
+            {"overlay_summary value", [](json& d) {
+                 d["sections"][0]["items"][0]["overlay_summary"] = json{{"resolution", 4}};
+             }},
+            {"progress_updated_at", [](json& d) {
+                 d["sections"][0]["items"][0]["progress_updated_at"] = 123;
+             }},
+            {"total_count", [](json& d) { d["sections"][0]["total_count"] = "2"; }},
+            {"has_more", [](json& d) { d["sections"][0]["has_more"] = "false"; }},
+            {"user_state", [](json& d) { d["sections"][0]["items"][0]["user_state"] = "bad"; }},
+            {"item_source", [](json& d) { d["sections"][0]["items"][0]["item_source"] = 1; }},
+        };
+        for (const auto& c : homeCases) {
+            CAPTURE(c.name);
+            json doc = baseHome;
+            c.mutate(doc);
+            const auto parsed = ether::parseHomePage(doc.dump());
+            CHECK(parsed.error == ether::ContractError::WrongType);
+        }
+
+        const json baseDetail = json::parse(mustFixture("item-detail.json"));
+        const struct {
+            const char* name;
+            std::function<void(json&)> mutate;
+        } detailCases[] = {
+            {"detail runtime", [](json& d) { d["runtime"] = "138"; }},
+            {"detail genres", [](json& d) { d["genres"] = {true}; }},
+            {"detail content_rating", [](json& d) { d["content_rating"] = 13; }},
+            {"detail release_date", [](json& d) { d["release_date"] = false; }},
+            {"detail user_data", [](json& d) { d["user_data"] = json::array(); }},
+            {"detail is_in_progress", [](json& d) { d["user_data"]["is_in_progress"] = "true"; }},
+            {"detail position", [](json& d) { d["user_data"]["position_seconds"] = "10"; }},
+        };
+        for (const auto& c : detailCases) {
+            CAPTURE(c.name);
+            json doc = baseDetail;
+            c.mutate(doc);
+            const auto parsed = ether::parseItemDetail(doc.dump());
+            CHECK(parsed.error == ether::ContractError::WrongType);
+        }
     }
 }
