@@ -389,9 +389,66 @@ std::string Application::audioRefusalText(
 Application::Application(std::unique_ptr<ShellRuntime> shell, PlayerBinding player)
     : shell_(std::move(shell)), player_(std::move(player)) {
     dvP7RawRouteAllowed_ = devFlagEnabled(kDolbyVisionP7RawFlag);
-    shell_->setPlayerInput(
-        [this](ui::RemoteKey key, ui::FrameTime now) { return handleKey(key, now); });
+    shell_->setPlayerInput([this](ui::RemoteKey key, ui::FrameTime now) {
+        return handleGuardedKey(key, now);
+    });
+    publishPresentedOverlay();
     refreshSnapshot();
+}
+
+std::string Application::currentOverlaySignature() const {
+    std::string out;
+    out += std::to_string(static_cast<int>(phase_));
+    out += "|";
+    if (recoverySheet_) {
+        out += "recovery:";
+        out += recoverySheet_->focusedId();
+    } else if (resumePrompt_) {
+        out += "resume:";
+        out += resumePrompt_->focusedId();
+    } else if (hud_) {
+        out += "hud:";
+        out += hud_->visible() ? "1" : "0";
+        out += ":";
+        out += hud_->focusedId();
+        if (const ui::TrackMenu* menu = hud_->trackMenu()) {
+            out += ":track-";
+            out += menu->model().kind == ui::TrackMenuModel::Kind::Audio ? "audio" : "subs";
+            out += ":";
+            out += menu->focusedId();
+        } else if (const ui::ChapterMenu* chapter = hud_->chapterMenu()) {
+            out += ":chapters:";
+            out += std::to_string(chapter->focusedIndex());
+        } else if (const ui::SubtitleOptions* options = hud_->subtitleOptions()) {
+            out += ":subs-options:";
+            out += options->focusedId();
+        }
+    } else {
+        out += "none";
+    }
+    if (startRefused_) out += ":refused";
+    return out;
+}
+
+void Application::publishPresentedOverlay() {
+    const std::string signature = currentOverlaySignature();
+    if (signature != presentedOverlay_.signature)
+        ++presentedOverlay_.revision;
+    presentedOverlay_.signature = signature;
+}
+
+KeyResult Application::handleGuardedKey(ui::RemoteKey key, ui::FrameTime now) {
+    const bool activation = key == ui::RemoteKey::Enter || key == ui::RemoteKey::Back ||
+                            key == ui::RemoteKey::LongPress;
+    if (activation && currentOverlaySignature() != presentedOverlay_.signature) {
+        // The layer changed since the last presented frame (for example an OK
+        // just opened Subtitles): this queued OK/Back is discarded, never
+        // applied to the newly revealed control.
+        return KeyResult::refused("interaction changed");
+    }
+    const bool handled = handleKey(key, now);
+    if (!handled) return KeyResult(false);
+    return KeyResult::applied();
 }
 
 CommandAck Application::submit(const AppCommand& cmd) {
@@ -693,6 +750,19 @@ void Application::enterDirectPlayRecovery(const std::string& reasonCode,
         if (model.positionNs) recoveryPositionNs_ = model.positionNs;
     }
     if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    RetryRequest request;
+    request.uri = recoveryUri_;
+    request.sourceId = recoverySourceId_;
+    if (pendingDirectPlay_) {
+        request.directPlay = *pendingDirectPlay_;
+        request.identity = pendingDirectPlay_->identityKey();
+        request.identityStrength = media::IdentityStrength::Verified;
+    } else {
+        request.identity = recoveryIdentity_;
+        request.identityStrength = probe_.identityStrength;
+    }
+    request.positionNs = recoveryPositionNs_.value_or(0);
+    retryRequest_ = std::move(request);
     if (player_.active && player_.active()) {
         std::string error;
         if (player_.stop) player_.stop("Stopped", error);
@@ -724,6 +794,19 @@ void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now
         if (model.positionNs) recoveryPositionNs_ = model.positionNs;
     }
     if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    RetryRequest request;
+    request.uri = recoveryUri_;
+    request.sourceId = recoverySourceId_;
+    if (pendingDirectPlay_) {
+        request.directPlay = *pendingDirectPlay_;
+        request.identity = pendingDirectPlay_->identityKey();
+        request.identityStrength = media::IdentityStrength::Verified;
+    } else {
+        request.identity = recoveryIdentity_;
+        request.identityStrength = probe_.identityStrength;
+    }
+    request.positionNs = recoveryPositionNs_.value_or(0);
+    retryRequest_ = std::move(request);
     if (player_.active && player_.active()) {
         std::string error;
         if (player_.stop) player_.stop("Stopped", error);
@@ -741,46 +824,104 @@ void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now
                   "playback.refill", kRefillTimeoutText, now, {"Retry", "Versions", "Back"});
 }
 
+void Application::enterRetryMismatchRecovery(const std::string& detail, ui::FrameTime now) {
+    if (player_.active && player_.active()) {
+        std::string error;
+        if (player_.stop) player_.stop("Stopped", error);
+    }
+    recoveryUri_ = pendingUri_;
+    recoverySourceId_ = pendingSourceId_;
+    recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryPositionNs_ = pendingCheckpointNs_;
+    hud_.reset();
+    resumePrompt_.reset();
+    chapters_.reset();
+    requestedChapter_ = -1;
+    recoveryReason_ = player::TerminalReason::None;
+    const bool versionsAvailable =
+        (shell_ && shell_->hasVersionsForSource(pendingSourceId_, pendingUri_)) ||
+        (shell_ && shell_->route() == "detail");
+    ui::RecoverySheet::Actions actions;
+    actions.retry = false;
+    actions.versions = versionsAvailable;
+    actions.back = true;
+    const std::string text = detail.empty() ? std::string("This version changed") : detail;
+    recoverySheet_ = std::make_unique<ui::RecoverySheet>(
+        "Playback stopped", text, "EDITION_CHANGED", now, actions);
+    phase_ = Phase::Recovering;
+    shell_->setSourceStatus("This version is no longer available: " + text);
+    publishNotice(PlaybackNoticeKind::Persistent, PlaybackNoticeReason::OperationRefused,
+                  "playback.retry", "This version changed: " + text, now,
+                  versionsAvailable ? std::vector<std::string>{"Versions", "Back"}
+                                    : std::vector<std::string>{"Back"});
+}
+
 void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now) {
     if (!recoverySheet_) return;
     if (choice == ui::RecoverySheet::Choice::None) return;
     if (choice == ui::RecoverySheet::Choice::Retry) {
-        retryStartNs_ = recoveryPositionNs_.value_or(0);
-        retryUri_ = recoveryUri_;
-        retrySourceId_ = recoverySourceId_;
-        retryIdentity_ = recoveryIdentity_;
+        RetryRequest request;
+        if (retryRequest_) request = *retryRequest_;
+        else {
+            request.uri = recoveryUri_;
+            request.sourceId = recoverySourceId_;
+            request.identity = recoveryIdentity_;
+            request.identityStrength = probe_.identityStrength;
+            if (pendingDirectPlay_) {
+                request.directPlay = *pendingDirectPlay_;
+                request.identity = pendingDirectPlay_->identityKey();
+                request.identityStrength = media::IdentityStrength::Verified;
+            }
+            request.positionNs = recoveryPositionNs_.value_or(0);
+        }
         if (player_.active && player_.active()) {
             std::string error;
             if (player_.stop) player_.stop("Stopped", error);
         }
         const bool directPlayRetry =
-            pendingDirectPlay_.has_value() && pendingDirectPlay_->pinned();
-        const media::DirectPlayBinding prior =
-            directPlayRetry ? *pendingDirectPlay_ : media::DirectPlayBinding{};
+            request.directPlay.has_value() && request.directPlay->pinned();
+        if (directPlayRetry) {
+            clearRecovery();
+            dismissNotice();
+            resetNoticeTracking();
+            resetPreferenceTracking();
+            pendingUri_.clear();
+            pendingSourceId_.clear();
+            pendingDirectPlay_.reset();
+            pendingIntent_ = media::PlayIntent::RetryExact;
+            pendingCheckpointNs_ = request.positionNs;
+            phase_ = Phase::Idle;
+            retryRequest_ = std::move(request);
+            shell_->setPlayerSurfaceOwned(false);
+            shell_->playerInputChanged();
+            if (shell_->retryEtherDirectPlayBinding(*retryRequest_->directPlay,
+                                                    retryRequest_->positionNs))
+                return;
+            retryRequest_.reset();
+            pendingIntent_ = media::PlayIntent::PlayDefault;
+            pendingCheckpointNs_.reset();
+            shell_->setSourceStatus("Direct play unavailable: retry could not be requested");
+            return;
+        }
+        // A local Retry without a proven identity can never verify the same
+        // bytes: stay in recovery with Versions/Back rather than opening B.
+        if (request.identity.empty() ||
+            request.identityStrength == media::IdentityStrength::Unknown) {
+            retryRequest_.reset();
+            enterRetryMismatchRecovery("This version could not be verified", now);
+            return;
+        }
         clearRecovery();
         dismissNotice();
         resetNoticeTracking();
         resetPreferenceTracking();
-        if (directPlayRetry) {
-            // Exact pinned Retry: fresh authorization through the same grant
-            // service, never another edition and never an expired URL.
-            pendingUri_.clear();
-            pendingSourceId_.clear();
-            pendingDirectPlay_.reset();
-            phase_ = Phase::Idle;
-            shell_->playerInputChanged();
-            if (shell_->retryEtherDirectPlay(prior.itemId, prior.fileId)) {
-                return;
-            }
-            retryStartNs_.reset();
-            retryUri_.clear();
-            retrySourceId_.clear();
-            retryIdentity_.clear();
-            shell_->setSourceStatus("Direct play unavailable: retry could not be requested");
-            return;
-        }
-        // Keep pendingUri_ and pendingSourceId_: Retry is bound to this exact
-        // source/edition, never a substitute.
+        pendingUri_ = request.uri;
+        pendingSourceId_ = request.sourceId;
+        pendingDirectPlay_.reset();
+        pendingIntent_ = media::PlayIntent::RetryExact;
+        pendingCheckpointNs_ = request.positionNs;
+        pendingPlayGeneration_ = shell_->playIntentGeneration();
+        retryRequest_ = std::move(request);
         if (lastWindow_.ready && !lastWindow_.windowId.empty()) {
             beginAttempt(lastWindow_, now);
         } else {
@@ -798,6 +939,7 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
         if (player_.stop) player_.stop("Stopped", error);
     }
     clearRecovery();
+    retryRequest_.reset();
     finishAttempt();
     if (choice == ui::RecoverySheet::Choice::Versions && !wasDirectPlay)
         shell_->openVersionsForSource(sourceId, uri, now);
@@ -1386,6 +1528,10 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     chapters_.reset();
     requestedChapter_ = -1;
     resume_ = debugapi::ResumeState{};
+    // The player now owns the surface: any unresolved/stale play intent (a
+    // late grant for a superseded choice or a leftover staged open) is dropped.
+    shell_->setPlayerSurfaceOwned(state != PlayerBinding::OpenState::Failed);
+    pendingPlayGeneration_ = 0;
     if (state == PlayerBinding::OpenState::Failed) {
         SILO_EVENT(EventCode::SessionOpenFailed,
                    {.level = Level::Warn, .evidence = Evidence::Observed});
@@ -1407,12 +1553,18 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
             enterDirectPlayRecovery(code, error, now);
             return;
         }
+        if (retryRequest_) {
+            retryRequest_.reset();
+            pendingIntent_ = media::PlayIntent::PlayDefault;
+            pendingCheckpointNs_.reset();
+            enterRetryMismatchRecovery("This version could not be opened; choose Versions or Back",
+                                       now);
+            return;
+        }
         pendingUri_.clear();
         pendingDirectPlay_.reset();
-        retryStartNs_.reset();
-        retryUri_.clear();
-        retrySourceId_.clear();
-        retryIdentity_.clear();
+        pendingIntent_ = media::PlayIntent::PlayDefault;
+        pendingCheckpointNs_.reset();
         phase_ = Phase::Idle;
         shell_->setSourceStatus("Cannot play: " + error);
         return;
@@ -1469,24 +1621,70 @@ void Application::openDecision(ui::FrameTime now) {
     resume_.identityKnown = identityKnown;
     resume_.watched = stored.watched;
     phase_ = Phase::Deciding;
-    // A Retry from the terminal recovery sheet is bound to the exact source and
-    // edition it came from: it resumes at the last verified position without
-    // asking the stored-resume question or substituting another version.
-    if (retryStartNs_) {
-        const bool sameSource =
-            (pendingDirectPlay_.has_value() && pendingSourceId_ == retrySourceId_) ||
-            pendingUri_ == retryUri_;
-        const bool sameEdition =
-            retryIdentity_.empty() ||
-            (!probe_.resourceIdentity.empty() && probe_.resourceIdentity == retryIdentity_);
-        const bool matched = sameSource && sameEdition;
-        const std::int64_t retryStart = *retryStartNs_;
-        retryStartNs_.reset();
-        retryUri_.clear();
-        retrySourceId_.clear();
-        retryIdentity_.clear();
-        if (matched) {
-            decisionStartNs_ = retryStart;
+    // A Retry is bound to the immutable exact request captured at recovery:
+    // the fresh attempt may only start when its probe proves that same
+    // edition/representation/scope and identity. A mismatch or an unprovable
+    // identity stays in recovery (Versions/Back), never swapping to B.
+    if (retryRequest_) {
+        const RetryRequest req = *retryRequest_;
+        bool sameSource = false;
+        bool sameEdition = false;
+        if (req.directPlay) {
+            const media::DirectPlayBinding& prior = *req.directPlay;
+            sameSource = pendingDirectPlay_.has_value() &&
+                         pendingDirectPlay_->scopeKey == prior.scopeKey &&
+                         pendingDirectPlay_->itemId == prior.itemId &&
+                         pendingDirectPlay_->editionId == prior.editionId &&
+                         pendingDirectPlay_->representationId == prior.representationId &&
+                         pendingDirectPlay_->byteLength == prior.byteLength &&
+                         pendingDirectPlay_->contentEncoding == prior.contentEncoding;
+            sameEdition = !probe_.resourceIdentity.empty() &&
+                          probe_.resourceIdentity == prior.identityKey() &&
+                          probe_.identityStrength != media::IdentityStrength::Unknown;
+        } else {
+            sameSource = pendingUri_ == req.uri && pendingSourceId_ == req.sourceId;
+            sameEdition = !req.identity.empty() &&
+                          req.identityStrength != media::IdentityStrength::Unknown &&
+                          !probe_.resourceIdentity.empty() &&
+                          probe_.resourceIdentity == req.identity &&
+                          probe_.identityStrength == req.identityStrength;
+        }
+        retryRequest_.reset();
+        pendingIntent_ = media::PlayIntent::PlayDefault;
+        pendingCheckpointNs_.reset();
+        if (sameSource && sameEdition) {
+            decisionStartNs_ = req.positionNs;
+            resumeOfferPending_ = false;
+            resume_.decision = "resume";
+            showStartDecision(now);
+            return;
+        }
+        enterRetryMismatchRecovery("This version changed; choose Versions or Back", now);
+        return;
+    }
+    const media::PlayIntent intent = pendingIntent_;
+    const std::optional<std::int64_t> checkpoint = pendingCheckpointNs_;
+    pendingIntent_ = media::PlayIntent::PlayDefault;
+    pendingCheckpointNs_.reset();
+    if (intent == media::PlayIntent::StartOver) {
+        // Explicit Start Over from Detail: zero once, no second confirmation,
+        // and no preemptive clearing of the stored history.
+        decisionStartNs_ = 0;
+        resumeOfferPending_ = false;
+        resume_.decision = "startOver";
+        showStartDecision(now);
+        return;
+    }
+    if (intent == media::PlayIntent::ResumeExact) {
+        const bool validated =
+            identityKnown && probe_.identityStrength != media::IdentityStrength::Unknown &&
+            stored.positionNs >= kResumeOfferMinNs &&
+            (!checkpoint || *checkpoint == stored.positionNs);
+        if (validated) {
+            // The exact edition and checkpoint were already chosen and the
+            // probe just validated the same bytes: start directly.
+            decisionStartNs_ = stored.positionNs;
+            resume_.offeredPositionNs = stored.positionNs;
             resumeOfferPending_ = false;
             resume_.decision = "resume";
             showStartDecision(now);
@@ -2002,9 +2200,14 @@ void Application::cancelPending(const std::string& status) {
         stopping = player_.stopping && player_.stopping();
         shell_->playerInputChanged();
     }
+    shell_->setPlayerSurfaceOwned(false);
     pendingUri_.clear();
     pendingSourceId_.clear();
     pendingDirectPlay_.reset();
+    pendingIntent_ = media::PlayIntent::PlayDefault;
+    pendingCheckpointNs_.reset();
+    pendingPlayGeneration_ = 0;
+    retryRequest_.reset();
     hud_.reset();
     resumePrompt_.reset();
     chapters_.reset();
@@ -2015,10 +2218,6 @@ void Application::cancelPending(const std::string& status) {
     startRefused_ = false;
     clearRecovery();
     probe_ = ProbeFacts{};
-    retryStartNs_.reset();
-    retryUri_.clear();
-    retrySourceId_.clear();
-    retryIdentity_.clear();
     dismissNotice();
     resetNoticeTracking();
     // The decision belonged to the attempt that was cancelled: no attempt, no
@@ -2033,10 +2232,10 @@ void Application::finishAttempt() {
     resumePrompt_.reset();
     clearRecovery();
     probe_ = ProbeFacts{};
-    retryStartNs_.reset();
-    retryUri_.clear();
-    retrySourceId_.clear();
-    retryIdentity_.clear();
+    retryRequest_.reset();
+    pendingIntent_ = media::PlayIntent::PlayDefault;
+    pendingCheckpointNs_.reset();
+    pendingPlayGeneration_ = 0;
     chapters_.reset();
     requestedChapter_ = -1;
     decisionStartNs_.reset();
@@ -2052,6 +2251,7 @@ void Application::finishAttempt() {
     pendingUri_.clear();
     pendingSourceId_.clear();
     pendingDirectPlay_.reset();
+    shell_->setPlayerSurfaceOwned(false);
     shell_->playerInputChanged();
 }
 
@@ -2069,34 +2269,61 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
     switch (phase_) {
         case Phase::Idle: {
             if (!player_.open) break; // no playback route (headless shell)
-            const auto open = shell_->takePendingOpen();
+            const auto open = shell_->takePendingPlay();
             if (!open) break;
-            pendingUri_ = open->uri;
-            pendingSourceId_ =
-                open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
-            pendingDirectPlay_ = open->directPlay;
+            pendingUri_ = open->source.uri;
+            pendingSourceId_ = open->source.sourceId.empty()
+                                   ? media::sourceIdFor(open->source.uri)
+                                   : open->source.sourceId;
+            pendingDirectPlay_ = open->source.directPlay;
+            pendingIntent_ = open->intent;
+            pendingCheckpointNs_ = open->checkpointNs;
+            pendingPlayGeneration_ = open->generation;
+            if (pendingIntent_ != media::PlayIntent::RetryExact) retryRequest_.reset();
             pendingAt_ = now;
             phase_ = Phase::AwaitingWindow;
             // A signed link's path can carry credentials: status text is
             // diagnostics, so it only ever shows the redacted form.
             shell_->setSourceStatus(
-                kOpening + (pendingDirectPlay_ ? std::string("Ether direct play")
-                                               : media::redactUri(pendingUri_)));
+                kOpening + (pendingDirectPlay_ && !pendingDirectPlay_->displayTitle.empty()
+                                ? pendingDirectPlay_->displayTitle
+                                : pendingDirectPlay_ ? std::string("Ether direct play")
+                                                     : media::redactUri(pendingUri_)));
             [[fallthrough]]; // the plane may already be exported this frame
         }
         case Phase::AwaitingWindow: {
             // The list stays navigable while the plane is missing: a newer open
             // request replaces the waiting one instead of starting a second
             // attempt after this one (a stale request would reopen on return).
-            if (const auto open = shell_->takePendingOpen()) {
-                pendingUri_ = open->uri;
-                pendingSourceId_ =
-                    open->sourceId.empty() ? media::sourceIdFor(open->uri) : open->sourceId;
-                pendingDirectPlay_ = open->directPlay;
+            if (const auto open = shell_->takePendingPlay()) {
+                pendingUri_ = open->source.uri;
+                pendingSourceId_ = open->source.sourceId.empty()
+                                       ? media::sourceIdFor(open->source.uri)
+                                       : open->source.sourceId;
+                pendingDirectPlay_ = open->source.directPlay;
+                pendingIntent_ = open->intent;
+                pendingCheckpointNs_ = open->checkpointNs;
+                pendingPlayGeneration_ = open->generation;
+                if (pendingIntent_ != media::PlayIntent::RetryExact) retryRequest_.reset();
                 pendingAt_ = now;
                 shell_->setSourceStatus(
-                    kOpening + (pendingDirectPlay_ ? std::string("Ether direct play")
-                                                   : media::redactUri(pendingUri_)));
+                    kOpening + (pendingDirectPlay_ && !pendingDirectPlay_->displayTitle.empty()
+                                    ? pendingDirectPlay_->displayTitle
+                                    : pendingDirectPlay_ ? std::string("Ether direct play")
+                                                         : media::redactUri(pendingUri_)));
+            } else if (pendingPlayGeneration_ != 0 &&
+                       !shell_->isPlayIntentCurrent(pendingPlayGeneration_)) {
+                // A newer choice/Back superseded this waiting intent before an
+                // attempt began: no staged open may fire later.
+                pendingUri_.clear();
+                pendingSourceId_.clear();
+                pendingDirectPlay_.reset();
+                pendingIntent_ = media::PlayIntent::PlayDefault;
+                pendingCheckpointNs_.reset();
+                pendingPlayGeneration_ = 0;
+                phase_ = Phase::Idle;
+                shell_->playerInputChanged();
+                break;
             }
             if (!window.ready || window.windowId.empty()) {
                 const auto waited = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2188,6 +2415,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         // The choosers follow the session's own selection facts every frame.
         syncTrackModels(now);
     }
+    publishPresentedOverlay();
     refreshSnapshot();
 }
 

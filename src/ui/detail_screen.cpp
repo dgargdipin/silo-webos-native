@@ -30,15 +30,6 @@ Element label(std::string id, std::string text, int height) {
     return e;
 }
 
-int versionIndex(std::string_view id) {
-    if (id.rfind(VersionPicker::kRowPrefix, 0) != 0) return -1;
-    try {
-        return std::stoi(std::string(id.substr(VersionPicker::kRowPrefix.size())));
-    } catch (const std::exception&) {
-        return -1;
-    }
-}
-
 // "2 audio tracks" / "no audio track": the probe's count, never a guessed
 // layout or a title it did not read.
 std::string trackCount(int count, const char* singular) {
@@ -100,16 +91,28 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
     animator_.reset(focus_.focusedId());
 }
 
+std::optional<std::int64_t> DetailScreen::checkpointPosition() const {
+    if (model_.linkProblem.empty()) {
+        if (model_.checkpointNs && *model_.checkpointNs > 0) return *model_.checkpointNs;
+        if (model_.resumePositionNs > 0) return model_.resumePositionNs;
+        // Legacy callers supplied only the explicit local wording. A status
+        // label (for example "Ether direct play") parses to nothing.
+        if (model_.resumeLabel.rfind(strings::kResumeFromPrefix, 0) == 0) {
+            const std::int64_t parsed = parseResumePosition(model_.resumeLabel);
+            if (parsed > 0) return parsed;
+        }
+    }
+    return std::nullopt;
+}
+
 bool DetailScreen::resumeOfferable() const {
-    return model_.linkProblem.empty() && !model_.resumeLabel.empty();
+    return model_.linkProblem.empty() && checkpointPosition().has_value();
 }
 
 std::string DetailScreen::resumeButtonText() const {
-    if (!resumeOfferable()) return std::string(strings::kPlay);
-    std::int64_t position = model_.resumePositionNs;
-    if (position <= 0) position = parseResumePosition(model_.resumeLabel);
-    if (position <= 0) return std::string(strings::kResumePrefix) + "0:00:00";
-    return std::string(strings::kResumePrefix) + hmsLabel(position);
+    const std::optional<std::int64_t> position = checkpointPosition();
+    if (!resumeOfferable() || !position) return std::string(strings::kPlay);
+    return std::string(strings::kResumePrefix) + hmsLabel(*position);
 }
 
 void DetailScreen::build(std::string_view focusId) {
@@ -137,8 +140,11 @@ void DetailScreen::build(std::string_view focusId) {
     const std::string resumeText =
         !model_.linkProblem.empty()
             ? model_.linkProblem
-            : model_.resumeLabel.empty() ? std::string(strings::kNoResumePoint)
-                                         : model_.resumeLabel;
+            : model_.resumeLabel.empty()
+                  ? (checkpointPosition() ? std::string(strings::kResumePrefix) +
+                                                hmsLabel(*checkpointPosition())
+                                          : std::string(strings::kNoResumePoint))
+                  : model_.resumeLabel;
     progress.children.push_back(
         label("detail-resume", resumeText, theme::typeScale(kLineHeight)));
     if (model_.progressFraction) {
@@ -222,16 +228,19 @@ void DetailScreen::build(std::string_view focusId) {
             label("detail-no-version", "No saved version for this item", kLineHeight));
     } else {
         versions.children.push_back(label(std::string(kVersionTitleId), "Versions", kLineHeight));
+        const auto stableRowId = [this](int index) {
+            return VersionPicker::rowIdFor(picker_.rows()[index].id);
+        };
         for (int i = 0; i < static_cast<int>(picker_.rows().size()); ++i) {
-            const std::string id = VersionPicker::rowId(i);
+            const std::string id = stableRowId(i);
             if (picker_.rows()[i].available) {
                 graph_.landingOrder.push_back(id);
                 versions.children.push_back(picker_.rowElement(i));
                 const std::optional<int> up = picker_.nextSelectable(i, -1);
                 const std::optional<int> down = picker_.nextSelectable(i, 1);
                 graph_.neighbors[id] = Neighbors{
-                    up ? VersionPicker::rowId(*up) : std::string(),
-                    down ? VersionPicker::rowId(*down) : std::string(), {}, {}};
+                    up ? stableRowId(*up) : std::string(),
+                    down ? stableRowId(*down) : std::string(), {}, {}};
             } else {
                 versions.children.push_back(picker_.rowElement(i));
             }
@@ -244,7 +253,8 @@ void DetailScreen::build(std::string_view focusId) {
     // list in the picker's order.
     if (canPlay) {
         const std::optional<int> first = picker_.nextSelectable(-1, 1);
-        const std::string firstId = first ? VersionPicker::rowId(*first) : std::string();
+        const std::string firstId =
+            first ? VersionPicker::rowIdFor(picker_.rows()[*first].id) : std::string();
         Neighbors& play = graph_.neighbors[std::string(kPlayId)];
         play = Neighbors{{}, firstId, {}, {}};
         if (offerResume) play.right = std::string(kStartOverId);
@@ -253,7 +263,7 @@ void DetailScreen::build(std::string_view focusId) {
             startOver = Neighbors{{}, firstId, std::string(kPlayId), {}};
         }
         if (first) {
-            Neighbors& row = graph_.neighbors[VersionPicker::rowId(*first)];
+            Neighbors& row = graph_.neighbors[VersionPicker::rowIdFor(picker_.rows()[*first].id)];
             row.up = std::string(kPlayId);
         }
     }
@@ -277,13 +287,30 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Enter: {
             const std::string& id = focus_.focusedId();
-            if (id == kPlayId) return {Result::Kind::Play, model_.preferredVersionId};
-            if (id == kStartOverId && resumeOfferable())
-                return {Result::Kind::StartOver, model_.preferredVersionId};
-            const int index = versionIndex(id);
-            if (const std::optional<std::string> selected = picker_.selectedId(index);
-                selected.has_value() && versionFor(*selected) != nullptr)
-                return {Result::Kind::Play, *selected};
+            const std::optional<std::int64_t> checkpoint = checkpointPosition();
+            if (id == kPlayId) {
+                Result result{Result::Kind::Play, model_.preferredVersionId};
+                if (checkpoint) {
+                    result.intent = media::PlayIntent::ResumeExact;
+                    result.checkpointNs = *checkpoint;
+                }
+                return result;
+            }
+            if (id == kStartOverId && resumeOfferable()) {
+                Result result{Result::Kind::StartOver, model_.preferredVersionId};
+                result.intent = media::PlayIntent::StartOver;
+                result.checkpointNs = 0;
+                return result;
+            }
+            if (const std::optional<std::string> selected = picker_.selectedIdForRow(id);
+                selected.has_value() && versionFor(*selected) != nullptr) {
+                Result result{Result::Kind::Play, *selected};
+                if (checkpoint && *selected == model_.preferredVersionId) {
+                    result.intent = media::PlayIntent::ResumeExact;
+                    result.checkpointNs = *checkpoint;
+                }
+                return result;
+            }
             return {};
         }
         case RemoteKey::Back:

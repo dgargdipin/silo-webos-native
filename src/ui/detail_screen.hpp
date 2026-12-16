@@ -9,6 +9,7 @@
 #include "ui/element.hpp"
 #include "ui/focus.hpp"
 #include "ui/input.hpp"
+#include "media/play_intent.hpp"
 #include "ui/version_picker.hpp"
 
 namespace ui {
@@ -40,9 +41,14 @@ struct DetailModel {
     std::string itemId;
     std::string title;
     std::optional<float> progressFraction; // known only when the duration is
-    std::string resumeLabel;               // empty = no offerable resume point
-    // Exact position of the offerable checkpoint (ns). Zero lets the screen
-    // parse the timestamp already present in resumeLabel for older callers.
+    // Display/status line, independent from whether a checkpoint is offerable:
+    // a status such as "Ether catalogue" is never a resume position.
+    std::string resumeLabel;
+    // Typed exact-edition checkpoint (ns), present only when a verified/offerable
+    // position belongs to the preferred exact edition.
+    std::optional<std::int64_t> checkpointNs;
+    // Legacy position field retained for older callers. Zero lets the screen
+    // parse a "Resume from HH:MM:SS" label, never arbitrary status text.
     std::int64_t resumePositionNs = 0;
     std::optional<DetailProbe> probe;
     std::vector<DetailVersion> versions;
@@ -76,6 +82,8 @@ public:
         enum class Kind { None, Play, Back, StartOver };
         Kind kind = Kind::None;
         std::string versionId; // the exact version to start, set only for Play/StartOver
+        media::PlayIntent intent = media::PlayIntent::PlayDefault;
+        std::optional<std::int64_t> checkpointNs;
     };
     Result handleKey(RemoteKey key, FrameTime now);
     // The attempt's status line (open failures, stopping), visible on Detail
@@ -86,6 +94,7 @@ public:
 private:
     void build(std::string_view focusId);
     const DetailVersion* versionFor(std::string_view versionId) const;
+    std::optional<std::int64_t> checkpointPosition() const;
     bool resumeOfferable() const;
     std::string resumeButtonText() const;
 

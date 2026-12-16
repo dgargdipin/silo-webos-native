@@ -21,7 +21,10 @@ TEST_CASE("m5 version picker returns the exact version id of a selectable row") 
     VersionPicker picker({row("original", "original - /media/film.mkv (local)"),
                           row("remux", "remux - http://host/film.mkv (http)")});
     REQUIRE(picker.rows().size() == 2);
-    CHECK(picker.rowElement(0).id == "version-row-0");
+    CHECK(picker.rowElement(0).id == VersionPicker::rowIdFor("original"));
+    CHECK(picker.rowElement(0).id == VersionPicker::rowIdFor("original"));
+    CHECK(picker.selectedIdForRow(VersionPicker::rowIdFor("remux")) ==
+          std::optional<std::string>("remux"));
     CHECK(picker.rowElement(0).type == ui::ElementType::Button);
     CHECK(picker.rowElement(0).focusable);
     CHECK(picker.rowElement(0).text == "original - /media/film.mkv (local)");

@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <functional>
+#include <optional>
 #include <set>
 #include <string>
 
@@ -180,6 +182,73 @@ bool resumeOfferable(const media::LibraryEntry& entry) {
     return entry.identityStrength != media::IdentityStrength::Unknown && !entry.watched &&
            entry.positionNs >= kResumeOfferMinNs;
 }
+
+std::uint64_t hashText(std::string_view text, std::uint64_t seed = 1469598103934665603ULL) {
+    std::uint64_t h = seed;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+std::uint64_t mixHash(std::uint64_t h, std::uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return h;
+}
+
+bool parsePrefixedIndex(std::string_view id, std::string_view prefix, std::size_t& out) {
+    if (id.rfind(prefix, 0) != 0) return false;
+    std::string_view digits = id.substr(prefix.size());
+    if (digits.empty()) return false;
+    std::size_t value = 0;
+    for (char c : digits) {
+        if (c < '0' || c > '9') return false;
+        value = value * 10 + static_cast<std::size_t>(c - '0');
+    }
+    out = value;
+    return true;
+}
+
+std::uint64_t homeInteractionSignature(const ui::HomeModel& model) {
+    std::uint64_t h = 1469598103934665603ULL;
+    h = mixHash(h, model.continueWatching.size());
+    for (const ui::HomeCard& card : model.continueWatching)
+        h = mixHash(h, hashText("cw:" + card.id));
+    h = mixHash(h, model.recentlyAdded.size());
+    for (const ui::HomeCard& card : model.recentlyAdded)
+        h = mixHash(h, hashText("ra:" + card.id));
+    h = mixHash(h, model.etherSections.size());
+    for (const ui::HomeRow& section : model.etherSections) {
+        h = mixHash(h, hashText("sec:" + section.sectionId));
+        for (const ui::HomeCard& card : section.cards)
+            h = mixHash(h, hashText("ec:" + card.id));
+    }
+    return h;
+}
+
+std::uint64_t detailInteractionSignature(const ui::DetailModel& model) {
+    std::uint64_t h = 1469598103934665603ULL;
+    h = mixHash(h, hashText("item:" + model.itemId));
+    h = mixHash(h, hashText("pref:" + model.preferredVersionId));
+    h = mixHash(h, hashText("link:" + model.linkProblem));
+    h = mixHash(h, model.checkpointNs.value_or(model.resumePositionNs));
+    h = mixHash(h, model.versions.size());
+    for (const ui::DetailVersion& version : model.versions) {
+        h = mixHash(h, hashText("v:" + version.row.id));
+        h = mixHash(h, version.row.available ? 1 : 0);
+    }
+    return h;
+}
+
+bool isOpaqueEtherLabel(std::string_view label) {
+    if (label.empty()) return true;
+    if (label == "Ether direct play" || label == "Ether catalogue" || label == "Ether edition" ||
+        label == "Ether")
+        return true;
+    if (label.rfind("ether:", 0) == 0 || label.rfind("ether-direct|", 0) == 0) return true;
+    return false;
+}
 const char* subtitlePathName(SubtitlePath path) {
     switch (path) {
         case SubtitlePath::EmbeddedText: return "embedded-text";
@@ -236,6 +305,122 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
     sourcesScreen_ = std::make_unique<ui::SourcesScreen>(sourcesModel_, now, true);
     searchScreen_ = std::make_unique<ui::SearchScreen>(searchItems(), now);
     invalidateChrome();
+    publishPresentedInteraction(true);
+}
+
+std::string ShellRuntime::presentedTargetId() const {
+    if (exitConfirm_) return exitConfirm_->focusedId();
+    if (addScreen_) return addScreen_->focusedId();
+    if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
+    if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
+    if (route_ == "ether-settings" && etherSettingsScreen_) return etherSettingsScreen_->focusedId();
+    if (route_ == "sources") {
+        if (topBarFocused_) return topBarFocusId_;
+        const std::string& focused = sourcesScreen_->focusedId();
+        std::size_t index = 0;
+        if (parsePrefixedIndex(focused, "source-", index)) {
+            const auto& sources = sourcesModel_.sources();
+            if (index < sources.size()) {
+                const media::MediaSource& source = sources[index];
+                return source.sourceId.empty() ? source.uri : source.sourceId;
+            }
+        }
+        return focused;
+    }
+    if (route_ == "home") {
+        if (topBarFocused_) return topBarFocusId_;
+        const std::string& focused = homeScreen_->focusedId();
+        const ui::HomeModel model = homeModel();
+        std::size_t index = 0;
+        if (parsePrefixedIndex(focused, "home-cw-", index) &&
+            index < model.continueWatching.size())
+            return "card:" + model.continueWatching[index].id;
+        if (parsePrefixedIndex(focused, "home-ra-", index) && index < model.recentlyAdded.size())
+            return "card:" + model.recentlyAdded[index].id;
+        if (focused.rfind("home-ether-", 0) == 0) {
+            const std::size_t dash = focused.rfind('-');
+            if (dash != std::string::npos) {
+                const std::string sectionPart =
+                    focused.substr(std::string("home-ether-").size(),
+                                   dash - std::string("home-ether-").size());
+                const std::string cardPart = focused.substr(dash + 1);
+                std::size_t cardIndex = 0;
+                if (parsePrefixedIndex("c" + cardPart, "c", cardIndex)) {
+                    std::size_t sectionIndex = 0;
+                    bool ok = false;
+                    std::string digits = sectionPart;
+                    if (!digits.empty()) {
+                        ok = true;
+                        sectionIndex = 0;
+                        for (char c : digits) {
+                            if (c < '0' || c > '9') { ok = false; break; }
+                            sectionIndex = sectionIndex * 10 + static_cast<std::size_t>(c - '0');
+                        }
+                    }
+                    if (ok) {
+                        std::size_t etherRow = 0;
+                        for (const ui::HomeRow& section : model.etherSections) {
+                            std::vector<const ui::HomeCard*> cards;
+                            std::set<std::string> seen;
+                            for (const ui::HomeCard& card : section.cards) {
+                                if (card.id.empty() || !seen.insert(card.id).second) continue;
+                                cards.push_back(&card);
+                                if (cards.size() >= 20) break;
+                            }
+                            if (cards.empty()) continue;
+                            if (etherRow == sectionIndex) {
+                                if (cardIndex < cards.size())
+                                    return "card:" + cards[cardIndex]->id;
+                                break;
+                            }
+                            ++etherRow;
+                        }
+                    }
+                }
+            }
+        }
+        return focused;
+    }
+    return homeScreen_ ? homeScreen_->focusedId() : std::string();
+}
+
+ShellRuntime::PresentedInteraction ShellRuntime::currentPresentedInteraction() const {
+    PresentedInteraction out;
+    if (exitConfirm_) out.owner = "exit-confirm";
+    else if (addScreen_) out.owner = "add-source";
+    else if (route_ == "detail" && detailScreen_) out.owner = "detail";
+    else if (route_ == "search" && searchScreen_) out.owner = "search";
+    else if (route_ == "ether-settings" && etherSettingsScreen_) out.owner = "ether-settings";
+    else if (route_ == "sources") out.owner = topBarFocused_ ? "topbar" : "sources";
+    else if (route_ == "home") out.owner = topBarFocused_ ? "topbar" : "home";
+    else out.owner = route_;
+    out.target = presentedTargetId();
+    const ui::Element* element =
+        out.target.empty() ? nullptr : ui::findElement(activeRoot(), activeFocusedId());
+    out.usable = element && element->visible && element->focusable && element->enabled;
+    return out;
+}
+
+void ShellRuntime::publishPresentedInteraction(bool topologyChanged) {
+    PresentedInteraction next = currentPresentedInteraction();
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    const bool changed = topologyChanged || next.owner != presentedInteraction_.owner ||
+                         next.target != presentedInteraction_.target ||
+                         next.usable != presentedInteraction_.usable;
+    const std::uint64_t revision = changed ? presentedInteraction_.revision + 1
+                                           : presentedInteraction_.revision;
+    presentedInteraction_ = next;
+    presentedInteraction_.revision = revision;
+}
+
+bool ShellRuntime::interactionStillPresented(const Command& cmd) const {
+    std::lock_guard<std::mutex> lock(commandMutex_);
+    if (cmd.interactionRevision != presentedInteraction_.revision) return false;
+    if (cmd.interactionOwner != presentedInteraction_.owner) return false;
+    if (cmd.interactionTarget != presentedInteraction_.target) return false;
+    if (cmd.interactionUsable != presentedInteraction_.usable) return false;
+    if (cmd.key == ui::RemoteKey::Enter && !presentedInteraction_.usable) return false;
+    return true;
 }
 
 void ShellRuntime::setEtherSession(ether::EtherSession session) {
@@ -243,8 +428,9 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     const std::string staleDetailId = etherDetailContentId_;
     const bool wasShowingEtherDetail =
         route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
-        detailItemId_ == staleDetailId;
+        (detailItemId_ == staleDetailId || detailItemId_.rfind("ether-direct|", 0) == 0);
     cancelPendingEtherGrant();
+    pendingPlay_.reset();
     cancelPendingEtherRenewals();
     etherGrantStatus_.clear();
     etherGrantReasonCode_.clear();
@@ -364,12 +550,27 @@ void ShellRuntime::setLibrary(std::shared_ptr<const media::LibraryStore> library
     if (library_ == library) return;
     const bool first = !library_;
     library_ = std::move(library);
+    // A library snapshot carries its own committed pins; reconcile them so a
+    // cold Continue Watching route can resolve its exact Ether selector without
+    // waiting for a separate setter.
+    if (library_) {
+        for (const media::DirectPlayPin& pin : library_->pins()) {
+            if (!pin.pinned()) continue;
+            const auto existing = durablePins_.find(pin.identityKey());
+            if (existing == durablePins_.end() ||
+                pin.updatedAtMs >= existing->second.updatedAtMs)
+                durablePins_[pin.identityKey()] = pin;
+        }
+    }
     const ui::FrameTime now = std::chrono::steady_clock::now();
     // The first committed library is the app's landing state: rebuild Home so
     // Continue Watching leads. Later updates keep the card the viewer is on.
     if (first) {
-        homeScreen_ = std::make_unique<ui::HomeScreen>(homeModel(), now);
+        const ui::HomeModel model = homeModel();
+        homeInteractionSignature_ = homeInteractionSignature(model);
+        homeScreen_ = std::make_unique<ui::HomeScreen>(model, now);
         invalidateChrome();
+        publishPresentedInteraction(true);
     } else {
         refreshHome(now);
     }
@@ -452,7 +653,12 @@ ui::HomeModel ShellRuntime::homeModel() const {
             if (entry.watched || entry.positionNs <= 0) continue;
             ui::HomeCard card;
             card.id = entry.id;
-            card.title = entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
+            if (etherSelectorForItem(entry.id)) {
+                card.title = etherEntryTitle(entry);
+            } else {
+                card.title =
+                    entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
+            }
             // Local Continue Watching cards carry the exact observed position
             // and duration; Home derives "%@ left" / "<n>% watched" from them.
             card.positionSeconds =
@@ -535,8 +741,13 @@ ui::HomeModel ShellRuntime::homeModel() const {
 
 void ShellRuntime::refreshHome(ui::FrameTime now) {
     if (!homeScreen_) return;
-    homeScreen_->refresh(homeModel(), now);
+    const ui::HomeModel model = homeModel();
+    const std::uint64_t signature = homeInteractionSignature(model);
+    const bool topologyChanged = signature != homeInteractionSignature_;
+    homeInteractionSignature_ = signature;
+    homeScreen_->refresh(model, now);
     invalidateChrome();
+    publishPresentedInteraction(topologyChanged);
 }
 
 std::string ShellRuntime::catalogueStatusText() const {
@@ -685,6 +896,22 @@ void ShellRuntime::cancelPendingEtherGrant() {
     pendingEtherGrant_.reset();
 }
 
+void ShellRuntime::invalidatePlayIntent() {
+    ++playIntentGeneration_;
+    pendingPlay_.reset();
+    cancelPendingEtherGrant();
+}
+
+void ShellRuntime::stagePendingPlay(const media::MediaSource& source, media::PlayIntent intent,
+                                    std::optional<std::int64_t> checkpointNs) {
+    PendingPlay pending;
+    pending.source = source;
+    pending.intent = intent;
+    pending.checkpointNs = checkpointNs;
+    pending.generation = playIntentGeneration_;
+    pendingPlay_ = std::move(pending);
+}
+
 void ShellRuntime::cancelPendingEtherRenewals() {
     if (catalogue_) {
         for (const auto& [id, pending] : pendingEtherRenewals_) {
@@ -707,9 +934,10 @@ void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
     const std::string staleDetailId = etherDetailContentId_;
     const bool wasShowingEtherDetail =
         route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
-        detailItemId_ == staleDetailId;
+        (detailItemId_ == staleDetailId || detailItemId_.rfind("ether-direct|", 0) == 0);
     etherSettings_ = next;
     cancelPendingEtherGrant();
+    pendingPlay_.reset();
     cancelPendingEtherRenewals();
     etherGrantStatus_.clear();
     etherGrantReasonCode_.clear();
@@ -972,7 +1200,7 @@ bool ShellRuntime::hasVersionsForSource(const std::string& sourceId,
 
 bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                          ui::FrameTime now) {
-    pendingOpen_.reset();
+    invalidatePlayIntent();
     const auto focusVersions = [this, now] {
         if (route_ != "detail" || !detailScreen_) return;
         // Landing on the primary Play action means Down reaches the version
@@ -1062,10 +1290,234 @@ bool ShellRuntime::openSearchResult(const std::string& key, ui::FrameTime now) {
     return false;
 }
 
+std::optional<media::DirectPlaySelector> ShellRuntime::etherSelectorForItem(
+    const std::string& itemId) const {
+    for (const auto& [key, pin] : durablePins_) {
+        (void)key;
+        if (pin.pinned() && pin.identityKey() == itemId) {
+            media::DirectPlaySelector selector;
+            selector.scopeKey = pin.scopeKey;
+            selector.itemId = pin.itemId;
+            selector.editionId = pin.editionId;
+            selector.representationId = pin.representationId;
+            return selector;
+        }
+    }
+    if (library_) {
+        for (const media::DirectPlayPin& pin : library_->pins()) {
+            if (pin.pinned() && pin.identityKey() == itemId) {
+                media::DirectPlaySelector selector;
+                selector.scopeKey = pin.scopeKey;
+                selector.itemId = pin.itemId;
+                selector.editionId = pin.editionId;
+                selector.representationId = pin.representationId;
+                return selector;
+            }
+        }
+    }
+    return media::parseDirectPlaySelector(itemId);
+}
+
+const media::DirectPlayPin* ShellRuntime::findPinForSelector(
+    const media::DirectPlaySelector& selector) const {
+    const std::string key = selector.identityKey();
+    const auto it = durablePins_.find(key);
+    if (it != durablePins_.end() && it->second.pinned() &&
+        it->second.scopeKey == selector.scopeKey && it->second.itemId == selector.itemId &&
+        it->second.editionId == selector.editionId &&
+        it->second.representationId == selector.representationId)
+        return &it->second;
+    if (library_) {
+        for (const media::DirectPlayPin& pin : library_->pins())
+            if (pin.pinned() && pin.identityKey() == key) return &pin;
+    }
+    return nullptr;
+}
+
+std::string ShellRuntime::etherEntryTitle(const media::LibraryEntry& entry) const {
+    const std::optional<media::DirectPlaySelector> selector = etherSelectorForItem(entry.id);
+    if (selector) {
+        if (const media::DirectPlayPin* pin = findPinForSelector(*selector);
+            pin != nullptr && !pin->title.empty() && !isOpaqueEtherLabel(pin->title))
+            return pin->title;
+        if (catalogue_) {
+            if (const std::optional<ether::ItemDetail> detail =
+                    catalogue_->cachedDetail(selector->itemId))
+                if (!detail->title.empty() && !isOpaqueEtherLabel(detail->title))
+                    return detail->title;
+            if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+                for (const ether::HomeSection& section : home->sections)
+                    for (const ether::TitleCard& card : section.items)
+                        if (card.contentId == selector->itemId && !card.title.empty() &&
+                            !isOpaqueEtherLabel(card.title))
+                            return card.title;
+            }
+        }
+    }
+    if (!isOpaqueEtherLabel(entry.title)) return entry.title;
+    if (selector) return selector->itemId;
+    return std::string(ui::strings::kEtherCatalogueFallback);
+}
+
+bool ShellRuntime::buildEtherDetail(const std::string& itemId,
+                                    const media::DirectPlaySelector& selector,
+                                    const media::LibraryEntry* entry, DetailBuild& out) const {
+    out = DetailBuild{};
+    out.model.itemId = itemId;
+    out.model.title = entry ? etherEntryTitle(*entry) : selector.itemId;
+    const media::DirectPlayPin* pin = findPinForSelector(selector);
+    const std::string currentScope = catalogue_ ? catalogue_->scope().key() : "local-only";
+    const bool scopeMatches = currentScope == selector.scopeKey;
+    const bool hasCheckpoint = entry && resumeOfferable(*entry);
+
+    if (catalogue_ && catalogue_->directPlaySupported()) {
+        if (const std::optional<ether::ItemDetail> detail =
+                catalogue_->cachedDetail(selector.itemId)) {
+            if (!out.model.title.empty() && isOpaqueEtherLabel(out.model.title) &&
+                !detail->title.empty())
+                out.model.title = detail->title;
+            int availableExplicit = 0;
+            for (const ether::MediaVersion& v : detail->versions) {
+                ui::DetailVersion version;
+                version.row.id = "ether:" + selector.itemId + ":" + v.fileId;
+                version.row.label = catalogueVersionLabel(v);
+                if (!ether::isExplicitFileOffer(v.fileId)) {
+                    version.row.available = false;
+                    version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
+                                             ? "ether_auto_placeholder_rejected"
+                                             : "ether_explicit_offer_required";
+                } else {
+                    version.row.available = true;
+                    version.row.reason.clear();
+                    ++availableExplicit;
+                }
+                out.model.versions.push_back(std::move(version));
+                out.etherFileIds.push_back(v.fileId);
+                if (out.model.versions.back().row.available &&
+                    out.model.preferredVersionId.empty())
+                    out.model.preferredVersionId = out.model.versions.back().row.id;
+            }
+            if (availableExplicit > 1) {
+                ui::DetailVersion autoVersion;
+                autoVersion.row.id = "ether:auto";
+                autoVersion.row.label = "Auto (Ether chooses one release)";
+                autoVersion.row.available = true;
+                out.model.versions.push_back(std::move(autoVersion));
+                out.etherFileIds.push_back({});
+            }
+            if (out.model.versions.empty()) {
+                ui::DetailVersion version;
+                version.row.id = "ether:empty";
+                version.row.label = "Ether catalogue has no versions";
+                version.row.available = false;
+                version.row.reason = "ether_catalogue_no_versions";
+                out.model.versions.push_back(std::move(version));
+                out.etherFileIds.push_back({});
+            }
+            if (!scopeMatches) {
+                out.model.preferredVersionId.clear();
+                out.model.linkProblem = "Saved for a different Ether profile";
+                out.model.progressFraction.reset();
+                return true;
+            }
+            if (pin == nullptr) {
+                out.model.preferredVersionId.clear();
+                out.model.linkProblem = "Pinned version unavailable";
+                out.model.progressFraction.reset();
+                return true;
+            }
+            bool matched = false;
+            if (pin->selection == "auto") {
+                for (std::size_t i = 0; i < out.model.versions.size(); ++i) {
+                    if (out.model.versions[i].row.id != "ether:auto") continue;
+                    if (!out.model.versions[i].row.available) continue;
+                    out.model.preferredVersionId = "ether:auto";
+                    matched = true;
+                    break;
+                }
+            } else if (!pin->fileId.empty()) {
+                for (std::size_t i = 0; i < out.etherFileIds.size(); ++i) {
+                    if (out.etherFileIds[i] != pin->fileId) continue;
+                    if (i < out.model.versions.size() && out.model.versions[i].row.available) {
+                        out.model.preferredVersionId = out.model.versions[i].row.id;
+                        matched = true;
+                        break;
+                    }
+                }
+            } else if (!out.model.preferredVersionId.empty()) {
+                // The exact pin carries edition/representation without a fresh
+                // file offer; the catalogue's only concrete row is the same
+                // exact edition when there is exactly one version.
+                std::size_t available = 0;
+                for (const auto& version : out.model.versions)
+                    if (version.row.available) ++available;
+                if (available == 1) matched = true;
+            }
+            if (!matched) {
+                out.model.preferredVersionId.clear();
+                out.model.linkProblem = "Pinned version unavailable";
+                out.model.progressFraction.reset();
+                return true;
+            }
+            if (entry && entry->positionNs > 0 && entry->durationNs > 0)
+                out.model.progressFraction = static_cast<float>(entry->positionNs) /
+                                             static_cast<float>(entry->durationNs);
+            if (hasCheckpoint) {
+                out.model.checkpointNs = entry->positionNs;
+                out.model.resumePositionNs = entry->positionNs;
+                out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
+                                        timestampLabel(entry->positionNs);
+            } else {
+                out.model.resumeLabel = "Ether direct play";
+            }
+            return true;
+        }
+        // Cached detail is not available yet: show known title + honest state;
+        // openDetail issues the fetch for selector.itemId.
+        ui::DetailVersion version;
+        version.row.id = "ether:pending";
+        version.row.available = false;
+        if (etherDetailState_ == ether::CatalogueState::Loading) {
+            version.row.label = "Ether versions loading";
+            version.row.reason = "loading";
+        } else {
+            version.row.label = "Ether versions unavailable";
+            version.row.reason = etherDetailReasonCode_.empty() ? "offline"
+                                                                : etherDetailReasonCode_;
+        }
+        out.model.versions.push_back(std::move(version));
+        out.etherFileIds.push_back({});
+        out.model.resumeLabel = scopeMatches ? out.model.versions.back().row.label
+                                             : std::string("Saved for a different Ether profile");
+        if (!scopeMatches) out.model.linkProblem = "Saved for a different Ether profile";
+        return true;
+    }
+    // Legacy/unconfigured catalogue: no play action, honest reason.
+    ui::DetailVersion version;
+    version.row.id = "ether:pending";
+    version.row.available = false;
+    version.row.label = "Ether versions unavailable";
+    version.row.reason = catalogue_ && !catalogue_->directPlaySupported()
+                             ? std::string("direct_play_unsupported")
+                             : std::string("unconfigured");
+    out.model.versions.push_back(std::move(version));
+    out.etherFileIds.push_back({});
+    out.model.linkProblem = scopeMatches ? "Ether direct play is unavailable"
+                                         : "Saved for a different Ether profile";
+    return true;
+}
+
 std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     const std::string& itemId) const {
     DetailBuild out;
     const media::LibraryEntry* entry = library_ ? library_->find(itemId) : nullptr;
+    if (entry) {
+        if (const std::optional<media::DirectPlaySelector> selector =
+                etherSelectorForItem(entry->id)) {
+            buildEtherDetail(itemId, *selector, entry, out);
+            return out;
+        }
+    }
     const media::MediaSource* saved = nullptr;
     // WHICH SAVED LINK THIS HISTORY BELONGS TO. A display string never answers
     // this: two signed links redact to the same text, and opening the wrong one
@@ -1120,6 +1572,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
                                     timestampLabel(entry->positionNs);
             out.model.resumePositionNs = entry->positionNs;
+            out.model.checkpointNs = entry->positionNs;
         }
         if (!linkProblem.empty()) out.model.linkProblem = linkProblem;
     } else {
@@ -1159,6 +1612,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
                                                 timestampLabel(e.positionNs);
                         out.model.resumePositionNs = e.positionNs;
+                        out.model.checkpointNs = e.positionNs;
                     }
                     break;
                 }
@@ -1277,6 +1731,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.preferredVersionId.clear();
                         out.model.resumeLabel = "Pinned version unavailable";
                         out.model.resumePositionNs = 0;
+                        out.model.checkpointNs.reset();
                         out.model.progressFraction.reset();
                     } else if (library_) {
                         if (const media::LibraryEntry* entry = library_->find(pin->identityKey())) {
@@ -1285,6 +1740,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                                     std::string(ui::strings::kResumeFromPrefix) +
                                     timestampLabel(entry->positionNs);
                                 out.model.resumePositionNs = entry->positionNs;
+                                out.model.checkpointNs = entry->positionNs;
                                 if (entry->durationNs > 0)
                                     out.model.progressFraction =
                                         static_cast<float>(entry->positionNs) /
@@ -1303,6 +1759,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.preferredVersionId.clear();
                         out.model.resumeLabel = "Pinned version unavailable";
                         out.model.resumePositionNs = 0;
+                        out.model.checkpointNs.reset();
                         out.model.progressFraction.reset();
                         break;
                     }
@@ -1384,14 +1841,17 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
 
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     if (!catalogue_) return false;
+    const std::optional<media::DirectPlaySelector> etherRoute = etherSelectorForItem(itemId);
     const bool catalogueItem = isCatalogueItem(itemId);
+    const bool etherDetail = catalogueItem || etherRoute.has_value();
     cancelEtherDetailRequest();
-    if (catalogueItem) {
+    if (etherDetail) {
         cancelPendingEtherGrant();
+        pendingPlay_.reset();
         etherGrantStatus_.clear();
         etherGrantReasonCode_.clear();
-        etherDetailContentId_ = itemId;
-        if (catalogue_->cachedDetail(itemId).has_value()) {
+        etherDetailContentId_ = etherRoute ? etherRoute->itemId : itemId;
+        if (catalogue_->cachedDetail(etherDetailContentId_).has_value()) {
             etherDetailState_ = ether::CatalogueState::Loaded;
             etherDetailReasonCode_ = "loaded";
             etherDetailReason_.clear();
@@ -1409,11 +1869,12 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailEtherFileIds_ = std::move(built->etherFileIds);
+    detailInteractionSignature_ = detailInteractionSignature(built->model);
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
-    if (catalogueItem && !catalogue_->cachedDetail(itemId).has_value()) {
-        etherDetailRequestId_ = catalogue_->requestDetail(itemId);
+    if (etherDetail && !catalogue_->cachedDetail(etherDetailContentId_).has_value()) {
+        etherDetailRequestId_ = catalogue_->requestDetail(etherDetailContentId_);
         if (etherDetailRequestId_ == 0) {
             const ether::CatalogueStatus status = catalogue_->status();
             etherDetailState_ = status.state == ether::CatalogueState::Unauthorized
@@ -1484,15 +1945,20 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailEtherFileIds_ = std::move(built->etherFileIds);
+    const std::uint64_t signature = detailInteractionSignature(built->model);
+    const bool topologyChanged = signature != detailInteractionSignature_;
+    detailInteractionSignature_ = signature;
     detailScreen_->refresh(std::move(built->model), now);
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
+    if (route_ == "detail") publishPresentedInteraction(topologyChanged);
 }
 
 bool ShellRuntime::openSavedSource(const std::string& uri) {
     for (const media::MediaSource& source : sourcesModel_.sources()) {
         if (source.uri != uri) continue;
         if (!source.available) return false;
-        pendingOpen_ = source;
+        invalidatePlayIntent();
+        stagePendingPlay(source, media::PlayIntent::PlayDefault, std::nullopt);
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
                     .a = static_cast<std::int64_t>(sourceCategoryOf(source.type))});
@@ -1502,7 +1968,8 @@ bool ShellRuntime::openSavedSource(const std::string& uri) {
 }
 
 bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::string& fileId,
-                                    const std::string& versionRowId) {
+                                    const std::string& versionRowId, media::PlayIntent intent,
+                                    std::optional<std::int64_t> checkpointNs) {
     if (!catalogue_ || !catalogue_->directPlaySupported()) {
         etherGrantReasonCode_ = ether::kCataloguePlayReasonCode;
         etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
@@ -1537,11 +2004,14 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
         if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
         return false;
     }
-    cancelPendingEtherGrant();
+    invalidatePlayIntent();
     PendingEtherGrant pending;
     pending.itemId = itemId;
     pending.fileId = fileId;
     pending.versionRowId = versionRowId;
+    pending.generation = playIntentGeneration_;
+    pending.intent = intent;
+    pending.checkpointNs = checkpointNs;
     if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
         detail.has_value()) {
         pending.title = detail->title;
@@ -1598,7 +2068,9 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
 }
 
 bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
-                                         const std::string& versionRowId) {
+                                         const std::string& versionRowId,
+                                         media::PlayIntent intent,
+                                         std::optional<std::int64_t> checkpointNs) {
     if (!catalogue_ || !catalogue_->directPlaySupported()) {
         etherGrantReasonCode_ = ether::kCataloguePlayReasonCode;
         etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
@@ -1619,13 +2091,17 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
         (mem != nullptr && (mem->selection == "auto" || mem->fileId.empty())) ||
         (durable != nullptr && durable->pinned() &&
          (durable->selection == "auto" || durable->fileId.empty()));
-    if (autoPinned) return requestEtherGrant(itemId, {}, versionRowId);
-    cancelPendingEtherGrant();
+    if (autoPinned)
+        return requestEtherGrant(itemId, {}, versionRowId, intent, checkpointNs);
+    invalidatePlayIntent();
     PendingEtherGrant pending;
     pending.itemId = itemId;
     pending.selection = "auto";
     pending.versionRowId = versionRowId;
     pending.versionLabel = "Auto";
+    pending.generation = playIntentGeneration_;
+    pending.intent = intent;
+    pending.checkpointNs = checkpointNs;
     if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
         detail.has_value()) {
         pending.title = detail->title;
@@ -1696,6 +2172,12 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
     if (!pendingEtherGrant_ || result.requestId != pendingEtherGrant_->requestId) return;
     const PendingEtherGrant pending = *pendingEtherGrant_;
     pendingEtherGrant_.reset();
+    if (pending.generation != playIntentGeneration_) {
+        // A superseded intent's late grant must not stage an open or publish a
+        // pin derived only from the abandoned resolution.
+        changed = true;
+        return;
+    }
     changed = true;
     if (result.directPlayOk && result.directPlayGrant) {
         media::DirectPlayBinding binding;
@@ -1714,6 +2196,8 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
                     result.directPlayDeadline.at.time_since_epoch())
                     .count();
         }
+        binding.displayTitle = pending.title;
+        binding.versionLabel = pending.versionLabel;
         media::MediaSource source;
         source.uri = binding.mediaUrl;
         source.type = media::SourceType::Http;
@@ -1721,7 +2205,7 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
         source.versionId = binding.displayLabel();
         source.sourceId = binding.identityKey();
         source.directPlay = binding;
-        pendingOpen_ = source;
+        stagePendingPlay(source, pending.intent, pending.checkpointNs);
         etherPins_[catalogue_->scope().key() + "|" + pending.itemId] = binding;
         publishDirectPlayPin(binding, pending.title, pending.versionLabel);
         etherGrantStatus_.clear();
@@ -1741,7 +2225,75 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
 
 bool ShellRuntime::retryEtherDirectPlay(const std::string& itemId, const std::string& fileId) {
     if (!catalogue_) return false;
-    return requestEtherGrant(itemId, fileId, {});
+    return requestEtherGrant(itemId, fileId, {}, media::PlayIntent::RetryExact, std::nullopt);
+}
+
+bool ShellRuntime::retryEtherDirectPlayBinding(const media::DirectPlayBinding& prior,
+                                               std::int64_t verifiedPositionNs) {
+    if (!catalogue_ || !prior.pinned()) return false;
+    if (catalogue_->scope().key() != prior.scopeKey) {
+        etherGrantReasonCode_ = "PROFILE_CHANGED";
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    return requestEtherExactBinding(prior, verifiedPositionNs);
+}
+
+bool ShellRuntime::requestEtherExactBinding(const media::DirectPlayBinding& prior,
+                                            std::int64_t verifiedPositionNs) {
+    if (!catalogue_ || !catalogue_->directPlaySupported()) {
+        etherGrantReasonCode_ = ether::kCataloguePlayReasonCode;
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    if (catalogue_->scope().key() != prior.scopeKey) {
+        etherGrantReasonCode_ = "PROFILE_CHANGED";
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    invalidatePlayIntent();
+    PendingEtherGrant pending;
+    pending.itemId = prior.itemId;
+    pending.fileId = prior.fileId;
+    pending.selection = "explicit";
+    pending.exactPinned = true;
+    pending.title = prior.displayTitle;
+    pending.versionLabel = prior.versionLabel;
+    if (pending.title.empty()) {
+        if (const std::optional<ether::ItemDetail> detail =
+                catalogue_->cachedDetail(prior.itemId);
+            detail.has_value())
+            pending.title = detail->title;
+    }
+    if (pending.versionLabel.empty()) {
+        for (std::size_t i = 0; i < detailVersions_.size() && i < detailEtherFileIds_.size(); ++i) {
+            if (!prior.fileId.empty() && detailEtherFileIds_[i] == prior.fileId) {
+                pending.versionLabel = detailVersions_[i].row.label;
+                break;
+            }
+        }
+    }
+    pending.oldGrantGeneration = prior.grantGeneration > 0 ? prior.grantGeneration : 1;
+    const uint64_t requestId = catalogue_->requestDirectPlayExactPinned(
+        prior.itemId, prior.editionId, prior.representationId, prior.byteLength, prior.strongEtag);
+    if (requestId == 0) {
+        etherGrantReasonCode_ = "ether_direct_play_request_refused";
+        etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
+        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        return false;
+    }
+    pending.requestId = requestId;
+    pending.generation = playIntentGeneration_;
+    pending.intent = media::PlayIntent::RetryExact;
+    pending.checkpointNs = verifiedPositionNs;
+    pendingEtherGrant_ = std::move(pending);
+    etherGrantReasonCode_ = "pending";
+    etherGrantStatus_ = "Resolving Ether direct play\xe2\x80\xa6";
+    if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+    return true;
 }
 
 bool ShellRuntime::requestEtherGrantRenewal(const media::DirectPlayBinding& binding,
@@ -1803,22 +2355,29 @@ bool ShellRuntime::requestEtherGrantRenewal(const media::DirectPlayBinding& bind
     return true;
 }
 
-bool ShellRuntime::playVersion(const std::string& versionId) {
+bool ShellRuntime::playVersion(const std::string& versionId, media::PlayIntent intent,
+                               std::optional<std::int64_t> checkpointNs) {
+    // A new explicit selection supersedes any staged/unresolved previous play.
+    const std::string itemId = detailItemId_.rfind("ether-direct|", 0) == 0
+                                   ? (etherSelectorForItem(detailItemId_)
+                                          ? etherSelectorForItem(detailItemId_)->itemId
+                                          : detailItemId_)
+                                   : detailItemId_;
     for (std::size_t i = 0; i < detailVersions_.size(); ++i) {
         if (detailVersions_[i].row.id != versionId) continue;
         if (!detailVersions_[i].row.available) return false;
         if (versionId == "ether:auto") {
-            const std::string itemId = detailItemId_;
-            return requestEtherAutoGrant(itemId, versionId);
+            return requestEtherAutoGrant(itemId, versionId, intent, checkpointNs);
         }
         if (i < detailEtherFileIds_.size() && !detailEtherFileIds_[i].empty()) {
             // Ether catalogue row: resolve a grant off-frame; the ordinary
             // PlayerSession open only happens after a verified grant arrives.
-            const std::string itemId = detailItemId_;
-            return requestEtherGrant(itemId, detailEtherFileIds_[i], versionId);
+            return requestEtherGrant(itemId, detailEtherFileIds_[i], versionId, intent,
+                                     checkpointNs);
         }
         if (i >= detailSources_.size()) return false;
-        pendingOpen_ = detailSources_[i];
+        invalidatePlayIntent();
+        stagePendingPlay(detailSources_[i], intent, checkpointNs);
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
                     .a = static_cast<std::int64_t>(sourceCategoryOf(detailSources_[i].type))});
@@ -1839,6 +2398,7 @@ void ShellRuntime::setSourceStore(media::StateWorker* store) {
     sourcesScreen_->refresh(now);
     refreshHome(now);
     refreshSearch();
+    publishPresentedInteraction(true);
 }
 
 void ShellRuntime::admitSource(CommandOp op, std::string uri, std::uint64_t commandId,
@@ -1915,12 +2475,23 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
     if (commit.sources) {
         // The visible list is the store's state, never a locally guessed one:
         // an uncertain commit carries the state the store was re-read to hold.
+        const std::uint64_t beforeSignature = sourcesInteractionSignature_;
         sourcesModel_ = *commit.sources;
+        std::uint64_t signature = 1469598103934665603ULL;
+        for (const media::MediaSource& source : sourcesModel_.sources()) {
+            const std::string stable =
+                source.sourceId.empty() ? source.uri : source.sourceId;
+            signature = mixHash(signature, hashText(stable));
+            signature = mixHash(signature, source.available ? 1 : 0);
+        }
+        sourcesInteractionSignature_ = signature;
+        const bool topologyChanged = beforeSignature != signature;
         sourcesScreen_->refresh(now);
         refreshHome(now);
         refreshSearch();
         invalidateChrome();
         if (pending.focusRow >= 0) sourcesScreen_->focusRow(pending.focusRow, now);
+        publishPresentedInteraction(topologyChanged);
     }
     const std::int64_t count = static_cast<std::int64_t>(sourcesModel_.sources().size());
     switch (commit.outcome) {
@@ -1931,6 +2502,7 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
             break;
         case SourceOutcome::SessionOnly:
             sourcesScreen_->setStatus(kSessionOnlyStatus);
+            invalidateChrome();
             SILO_EVENT(EventCode::StateSourcesSessionOnly, {.a = count});
             finishCommand(pending.commandId, CommandResult::State::SessionOnly, commit.error,
                           routeGeneration_);
@@ -1939,12 +2511,14 @@ void ShellRuntime::adoptSourceCommit(const media::SourceCommit& commit,
             // The change may already be on disk, so the list keeps it and the
             // store refuses the next mutation until it is reconciled.
             sourcesScreen_->setStatus(commit.error);
+            invalidateChrome();
             SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
             finishCommand(pending.commandId, CommandResult::State::DurabilityUncertain,
                           commit.error, routeGeneration_);
             break;
         case SourceOutcome::Rejected:
             sourcesScreen_->setStatus(commit.error);
+            invalidateChrome();
             SILO_EVENT(EventCode::StateSourcesRejected, {.level = Level::Warn});
             finishCommand(pending.commandId, CommandResult::State::Rejected, commit.error,
                           routeGeneration_);
@@ -2008,8 +2582,19 @@ std::vector<ui::PaintRect> ShellRuntime::paint(ui::FrameTime now, ui::Rgb clear)
 }
 
 std::optional<media::MediaSource> ShellRuntime::takePendingOpen() {
-    std::optional<media::MediaSource> out = pendingOpen_;
-    pendingOpen_.reset();
+    std::optional<PendingPlay> pending = takePendingPlay();
+    if (!pending) return std::nullopt;
+    return pending->source;
+}
+
+std::optional<ShellRuntime::PendingPlay> ShellRuntime::takePendingPlay() {
+    if (!pendingPlay_) return std::nullopt;
+    if (pendingPlay_->generation != playIntentGeneration_) {
+        pendingPlay_.reset();
+        return std::nullopt;
+    }
+    std::optional<PendingPlay> out = std::move(pendingPlay_);
+    pendingPlay_.reset();
     return out;
 }
 
@@ -2090,6 +2675,10 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
     cmd.key = key;
     cmd.uri = uri;
     cmd.routeGeneration = routeGeneration_;
+    cmd.interactionRevision = presentedInteraction_.revision;
+    cmd.interactionOwner = presentedInteraction_.owner;
+    cmd.interactionTarget = presentedInteraction_.target;
+    cmd.interactionUsable = presentedInteraction_.usable;
     cmd.admittedNs = steadyNsNow();
     commands_.push_back(std::move(cmd));
     // Bound the completion log without dropping an id the caller may still
@@ -2132,7 +2721,24 @@ ShellRuntime::CommandResult ShellRuntime::completion(std::uint64_t id) const {
     return result;
 }
 
-void ShellRuntime::playerInputChanged() { ++routeGeneration_; }
+void ShellRuntime::playerInputChanged() {
+    ++routeGeneration_;
+    if (!playerSurfaceOwned_) {
+        // Work admitted for the previous input owner must not leave an
+        // unresolved play intent that can open after Back/leaving playback.
+        ++playIntentGeneration_;
+        pendingPlay_.reset();
+        cancelPendingEtherGrant();
+    }
+}
+
+void ShellRuntime::setPlayerSurfaceOwned(bool owned) {
+    playerSurfaceOwned_ = owned;
+    ++playIntentGeneration_;
+    pendingPlay_.reset();
+    cancelPendingEtherGrant();
+    publishPresentedInteraction(true);
+}
 
 void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, std::string error,
                                  std::uint64_t generation) {
@@ -2154,11 +2760,13 @@ void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, s
                     .routeAfter = routeIdOf(route_),
                     .commandId = id,
                     .a = applyUs});
+        publishPresentedInteraction();
         return;
     }
     if (state == CommandResult::State::Cancelled) {
         SILO_EVENT(EventCode::CommandCancelled,
                    {.routeAfter = routeIdOf(route_), .commandId = id, .a = applyUs});
+        publishPresentedInteraction();
         return;
     }
     SILO_EVENT(EventCode::CommandCompleted,
@@ -2166,10 +2774,12 @@ void ShellRuntime::finishCommand(std::uint64_t id, CommandResult::State state, s
                 .commandId = id,
                 .a = applyQueueDelayUs_,
                 .b = applyUs});
+    publishPresentedInteraction();
 }
 
 void ShellRuntime::enterRoute(std::string route) {
     if (route_ == route) return;
+    invalidatePlayIntent();
     const RouteId previous = routeIdOf(route_);
     if (route_ == "home") {
         homeBookmarkTopBar_ = topBarFocused_;
@@ -2184,6 +2794,7 @@ void ShellRuntime::enterRoute(std::string route) {
                {.routeBefore = previous,
                 .routeAfter = routeIdOf(route_),
                 .a = static_cast<std::int64_t>(routeGeneration_.load())});
+    publishPresentedInteraction(true);
 }
 
 void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
@@ -2194,15 +2805,49 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     }
     switch (cmd.op) {
         case CommandOp::Key: {
+            const bool activation = cmd.key == ui::RemoteKey::Enter ||
+                                    cmd.key == ui::RemoteKey::Back ||
+                                    cmd.key == ui::RemoteKey::LongPress;
+            const int activationCode = cmd.key == ui::RemoteKey::Enter ? 0 : (activation ? 1 : -1);
+            const auto guardShellActivation = [&]() -> bool {
+                if (!activation) return true;
+                // Sources owns its own stable-row discipline (M5 lane); keep
+                // its established same-frame navigation/activation contract.
+                if (cmd.interactionOwner == "sources") return true;
+                if (!interactionStillPresented(cmd)) {
+                    finishCommand(cmd.id, CommandResult::State::Cancelled,
+                                  "presented interaction changed", routeGeneration_);
+                    return false;
+                }
+                // Never repeat the same OK/Back against one presented layer.
+                // The player layer's pause/resume pair is guarded by the
+                // application's own overlay revision instead.
+                if (lastActivationKey_ == activationCode &&
+                    lastActivationRevision_ == cmd.interactionRevision &&
+                    lastActivationOwner_ == cmd.interactionOwner &&
+                    lastActivationTarget_ == cmd.interactionTarget) {
+                    finishCommand(cmd.id, CommandResult::State::Cancelled,
+                                  "repeated activation", routeGeneration_);
+                    return false;
+                }
+                lastActivationRevision_ = cmd.interactionRevision;
+                lastActivationOwner_ = cmd.interactionOwner;
+                lastActivationTarget_ = cmd.interactionTarget;
+                lastActivationKey_ = activationCode;
+                return true;
+            };
             // The Home Exit confirmation is modal over the landing route.
             if (exitConfirm_) {
+                if (!guardShellActivation()) return;
                 switch (exitConfirm_->handleKey(cmd.key, now)) {
                     case ui::ExitConfirm::Choice::Cancel:
                         exitConfirm_.reset();
+                        publishPresentedInteraction(true);
                         break;
                     case ui::ExitConfirm::Choice::Confirm:
                         exitConfirm_.reset();
                         exitConfirmed_ = true;
+                        publishPresentedInteraction(true);
                         break;
                     case ui::ExitConfirm::Choice::None:
                         break;
@@ -2228,6 +2873,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     return;
                 }
             }
+            if (!guardShellActivation()) return;
             if (route_ == "ether-settings" && etherSettingsScreen_) {
                 const ui::EtherSettingsScreen::Result r =
                     etherSettingsScreen_->handleKey(cmd.key, now);
@@ -2285,19 +2931,18 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         // an offerable checkpoint still goes through the
                         // ResumePrompt decision; there is no direct-to-resume
                         // shortcut here.
-                        if (!playVersion(r.versionId)) {
-                            if (pendingOpen_) {
+                        if (!playVersion(r.versionId, r.intent, r.checkpointNs)) {
+                            if (pendingPlay_) {
                                 SILO_EVENT(EventCode::UiOpenCancelled,
                                            {.routeBefore = routeIdOf(route_),
                                             .commandId = cmd.id});
                             }
-                            pendingOpen_.reset();
+                            invalidatePlayIntent();
                             detailScreen_->setStatus("That version cannot play");
                         }
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
-                        pendingOpen_.reset();
-                        cancelPendingEtherGrant();
+                        invalidatePlayIntent();
                         cancelEtherDetailRequest();
                         clearEtherDetailTracking();
                         enterRoute(detailReturnRoute_);
@@ -2336,8 +2981,10 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     case ui::HomeScreen::Result::Kind::Back:
                         // Home is the landing route: Back opens the native
                         // Exit confirmation instead of trapping the viewer.
-                        if (!exitConfirmed_)
+                        if (!exitConfirmed_) {
                             exitConfirm_ = std::make_unique<ui::ExitConfirm>(now);
+                            publishPresentedInteraction(true);
+                        }
                         break;
                     case ui::HomeScreen::Result::Kind::None:
                         break;
@@ -2353,11 +3000,11 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         openSearchResult(r.key, now);
                         break;
                     case ui::SearchScreen::Result::Kind::Back:
-                        if (pendingOpen_) {
+                        if (pendingPlay_) {
                             SILO_EVENT(EventCode::UiOpenCancelled,
                                        {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
                         }
-                        pendingOpen_.reset();
+                        invalidatePlayIntent();
                         enterRoute(searchReturnRoute_);
                         if (isRootRoute()) {
                             topBarFocused_ = searchReturnViaBar_;
@@ -2379,11 +3026,11 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 case ui::SourcesScreen::Action::Back:
                     // Sources root Back returns to Home with its bookmark; a
                     // pending open must never start after Back.
-                    if (pendingOpen_) {
+                    if (pendingPlay_) {
                         SILO_EVENT(EventCode::UiOpenCancelled,
                                    {.routeBefore = routeIdOf(route_), .commandId = cmd.id});
                     }
-                    pendingOpen_.reset();
+                    invalidatePlayIntent();
                     backToHomeBookmark();
                     break;
                 case ui::SourcesScreen::Action::AddSource:
@@ -2397,7 +3044,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     const int focused = sourcesScreen_->focusedIndex();
                     if (focused >= 0) sourcesModel_.select(focused);
                     if (const media::MediaSource* selected = sourcesModel_.selected()) {
-                        pendingOpen_ = *selected;
+                        invalidatePlayIntent();
+                        stagePendingPlay(*selected, media::PlayIntent::PlayDefault,
+                                         std::nullopt);
                         // The source category names the path taken; the link
                         // itself is a capability and never enters the recorder.
                         SILO_EVENT(EventCode::UiOpenPending,
@@ -2462,6 +3111,10 @@ bool ShellRuntime::enqueue(ui::RemoteKey key) {
 
 void ShellRuntime::step(ui::FrameTime now) {
     if (closing_.load()) return; // no work is admitted or applied during close
+    // A new presented frame: the same OK/Back control may be activated again
+    // once the viewer has seen the resulting frame; within one input batch it
+    // is never repeated.
+    lastActivationKey_ = -1;
     // A source mutation's result is the store's, not this thread's guess: adopt
     // whatever the worker committed before this frame's commands run.
     adoptSourceCommits(now);
@@ -2474,7 +3127,11 @@ void ShellRuntime::step(ui::FrameTime now) {
         Command cmd;
         {
             std::lock_guard<std::mutex> lock(commandMutex_);
-            if (commands_.empty()) return;
+            if (commands_.empty()) {
+                // No input this frame: still refresh the published interaction
+                // snapshot if model/session updates changed what is presented.
+                break;
+            }
             cmd = std::move(commands_.front());
             commands_.pop_front();
             applyingId_ = cmd.id; // stays Pending until it finishes
@@ -2489,6 +3146,7 @@ void ShellRuntime::step(ui::FrameTime now) {
         std::lock_guard<std::mutex> lock(commandMutex_);
         applyingId_ = 0;
     }
+    publishPresentedInteraction();
 }
 
 void ShellRuntime::setPlayerDiagnostics(PlayerDiagnostics diagnostics) {

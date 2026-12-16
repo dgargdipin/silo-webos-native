@@ -10,7 +10,7 @@ constexpr int kRowHeight = 56;
 Element VersionPicker::rowElement(int index) const {
     const VersionRow& row = rows_[index];
     Element e;
-    e.id = rowId(index);
+    e.id = rowIdFor(row.id);
     e.text = row.label;
     e.style.height = AxisSize{kRowHeight};
     if (row.available) {
@@ -30,6 +30,12 @@ std::optional<std::string> VersionPicker::selectedId(int index) const {
     if (index < 0 || index >= static_cast<int>(rows_.size())) return std::nullopt;
     if (!rows_[index].available) return std::nullopt;
     return rows_[index].id;
+}
+
+std::optional<std::string> VersionPicker::selectedIdForRow(std::string_view rowId) const {
+    for (int i = 0; i < static_cast<int>(rows_.size()); ++i)
+        if (rowIdFor(rows_[i].id) == rowId) return selectedId(i);
+    return std::nullopt;
 }
 
 std::optional<int> VersionPicker::nextSelectable(int from, int direction) const {

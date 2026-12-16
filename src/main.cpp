@@ -843,6 +843,10 @@ int main(int argc, char** argv) {
     mediaIoConfig.transport.mode = configuredMode;
     player::MediaIoWorker mediaIo(std::move(mediaIoConfig));
     std::string sessionUri;
+    // Safe display title for the current attempt (Ether title from the
+    // catalogue/pin; never an opaque binding label or generic "Ether direct play"
+    // when a title is known).
+    std::string attemptDisplayTitle;
     // Active grant-bound direct-play identity (private capabilities): never
     // logged, never put in /state or library records.
     std::optional<media::DirectPlayBinding> attemptDirectPlay;
@@ -937,7 +941,7 @@ int main(int argc, char** argv) {
     auto saveProgress = [&](const std::string& identity, media::IdentityStrength strength,
                             const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri, const std::string& sourceId,
-                            bool allowRetire) {
+                            bool allowRetire, const std::string& titleOverride = {}) {
         if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         const std::string& id = identity;
         // A refill timeout is a failure: preserve the verified checkpoint but
@@ -962,7 +966,7 @@ int main(int argc, char** argv) {
             update.id = id;
             // The viewer's label is stored with the entry; the transport value
             // stays a redacted delivery path.
-            update.title = media::displayTitle(uri);
+            update.title = titleOverride.empty() ? media::displayTitle(uri) : titleOverride;
             update.sourceUri = media::redactUri(uri);
             update.sourceId = sourceId;
             update.identityStrength = strength;
@@ -973,7 +977,7 @@ int main(int argc, char** argv) {
         } else {
             media::ProgressUpdate update;
             update.id = id;
-            update.title = media::displayTitle(uri);
+            update.title = titleOverride.empty() ? media::displayTitle(uri) : titleOverride;
             update.sourceUri = media::redactUri(uri);
             update.sourceId = sourceId;
             update.identityStrength = strength;
@@ -993,7 +997,7 @@ int main(int argc, char** argv) {
         if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
         lastCheckpointPositionNs = snap.positionNs;
         saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri,
-                     attemptSourceId, true);
+                     attemptSourceId, true, attemptDisplayTitle);
     };
     // Shutdown persistence: a verified checkpoint only, never a completion /
     // watched write. Deduplicated against the last close checkpoint so a
@@ -1001,7 +1005,8 @@ int main(int argc, char** argv) {
     auto persistCloseCheckpoint = [&](const std::string& identity,
                                       media::IdentityStrength strength,
                                       const media::SessionSnapshot& snap,
-                                      const std::string& uri, const std::string& sourceId) {
+                                      const std::string& uri, const std::string& sourceId,
+                                      const std::string& titleOverride = {}) {
         if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         if (!snap.hasPosition || !snap.positionVerified) return;
         if (identity == lastClosePersistedIdentity &&
@@ -1015,7 +1020,7 @@ int main(int argc, char** argv) {
         ++progressRevision;
         media::ProgressUpdate update;
         update.id = identity;
-        update.title = media::displayTitle(uri);
+        update.title = titleOverride.empty() ? media::displayTitle(uri) : titleOverride;
         update.sourceUri = media::redactUri(uri);
         update.sourceId = sourceId;
         update.identityStrength = strength;
@@ -1093,6 +1098,7 @@ int main(int argc, char** argv) {
         std::uint64_t attemptId = 0;
         std::string uri;
         std::string sourceId;
+        std::string displayTitle;
         std::string identity;
         media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
         EvidenceContext evidence;
@@ -1111,6 +1117,7 @@ int main(int argc, char** argv) {
         entry.attemptId = currentAttemptId;
         entry.uri = sessionUri;
         entry.sourceId = attemptSourceId;
+        entry.displayTitle = attemptDisplayTitle;
         entry.identity = attemptIdentity;
         entry.identityStrength = attemptIdentityStrength;
         entry.evidence.identityStrength = attemptIdentityStrength;
@@ -1160,7 +1167,8 @@ int main(int argc, char** argv) {
             if (!closingDrain)
                 saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
                              it->uri, it->sourceId,
-                             stopped && it->reason != media::SessionOutcome::Failed);
+                             stopped && it->reason != media::SessionOutcome::Failed,
+                             it->displayTitle);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,
@@ -1208,6 +1216,7 @@ int main(int argc, char** argv) {
                 lastSessionPhase.reset();
                 attemptStartedNs = -1;
                 sessionUri.clear();
+                attemptDisplayTitle.clear();
                 attemptDirectPlay.reset();
                 {
                     std::lock_guard<std::mutex> lock(grantRenewalMutex);
@@ -1339,6 +1348,11 @@ int main(int argc, char** argv) {
                 // For direct play the signed media URL stays out of stored/
                 // displayed fields: the safe stable label is used instead.
                 sessionUri = directPlay ? directPlay->displayLabel() : req.source.uri;
+                attemptDisplayTitle =
+                    directPlay
+                        ? (directPlay->displayTitle.empty() ? std::string("Ether direct play")
+                                                            : directPlay->displayTitle)
+                        : media::displayTitle(sessionUri);
                 attemptDirectPlay =
                     directPlay ? std::optional<media::DirectPlayBinding>(*directPlay)
                                : std::nullopt;
@@ -1538,8 +1552,10 @@ int main(int argc, char** argv) {
             ui::PlayerHudModel model;
             // The viewer's label, never the transport value: the signed query
             // is a capability and stays in the redacted status/evidence text.
-            model.title = attemptDirectPlay ? std::string("Ether direct play")
-                                            : media::displayTitle(sessionUri);
+            model.title = !attemptDisplayTitle.empty()
+                              ? attemptDisplayTitle
+                              : (attemptDirectPlay ? std::string("Ether direct play")
+                                                   : media::displayTitle(sessionUri));
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 model.paused = snap.phase == media::SessionPhase::Paused;
@@ -2100,10 +2116,12 @@ int main(int argc, char** argv) {
             const EndingAttempt* entry = entries[selected.sourceIndex];
             if (entry) {
                 persistCloseCheckpoint(entry->identity, entry->identityStrength,
-                                       entry->session->snapshot(), entry->uri, entry->sourceId);
+                                       entry->session->snapshot(), entry->uri, entry->sourceId,
+                                       entry->displayTitle);
             } else if (session) {
                 persistCloseCheckpoint(attemptIdentity, attemptIdentityStrength,
-                                       session->snapshot(), sessionUri, attemptSourceId);
+                                       session->snapshot(), sessionUri, attemptSourceId,
+                                       attemptDisplayTitle);
             }
         }
     };

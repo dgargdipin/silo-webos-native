@@ -399,6 +399,11 @@ private:
     };
     // Offers one admitted key to the player; false = the screen below owns it.
     bool handleKey(ui::RemoteKey key, ui::FrameTime now);
+    // Presented-overlay guard: one OK/Back per presented layer; a key admitted
+    // against a layer that has already changed is dropped, not retargeted.
+    KeyResult handleGuardedKey(ui::RemoteKey key, ui::FrameTime now);
+    std::string currentOverlaySignature() const;
+    void publishPresentedOverlay();
     void applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now);
     // The start decision: the resume answer and the audio choice are separate
     // facts, so the viewer may answer them in either order and answering one
@@ -466,9 +471,10 @@ private:
     player::TerminalReason currentTerminalReason() const;
     ui::PlayerHudModel currentHudModel() const;
     // Enter / leave the typed terminal recovery sheet. Retry keeps the exact
-    // source and retryStartNs_ for the fresh attempt; Back and Versions take
-    // the ordinary leave-playback paths.
+    // immutable request for the fresh attempt; Back and Versions take the
+    // ordinary leave-playback paths.
     void enterRecovery(player::TerminalReason reason, ui::FrameTime now);
+    void enterRetryMismatchRecovery(const std::string& detail, ui::FrameTime now);
     // Direct-play contract/identity failures stop with named reason and
     // Retry/Versions/Back; Retry reissues the exact pinned selector.
     bool directPlayFailure(std::string& reasonCode, std::string& detail) const;
@@ -487,6 +493,25 @@ private:
     std::optional<media::DirectPlayBinding> pendingDirectPlay_;
     std::string pendingUri_;
     std::string pendingSourceId_;
+    media::PlayIntent pendingIntent_ = media::PlayIntent::PlayDefault;
+    std::optional<std::int64_t> pendingCheckpointNs_;
+    std::uint64_t pendingPlayGeneration_ = 0;
+    // Immutable exact Retry request captured when recovery was entered. A new
+    // attempt may only start when its probe proves this same identity.
+    struct RetryRequest {
+        std::string uri;
+        std::string sourceId;
+        std::string identity;
+        media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
+        std::optional<media::DirectPlayBinding> directPlay;
+        std::int64_t positionNs = 0;
+    };
+    std::optional<RetryRequest> retryRequest_;
+    struct PresentedOverlay {
+        std::uint64_t revision = 0;
+        std::string signature;
+    };
+    PresentedOverlay presentedOverlay_;
     ui::FrameTime pendingAt_{};
     std::unique_ptr<ui::PlayerHud> hud_;
     std::unique_ptr<ui::ResumePrompt> resumePrompt_;
@@ -558,10 +583,6 @@ private:
     std::string recoverySourceId_;
     std::string recoveryIdentity_;
     std::optional<std::int64_t> recoveryPositionNs_;
-    std::optional<std::int64_t> retryStartNs_;
-    std::string retryUri_;
-    std::string retrySourceId_;
-    std::string retryIdentity_;
     // The last window the application saw, so Retry can begin on the next
     // command without waiting for another open request.
     WindowState lastWindow_;

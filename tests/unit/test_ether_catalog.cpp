@@ -21,6 +21,7 @@
 #include "platform/debug_server.hpp"
 #include "platform/shell_runtime.hpp"
 #include "ui/element.hpp"
+#include "ui/version_picker.hpp"
 
 #ifndef SILO_FIXTURE_DIR
 #define SILO_FIXTURE_DIR "tests/fixtures"
@@ -244,6 +245,12 @@ bool anyElementTextContains(const debugapi::State& state, const std::string& nee
     return false;
 }
 
+std::string etherRowId(const std::string& contentId, const std::string& fileId) {
+    return ui::VersionPicker::rowIdFor("ether:" + contentId + ":" + fileId);
+}
+
+std::string autoRowId() { return ui::VersionPicker::rowIdFor("ether:auto"); }
+
 json catalogueState(platform::ShellRuntime& rt) {
     const debugapi::State state = rt.snapshot(0, 0);
     const json player = json::parse(state.player);
@@ -310,11 +317,12 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     REQUIRE(rt.route() == "detail");
 
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-0").find("2160p") != std::string::npos;
+        return elementText(rt, etherRowId("00000000000000010000000000002a2f", "9001")).find("2160p") !=
+               std::string::npos;
     }));
     CHECK(elementText(rt, "detail-title") == "Sanitized Movie");
     // Metadata comes from the fixture's versions[0], not from a guess.
-    const std::string row = elementText(rt, "version-row-0");
+    const std::string row = elementText(rt, etherRowId("00000000000000010000000000002a2f", "9001"));
     CHECK(row.find("hevc/eac3") != std::string::npos);
     CHECK(row.find("HDR") != std::string::npos);
     CHECK(row.find("mkv") != std::string::npos);
@@ -328,7 +336,8 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     CHECK(row.find("Metadata only") != std::string::npos);
     CHECK(row.find(ether::kCataloguePlayReasonCode) != std::string::npos);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
-    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    const ui::Element* versionRow =
+        ui::findElement(rt.root(), etherRowId("00000000000000010000000000002a2f", "9001"));
     REQUIRE(versionRow != nullptr);
     CHECK_FALSE(versionRow->focusable);
     CHECK(rt.takePendingOpen().has_value() == false);
@@ -595,13 +604,14 @@ TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") 
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-1").find("1080p") != std::string::npos;
+        return elementText(rt, etherRowId("content-multi", "9002")).find("1080p") !=
+               std::string::npos;
     }));
 
     CHECK(elementText(rt, "detail-title") == "Multi Edition Film");
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
-    const std::string first = elementText(rt, "version-row-0");
-    const std::string second = elementText(rt, "version-row-1");
+    const std::string first = elementText(rt, etherRowId("content-multi", "9001"));
+    const std::string second = elementText(rt, etherRowId("content-multi", "9002"));
     CHECK(first.find("2160p") != std::string::npos);
     CHECK(second.find("1080p") != std::string::npos);
     CHECK(first.find(ether::kCataloguePlayReasonCode) != std::string::npos);
@@ -609,7 +619,8 @@ TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") 
     // Neither edition is advertised as directly playable or silently picked.
     CHECK(first.find("available to try") == std::string::npos);
     CHECK(second.find("available to try") == std::string::npos);
-    for (const char* id : {"version-row-0", "version-row-1"}) {
+    for (const std::string& id :
+         {etherRowId("content-multi", "9001"), etherRowId("content-multi", "9002")}) {
         const ui::Element* row = ui::findElement(rt.root(), id);
         REQUIRE(row != nullptr);
         CHECK_FALSE(row->focusable);
@@ -1090,7 +1101,8 @@ TEST_CASE("m4 Back cancels pending Detail and a late result cannot land") {
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
         return elementText(rt, "detail-title") == "Fresh Back Detail" &&
-               elementText(rt, "version-row-0").find("1080p") != std::string::npos;
+               elementText(rt, etherRowId("content-back", "8101")).find("1080p") !=
+                   std::string::npos;
     }));
     CHECK(detailCalls.load() == 2);
 }
@@ -1197,13 +1209,15 @@ TEST_CASE("direct-play UI: legacy capability keeps Ether catalogue-only") {
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-0").find("2160p") != std::string::npos;
+        return elementText(rt, etherRowId("content-legacy", "9001")).find("2160p") !=
+               std::string::npos;
     }));
-    const std::string row = elementText(rt, "version-row-0");
+    const std::string row = elementText(rt, etherRowId("content-legacy", "9001"));
     CHECK(row.find("Metadata only") != std::string::npos);
     CHECK(row.find(ether::kCataloguePlayReasonCode) != std::string::npos);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
-    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    const ui::Element* versionRow =
+        ui::findElement(rt.root(), etherRowId("content-legacy", "9001"));
     REQUIRE(versionRow != nullptr);
     CHECK_FALSE(versionRow->focusable);
     CHECK_FALSE(rt.takePendingOpen().has_value());
@@ -1275,13 +1289,15 @@ TEST_CASE("direct-play UI: concrete Ether version grants, pending, exact pinned 
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-0").find("2160p") != std::string::npos &&
+        return elementText(rt, etherRowId("content-direct", "9001")).find("2160p") !=
+                   std::string::npos &&
                ui::findElement(rt.root(), "detail-play") != nullptr;
     }));
-    const std::string row = elementText(rt, "version-row-0");
+    const std::string row = elementText(rt, etherRowId("content-direct", "9001"));
     CHECK(row.find("Metadata only") == std::string::npos);
     CHECK(row.find(ether::kCataloguePlayReasonCode) == std::string::npos);
-    const ui::Element* versionRow = ui::findElement(rt.root(), "version-row-0");
+    const ui::Element* versionRow =
+        ui::findElement(rt.root(), etherRowId("content-direct", "9001"));
     REQUIRE(versionRow != nullptr);
     CHECK(versionRow->focusable);
     REQUIRE(rt.focusedId() == "detail-play");
@@ -1415,14 +1431,18 @@ TEST_CASE("direct-play UI: Auto/placeholder offers are rejected as explicit edit
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-1").find("1080p") != std::string::npos;
+        return (elementText(rt, etherRowId("content-auto", "auto")).find("2160p") !=
+                    std::string::npos) &&
+               elementText(rt, etherRowId("content-auto", "placeholder")).find("1080p") !=
+                   std::string::npos;
     }));
-    CHECK(elementText(rt, "version-row-0").find("ether_auto_placeholder_rejected") !=
-          std::string::npos);
-    CHECK(elementText(rt, "version-row-1").find("ether_auto_placeholder_rejected") !=
-          std::string::npos);
+    CHECK(elementText(rt, etherRowId("content-auto", "auto"))
+              .find("ether_auto_placeholder_rejected") != std::string::npos);
+    CHECK(elementText(rt, etherRowId("content-auto", "placeholder"))
+              .find("ether_auto_placeholder_rejected") != std::string::npos);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
-    for (const char* id : {"version-row-0", "version-row-1"}) {
+    for (const std::string& id :
+         {etherRowId("content-auto", "auto"), etherRowId("content-auto", "placeholder")}) {
         const ui::Element* row = ui::findElement(rt.root(), id);
         REQUIRE(row != nullptr);
         CHECK_FALSE(row->focusable);
@@ -1645,12 +1665,14 @@ TEST_CASE("direct-play UI: durable pinned selector survives restart and never cr
     press(missingPin, ui::RemoteKey::Enter);
     REQUIRE(missingPin.route() == "detail");
     REQUIRE(waitFor(missingPin, [&] {
-        return elementText(missingPin, "version-row-0").find("2160p") != std::string::npos;
+        return elementText(missingPin, etherRowId("content-persist", "9001")).find("2160p") !=
+               std::string::npos;
     }));
     missingPin.setLibrary(library);
     CHECK(ui::findElement(missingPin.root(), "detail-play") == nullptr);
     CHECK(elementText(missingPin, "detail-resume") == "Pinned version unavailable");
-    const ui::Element* versionRow = ui::findElement(missingPin.root(), "version-row-0");
+    const ui::Element* versionRow =
+        ui::findElement(missingPin.root(), etherRowId("content-persist", "9001"));
     REQUIRE(versionRow != nullptr);
     CHECK(versionRow->focusable);
 }
@@ -1691,12 +1713,14 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "version-row-2").find("Auto") != std::string::npos;
+        return elementText(rt, autoRowId()).find("Auto") != std::string::npos;
     }));
     // Explicit rows remain exact and available; Auto is its own row.
-    CHECK(elementText(rt, "version-row-0").find("2160p") != std::string::npos);
-    CHECK(elementText(rt, "version-row-1").find("1080p") != std::string::npos);
-    const ui::Element* autoRow = ui::findElement(rt.root(), "version-row-2");
+    CHECK(elementText(rt, etherRowId("content-auto-row", "9001")).find("2160p") !=
+          std::string::npos);
+    CHECK(elementText(rt, etherRowId("content-auto-row", "9002")).find("1080p") !=
+          std::string::npos);
+    const ui::Element* autoRow = ui::findElement(rt.root(), autoRowId());
     REQUIRE(autoRow != nullptr);
     CHECK(autoRow->focusable);
 
@@ -1705,7 +1729,7 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     press(rt, ui::RemoteKey::Down); // version-row-0
     press(rt, ui::RemoteKey::Down); // version-row-1
     press(rt, ui::RemoteKey::Down); // version-row-2 (Auto)
-    REQUIRE(rt.focusedId() == "version-row-2");
+    REQUIRE(rt.focusedId() == autoRowId());
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
     {
@@ -1718,7 +1742,7 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     }
     // Selecting the Auto row again with an existing Auto pin is an exact pinned
     // retry, never a second Auto resolution that could substitute an edition.
-    REQUIRE(rt.focusedId() == "version-row-2");
+    REQUIRE(rt.focusedId() == autoRowId());
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
     {
@@ -1733,7 +1757,7 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     // selection, never an Auto call).
     press(rt, ui::RemoteKey::Up); // version-row-1
     press(rt, ui::RemoteKey::Up); // version-row-0
-    REQUIRE(rt.focusedId() == "version-row-0");
+    REQUIRE(rt.focusedId() == etherRowId("content-auto-row", "9001"));
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(waitFor(rt, [&] { return rt.takePendingOpen().has_value(); }));
     {
@@ -1877,6 +1901,497 @@ TEST_CASE("direct-play UI: live renewal result reaches the callback sink and upd
     CHECK_FALSE(outcome.ok);
     CHECK(outcome.reason == "VALIDATOR_CHANGED");
     CHECK_FALSE(watched.sawManaged());
+}
+
+
+TEST_CASE("m1 fresh Ether Detail says Play, never a fake Resume 0:00:00 or Start Over") {
+    FixtureServer server;
+    const std::string itemId = "content-m1-fresh";
+    server.homeBody = homeWithTitle(itemId, "Fresh Ether Film");
+    server.detailBody = detailWithEditions(itemId, "Fresh Ether Film", {{"9001", "2160p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        res.status = 500;
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr;
+    }));
+    CHECK(elementText(rt, "detail-play") == "Play");
+    CHECK(ui::findElement(rt.root(), "detail-start-over") == nullptr);
+    CHECK(elementText(rt, "detail-resume") != "Resume 0:00:00");
+    CHECK(elementText(rt, "detail-resume") != "Resume from 0:00:00");
+}
+
+TEST_CASE("h3 late Ether grant for a superseded choice cannot open after B is chosen") {
+    FixtureServer server;
+    const std::string itemId = "content-h3";
+    const std::string urlA = "https://media.example/h3-a?sig=A-SECRET";
+    const std::string urlB = "https://media.example/h3-b?sig=B-SECRET";
+    server.homeBody = homeWithTitle(itemId, "H3 Movie");
+    server.detailBody = detailWithEditions(itemId, "H3 Movie",
+                                           {{"9001", "2160p"}, {"9002", "1080p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex m;
+    std::condition_variable cv;
+    bool holdA = true;
+    bool releaseA = false;
+    bool aStarted = false;
+    bool aAnswered = false;
+    std::vector<json> bodies;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        const json body = json::parse(req.body);
+        {
+            std::unique_lock<std::mutex> lock(m);
+            bodies.push_back(body);
+            if (body.value("file_id", "") == "9001") {
+                aStarted = true;
+                cv.notify_all();
+                if (holdA) cv.wait_for(lock, 5s, [&] { return releaseA; });
+                res.status = 201;
+                res.set_content(directPlayGrantJson(itemId, "9001", "ed-A", "rep-A", urlA)
+                                    .dump(), "application/json");
+                aAnswered = true;
+                cv.notify_all();
+                return;
+            }
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9002", "ed-B", "rep-B", urlB).dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr &&
+               elementText(rt, etherRowId(itemId, "9002")).find("1080p") != std::string::npos;
+    }));
+    // Choose A: its grant is held in flight.
+    press(rt, ui::RemoteKey::Enter);
+    {
+        std::unique_lock<std::mutex> lock(m);
+        REQUIRE(cv.wait_for(lock, 3s, [&] { return aStarted; }));
+    }
+    // Move to B while A resolves, then deliver A's completed result just before
+    // the Enter choosing B is applied.
+    press(rt, ui::RemoteKey::Down);
+    press(rt, ui::RemoteKey::Down);
+    REQUIRE(rt.focusedId() == etherRowId(itemId, "9002"));
+    {
+        std::lock_guard<std::mutex> lock(m);
+        releaseA = true;
+    }
+    cv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(m);
+        REQUIRE(cv.wait_for(lock, 3s, [&] { return aAnswered; }));
+    }
+    std::this_thread::sleep_for(20ms); // A's result is queued but not polled yet
+    std::string error;
+    REQUIRE(rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Enter, {},
+                      error) != 0);
+    std::optional<platform::ShellRuntime::PendingPlay> opened;
+    REQUIRE(waitFor(rt, [&] {
+        if (auto candidate = rt.takePendingPlay()) {
+            opened = std::move(candidate);
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->source.directPlay.has_value());
+    CHECK(opened->source.directPlay->editionId == "ed-B");
+    CHECK(opened->source.directPlay->representationId == "rep-B");
+    CHECK(opened->source.uri == urlB);
+    CHECK(opened->source.uri != urlA);
+    for (int i = 0; i < 10; ++i) rt.step(ui::FrameTime{});
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    CHECK(rt.snapshot(0, 0).player.find("A-SECRET") == std::string::npos);
+}
+
+TEST_CASE("h3 Back while an Ether grant resolves leaves no staged open behind") {
+    FixtureServer server;
+    const std::string itemId = "content-h3-back";
+    server.homeBody = homeWithTitle(itemId, "H3 Back Movie");
+    server.detailBody = detailWithEditions(itemId, "H3 Back Movie", {{"9001", "2160p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex m;
+    std::condition_variable cv;
+    bool started = false;
+    bool release = false;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        {
+            std::unique_lock<std::mutex> lock(m);
+            started = true;
+            cv.notify_all();
+            cv.wait_for(lock, 5s, [&] { return release; });
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-back", "rep-back",
+                                            "https://media.example/late?sig=LATE-SECRET")
+                            .dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr;
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    {
+        std::unique_lock<std::mutex> lock(m);
+        REQUIRE(cv.wait_for(lock, 3s, [&] { return started; }));
+    }
+    press(rt, ui::RemoteKey::Back);
+    REQUIRE(rt.route() == "home");
+    {
+        std::lock_guard<std::mutex> lock(m);
+        release = true;
+    }
+    cv.notify_all();
+    for (int i = 0; i < 30; ++i) {
+        rt.step(ui::FrameTime{});
+        CHECK_FALSE(rt.takePendingOpen().has_value());
+        std::this_thread::sleep_for(2ms);
+    }
+    CHECK(rt.route() == "home");
+    CHECK(rt.snapshot(0, 0).player.find("LATE-SECRET") == std::string::npos);
+}
+
+namespace {
+
+media::DirectPlayPin selectorPin(const std::string& itemId, const std::string& title,
+                                 const std::string& profile = "profile-a") {
+    media::DirectPlayPin pin;
+    pin.scopeKey = "ether|server-fixture|account-fixture|" + profile;
+    pin.itemId = itemId;
+    pin.selection = "explicit";
+    pin.fileId = "9001";
+    pin.editionId = "ed-A";
+    pin.representationId = "rep-A";
+    pin.byteLength = int64_t{19044761600LL};
+    pin.strongEtag = "\"ed-etag-1\"";
+    pin.contentEncoding = "identity";
+    pin.title = title;
+    pin.versionLabel = "2160p";
+    pin.updatedAtMs = 1000;
+    return pin;
+}
+
+} // namespace
+
+TEST_CASE("h4 Ether Continue Watching opens from cold Home, revalidates exact pin and rotates grant") {
+    FixtureServer server;
+    const std::string itemId = "content-h4";
+    server.homeBody = homeWithTitle(itemId, "Home Card Title");
+    // Rotated offer list: B first, exact pinned A second.
+    server.detailBody = detailWithEditions(itemId, "Saved Ether Movie",
+                                           {{"9002", "1080p"}, {"9001", "2160p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex m;
+    std::vector<json> bodies;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        const json body = json::parse(req.body);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            bodies.push_back(body);
+        }
+        res.status = 201;
+        res.set_content(directPlayGrantJson(itemId, "9001", "ed-A", "rep-A",
+                                            "https://media.example/h4-new?sig=NEW-H4-SECRET",
+                                            "g_rotated", "rh_rotated")
+                            .dump(),
+                        "application/json");
+    });
+    REQUIRE(server.start());
+    const media::DirectPlayPin pin = selectorPin(itemId, "Saved Ether Movie");
+    auto library = std::make_shared<media::LibraryStore>();
+    std::string error;
+    REQUIRE(library->load("/nonexistent/silo-h4-library.json", error));
+    REQUIRE(library->recordPin(pin));
+    library->recordProgress(pin.identityKey(), "ether:opaque-binding-label",
+                            "ether:opaque:label", media::IdentityStrength::Verified,
+                            60'000'000'000LL, 600'000'000'000LL, 2000, pin.identityKey());
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    // Saved progress/pin installed before the first Home paint and before the
+    // Ether session arrives.
+    rt.setLibrary(library);
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-cw-0");
+    CHECK(elementText(rt, "home-cw-0") == "Saved Ether Movie");
+    CHECK(elementText(rt, "home-cw-0").find("ether:") == std::string::npos);
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr &&
+               elementText(rt, "detail-resume").find("Resume from") != std::string::npos;
+    }));
+    CHECK(elementText(rt, "detail-title") == "Saved Ether Movie");
+    CHECK(elementText(rt, "detail-resume").find("no longer saved") == std::string::npos);
+    CHECK(elementText(rt, "detail-play").find("Resume") != std::string::npos);
+    press(rt, ui::RemoteKey::Enter);
+    std::optional<platform::ShellRuntime::PendingPlay> opened;
+    REQUIRE(waitFor(rt, [&] {
+        if (auto candidate = rt.takePendingPlay()) {
+            opened = std::move(candidate);
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(opened.has_value());
+    REQUIRE(opened->source.directPlay.has_value());
+    CHECK(opened->source.directPlay->editionId == "ed-A");
+    CHECK(opened->source.directPlay->representationId == "rep-A");
+    CHECK(opened->source.uri == "https://media.example/h4-new?sig=NEW-H4-SECRET");
+    CHECK(opened->source.directPlay->displayTitle == "Saved Ether Movie");
+    CHECK(opened->intent == media::PlayIntent::ResumeExact);
+    CHECK(opened->checkpointNs == std::optional<std::int64_t>(60'000'000'000LL));
+    {
+        std::lock_guard<std::mutex> lock(m);
+        REQUIRE(bodies.size() == 1);
+        CHECK(bodies[0]["selection"] == "explicit");
+        CHECK(bodies[0]["item_id"] == itemId);
+        CHECK(bodies[0]["edition_id"] == "ed-A");
+        CHECK(bodies[0]["representation_id"] == "rep-A");
+        CHECK(bodies[0]["byte_length"] == int64_t{19044761600LL});
+        CHECK(bodies[0]["strong_etag"] == "\"ed-etag-1\"");
+        CHECK(!bodies[0].contains("file_id"));
+    }
+    CHECK(rt.snapshot(0, 0).player.find("NEW-H4-SECRET") == std::string::npos);
+}
+
+TEST_CASE("h4 Ether Continue Watching never substitutes an alternate or hides profile mismatch") {
+    FixtureServer server;
+    const std::string itemId = "content-h4-unavail";
+    server.homeBody = homeWithTitle(itemId, "Home Card Title");
+    // Pinned A is gone; only B remains offered.
+    server.detailBody = detailWithEditions(itemId, "Saved Ether Movie",
+                                           {{"9002", "1080p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::atomic<int> grants{0};
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request&,
+                                                      httplib::Response& res) {
+        grants.fetch_add(1);
+        res.status = 409;
+        res.set_content(json{{"type", "/problems/direct_play/edition_unavailable"},
+                             {"title", "Direct play unavailable"},
+                             {"status", 409},
+                             {"reason", "EDITION_UNAVAILABLE"},
+                             {"retryable", false},
+                             {"detail", "removed"}}
+                            .dump(),
+                        "application/problem+json");
+    });
+    REQUIRE(server.start());
+    const media::DirectPlayPin pin = selectorPin(itemId, "Saved Ether Movie");
+    auto library = std::make_shared<media::LibraryStore>();
+    std::string error;
+    REQUIRE(library->load("/nonexistent/silo-h4-unavail.json", error));
+    REQUIRE(library->recordPin(pin));
+    library->recordProgress(pin.identityKey(), "Saved Ether Movie", "ether:opaque",
+                            media::IdentityStrength::Verified, 60'000'000'000LL,
+                            600'000'000'000LL, 2000, pin.identityKey());
+
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setLibrary(library);
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(rt.focusedId() == "home-cw-0");
+    CHECK(elementText(rt, "home-cw-0") == "Saved Ether Movie");
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "detail-resume") == "Pinned version unavailable";
+    }));
+    CHECK(elementText(rt, "detail-title") == "Saved Ether Movie");
+    CHECK(elementText(rt, "detail-resume").find("no longer saved") == std::string::npos);
+    CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    CHECK(grants.load() == 0);
+
+    // Another profile never inherits the saved selector; it names the change
+    // and does not offer Play for an alternate edition.
+    platform::ShellRuntime other(ui::FrameTime{});
+    other.setLibrary(library);
+    other.setEtherSession(sessionFor(server, "profile-b"));
+    REQUIRE(waitFor(other, [&] {
+        return elementText(other, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    REQUIRE(other.focusedId() == "home-cw-0");
+    CHECK(elementText(other, "home-cw-0") == "Saved Ether Movie");
+    press(other, ui::RemoteKey::Enter);
+    REQUIRE(other.route() == "detail");
+    REQUIRE(waitFor(other, [&] {
+        return elementText(other, "detail-resume") == "Saved for a different Ether profile";
+    }));
+    CHECK(elementText(other, "detail-title") == "Saved Ether Movie");
+    CHECK(ui::findElement(other.root(), "detail-play") == nullptr);
+    CHECK(grants.load() == 0);
+}
+
+TEST_CASE("h2 Ether retry uses the exact prior pin; rotated grant for A succeeds and removed A never substitutes B") {
+    FixtureServer server;
+    const std::string itemId = "content-h2-ether";
+    const std::string oldUrl = "https://media.example/h2-old?sig=OLD";
+    const std::string newUrl = "https://media.example/h2-rotated?sig=NEW";
+    server.homeBody = homeWithTitle(itemId, "Retry Movie");
+    server.detailBody = detailWithEditions(itemId, "Retry Movie",
+                                           {{"9001", "2160p"}, {"9002", "1080p"}});
+    server.srv.Get("/api/v2/playback/capabilities", [&](const httplib::Request&,
+                                                        httplib::Response& res) {
+        res.set_content(directPlayCaps(), "application/json");
+    });
+    std::mutex m;
+    std::vector<json> bodies;
+    bool removedA = false;
+    server.srv.Post("/api/v2/direct-play/grants", [&](const httplib::Request& req,
+                                                      httplib::Response& res) {
+        const json body = json::parse(req.body);
+        {
+            std::lock_guard<std::mutex> lock(m);
+            bodies.push_back(body);
+        }
+        if (removedA) {
+            res.status = 409;
+            res.set_content(json{{"type", "/problems/direct_play/edition_unavailable"},
+                                 {"title", "Direct play unavailable"},
+                                 {"status", 409},
+                                 {"reason", "EDITION_UNAVAILABLE"},
+                                 {"retryable", false},
+                                 {"detail", "edition removed"}}
+                                .dump(),
+                            "application/problem+json");
+            return;
+        }
+        const bool first = bodies.size() == 1;
+        res.status = 201;
+        res.set_content(
+            directPlayGrantJson(itemId, "9001", "ed-A", "rep-A",
+                                first ? oldUrl : newUrl, first ? "g_old" : "g_new",
+                                first ? "rh_old_9f3c1A7b5D2e4F6a8B0c"
+                                      : "rh_new_7b2d9E4f1A6c8D3e5F0a")
+                .dump(),
+            "application/json");
+    });
+    REQUIRE(server.start());
+    platform::ShellRuntime rt(ui::FrameTime{});
+    rt.setEtherSession(sessionFor(server, "profile-a"));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    REQUIRE(rt.route() == "detail");
+    REQUIRE(waitFor(rt, [&] {
+        return ui::findElement(rt.root(), "detail-play") != nullptr;
+    }));
+    press(rt, ui::RemoteKey::Enter);
+    std::optional<platform::ShellRuntime::PendingPlay> first;
+    REQUIRE(waitFor(rt, [&] {
+        if (auto candidate = rt.takePendingPlay()) {
+            first = std::move(candidate);
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(first.has_value());
+    REQUIRE(first->source.directPlay.has_value());
+    const media::DirectPlayBinding prior = *first->source.directPlay;
+    CHECK(first->source.uri == oldUrl);
+
+    // Expired offer: remove the explicit offer from Detail? The exact pinned
+    // retry still issues a fresh exact-pinned grant for the same A edition and
+    // gets a rotated URL/grant.
+    REQUIRE(rt.retryEtherDirectPlayBinding(prior, 42'000'000'000LL));
+    std::optional<platform::ShellRuntime::PendingPlay> retried;
+    REQUIRE(waitFor(rt, [&] {
+        if (auto candidate = rt.takePendingPlay()) {
+            retried = std::move(candidate);
+            return true;
+        }
+        return false;
+    }));
+    REQUIRE(retried.has_value());
+    REQUIRE(retried->source.directPlay.has_value());
+    CHECK(retried->source.uri == newUrl);
+    CHECK(retried->source.directPlay->editionId == "ed-A");
+    CHECK(retried->source.directPlay->representationId == "rep-A");
+    CHECK(retried->intent == media::PlayIntent::RetryExact);
+    CHECK(retried->checkpointNs == std::optional<std::int64_t>(42'000'000'000LL));
+    {
+        std::lock_guard<std::mutex> lock(m);
+        REQUIRE(bodies.size() == 2);
+        CHECK(bodies[1]["selection"] == "explicit");
+        CHECK(bodies[1]["edition_id"] == "ed-A");
+        CHECK(bodies[1]["representation_id"] == "rep-A");
+        CHECK(bodies[1]["byte_length"] == int64_t{19044761600LL});
+        CHECK(bodies[1]["strong_etag"] == "\"ed-etag-1\"");
+        CHECK(!bodies[1].contains("file_id"));
+    }
+
+    // Removed A while B remains offered: exact retry fails closed, no B grant
+    // and no pending open is staged.
+    {
+        std::lock_guard<std::mutex> lock(m);
+        removedA = true;
+    }
+    REQUIRE(rt.retryEtherDirectPlayBinding(prior, 42'000'000'000LL));
+    REQUIRE(waitFor(rt, [&] {
+        return elementText(rt, "detail-status").find("EDITION_UNAVAILABLE") !=
+               std::string::npos;
+    }));
+    CHECK_FALSE(rt.takePendingOpen().has_value());
+    {
+        std::lock_guard<std::mutex> lock(m);
+        REQUIRE(bodies.size() == 3);
+        for (const json& body : bodies) {
+            CHECK(body.value("file_id", "") != "9002");
+            CHECK(body.value("edition_id", "") != "ed-B");
+        }
+    }
+    CHECK(rt.snapshot(0, 0).player.find("EDITION_UNAVAILABLE") != std::string::npos);
 }
 
 #endif // SILO_HAVE_LIBCURL

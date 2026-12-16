@@ -1,8 +1,10 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace media {
 
@@ -32,6 +34,10 @@ struct DirectPlayBinding {
     std::string grantId;
     uint64_t grantGeneration = 0;
     std::string mediaUrl;
+    // Safe display metadata carried from the catalogue/pin so the HUD and
+    // history can name the title/edition without an opaque binding label.
+    std::string displayTitle;
+    std::string versionLabel;
     std::string strongEtag; // exact quoted strong entity-tag
     std::string renewalHandle;
     std::string expiresAt;
@@ -115,6 +121,46 @@ struct DirectPlayPin {
     }
     bool operator==(const DirectPlayPin&) const = default;
 };
+
+// Stable selector parsed from a persisted progress identity
+// ("ether-direct|scope|item|edition|representation"). Safe metadata only: no
+// URL/token/handle. nullopt for a non-Ether or malformed key.
+struct DirectPlaySelector {
+    std::string scopeKey;
+    std::string itemId;
+    std::string editionId;
+    std::string representationId;
+    std::string identityKey() const {
+        return "ether-direct|" + scopeKey + "|" + itemId + "|" + editionId + "|" +
+               representationId;
+    }
+    bool operator==(const DirectPlaySelector&) const = default;
+};
+
+inline std::optional<DirectPlaySelector> parseDirectPlaySelector(std::string_view key) {
+    constexpr std::string_view prefix = "ether-direct|";
+    if (key.rfind(prefix, 0) != 0) return std::nullopt;
+    std::vector<std::string_view> fields;
+    std::string_view rest = key.substr(prefix.size());
+    std::size_t start = 0;
+    while (start <= rest.size()) {
+        const std::size_t at = rest.find('|', start);
+        fields.push_back(rest.substr(start, at == std::string_view::npos ? std::string_view::npos
+                                                                         : at - start));
+        if (at == std::string_view::npos) break;
+        start = at + 1;
+    }
+    if (fields.size() != 7 || fields[0] != "ether") return std::nullopt;
+    DirectPlaySelector out;
+    out.scopeKey = "ether|" + std::string(fields[1]) + "|" + std::string(fields[2]) + "|" +
+                   std::string(fields[3]);
+    out.itemId = std::string(fields[4]);
+    out.editionId = std::string(fields[5]);
+    out.representationId = std::string(fields[6]);
+    if (out.itemId.empty() || out.editionId.empty() || out.representationId.empty())
+        return std::nullopt;
+    return out;
+}
 
 inline DirectPlayPin directPlayPinFromBinding(const DirectPlayBinding& binding,
                                               const std::string& title = {},

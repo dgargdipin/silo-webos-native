@@ -53,7 +53,8 @@ TEST_CASE("m5 detail shows the library's title, resume state and saved versions"
     CHECK(element(screen, "detail-play")->text == "Resume 0:41:12");
     REQUIRE(element(screen, "detail-start-over") != nullptr);
     CHECK(element(screen, "detail-start-over")->text == "Start Over");
-    CHECK(element(screen, "version-row-0")->text == "/media/film.mkv (local)");
+    CHECK(element(screen, ui::VersionPicker::rowIdFor("file:/media/film.mkv:1:2"))->text ==
+          "/media/film.mkv (local)");
     CHECK(screen.focusedId() == "detail-play");
 
     // Enter on the action starts the preferred version, by exact id.
@@ -158,13 +159,15 @@ TEST_CASE("m5 an unavailable version is shown with its reason and cannot play") 
     model.preferredVersionId = "here";
     DetailScreen screen(model, kNow);
     // The unavailable row is visible with its reason, and not focusable.
-    REQUIRE(element(screen, "version-row-0") != nullptr);
-    CHECK(element(screen, "version-row-0")->text ==
+    const std::string goneRow = ui::VersionPicker::rowIdFor("gone");
+    const std::string hereRow = ui::VersionPicker::rowIdFor("here");
+    REQUIRE(element(screen, goneRow) != nullptr);
+    CHECK(element(screen, goneRow)->text ==
           "/media/gone.mkv (local) - source is unavailable");
-    CHECK_FALSE(element(screen, "version-row-0")->focusable);
+    CHECK_FALSE(element(screen, goneRow)->focusable);
     // Down skips it: focus lands on the version that can start.
     CHECK(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
-    CHECK(screen.focusedId() == "version-row-1");
+    CHECK(screen.focusedId() == hereRow);
     const DetailScreen::Result play = press(screen, RemoteKey::Enter);
     CHECK(play.kind == DetailScreen::Result::Kind::Play);
     CHECK(play.versionId == "here"); // the exact id, not the preferred one
@@ -197,7 +200,8 @@ TEST_CASE("m5 detail keeps focus when the probe summary arrives behind the playe
     model.preferredVersionId = "v1";
     DetailScreen screen(model, kNow);
     REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
-    REQUIRE(screen.focusedId() == "version-row-0");
+    const std::string v1Row = ui::VersionPicker::rowIdFor("v1");
+    REQUIRE(screen.focusedId() == v1Row);
 
     DetailProbe probe;
     probe.videoCodec = "h264";
@@ -205,6 +209,67 @@ TEST_CASE("m5 detail keeps focus when the probe summary arrives behind the playe
     probe.height = 720;
     model.probe = probe;
     screen.refresh(model, kNow);
-    CHECK(screen.focusedId() == "version-row-0");
+    CHECK(screen.focusedId() == v1Row);
     CHECK(element(screen, "detail-probe-video")->text == "h264 · 1280x720");
+}
+
+
+TEST_CASE("h1 detail binds focus and activation to the stable version id across reorder") {
+    DetailModel model;
+    model.title = "Film";
+    model.versions = {version("v1", "first cut"), version("v2", "second cut")};
+    model.preferredVersionId = "v1";
+    DetailScreen screen(model, kNow);
+    REQUIRE(screen.focusedId() == "detail-play");
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    const std::string v1Row = ui::VersionPicker::rowIdFor("v1");
+    REQUIRE(screen.focusedId() == v1Row);
+    CHECK(press(screen, RemoteKey::Enter).versionId == "v1");
+
+    // The saved list reorders underneath the same visual slot. Focus stays on
+    // the stable version id, and activation still chooses that exact version.
+    model.versions = {version("v2", "second cut"), version("v1", "first cut")};
+    screen.refresh(model, kNow);
+    CHECK(screen.focusedId() == v1Row);
+    const DetailScreen::Result selected = press(screen, RemoteKey::Enter);
+    CHECK(selected.kind == DetailScreen::Result::Kind::Play);
+    CHECK(selected.versionId == "v1");
+
+    // Removing the focused version falls back to a safe named action, never to
+    // a different edition occupying the same index.
+    model.versions = {version("v2", "second cut")};
+    model.preferredVersionId = "v2";
+    screen.refresh(model, kNow);
+    CHECK(screen.focusedId() == "detail-play");
+    CHECK(press(screen, RemoteKey::Enter).versionId == "v2");
+}
+
+TEST_CASE("m1 status text is not a checkpoint and Detail carries explicit intents") {
+    DetailModel fresh;
+    fresh.title = "Fresh Ether";
+    fresh.resumeLabel = "Ether direct play";
+    fresh.versions = {version("ether:item:9001", "2160p")};
+    fresh.preferredVersionId = "ether:item:9001";
+    DetailScreen screen(fresh, kNow);
+    CHECK(element(screen, "detail-play")->text == "Play");
+    CHECK(element(screen, "detail-start-over") == nullptr);
+    const DetailScreen::Result play = press(screen, RemoteKey::Enter);
+    CHECK(play.kind == DetailScreen::Result::Kind::Play);
+    CHECK(play.intent == media::PlayIntent::PlayDefault);
+    CHECK_FALSE(play.checkpointNs.has_value());
+
+    DetailModel resumed = fresh;
+    resumed.checkpointNs = 41LL * 60 * 1'000'000'000;
+    resumed.resumeLabel = "Resume from 41:00";
+    DetailScreen withResume(resumed, kNow);
+    CHECK(element(withResume, "detail-play")->text == "Resume 0:41:00");
+    REQUIRE(element(withResume, "detail-start-over") != nullptr);
+    const DetailScreen::Result resume = press(withResume, RemoteKey::Enter);
+    CHECK(resume.intent == media::PlayIntent::ResumeExact);
+    CHECK(resume.checkpointNs == std::optional<std::int64_t>(41LL * 60 * 1'000'000'000));
+    REQUIRE(press(withResume, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    const DetailScreen::Result startOver = press(withResume, RemoteKey::Enter);
+    CHECK(startOver.kind == DetailScreen::Result::Kind::StartOver);
+    CHECK(startOver.intent == media::PlayIntent::StartOver);
+    CHECK(startOver.checkpointNs == std::optional<std::int64_t>(0));
 }

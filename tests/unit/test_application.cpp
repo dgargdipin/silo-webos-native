@@ -294,6 +294,20 @@ struct StubPlayer {
     }
 };
 
+const debugapi::Element* firstVersionRow(const platform::AppSnapshot& snapshot) {
+    for (const debugapi::Element& e : snapshot.state.elements)
+        if (e.id.rfind("version-row-", 0) == 0) return &e;
+    return nullptr;
+}
+
+const ui::Element* firstVersionRow(const ShellRuntime& rt) {
+    const ui::Element* found = nullptr;
+    ui::visitPreorder(rt.root(), [&](const ui::Element& e, const ui::Element*) {
+        if (!found && e.id.rfind("version-row-", 0) == 0) found = &e;
+    });
+    return found;
+}
+
 const std::string* elementText(const platform::AppSnapshot& snapshot, const std::string& id) {
     for (const debugapi::Element& e : snapshot.state.elements)
         if (e.id == id) return &e.text;
@@ -1524,7 +1538,7 @@ TEST_CASE("the display title comes from the filename parameter and never the tok
     CHECK(element(app.snapshot(), "detail-title")->text == "Rocky Balboa.mkv");
     // The transport value stays separate and redacted: the version row still
     // names the delivery path, and no viewer label carries the token.
-    const debugapi::Element* version = element(app.snapshot(), "version-row-0");
+    const debugapi::Element* version = firstVersionRow(app.snapshot());
     REQUIRE(version != nullptr);
     CHECK(version->text.find("token=***") != std::string::npos);
     for (const debugapi::Element& e : app.snapshot().state.elements)
@@ -1574,7 +1588,7 @@ TEST_CASE("an unavailable version cannot play") {
     rt.step(t0);
     REQUIRE(rt.route() == "detail");
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
-    const ui::Element* row = ui::findElement(rt.root(), "version-row-0");
+    const ui::Element* row = firstVersionRow(rt);
     REQUIRE(row != nullptr);
     CHECK(row->text.find("source is unavailable") != std::string::npos);
     CHECK_FALSE(row->focusable);
@@ -1646,12 +1660,10 @@ TEST_CASE("continue watching resumes through the existing offer") {
     CHECK(element(app.snapshot(), "detail-resume")->text == "Resume from 41:12");
     REQUIRE(element(app.snapshot(), "detail-play") != nullptr);
     CHECK(element(app.snapshot(), "detail-play")->text == "Resume 0:41:12");
-    press(app, ui::RemoteKey::Enter, 16ms); // Resume
-    app.step(kStart + 32ms, kReady);        // the probe reports; the offer is decided
-    REQUIRE(app.resumePrompt() != nullptr);
-    CHECK(app.resumePrompt()->positionNs() == kStoredNs);
-    CHECK(player.startCalls == 0); // nothing starts before the viewer answers
-    press(app, ui::RemoteKey::Enter, 48ms); // Resume on the offer
+    press(app, ui::RemoteKey::Enter, 16ms); // Resume: explicit exact intent
+    CHECK(app.resumePrompt() == nullptr);   // already chosen and verified once
+    app.step(kStart + 32ms, kReady);        // the probe reports and resumes
+    CHECK(app.resumePrompt() == nullptr);
     CHECK(player.startCalls == 1);
     CHECK(player.startPositionNs == kStoredNs);
     removeSources(list);
@@ -2435,14 +2447,15 @@ TEST_CASE("leaving playback restores focus to the played version and Home card")
     REQUIRE(app.snapshot().state.route == "detail");
     CHECK(app.snapshot().state.focusedElement == "detail-play");
     press(app, ui::RemoteKey::Down, 16ms);
-    REQUIRE(app.snapshot().state.focusedElement == "version-row-0");
+    const std::string playedRow = app.snapshot().state.focusedElement;
+    REQUIRE(playedRow.rfind("version-row-", 0) == 0);
     press(app, ui::RemoteKey::Enter, 32ms); // Play that exact version
     REQUIRE(app.snapshot().playerOwnsSurface);
     press(app, ui::RemoteKey::Back, 48ms); // hide the chrome
     press(app, ui::RemoteKey::Back, 64ms); // leave playback -> Detail
     CHECK(player.stopCalls == 1);
     REQUIRE(app.snapshot().state.route == "detail");
-    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    CHECK(app.snapshot().state.focusedElement == playedRow);
     press(app, ui::RemoteKey::Back, 80ms); // Detail -> Home
     REQUIRE(app.snapshot().state.route == "home");
     CHECK(app.snapshot().state.focusedElement == "home-ra-0");
@@ -2463,7 +2476,8 @@ TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the st
     press(app, ui::RemoteKey::Enter, 0ms); // Home card -> Detail
     REQUIRE(app.snapshot().state.route == "detail");
     press(app, ui::RemoteKey::Down, 16ms);
-    REQUIRE(app.snapshot().state.focusedElement == "version-row-0");
+    const std::string dvRow = app.snapshot().state.focusedElement;
+    REQUIRE(dvRow.rfind("version-row-", 0) == 0);
     press(app, ui::RemoteKey::Enter, 32ms); // probe the chosen version
     app.step(kStart + 48ms, kReady);        // poll answers: the start decision refuses
 
@@ -2505,7 +2519,7 @@ TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the st
     CHECK(app.hud() == nullptr);
     CHECK(app.recoverySheet() == nullptr);
     REQUIRE(app.snapshot().state.route == "detail");
-    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    CHECK(app.snapshot().state.focusedElement == dvRow);
     removeSources(list);
 }
 
@@ -2528,7 +2542,7 @@ TEST_CASE("Dolby Vision Profile 7 refusal Versions action reaches the version li
     // source's version list without starting anything.
     press(app, ui::RemoteKey::Enter, 64ms);
     REQUIRE(app.snapshot().state.route == "detail");
-    CHECK(app.snapshot().state.focusedElement == "version-row-0");
+    CHECK(app.snapshot().state.focusedElement.rfind("version-row-", 0) == 0);
     CHECK(app.recoverySheet() == nullptr);
     CHECK(player.startCalls == 0);
     CHECK(player.stopCalls == 1);
@@ -2837,6 +2851,8 @@ TEST_CASE("refill timeout shows an interactive recovery sheet and Retry resumes 
     const auto list = sourcesWithOneMedia("refill-recovery");
     StubPlayer player;
     awaitStartDecision(player);
+    player.probeFacts.resourceIdentity = "file:/tmp/refill-recovery-identity";
+    player.resumeData.identity = player.probeFacts.resourceIdentity;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     probeAttempt(app, player);
     REQUIRE(app.hud() != nullptr);
@@ -2969,8 +2985,168 @@ TEST_CASE("refill recovery Back and Versions restore the prior screen and focus"
         REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
         app.step(kStart + 48ms, kReady);
         CHECK(app.snapshot().state.route == "detail");
-        CHECK(app.snapshot().state.focusedElement == "version-row-0");
+        CHECK(app.snapshot().state.focusedElement.rfind("version-row-", 0) == 0);
         CHECK(app.recoverySheet() == nullptr);
         removeSources(list);
     }
+}
+
+
+// ---- H1/H2/M1 regression coverage ----
+
+TEST_CASE("h1 home queued scroll then OK never opens the not-yet-presented card") {
+    const auto list = sourcesWithTwoMedia("h1-scroll");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    REQUIRE(app.snapshot().state.route == "home");
+    REQUIRE(app.snapshot().state.focusedElement == "home-ra-0");
+    // One input batch: Right scrolls to card 1, then Enter was queued against
+    // the presented card 0. It must be discarded, not retargeted to card 1.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart, kReady);
+    CHECK(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.focusedElement == "home-ra-1");
+    removeTwoMedia(list);
+}
+
+TEST_CASE("h1 home reorder under a queued OK chooses the stable card or nothing, never the replacement") {
+    const auto list = sourcesWithTwoMedia("h1-home-reorder");
+    std::filesystem::path pathA = list;
+    pathA.replace_extension("-a.mkv");
+    std::filesystem::path pathB = list;
+    pathB.replace_extension("-b.mkv");
+    auto library = std::make_shared<media::LibraryStore>();
+    auto buildLibrary = [&](bool aNewest) {
+        auto store = std::make_shared<media::LibraryStore>();
+        const int64_t aAt = aNewest ? 9000 : 1000;
+        const int64_t bAt = aNewest ? 1000 : 9000;
+        store->recordProgress("id-a", "Alpha", media::redactUri(pathA.string()),
+                              media::IdentityStrength::Verified, 60'000'000'000LL,
+                              600'000'000'000LL, aAt, media::sourceIdFor(pathA.string()));
+        store->recordProgress("id-b", "Beta", media::redactUri(pathB.string()),
+                              media::IdentityStrength::Verified, 60'000'000'000LL,
+                              600'000'000'000LL, bAt, media::sourceIdFor(pathB.string()));
+        return store;
+    };
+    library = buildLibrary(true); // Alpha first
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    REQUIRE(app.snapshot().state.focusedElement == "home-cw-0");
+    CHECK(element(app.snapshot(), "home-cw-0")->text == "Alpha");
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    // Reorder the rail before the queued Enter is applied.
+    app.setLibrary(buildLibrary(false)); // Beta first, Alpha still focused by stable id
+    app.step(kStart, kReady);
+    if (app.snapshot().state.route == "detail") {
+        const debugapi::Element* title = element(app.snapshot(), "detail-title");
+        REQUIRE(title != nullptr);
+        CHECK(title->text == "Alpha");
+    } else {
+        CHECK(app.snapshot().state.route == "home");
+    }
+    removeTwoMedia(list);
+}
+
+TEST_CASE("h1 two queued OKs cannot activate a newly opened Subtitles menu") {
+    const auto list = sourcesWithOneMedia("h1-subtitles");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.streams = trackedStreams();
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.hud() != nullptr);
+    for (int i = 0; i < 8 && app.hud()->focusedId() != "player-hud-subtitles"; ++i) {
+        REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Right, {}}).accepted);
+        app.step(kStart + 48ms + std::chrono::milliseconds(16 * i), kReady);
+    }
+    REQUIRE(app.hud()->focusedId() == "player-hud-subtitles");
+    // Two OKs admitted against the same presented control: the first opens
+    // Subtitles, the second must not select its first row before it is drawn.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 300ms, kReady);
+    REQUIRE(app.hud() != nullptr);
+    CHECK(app.hud()->trackMenu() != nullptr);
+    CHECK(player.subtitlePicks.empty());
+    CHECK(player.subtitlesOffPicks == 0);
+    // After the new layer has been presented, navigation and one OK reach a
+    // choosable subtitle row.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Down, {}}).accepted);
+    app.step(kStart + 316ms, kReady);
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 332ms, kReady);
+    CHECK(player.subtitlePicks == std::vector<int>{3});
+    removeSources(list);
+}
+
+TEST_CASE("h2 recovery Retry refuses replaced bytes at the same URL and stays in recovery") {
+    const auto list = sourcesWithOneMedia("h2-retry-mismatch");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.resourceIdentity = "identity-A";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    REQUIRE(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
+
+    // The playing A fails involuntarily; history/position is retained.
+    player.terminalReason = player::TerminalReason::RefillTimeout;
+    player.active = false;
+    player.verifiedPosition = 30'000'000'000LL;
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.recoverySheet() != nullptr);
+
+    // The same URL now serves different bytes (B). The fresh attempt's probe
+    // proves B, so Retry must not start it and must not fall through to zero.
+    player.probeFacts.resourceIdentity = "identity-B";
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 48ms, kReady); // Retry opens a fresh attempt
+    app.step(kStart + 64ms, kReady); // probe answers: identity mismatch
+    CHECK(player.opens == 2);
+    CHECK(player.startCalls == 1); // never started B
+    REQUIRE(app.recoverySheet() != nullptr);
+    CHECK(ui::findElement(app.recoverySheet()->root(), ui::RecoverySheet::kRetryId) == nullptr);
+    REQUIRE(ui::findElement(app.recoverySheet()->root(), ui::RecoverySheet::kVersionsId) != nullptr);
+    REQUIRE(ui::findElement(app.recoverySheet()->root(), ui::RecoverySheet::kBackId) != nullptr);
+    removeSources(list);
+}
+
+TEST_CASE("m1 Detail Start Over with history starts at zero once without double-confirm") {
+    const auto list = sourcesWithOneMedia("m1-start-over");
+    std::filesystem::path mediaFile = list;
+    const std::string mediaPath = mediaFile.replace_extension(".mkv").string();
+    const std::string identity = media::mediaIdentity(mediaPath);
+    REQUIRE_FALSE(identity.empty());
+    constexpr std::int64_t kStoredNs = 41LL * 60 * 1'000'000'000;
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress(identity, "Film", media::redactUri(mediaPath),
+                            media::IdentityStrength::Verified, kStoredNs,
+                            100LL * 60 * 1'000'000'000, 5000);
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.resumeData.identity = identity;
+    player.resumeData.positionNs = kStoredNs;
+    player.probeFacts.resourceIdentity = identity;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    REQUIRE(app.snapshot().state.focusedElement == "home-cw-0");
+    press(app, ui::RemoteKey::Enter, 0ms + 0ms); // Home -> Detail
+    REQUIRE(app.snapshot().state.route == "detail");
+    REQUIRE(element(app.snapshot(), "detail-start-over") != nullptr);
+    press(app, ui::RemoteKey::Right, 16ms);
+    REQUIRE(app.snapshot().state.focusedElement == "detail-start-over");
+    press(app, ui::RemoteKey::Enter, 32ms); // explicit Start Over
+    app.step(kStart + 48ms, kReady);        // probe answers and starts
+    CHECK(app.resumePrompt() == nullptr);
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == 0);
+    REQUIRE(app.snapshot().state.resume.decision.has_value());
+    CHECK(*app.snapshot().state.resume.decision == "startOver");
+    // No preemptive clearing of the saved history.
+    REQUIRE(library->find(identity) != nullptr);
+    CHECK(library->find(identity)->positionNs == kStoredNs);
+    removeSources(list);
 }

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ether/catalog.hpp"
+#include "media/play_intent.hpp"
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
 #include "ui/focus.hpp"
@@ -249,9 +250,27 @@ public:
     // The production text face. A null or unloaded engine keeps the baked
     // bitmap font, and /state publishes which one painted and why.
     void setTextEngine(const ui::TextEngine* engine) { textEngine_ = engine; }
+    // One queued playback request: the exact source, the viewer's explicit
+    // intent from Detail/retry, its typed exact-edition checkpoint, and the
+    // monotonic play-intent generation that admitted it. A superseded intent
+    // can never be consumed or opened.
+    struct PendingPlay {
+        media::MediaSource source;
+        media::PlayIntent intent = media::PlayIntent::PlayDefault;
+        std::optional<std::int64_t> checkpointNs;
+        std::uint64_t generation = 0;
+    };
     // An OpenSelected request from the Sources screen, consumed once by the
     // playback owner (main creates the PlayerSession; the runtime owns UI).
     std::optional<media::MediaSource> takePendingOpen();
+    // Typed form consumed by Application: carries the explicit intent and the
+    // exact-edition position through async resolution to the player command.
+    std::optional<PendingPlay> takePendingPlay();
+    // True while `generation` is still the latest admitted play intent.
+    bool isPlayIntentCurrent(std::uint64_t generation) const {
+        return generation != 0 && generation == playIntentGeneration_;
+    }
+    std::uint64_t playIntentGeneration() const { return playIntentGeneration_; }
     // Opens a saved source by its exact URI, the same admission a selected row
     // uses. False when no saved source matches (nothing is opened on a guess).
     bool openSavedSource(const std::string& uri);
@@ -270,6 +289,14 @@ public:
     // Exact Retry after a direct-play failure: fresh authorization for the
     // pinned edition/representation/validator, never another edition or URL.
     bool retryEtherDirectPlay(const std::string& itemId, const std::string& fileId);
+    // Exact Retry bound to the prior verified binding (scope/item/edition/
+    // representation/length/etag) and the last verified position. Never falls
+    // back to the latest offer or an Auto rerun.
+    bool retryEtherDirectPlayBinding(const media::DirectPlayBinding& prior,
+                                     std::int64_t verifiedPositionNs);
+    // Application's player takes/releases the surface: invalidates unresolved
+    // play intents and any staged open so a late grant cannot fire afterwards.
+    void setPlayerSurfaceOwned(bool owned);
     // Single-flight live renewal of an active direct-play binding keyed by
     // (attempt, oldGrantGeneration). The catalogue worker performs the request;
     // the result reaches the sink on a later frame.
@@ -373,6 +400,11 @@ private:
         bool exactPinned = false;
         std::uint64_t attempt = 0;
         std::uint64_t oldGrantGeneration = 0;
+        // Monotonic play-intent generation this grant resolves for; a result
+        // from a superseded generation is discarded and never staged/published.
+        std::uint64_t generation = 0;
+        media::PlayIntent intent = media::PlayIntent::PlayDefault;
+        std::optional<std::int64_t> checkpointNs;
     };
     std::optional<PendingEtherGrant> pendingEtherGrant_;
     struct PendingEtherRenewal {
@@ -401,8 +433,14 @@ private:
     const media::DirectPlayPin* lookupPin(const std::string& scopeKey,
                                           const std::string& itemId) const;
     bool requestEtherGrant(const std::string& itemId, const std::string& fileId,
-                           const std::string& versionRowId);
-    bool requestEtherAutoGrant(const std::string& itemId, const std::string& versionRowId);
+                           const std::string& versionRowId,
+                           media::PlayIntent intent = media::PlayIntent::PlayDefault,
+                           std::optional<std::int64_t> checkpointNs = std::nullopt);
+    bool requestEtherAutoGrant(const std::string& itemId, const std::string& versionRowId,
+                               media::PlayIntent intent = media::PlayIntent::PlayDefault,
+                               std::optional<std::int64_t> checkpointNs = std::nullopt);
+    bool requestEtherExactBinding(const media::DirectPlayBinding& prior,
+                                  std::int64_t verifiedPositionNs);
     void publishDirectPlayPin(const media::DirectPlayBinding& binding,
                               const std::string& title, const std::string& versionLabel);
     void cancelPendingEtherRenewals();
@@ -429,7 +467,21 @@ private:
     void focusTopBar();
     void backToHomeBookmark();
     ProbeSummary probeSummary_;
-    std::optional<media::MediaSource> pendingOpen_;
+    std::optional<PendingPlay> pendingPlay_;
+    std::uint64_t playIntentGeneration_ = 0;
+    bool playerSurfaceOwned_ = false;
+    std::uint64_t homeInteractionSignature_ = 0;
+    std::uint64_t detailInteractionSignature_ = 0;
+    std::uint64_t sourcesInteractionSignature_ = 0;
+    void invalidatePlayIntent();
+    void stagePendingPlay(const media::MediaSource& source, media::PlayIntent intent,
+                          std::optional<std::int64_t> checkpointNs);
+    struct DetailBuild;
+    std::optional<media::DirectPlaySelector> etherSelectorForItem(const std::string& itemId) const;
+    std::string etherEntryTitle(const media::LibraryEntry& entry) const;
+    const media::DirectPlayPin* findPinForSelector(const media::DirectPlaySelector& selector) const;
+    bool buildEtherDetail(const std::string& itemId, const media::DirectPlaySelector& selector,
+                          const media::LibraryEntry* entry, DetailBuild& out) const;
 
     // One Detail model plus the exact saved source of every version row, in
     // the same order, so a selection starts the version the viewer saw.
@@ -450,8 +502,11 @@ private:
     // the library nor the saved list knows that item.
     bool openDetail(const std::string& itemId, ui::FrameTime now);
     void refreshDetail(ui::FrameTime now);
-    // Starts the exact version the Detail row names; false when it cannot play.
-    bool playVersion(const std::string& versionId);
+    // Starts the exact version the Detail row names with the explicit viewer
+    // intent; false when it cannot play.
+    bool playVersion(const std::string& versionId,
+                     media::PlayIntent intent = media::PlayIntent::PlayDefault,
+                     std::optional<std::int64_t> checkpointNs = std::nullopt);
     const ui::Element& activeRoot() const;
     const std::string& activeFocusedId() const;
 
@@ -461,10 +516,31 @@ private:
         ui::RemoteKey key = ui::RemoteKey::Enter;
         std::string uri;
         std::uint64_t routeGeneration = 0;
+        // Presented interaction captured at admission: activation is applied
+        // only against the same visible, enabled target and layer revision.
+        std::uint64_t interactionRevision = 0;
+        std::string interactionOwner;
+        std::string interactionTarget;
+        bool interactionUsable = false;
         // When the command was admitted: the delay to application is a measured
         // fact, not a guess.
         std::int64_t admittedNs = 0;
     };
+    struct PresentedInteraction {
+        std::uint64_t revision = 0;
+        std::string owner;
+        std::string target;
+        bool usable = false;
+    };
+    PresentedInteraction presentedInteraction_;
+    std::string presentedTargetId() const;
+    PresentedInteraction currentPresentedInteraction() const;
+    void publishPresentedInteraction(bool topologyChanged = false);
+    bool interactionStillPresented(const Command& cmd) const;
+    std::uint64_t lastActivationRevision_ = 0;
+    std::string lastActivationOwner_;
+    std::string lastActivationTarget_;
+    int lastActivationKey_ = -1;
     // Frame-thread clock of the command being applied (0 = none), so finish
     // reports the apply duration it actually took, and the delay the command
     // spent in the FIFO before it started.
