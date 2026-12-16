@@ -1381,6 +1381,16 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   never auto-restores. Tests cover ACK-without-playback, deferred restore
   notice, uncertain probe identity, plus the existing application and library
   suites (59/59 and 22/22). ARM cross build green.
-- **Still queued from the source review**: H4 typed refill recovery at the TV
-  boundary, H5 idempotent `PlatformClose`, M1/M2/M3/M4 fixes, then remaining P0
-  parity items.
+- **H4 typed refill recovery** (`e7b309a`): typed `TerminalReason`
+  (`REFILL_TIMEOUT`), monotonic episode deadline checked at `>=` 20 s before
+  late progress branches, recovery requires current-generation fresh PLAYING
+  plus advancing presentation past the resume watermark, and an interactive
+  Retry / Versions / Back recovery sheet. Retry reopens the exact same
+  source/edition at the last verified position; failure preserves the verified
+  checkpoint and never retires progress as watched. Host unit gate passed
+  (90.88 s), silo target built, inventory OK. Astra's frozen end-to-end ruling
+  recorded at `docs/superpowers/audits/2026-12-15-astra-endtoend-ruling.md`
+  (`15cbb53`).
+- **Still queued from the source review**: H5 idempotent `PlatformClose`,
+  M1/M2/M3/M4 fixes, Ether grant implementation/integration, remaining P0
+  parity items and physical LG release gates.
