@@ -197,7 +197,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/search_screen.cpp src/ui/home_screen.cpp src/ui/detail_screen.cpp src/ui/version_picker.cpp src/media/sources_model.cpp src/media/library_store.cpp src/media/source_resolver.cpp src/media/json_store.cpp src/media/redact.cpp
     src/platform/software_frame.cpp src/platform/frame_png.cpp
     src/platform/diagnostics.cpp src/platform/shell_runtime.cpp src/media/state_worker.cpp src/media/state_directory.cpp src/player/pipeline_adapter.cpp src/ui/text_layout.cpp
-    src/ui/ether_settings_screen.cpp src/ui/exit_confirm.cpp src/ether/contract.cpp src/ether/http_client.cpp src/ether/session.cpp src/ether/catalog.cpp)
+    src/ui/ether_settings_screen.cpp src/ui/exit_confirm.cpp src/ether/contract.cpp src/ether/http_client.cpp src/ether/session.cpp src/ether/catalog.cpp src/ether/direct_play.cpp src/ether/direct_play_renewal.cpp)
   target_include_directories(silo_shell_golden PRIVATE src third_party tests/unit)
   target_link_libraries(silo_shell_golden PRIVATE Threads::Threads Freetype::Freetype)
   option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)

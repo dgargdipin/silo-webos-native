@@ -223,6 +223,13 @@ bool redirectTargetAllowed(const ParsedHttpUrl& from, const ParsedHttpUrl& to,
     return false;
 }
 
+HttpResponse urlRefused(HttpError error, const std::string& why) {
+    HttpResponse res;
+    res.error = error;
+    res.detail = media::redactText(why);
+    return res;
+}
+
 #ifdef SILO_HAVE_LIBCURL
 
 #include <curl/curl.h>
@@ -261,13 +268,6 @@ HttpResponse cancelled() {
     HttpResponse res;
     res.error = HttpError::Cancelled;
     res.detail = "request cancelled";
-    return res;
-}
-
-HttpResponse urlRefused(HttpError error, const std::string& why) {
-    HttpResponse res;
-    res.error = error;
-    res.detail = media::redactText(why);
     return res;
 }
 

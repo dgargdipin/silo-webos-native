@@ -32,21 +32,24 @@ TOKEN = "qa-token"
 
 # Home route walk: (name, key, expected focus, expected status, expected route)
 STEPS = [
-    # Empty Home has two focusable action cards and no rail.
+    # Empty Home focuses its only action card; Up enters the root top bar.
     ("cold", None, "home-add", None),
-    ("up-clamp", "up", "home-add", None),
-    ("down-clamp", "down", "home-add", None),
-    ("to-sources", "right", "home-sources", None),
+    ("bar-home", "up", "topbar-home", None),
+    ("bar-search", "left", "topbar-search", None),
+    ("bar-home-again", "right", "topbar-home", None),
+    ("bar-sources", "right", "topbar-sources", None),
     ("open-sources", "enter", None, None, "sources"),
     # The list has one focusable row: the add row.
-    ("list-cold", None, "source-add", ""),
+    ("list-down", "down", "source-add", ""),
     ("enter", "enter", None, None, "add-source"),
     # Cancelling the add screen returns to the list it came from.
     ("back", "back", "source-add", ""),
     # Back from the list returns Home, where the viewer left it.
     ("back-home", "back", None, None, "home"),
-    # Back at the top of the app leaves the viewer where they are.
-    ("home-back", "back", "home-sources", None),
+    # Back on the landing Home route opens the native Exit confirmation;
+    # Cancel restores Home focus without exiting.
+    ("exit-confirm", "back", "exit-confirm-cancel", None),
+    ("cancel-exit", "back", "home-add", None),
 ]
 
 FOCUSED = (0x31, 0x54, 0x71, 255)
@@ -180,14 +183,16 @@ def main() -> int:
         check(state.get("focusedElement") == "home-add", "cold launch focuses the add card")
         els = {e["id"]: e for e in state["elements"]}
         check(els["home-root"]["parentId"] is None, "root parentId is null")
-        check(els["home-hero-title"]["parentId"] == "home-hero", "hero title parent is the hero")
-        check(els["home-add"]["parentId"] == "home-hero-row", "add card parent is the hero row")
-        check(els["home-sources"]["parentId"] == "home-hero-row",
-              "sources card parent is the hero row")
-        check(els["home-hero-subtitle"]["text"] ==
+        check(els["topbar"]["parentId"] == "topbar-slot", "root top bar is present")
+        check(els["topbar-wordmark"]["text"] == "SILO", "wordmark is Silo")
+        check(els["topbar"]["rect"] == {"x": 88, "y": 56, "w": 1744, "h": 64},
+              "top bar logical rect")
+        check(els["home-marquee"]["parentId"] == "home-root", "marquee parent is Home root")
+        check(els["home-marquee-synopsis"]["text"] ==
               "No titles yet. Add a source to get started.", "honest empty state")
+        check(els["home-add"]["parentId"] == "home-rows", "add card parent is the action row")
         check(state.get("rails") == [], "no rail is drawn without data")
-        check(els["home-add"]["rect"] == {"x": 1392, "y": 32, "w": 208, "h": 300},
+        check(els["home-add"]["rect"] == {"x": 88, "y": 596, "w": 260, "h": 64},
               "add card logical rect")
         check(all(e["visible"] for e in state["elements"]), "all home elements visible")
         check(state.get("presentErrors") == 0, "zero present errors")
@@ -203,7 +208,11 @@ def main() -> int:
         (out / "initial.png").write_bytes(png)
         w, h, _ = decode(png)
         check((w, h) == (1920, 1080), "screenshot is 1920x1080")
-        check(probe(png, decode, 1450, 180) == FOCUSED, "initial focus probe is focused color")
+        focus_rect = els["home-add"]["rect"]
+        focal_x = focus_rect["x"] + focus_rect["w"] // 2
+        focal_y = focus_rect["y"] + focus_rect["h"] // 2
+        check(probe(png, decode, focal_x, focal_y) == FOCUSED,
+              "initial focus probe is focused color")
         check(probe(png, decode, 10, 10) == CLEAR, "initial non-focus probe is clear")
 
         # --- scripted remote walk ---
@@ -242,8 +251,13 @@ def main() -> int:
         code, png = http(base, "/screenshot")
         check(code == 200, "settled /screenshot 200")
         (out / "settled-home.png").write_bytes(png)
-        check(probe(png, decode, 1800, 196) == FOCUSED,
-              "home: focus is painted on the sources card")
+        st = json.loads(http(base, "/state")[1])
+        focus_el = element(st, st.get("focusedElement", ""))
+        check(focus_el is not None, "settled focus element is visible")
+        if focus_el is not None:
+            r = focus_el["rect"]
+            check(probe(png, decode, r["x"] + r["w"] // 2, r["y"] + r["h"] // 2) == FOCUSED,
+                  "home: focus is painted on the focused element")
 
         # --- reads have no input side effects ---
         focus_before = json.loads(http(base, "/state")[1])["focusedElement"]
