@@ -1427,5 +1427,22 @@ last batch (`3bf50af` installed and its QA passed before the pause).
   `POST /api/v2/direct-play/grants` and `/grants/renew`, sessionless source
   resolution, immutable binding, origin Range 0-0 qualification, replay-safe
   rotation, typed frozen failures and zero managed playback side effects.
-- Merged main host unit run: **997 passed, 0 failed, 1 skipped**. Production
-  Ether grant wiring into Silo playback is the remaining integration lane.
+- Merged main host unit run: **997 passed, 0 failed, 1 skipped**.
+- **Production Ether direct-play wiring** (`db6bb4e`, merged `6395206`):
+  capability-gated Detail play/retry/resume, off-frame grant service, strict
+  grant-bound RangeAvio policy, Expected grant length/ETag/identity/media URL
+  validation before bytes publish, redacted Selected/Bytes verified/Playing
+  evidence, no managed Plan/Open/StartStream/progress/cleanup calls, and
+  exact-pinned/auto grant requests. Build fixes `7c7e553`/`fe035a3` keep the
+  site and golden targets linked and update shell QA to the new top bar walk.
+- **Live renewal + durable pins** (`f21e8cc`, merged `f4a5b43`): single-flight
+  renewal (`attempt, oldGrantGeneration`) wired through the live prefetch loop,
+  current-first-hole 206/If-Match probe before atomic URL/generation rotation,
+  seek-during-renewal re-probe, 20 s refill deadline precedence, typed redacted
+  failures, renewal evidence counters; durable versioned
+  `direct_play_pins.json` sidecar stores only exact selectors (never URL,
+  renewal handle, token or grant id), corrupt sidecar isolation, profile scope
+  filtering and fail-closed next-day Resume/Retry; explicit Auto chooser row.
+- **Verified combined gate**: host build + ctest **3/3** (unit, shell QA,
+  goldens) passed; ARM cross build linked `silo`. Adaptive two-lane Auto
+  transport remains the last owner-required transport lane.
