@@ -1334,7 +1334,8 @@ int main(int argc, char** argv) {
             if (!session) return facts;
             media::IdentityStrength strength = media::IdentityStrength::Unknown;
             std::string digest;
-            if (const auto inventory = session->inventory()) {
+            const auto inventory = session->inventory();
+            if (inventory) {
                 // The choosers' rows are the streams the probe actually read.
                 facts.streams = inventory->streams;
                 strength = inventory->identityStrength;
