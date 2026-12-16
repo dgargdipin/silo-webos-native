@@ -144,6 +144,24 @@ struct SourcesState {
     std::string error;
 };
 
+// Typed input-surface counters that /state places under player.remote. Kept
+// typed on the frame-published snapshot so the frame thread never parses or
+// re-serializes the player JSON to attach them; the HTTP reader composes them.
+struct RemoteState {
+    bool present = false;
+    uint64_t rawEvents = 0;
+    uint64_t semanticEvents = 0;
+    uint64_t keyboardEnters = 0;
+    uint64_t keyboardLeaves = 0;
+    uint64_t keyboardOtherSurface = 0;
+    int seats = 0;
+    int keyboards = 0;
+    int lastKeySeat = 0;
+    uint64_t keyMask = 0;
+    bool keyboardPresent = false;
+    std::vector<int> recentCodes;
+};
+
 // Snapshot the (future) UI fills; M0 fills the hello state. `player` is a
 // raw JSON object string ({} in M0). Backward-compatible Task 5 fields
 // (state/width/height/frames/presentErrors) ride along.
@@ -154,6 +172,8 @@ struct State {
     std::vector<std::string> rails;
     std::vector<Element> elements;
     std::string player = "{}";
+    RemoteState remote;
+    std::string qaRefusal;
     std::vector<std::string> log;
     std::string state = "hello";
     int width = 1920;
@@ -232,8 +252,22 @@ public:
     // The recorder the diagnostics endpoints serve. Unset (the default, and
     // the device's wiring) is the process recorder platform::recorder().
     void setRecorder(platform::Recorder* recorder) { recorder_ = recorder; }
+    // Optional observer invoked on the HTTP reader thread around snapshot
+    // serialization, outside the publication lock. Test seam for proving a
+    // slow reader cannot block frame-thread publishState().
+    void setStateSerializeObserver(std::function<void()> fn) {
+        stateSerializeObserver_ = std::move(fn);
+    }
 
     bool start(const Config& cfg);
+    // Non-blocking cancellation for bounded shutdown: stops accepting,
+    // resolves/cancels a pending screenshot capture, and closes the listener
+    // without joining handlers. Call pollStop() (non-blocking) until it
+    // finalizes, or stop() for the legacy unbounded drain.
+    void requestStop();
+    bool stopSettled() const;
+    bool pollStop();
+    bool stopWithin(std::chrono::milliseconds budget);
     void stop();
     bool running() const { return running_.load(); }
     uint16_t port() const { return boundPort_; } // actual bound port (cfg.port==0 -> ephemeral)
@@ -261,7 +295,7 @@ private:
     };
     void enterHandler();
     void exitHandler();
-    std::mutex inflightMutex_;
+    mutable std::mutex inflightMutex_;
     std::condition_variable inflightCv_;
     int inflight_ = 0;
 
@@ -281,11 +315,18 @@ private:
     Config cfg_;
     uint16_t boundPort_ = 0;
     std::atomic<bool> running_{false};
+    std::atomic<bool> threadDone_{true};
+    std::atomic<bool> stopRequested_{false};
+    bool stopFinalized_{false};
+    std::mutex stopMutex_;
     std::thread thread_;
 
     std::function<State()> stateProvider_;
     std::mutex stateMutex_;
-    State published_;
+    // Immutable published snapshot: publish swaps the shared_ptr under a very
+    // short lock; readers copy only the pointer and serialize unlocked.
+    std::shared_ptr<const State> published_;
+    std::function<void()> stateSerializeObserver_;
     std::function<bool(std::string&)> screenshotProvider_;
     std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
@@ -309,6 +350,7 @@ private:
     uint64_t shotGen_ = 0;
     uint64_t shotPendingGen_ = 0;
     uint64_t shotReadyGen_ = 0;
+    bool shotStopping_ = false;
 };
 
 } // namespace debugapi

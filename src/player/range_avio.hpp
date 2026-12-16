@@ -368,6 +368,7 @@ public:
         uint64_t cacheUsedBytes = 0;
         uint64_t cacheCeilingBytes = 0;
         uint64_t contiguousValidatedBytes = 0;
+        int64_t runwayBytes = 0; // verified contiguous runway from current position
         uint64_t lane2Windows = 0;
         uint64_t lane2BytesTransferred = 0;
         int lastAuxiliaryStatus = 0;

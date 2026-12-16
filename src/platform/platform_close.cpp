@@ -65,6 +65,7 @@ const char* closeStageName(CloseStage stage) noexcept {
         case CloseStage::FenceLateCallbacks: return "fence_late_callbacks";
         case CloseStage::RequestMediaStop: return "request_media_stop";
         case CloseStage::PersistVerifiedCheckpoint: return "persist_verified_checkpoint";
+        case CloseStage::StopDiagnostics: return "stop_diagnostics";
         case CloseStage::WaitOwningThreads: return "wait_owning_threads";
         case CloseStage::StopRendering: return "stop_rendering";
         case CloseStage::ReleaseMediaBinding: return "release_media_binding";
@@ -100,6 +101,7 @@ bool PlatformClose::startCloseLocked(CloseReason reason) {
     startedNs_ = clock_();
     deadlineNs_ = startedNs_ + timeoutNs_;
     waitStopRequested_ = false;
+    diagnosticsStopRequested_ = false;
     breakCalled_ = false;
     outcomeRecorded_ = false;
     return true;
@@ -234,9 +236,31 @@ void PlatformClose::advance() {
                 if (hooks_.requestMediaStop) hooks_.requestMediaStop();
                 break;
             case CloseStage::PersistVerifiedCheckpoint:
-                setStage(CloseStage::WaitOwningThreads);
+                setStage(CloseStage::StopDiagnostics);
                 if (hooks_.persistVerifiedCheckpoint) hooks_.persistVerifiedCheckpoint();
                 break;
+            case CloseStage::StopDiagnostics: {
+                if (!diagnosticsStopRequested_) {
+                    diagnosticsStopRequested_ = true;
+                    if (hooks_.requestDiagnosticsStop) hooks_.requestDiagnosticsStop();
+                }
+                const bool settled = hooks_.diagnosticsSettled
+                                         ? hooks_.diagnosticsSettled()
+                                         : true;
+                if (!settled) {
+                    int64_t now = 0;
+                    int64_t deadline = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        now = clock_();
+                        deadline = deadlineNs_;
+                    }
+                    if (now >= deadline) finishIncomplete(CloseStage::StopDiagnostics);
+                    return;
+                }
+                setStage(CloseStage::WaitOwningThreads);
+                break;
+            }
             case CloseStage::WaitOwningThreads: {
                 if (!waitStopRequested_) {
                     waitStopRequested_ = true;

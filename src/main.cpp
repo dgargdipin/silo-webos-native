@@ -1650,6 +1650,16 @@ int main(int argc, char** argv) {
     // is also set. Files live in the dev-mode app dir (override with
     // SILO_DEBUG_DIR); no env var substitutes for the files. Device port
     // 9999 (9998 is taken on the TV — Task 5), override SILO_DEBUG_PORT.
+    debugapi::Config debugCfg;
+    {
+        const char* portEnv = std::getenv("SILO_DEBUG_PORT");
+        uint16_t port = portEnv && *portEnv ? (uint16_t)std::atoi(portEnv) : 9999;
+        debugCfg = debugapi::loadConfig(appDir + "/debugapi.enabled",
+                                        appDir + "/debugapi.token",
+                                        appDir + "/debugapi.lan", port);
+    }
+    const bool debugProjectionEnabled = debugCfg.enabled && !debugCfg.token.empty();
+    if (application) application->setStateProjectionEnabled(debugProjectionEnabled);
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.
@@ -1664,25 +1674,24 @@ int main(int argc, char** argv) {
                 st.stateStore.reason = storeReason(stateDir);
                 st.stateStore.candidates = stateCandidates;
                 if (application->snapshot().playerOwnsSurface) return st;
-                try {
-                    auto pj = nlohmann::json::parse(st.player);
-                    pj["remote"] = {{"rawEvents", surface.rawKeyEvents()},
-                                    {"semanticEvents", surface.semanticKeyEvents()},
-                                    {"keyboardEnters", surface.keyboardEnters()},
-                                    {"keyboardLeaves", surface.keyboardLeaves()},
-                                    {"keyboardOtherSurface", surface.keyboardOtherSurface()},
-                                    {"seats", surface.seatCount()},
-                                    {"keyboards", surface.keyboardCount()},
-                                    {"lastKeySeat", surface.lastKeySeat()},
-                                    {"keyMask", surface.keyMaskUsed()},
-                                    {"keyboardPresent", surface.keyboardPresent()},
-                                    // Raw evdev codes, newest first: a key the app
-                                    // did not act on is identified, not guessed.
-                                    {"recentCodes", surface.recentRawCodes()}};
-                    if (!launch.refusal.empty()) pj["qaRefusal"] = launch.refusal;
-                    st.player = pj.dump();
-                } catch (...) {
-                }
+                // Typed facts only: the frame path never parses/re-dumps the
+                // full player JSON. The HTTP reader composes them into /state.
+                debugapi::RemoteState& remote = st.remote;
+                remote.present = true;
+                remote.rawEvents = surface.rawKeyEvents();
+                remote.semanticEvents = surface.semanticKeyEvents();
+                remote.keyboardEnters = surface.keyboardEnters();
+                remote.keyboardLeaves = surface.keyboardLeaves();
+                remote.keyboardOtherSurface = surface.keyboardOtherSurface();
+                remote.seats = static_cast<int>(surface.seatCount());
+                remote.keyboards = static_cast<int>(surface.keyboardCount());
+                remote.lastKeySeat = static_cast<int>(surface.lastKeySeat());
+                remote.keyMask = surface.keyMaskUsed();
+                remote.keyboardPresent = surface.keyboardPresent();
+                const std::vector<uint32_t> codes = surface.recentRawCodes();
+                remote.recentCodes.reserve(codes.size());
+                for (uint32_t code : codes) remote.recentCodes.push_back(static_cast<int>(code));
+                if (!launch.refusal.empty()) st.qaRefusal = launch.refusal;
                 return st;
             }
             debugapi::State s;
@@ -1937,11 +1946,6 @@ int main(int argc, char** argv) {
             return s;
     };
     {
-        const char* portEnv = std::getenv("SILO_DEBUG_PORT");
-        uint16_t port = portEnv && *portEnv ? (uint16_t)std::atoi(portEnv) : 9999;
-        debugapi::Config cfg = debugapi::loadConfig(appDir + "/debugapi.enabled",
-                                                    appDir + "/debugapi.token",
-                                                    appDir + "/debugapi.lan", port);
         server.setScreenshotProvider([&surface](std::string& png) { return surface.captureFramePNG(png); });
         // One admission path for both input sources: a physical key and a
         // debug key are the same AppCommand in the same bounded FIFO, so
@@ -2013,11 +2017,10 @@ int main(int argc, char** argv) {
             std::cerr << "silo: input key " << static_cast<int>(key) << std::endl;
         });
         // Publish the first real snapshot BEFORE the server accepts
-        // requests: a poller that reads the default empty player would see a
-        // null codec and could classify it as a final answer
-        // (codec-unverified) while the app is still starting.
-        server.publishState(buildState());
-        server.start(cfg); // a refusal is the server's own debugapi.disabled event
+        // requests when diagnostics are actually enabled; a disabled server
+        // pays no projection/copy/serialization on the frame path.
+        if (debugProjectionEnabled) server.publishState(buildState());
+        server.start(debugCfg); // a refusal is the server's own debugapi.disabled event
     }
     // ---- H5: one idempotent PlatformClose owns the entire shutdown path ----
     bool frameLoopBreakRequested = false;
@@ -2031,7 +2034,6 @@ int main(int argc, char** argv) {
                    {.a = static_cast<std::int64_t>(platformClose.reason())});
         surface.setRemoteKeyHandler(nullptr);
         if (application) application->stopAcceptingInput();
-        server.stop();
         platform::recorder().setActive(false);
     };
     closeHooks.fenceLateCallbacks = [&] {
@@ -2106,6 +2108,15 @@ int main(int argc, char** argv) {
                                        session->snapshot(), sessionUri, attemptSourceId);
             }
         }
+    };
+    closeHooks.requestDiagnosticsStop = [&] {
+        // Non-blocking: closes the listener and resolves/cancels a pending
+        // screenshot capture; no handler drain or thread join on the frame owner.
+        server.requestStop();
+    };
+    closeHooks.diagnosticsSettled = [&] {
+        // Bounded poll (non-blocking drain); PlatformClose owns the deadline.
+        return server.pollStop();
     };
     closeHooks.requestOwningThreadsStop = [&] {
         // StateWorker drains its queued verified checkpoint and exits; its
@@ -2227,6 +2238,68 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point previousFrameStart{};
     bool hasPreviousFrameStart = false;
     constexpr std::uint64_t kFrameBudgetPublishFrames = 60;
+    // Compact /state publication key: semantic changes publish promptly; live
+    // playback/evidence numbers ride a bounded cadence (10 Hz) instead of
+    // copying, parsing and dumping the full player JSON every frame.
+    struct DebugPublishKey {
+        std::string route, focus, state, rails, hudMenu, font, sourceOutcome, storeReason;
+        bool hudVisible = false;
+        bool hasChapter = false;
+        int chapterCount = 0, chapterCurrent = -1, chapterRequested = -1;
+        bool resumeKnown = false;
+        std::string resumeStrength, resumeDecision;
+        std::optional<int64_t> resumeOffer;
+        bool watched = false;
+        bool sourceDurable = false, storeDurable = false;
+        int sourceCount = 0, sourceSelected = -1;
+        size_t elements = 0;
+        bool operator==(const DebugPublishKey& o) const = default;
+    };
+    DebugPublishKey lastDebugKey;
+    bool haveDebugKey = false;
+    int64_t lastDebugPublishNs = -1;
+    int64_t lastEvidenceSerializeNs = -1;
+    media::SessionPhase lastEvidencePhase = media::SessionPhase::Idle;
+    auto captureDebugKey = [&]() {
+        DebugPublishKey k;
+        if (application) {
+            const debugapi::State& st = application->snapshot().state;
+            k.route = st.route;
+            k.focus = st.focusedElement;
+            k.state = st.state;
+            for (const std::string& rail : st.rails) {
+                k.rails += rail;
+                k.rails.push_back('\0');
+            }
+            k.elements = st.elements.size();
+            k.hudVisible = st.ui.hudVisible;
+            k.hudMenu = st.ui.hudMenu;
+            k.hasChapter = st.ui.chapter.has_value();
+            if (st.ui.chapter) {
+                k.chapterCount = st.ui.chapter->count;
+                k.chapterCurrent = st.ui.chapter->currentIndex.value_or(-1);
+                k.chapterRequested = st.ui.chapter->requestedIndex.value_or(-1);
+            }
+            k.resumeKnown = st.resume.identityKnown;
+            k.resumeStrength = st.resume.identityStrength;
+            k.resumeOffer = st.resume.offeredPositionNs;
+            k.resumeDecision = st.resume.decision.value_or(std::string());
+            k.watched = st.resume.watched;
+            k.font = st.font.backend + "|" + st.font.fallbackReason.value_or(std::string());
+            k.sourceOutcome = st.sources.outcome;
+            k.sourceDurable = st.sources.durable;
+            k.sourceCount = st.sources.count;
+            k.sourceSelected = st.sources.selectedIndex;
+            k.storeDurable = st.stateStore.durable;
+            k.storeReason = st.stateStore.reason;
+        } else {
+            k.route = spike.active ? "spike" : "hello";
+            k.state = spike.active ? "spike" : "hello";
+            k.focus = "hello";
+            k.elements = 1;
+        }
+        return k;
+    };
     for (;;) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
@@ -2333,7 +2406,18 @@ int main(int argc, char** argv) {
                 if (resumeCallbackBase && resumePending &&
                     stats.playingCallbacks != *resumeCallbackBase)
                     resumePending = false;
-                publishEvidence(snap, session->route(), stats, monoNs, liveEvidenceContext());
+                if (debugProjectionEnabled) {
+                    const bool due = lastEvidenceSerializeNs < 0 ||
+                                     monoNs - lastEvidenceSerializeNs >= 50'000'000LL ||
+                                     snap.phase == media::SessionPhase::Terminal ||
+                                     snap.phase != lastEvidencePhase;
+                    if (due) {
+                        publishEvidence(snap, session->route(), stats, monoNs,
+                                        liveEvidenceContext());
+                        lastEvidenceSerializeNs = monoNs;
+                        lastEvidencePhase = snap.phase;
+                    }
+                }
             }
             // Durable state first: a checkpoint is only resumable once its
             // result committed, so this frame's open decision reads the mirror
@@ -2460,11 +2544,6 @@ int main(int argc, char** argv) {
             evidenceDiag.renderMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now() - renderStart)
                                           .count());
-            const auto publishStart = std::chrono::steady_clock::now();
-            server.publishState(buildState());
-            platform::frameSampleAddPhase(frameSample,
-                                          platform::FramePhaseMetric::DiagnosticsPublish,
-                                          elapsedNs(publishStart));
             evidenceDiag.loopMs.add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         std::chrono::steady_clock::now() - frameStart)
                                         .count());
@@ -3365,7 +3444,21 @@ int main(int argc, char** argv) {
         }
 #endif
         const auto bottomPublishStart = std::chrono::steady_clock::now();
-        server.publishState(buildState());
+        if (debugProjectionEnabled && server.running()) {
+            const int64_t publishNowNs =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            DebugPublishKey key = captureDebugKey();
+            const bool changed = !haveDebugKey || !(key == lastDebugKey);
+            if (changed || lastDebugPublishNs < 0 ||
+                publishNowNs - lastDebugPublishNs >= 100'000'000LL) {
+                server.publishState(buildState());
+                lastDebugKey = std::move(key);
+                haveDebugKey = true;
+                lastDebugPublishNs = publishNowNs;
+            }
+        }
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DiagnosticsPublish,
                                       elapsedNs(bottomPublishStart));
         // Scene id is an enum from the already-published frame snapshot; no

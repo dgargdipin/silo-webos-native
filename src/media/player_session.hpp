@@ -365,6 +365,14 @@ private:
     std::shared_ptr<player::RangeAvio::DirectPlayTransportControl> directPlayControl_;
     std::shared_ptr<player::RangeAvio::PlaybackTransportControl> adaptiveControl_;
     bool refillDeadlineActive_ = false;
+    // Measured forward demand: bytes read per verified media second during
+    // continuing playback. File-average bytes/duration stays only as the
+    // initial fallback until one measured interval exists. Reset on pause/seek
+    // (not bridged across discontinuities).
+    bool demandSampleValid_ = false;
+    int64_t demandLastPositionNs_ = 0;
+    uint64_t demandLastBytesRead_ = 0;
+    double measuredDemandBytesPerSecond_ = 0.0;
     std::unique_ptr<player::SubtitleService> subtitle_;
     std::function<void(const player::SubtitleFrame&)> subtitleOverlaySink_;
     player::SelectionResult subtitleSelection_;

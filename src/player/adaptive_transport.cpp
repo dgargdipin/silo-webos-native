@@ -39,6 +39,10 @@ void AdaptiveTransportPolicy::configure(TransportMode mode, int64_t cacheCeiling
     backoffUntilNs_ = 0;
     observedActiveNs_ = 0;
     observedContiguousBytes_ = 0;
+    hasLastRunway_ = false;
+    runwayDropped_ = false;
+    lastRunwayBytes_ = 0;
+    runwayFallingNs_ = 0;
     lastReason_.clear();
     lastSampleResult_ = "none";
 }
@@ -46,6 +50,23 @@ void AdaptiveTransportPolicy::configure(TransportMode mode, int64_t cacheCeiling
 bool AdaptiveTransportPolicy::contextAllowsRead() const {
     return ctx_.readDemandActive && !ctx_.paused && !ctx_.seeking && !ctx_.nearEof &&
            !ctx_.renewing && !ctx_.cacheFull;
+}
+
+bool AdaptiveTransportPolicy::measurementEligible() const {
+    return contextAllowsRead() && ctx_.singleWidthSchedulable && ctx_.dualWidthHeadroom;
+}
+
+bool AdaptiveTransportPolicy::sameWindowShape(const Sample& a, const Sample& b) const {
+    return a.lookaheadDepthWindows == b.lookaheadDepthWindows &&
+           a.windowBytes == b.windowBytes && a.windowBytes > 0 &&
+           a.lookaheadDepthWindows > 0;
+}
+
+void AdaptiveTransportPolicy::resetRunwayTrend() {
+    hasLastRunway_ = false;
+    runwayDropped_ = false;
+    lastRunwayBytes_ = 0;
+    runwayFallingNs_ = 0;
 }
 
 bool AdaptiveTransportPolicy::cacheRoomFor(uint64_t usedBytes, int windows) const {
@@ -63,6 +84,7 @@ void AdaptiveTransportPolicy::setEligible(bool eligible) {
         eligible_ = false;
         if (!locked_) state_ = State::Disabled;
         resetPartials();
+        resetRunwayTrend();
         return;
     }
     if (mode_ != TransportMode::Auto) return;
@@ -92,6 +114,7 @@ void AdaptiveTransportPolicy::resetReadEpoch() {
         state_ = State::Parked;
     }
     resetPartials();
+    resetRunwayTrend();
     dualSamples_.clear();
     kept_ = false;
     backoffUntilNs_ = 0;
@@ -122,6 +145,7 @@ void AdaptiveTransportPolicy::beginRenewal() {
     baselineMean_ = Sample{};
     dualSamples_.clear();
     resetPartials();
+    resetRunwayTrend();
     kept_ = false;
     backoffUntilNs_ = 0;
     backoffAttempts_ = 0;
@@ -147,6 +171,7 @@ void AdaptiveTransportPolicy::onTokenRotation() {
     baselineMean_ = Sample{};
     dualSamples_.clear();
     resetPartials();
+    resetRunwayTrend();
 }
 
 void AdaptiveTransportPolicy::resetPartials() {
@@ -172,6 +197,9 @@ AdaptiveTransportPolicy::Sample AdaptiveTransportPolicy::meanSamples(
     out.goodputBytesPerSecond /= static_cast<double>(count);
     out.firstHoleWaitNs /= static_cast<int64_t>(count);
     out.rebuffers /= count;
+    out.activeNs /= static_cast<int64_t>(count);
+    out.lookaheadDepthWindows = samples.back().lookaheadDepthWindows;
+    out.windowBytes = samples.back().windowBytes;
     return out;
 }
 
@@ -188,11 +216,23 @@ void AdaptiveTransportPolicy::finishDualSample(const Sample& sample, bool compar
         return;
     }
     if (state_ != State::Parallel) return;
+    if (!baselineMean_.windowBytes || !sameWindowShape(sample, baselineMean_)) {
+        parkLockedNoJudgment("window_shape_mismatch");
+        return;
+    }
     if (kept_) {
         dualSamples_.clear();
         dualSamples_.push_back(sample);
         ++dualSamplesTotal_;
         return;
+    }
+    // Every sample in the comparison must cover the same matched depth/target
+    // shape; otherwise dual is parked without recording a win or loss.
+    for (const Sample& prior : dualSamples_) {
+        if (!sameWindowShape(prior, baselineMean_)) {
+            parkLockedNoJudgment("window_shape_mismatch");
+            return;
+        }
     }
     dualSamples_.push_back(sample);
     ++dualSamplesTotal_;
@@ -239,15 +279,42 @@ void AdaptiveTransportPolicy::observeActiveSlice(int64_t activeNs, uint64_t cont
                                                  uint64_t rebuffers, int64_t nowNs) {
     if (activeNs <= 0) return;
     if (activeNs > 60LL * 1000 * 1000 * 1000) activeNs = 60LL * 1000 * 1000 * 1000;
-    if (mode_ != TransportMode::Auto || !eligible_) {
-        // Still record observed active throughput for diagnostics.
-        observedActiveNs_ += activeNs;
-        observedContiguousBytes_ += contiguousBytes;
+    if (mode_ != TransportMode::Auto || !eligible_) return;
+    if (!measurementEligible()) {
+        // Idle/paused/cache-full wall time is not a throughput measurement and
+        // must not let a partial slice bridge across the interruption.
+        if (state_ == State::Parallel) onSampleInterrupted(nowNs);
+        else {
+            resetPartials();
+            resetRunwayTrend();
+        }
         return;
     }
     if (firstHoleWaitNs < 0) firstHoleWaitNs = 0;
     observedActiveNs_ += activeNs;
     observedContiguousBytes_ += contiguousBytes;
+
+    // Track a runway only while there is real schedulable work and headroom at
+    // both widths. A stable low value after a reset is not "falling"; require
+    // an observed decrease and enough eligible time below low water.
+    const int64_t lowWater =
+        ctx_.lowWaterBytes > 0 ? ctx_.lowWaterBytes : lowWaterBytes_;
+    if (ctx_.runwayBytes >= 0) {
+        if (hasLastRunway_ && ctx_.runwayBytes < lastRunwayBytes_) {
+            runwayDropped_ = true;
+            runwayFallingNs_ += activeNs;
+        } else if (hasLastRunway_ && ctx_.runwayBytes > lastRunwayBytes_) {
+            runwayDropped_ = false;
+            runwayFallingNs_ = 0;
+        } else if (hasLastRunway_ && runwayDropped_ && ctx_.runwayBytes <= lowWater) {
+            // A genuine drop that stays at/below low water remains a falling
+            // runway condition rather than being erased by a refill tick.
+            runwayFallingNs_ += activeNs;
+        }
+        hasLastRunway_ = true;
+        lastRunwayBytes_ = ctx_.runwayBytes;
+    }
+    (void)lowWater;
 
     if (state_ == State::Parallel) {
         if (!contextAllowsRead()) {
@@ -258,7 +325,21 @@ void AdaptiveTransportPolicy::observeActiveSlice(int64_t activeNs, uint64_t cont
             // A single-lane partial cannot be mixed into a dual-lane sample.
             resetPartials();
         }
+        // A sample cannot mix different lookahead depths or target window
+        // sizes: matched windows require an identical shape.
+        const int depth = ctx_.lookaheadDepthWindows;
+        const uint64_t win = ctx_.windowBytes;
+        if ((partial_.activeNs > 0 &&
+             (partial_.lookaheadDepthWindows != depth || partial_.windowBytes != win)) ||
+            depth <= 0 || win == 0) {
+            parkLockedNoJudgment("window_shape_mismatch");
+            return;
+        }
         partialDual_ = true;
+        if (partial_.activeNs == 0) {
+            partial_.lookaheadDepthWindows = depth;
+            partial_.windowBytes = win;
+        }
         partial_.activeNs += activeNs;
         partial_.rebuffers += rebuffers;
         partial_.firstHoleWaitNs += firstHoleWaitNs;
@@ -271,7 +352,7 @@ void AdaptiveTransportPolicy::observeActiveSlice(int64_t activeNs, uint64_t cont
         if (partial_.activeNs >= kAdaptiveSampleDurationNs) {
             const Sample done = partial_;
             resetPartials();
-            if (!contextAllowsRead()) {
+            if (!contextAllowsRead() || !measurementEligible()) {
                 parkLockedNoJudgment("incomparable_sample");
                 return;
             }
@@ -280,13 +361,25 @@ void AdaptiveTransportPolicy::observeActiveSlice(int64_t activeNs, uint64_t cont
         return;
     }
 
-    if (state_ == State::Parked) {
+    if (state_ == State::Parked || state_ == State::Backoff) {
         if (!contextAllowsRead()) {
             resetPartials();
             return;
         }
         if (partialDual_) resetPartials();
+        const int depth = ctx_.lookaheadDepthWindows;
+        const uint64_t win = ctx_.windowBytes;
+        if ((partial_.activeNs > 0 &&
+             (partial_.lookaheadDepthWindows != depth || partial_.windowBytes != win)) ||
+            depth <= 0 || win == 0) {
+            resetPartials();
+            return;
+        }
         partialDual_ = false;
+        if (partial_.activeNs == 0) {
+            partial_.lookaheadDepthWindows = depth;
+            partial_.windowBytes = win;
+        }
         partial_.activeNs += activeNs;
         partial_.rebuffers += rebuffers;
         partial_.firstHoleWaitNs += firstHoleWaitNs;
@@ -297,7 +390,7 @@ void AdaptiveTransportPolicy::observeActiveSlice(int64_t activeNs, uint64_t cont
         if (partial_.activeNs >= kAdaptiveSampleDurationNs) {
             const Sample done = partial_;
             resetPartials();
-            if (!contextAllowsRead()) return;
+            if (!contextAllowsRead() || !measurementEligible()) return;
             finishSingleSample(done, nowNs);
         }
     }
@@ -308,6 +401,7 @@ void AdaptiveTransportPolicy::recordSample(bool dualLane, int64_t activeNs,
                                            int64_t firstHoleWaitNs, uint64_t rebuffers,
                                            int64_t nowNs, bool comparable) {
     if (activeNs < kAdaptiveSampleDurationNs) return;
+    if (mode_ != TransportMode::Auto || !eligible_ || !measurementEligible()) return;
     Sample s;
     s.activeNs = activeNs;
     s.goodputBytesPerSecond =
@@ -316,15 +410,16 @@ void AdaptiveTransportPolicy::recordSample(bool dualLane, int64_t activeNs,
                      : 0.0;
     s.firstHoleWaitNs = firstHoleWaitNs < 0 ? 0 : firstHoleWaitNs;
     s.rebuffers = rebuffers;
+    s.lookaheadDepthWindows = ctx_.lookaheadDepthWindows;
+    s.windowBytes = ctx_.windowBytes;
     if (!dualLane) {
-        if (mode_ != TransportMode::Auto || !eligible_ || locked_) return;
+        if (locked_) return;
         if (state_ == State::Parallel) return;
-        if (!contextAllowsRead()) return;
         finishSingleSample(s, nowNs);
         return;
     }
     if (state_ != State::Parallel) return;
-    finishDualSample(s, comparable && contextAllowsRead(), nowNs);
+    finishDualSample(s, comparable && contextAllowsRead() && measurementEligible(), nowNs);
 }
 
 bool AdaptiveTransportPolicy::shouldOpenLane2(int64_t nowNs) const {
@@ -339,19 +434,32 @@ bool AdaptiveTransportPolicy::shouldOpenLane2(int64_t nowNs) const {
     if (singleSamples_.size() <
         static_cast<size_t>(kAdaptiveSingleLaneSamplesRequired))
         return false;
-    if (!contextAllowsRead()) return false;
+    if (!measurementEligible()) return false;
     if (!cacheRoomFor(ctx_.cacheUsedBytes, 2)) return false;
 
-    const Sample single =
-        meanSamples(singleSamples_, static_cast<size_t>(kAdaptiveSingleLaneSamplesRequired));
-    const bool sustainedGoodput =
-        ctx_.estimatedForwardDemandBytesPerSecond > 0.0 &&
-        single.goodputBytesPerSecond <
-            kAdaptiveDemandHeadroomFactor * ctx_.estimatedForwardDemandBytesPerSecond;
+    const size_t needed = static_cast<size_t>(kAdaptiveSingleLaneSamplesRequired);
+    const double demand = ctx_.estimatedForwardDemandBytesPerSecond;
+    // Sustained deficit: every one of the recent eligible samples is below
+    // the headroom threshold rather than letting one slow slice trigger on a
+    // mean. Samples must share the matched window shape.
+    bool sustainedGoodput = demand > 0.0;
+    const Sample currentShapeSample = singleSamples_.back();
+    for (size_t i = singleSamples_.size() - needed; i < singleSamples_.size(); ++i) {
+        if (!sameWindowShape(singleSamples_[i], currentShapeSample) ||
+            singleSamples_[i].goodputBytesPerSecond >=
+                kAdaptiveDemandHeadroomFactor * demand) {
+            sustainedGoodput = false;
+            break;
+        }
+    }
     const int64_t lowWater =
         ctx_.lowWaterBytes > 0 ? ctx_.lowWaterBytes : lowWaterBytes_;
-    const bool runwayLow = lowWater > 0 && ctx_.runwayBytes <= lowWater;
-    return sustainedGoodput || runwayLow;
+    // Genuinely falling runway: an observed decrease during eligible active
+    // time that reached/remained at low water for at least one sample window.
+    const bool runwayFalling =
+        lowWater > 0 && ctx_.runwayBytes <= lowWater && hasLastRunway_ &&
+        lastRunwayBytes_ <= lowWater && runwayFallingNs_ >= kAdaptiveSampleDurationNs;
+    return sustainedGoodput || runwayFalling;
 }
 
 void AdaptiveTransportPolicy::onLane2Opened(int64_t /*nowNs*/) {
@@ -370,6 +478,7 @@ void AdaptiveTransportPolicy::onLane2Opened(int64_t /*nowNs*/) {
 }
 
 void AdaptiveTransportPolicy::onSampleInterrupted(int64_t /*nowNs*/) {
+    resetRunwayTrend();
     if (state_ == State::Parallel) {
         parkLockedNoJudgment("incomparable_sample");
     } else {

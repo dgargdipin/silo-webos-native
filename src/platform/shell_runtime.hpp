@@ -299,7 +299,8 @@ public:
     const std::string& sourceStatus() const;
     void setPlayerDiagnostics(PlayerDiagnostics diagnostics);
     void setPipelineStats(const player::PipelineStats& stats);
-    debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors);
+    debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors,
+                             bool includePlayer = true);
 
 private:
     std::string route_ = "home";
