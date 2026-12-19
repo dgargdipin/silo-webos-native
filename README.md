@@ -22,7 +22,9 @@ Open [the preview](http://127.0.0.1:8098/) with the live command running.
 Use arrows, Enter and Escape. Refresh takes a fresh capture after delayed artwork
 or data arrives. The other commands write 1920 × 1080 PNGs under
 `build-preview/screens/`, with a `routes.json` trace. The smoke command
-verifies Home → next visible item → Detail → Back to the same item.
+verifies Home → next visible item → Detail → Versions → Back to the same item.
+Run `tools/native-preview.sh --smoke --appearance couch` to rehearse the same
+route with the saved Large Text, High Contrast and Reduce Motion presets.
 The demo uses a temporary state directory and a
 loopback Ether fixture. Optional example images come from the sibling
 `silo-webos-tv/web/public/images/collection-templates` directory. No artwork

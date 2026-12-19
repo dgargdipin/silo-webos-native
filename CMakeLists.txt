@@ -203,6 +203,12 @@ if(NOT CMAKE_CROSSCOMPILING)
       --binary $<TARGET_FILE:silo> --out ${CMAKE_CURRENT_BINARY_DIR}/native-preview-smoke --smoke)
     set_tests_properties(native_preview_smoke PROPERTIES
       WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 90)
+    add_test(NAME native_preview_couch_smoke COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/native_preview.py
+      --binary $<TARGET_FILE:silo> --out ${CMAKE_CURRENT_BINARY_DIR}/native-preview-couch-smoke
+      --smoke --appearance couch)
+    set_tests_properties(native_preview_couch_smoke PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 90)
     add_executable(silo_playback_golden tests/unit/playback_golden_driver.cpp
       src/platform/mesa_context.cpp src/platform/gles_shell.cpp src/platform/frame_png.cpp)
     target_include_directories(silo_playback_golden PRIVATE src third_party)

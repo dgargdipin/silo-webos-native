@@ -12,6 +12,7 @@
 #include "media/state_worker.hpp"
 #include "platform/frame_png.hpp"
 #include "platform/shell_runtime.hpp"
+#include "ui/display_store.hpp"
 #include "ui/theme.hpp"
 #include "platform/software_frame.hpp"
 #ifdef SILO_HAVE_MESA
@@ -38,6 +39,7 @@ int runHeadlessShell(const debugapi::Config& config) {
     // app opens the same sources route instead of the M2 fixture shell, so the
     // QA rehearsal exercises the real navigation.
     std::string sourcesPath;
+    std::string displayPath;
     std::unique_ptr<media::StateWorker> stateWorker;
     if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir) {
         // The rehearsal opts into a state directory, so it gets the same
@@ -48,9 +50,14 @@ int runHeadlessShell(const debugapi::Config& config) {
         state.durable = true;
         stateWorker = std::make_unique<media::StateWorker>(state);
         sourcesPath = std::string(dir) + "/" + media::StateWorker::kSourcesFile;
+        displayPath = std::string(dir) + "/" + ui::display_store::kFileName;
+        const auto display = ui::display_store::load(displayPath);
+        ui::theme::setDisplaySettings(display.settings);
+        if (!display.ok) std::fprintf(stderr, "silo: display settings not loaded\n");
     }
     ShellRuntime runtime(frameNow, sourcesPath);
     if (stateWorker) runtime.setSourceStore(stateWorker.get());
+    if (!displayPath.empty()) runtime.setDisplaySettingsPersistence(displayPath);
 #ifdef SILO_HAVE_MESA
     MesaContext mesa;
     GlesShellPainter surfaces;

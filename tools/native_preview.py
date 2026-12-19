@@ -136,6 +136,9 @@ document.body.append(reload);
 def run(directory):
     os.environ.update(SILO_STATE_DIR=str(directory), SILO_NATIVE_PREVIEW='1',
                       LIBGL_ALWAYS_SOFTWARE='1', EGL_PLATFORM='surfaceless')
+    if args.appearance == 'couch':
+        (directory/'display.json').write_text(json.dumps(dict(
+            version=1, text_size='large', contrast='high', reduce_motion=True)))
     if not args.empty:
         settings = dict(base_url=f'http://127.0.0.1:{server.server_port}', token='preview-only',
                         server_id='demo', account_id='guest', profile_id='preview')
@@ -221,6 +224,11 @@ def run(directory):
                 raise RuntimeError('Detail did not open the title shown on the focused card')
             if home == detail:
                 raise RuntimeError('Home and Detail returned the same image')
+            if args.appearance == 'couch':
+                title_rect = next((e['rect'] for e in opened['elements']
+                                   if e['id'] == 'detail-title' and e['visible']), {})
+                if title_rect.get('h', 0) <= 154:
+                    raise RuntimeError('Large Text did not reach the painted Detail layout')
             if any(e['id'].startswith('version-row-') for e in opened['elements']):
                 raise RuntimeError('Edition rows are visible before opening Versions')
             if opened['focusedElement'] != 'detail-versions':
@@ -254,6 +262,8 @@ if __name__ == '__main__':
     parser.add_argument('--out', type=Path, default=Path('build-qa/preview'))
     parser.add_argument('--art', type=Path, default=Path('build-qa/demo-art'))
     parser.add_argument('--live', action='store_true', help='browse native frames on localhost:8098')
+    parser.add_argument('--appearance', choices=('standard', 'couch'), default='standard',
+                        help='couch loads Large Text, High Contrast and Reduce Motion on launch')
     parser.add_argument('--empty', action='store_true')
     parser.add_argument('--smoke', action='store_true',
                         help='assert Home → focused card → Detail → Versions → same focused card')
