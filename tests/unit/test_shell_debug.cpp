@@ -2551,14 +2551,22 @@ TEST_CASE("m3 stale Detail does not offer a source removed by a newer commit") {
     rt.step(t0);
     REQUIRE(rt.route() == "detail");
     const std::string goneRow = ui::VersionPicker::rowIdFor(media::sourceIdFor(gone));
-    REQUIRE(ui::findElement(rt.root(), goneRow) != nullptr);
     REQUIRE(ui::findElement(rt.root(), "detail-play") != nullptr);
+    REQUIRE(ui::findElement(rt.root(), goneRow) == nullptr);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Down));
+    rt.step(t0);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(ui::findElement(rt.root(), goneRow) != nullptr);
 
     // The source this Detail describes is removed while the route stays open.
     REQUIRE(mutateNow(rt, platform::ShellRuntime::CommandOp::RemoveSource, gone, t0) ==
             platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.route() == "detail");
     REQUIRE(ui::findElement(rt.root(), goneRow) == nullptr);
+    CHECK(rt.focusedId() == "versions-back");
+    REQUIRE(rt.enqueue(ui::RemoteKey::Back));
+    rt.step(t0);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
     REQUIRE(ui::findElement(rt.root(), "detail-resume") != nullptr);
     CHECK(ui::findElement(rt.root(), "detail-resume")->text.find("no longer saved") !=

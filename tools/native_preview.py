@@ -221,6 +221,20 @@ def run(directory):
                 raise RuntimeError('Detail did not open the title shown on the focused card')
             if home == detail:
                 raise RuntimeError('Home and Detail returned the same image')
+            if any(e['id'].startswith('version-row-') for e in opened['elements']):
+                raise RuntimeError('Edition rows are visible before opening Versions')
+            if opened['focusedElement'] != 'detail-versions':
+                press('down')
+                wait_for(lambda: state()['focusedElement'] == 'detail-versions',
+                         timeout=5, what='published Versions action focus')
+            press('enter')
+            picker, _ = capture('versions', route='detail')
+            if picker['ui'].get('topLayer') != 'detail-versions':
+                raise RuntimeError('Versions did not take visible input ownership')
+            press('back')
+            returned, _ = capture('restored-detail', route='detail', focus='detail-versions')
+            if returned['ui'].get('topLayer') == 'detail-versions':
+                raise RuntimeError('Back did not dismiss Versions')
             press('back')
             capture('restored-home', route='home', focus=moved['focusedElement'])
         for i, key in enumerate(args.keys):
@@ -242,7 +256,7 @@ if __name__ == '__main__':
     parser.add_argument('--live', action='store_true', help='browse native frames on localhost:8098')
     parser.add_argument('--empty', action='store_true')
     parser.add_argument('--smoke', action='store_true',
-                        help='assert native Home → focused card → Detail → same focused card')
+                        help='assert Home → focused card → Detail → Versions → same focused card')
     parser.add_argument('keys', nargs='*')
     args = parser.parse_args()
     if args.smoke and args.empty:

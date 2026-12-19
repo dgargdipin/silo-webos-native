@@ -246,6 +246,15 @@ bool anyElementTextContains(const debugapi::State& state, const std::string& nee
     return false;
 }
 
+bool showVersions(platform::ShellRuntime& rt) {
+    if (ui::findElement(rt.root(), "versions-root")) return true;
+    if (!ui::findElement(rt.root(), "detail-versions")) return false;
+    if (rt.focusedId() != "detail-versions") press(rt, ui::RemoteKey::Down);
+    REQUIRE(rt.focusedId() == "detail-versions");
+    press(rt, ui::RemoteKey::Enter);
+    return ui::findElement(rt.root(), "versions-root") != nullptr;
+}
+
 std::string etherRowId(const std::string& contentId, const std::string& fileId) {
     return ui::VersionPicker::rowIdFor("ether:" + contentId + ":" + fileId);
 }
@@ -318,7 +327,7 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     REQUIRE(rt.route() == "detail");
 
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, etherRowId("00000000000000010000000000002a2f", "9001")).find("2160p") !=
+        return showVersions(rt) && elementText(rt, etherRowId("00000000000000010000000000002a2f", "9001")).find("2160p") !=
                std::string::npos;
     }));
     CHECK(elementText(rt, "detail-title") == "Sanitized Movie");
@@ -605,7 +614,7 @@ TEST_CASE("ether-catalog: a multi-edition catalogue row offers no direct Play") 
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, etherRowId("content-multi", "9002")).find("1080p") !=
+        return showVersions(rt) && elementText(rt, etherRowId("content-multi", "9002")).find("1080p") !=
                std::string::npos;
     }));
 
@@ -1101,7 +1110,7 @@ TEST_CASE("m4 Back cancels pending Detail and a late result cannot land") {
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, "detail-title") == "Fresh Back Detail" &&
+        return showVersions(rt) && elementText(rt, "detail-title") == "Fresh Back Detail" &&
                elementText(rt, etherRowId("content-back", "8101")).find("1080p") !=
                    std::string::npos;
     }));
@@ -1210,7 +1219,7 @@ TEST_CASE("direct-play UI: legacy capability keeps Ether catalogue-only") {
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, etherRowId("content-legacy", "9001")).find("2160p") !=
+        return showVersions(rt) && elementText(rt, etherRowId("content-legacy", "9001")).find("2160p") !=
                std::string::npos;
     }));
     const std::string row = elementText(rt, etherRowId("content-legacy", "9001"));
@@ -1290,9 +1299,8 @@ TEST_CASE("direct-play UI: concrete Ether version grants, pending, exact pinned 
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, etherRowId("content-direct", "9001")).find("2160p") !=
-                   std::string::npos &&
-               ui::findElement(rt.root(), "detail-play") != nullptr;
+        return showVersions(rt) && elementText(rt, etherRowId("content-direct", "9001")).find("2160p") !=
+                   std::string::npos;
     }));
     const std::string row = elementText(rt, etherRowId("content-direct", "9001"));
     CHECK(row.find("Metadata only") == std::string::npos);
@@ -1301,6 +1309,8 @@ TEST_CASE("direct-play UI: concrete Ether version grants, pending, exact pinned 
         ui::findElement(rt.root(), etherRowId("content-direct", "9001"));
     REQUIRE(versionRow != nullptr);
     CHECK(versionRow->focusable);
+    press(rt, ui::RemoteKey::Back);
+    press(rt, ui::RemoteKey::Left);
     REQUIRE(rt.focusedId() == "detail-play");
 
     // Play resolves a grant off-frame and shows pending honestly.
@@ -1432,7 +1442,7 @@ TEST_CASE("direct-play UI: Auto/placeholder offers are rejected as explicit edit
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return (elementText(rt, etherRowId("content-auto", "auto")).find("2160p") !=
+        return showVersions(rt) && (elementText(rt, etherRowId("content-auto", "auto")).find("2160p") !=
                     std::string::npos) &&
                elementText(rt, etherRowId("content-auto", "placeholder")).find("1080p") !=
                    std::string::npos;
@@ -1666,12 +1676,14 @@ TEST_CASE("direct-play UI: durable pinned selector survives restart and never cr
     press(missingPin, ui::RemoteKey::Enter);
     REQUIRE(missingPin.route() == "detail");
     REQUIRE(waitFor(missingPin, [&] {
-        return elementText(missingPin, etherRowId("content-persist", "9001")).find("2160p") !=
+        return showVersions(missingPin) && elementText(missingPin, etherRowId("content-persist", "9001")).find("2160p") !=
                std::string::npos;
     }));
+    press(missingPin, ui::RemoteKey::Back);
     missingPin.setLibrary(library);
     CHECK(ui::findElement(missingPin.root(), "detail-play") == nullptr);
     CHECK(elementText(missingPin, "detail-resume") == "Pinned version unavailable");
+    REQUIRE(showVersions(missingPin));
     const ui::Element* versionRow =
         ui::findElement(missingPin.root(), etherRowId("content-persist", "9001"));
     REQUIRE(versionRow != nullptr);
@@ -1714,7 +1726,7 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return elementText(rt, autoRowId()).find("Auto") != std::string::npos;
+        return showVersions(rt) && elementText(rt, autoRowId()).find("Auto") != std::string::npos;
     }));
     // Explicit rows remain exact and available; Auto is its own row.
     CHECK(elementText(rt, etherRowId("content-auto-row", "9001")).find("2160p") !=
@@ -1726,8 +1738,7 @@ TEST_CASE("direct-play UI: Auto is an explicit row only for multiple playable ve
     CHECK(autoRow->focusable);
 
     // Selecting the Auto row issues the explicit selection:"auto" request once.
-    REQUIRE(rt.focusedId() == "detail-play");
-    press(rt, ui::RemoteKey::Down); // version-row-0
+    REQUIRE(rt.focusedId() == etherRowId("content-auto-row", "9001"));
     press(rt, ui::RemoteKey::Down); // version-row-1
     press(rt, ui::RemoteKey::Down); // version-row-2 (Auto)
     REQUIRE(rt.focusedId() == autoRowId());
@@ -1985,9 +1996,10 @@ TEST_CASE("h3 late Ether grant for a superseded choice cannot open after B is ch
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
-        return ui::findElement(rt.root(), "detail-play") != nullptr &&
+        return showVersions(rt) &&
                elementText(rt, etherRowId(itemId, "9002")).find("1080p") != std::string::npos;
     }));
+    REQUIRE(rt.focusedId() == etherRowId(itemId, "9001"));
     // Choose A: its grant is held in flight.
     press(rt, ui::RemoteKey::Enter);
     {
@@ -1996,7 +2008,6 @@ TEST_CASE("h3 late Ether grant for a superseded choice cannot open after B is ch
     }
     // Move to B while A resolves, then deliver A's completed result just before
     // the Enter choosing B is applied.
-    press(rt, ui::RemoteKey::Down);
     press(rt, ui::RemoteKey::Down);
     REQUIRE(rt.focusedId() == etherRowId(itemId, "9002"));
     {

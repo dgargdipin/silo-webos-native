@@ -171,22 +171,24 @@ TEST_CASE("QA Ether Detail lets the remote reach the twelfth version") {
     }
     movie.openDetail("9001");
     REQUIRE(movie.shell.focusedId() == "detail-play");
+    REQUIRE(movie.shell.enqueue(ui::RemoteKey::Down));
+    movie.shell.step(steady_clock::now());
+    REQUIRE(movie.shell.enqueue(ui::RemoteKey::Enter));
+    movie.shell.step(steady_clock::now());
+    REQUIRE(movie.shell.snapshot(0, 0).ui.topLayer == "detail-versions");
     const auto row = [&](int n) {
         return ui::VersionPicker::rowIdFor("ether:" + movie.saved.itemId + ":" +
                                            std::to_string(9000 + n));
     };
-    int reached = 0;
-    for (int i = 1; i <= 12; ++i) {
+    for (int i = 0; i < 12 && movie.shell.focusedId() != row(12); ++i) {
         REQUIRE(movie.shell.enqueue(ui::RemoteKey::Down));
         movie.shell.step(steady_clock::now());
-        if (movie.shell.focusedId() == row(i)) reached = i;
     }
     const auto* target = ui::findElement(movie.shell.root(), row(12));
     REQUIRE(target);
-    CAPTURE(reached);
     CAPTURE(target->rect.y);
     CAPTURE(target->clip.h);
     CAPTURE(target->visible);
-    CHECK(reached == 12);
+    CHECK(movie.shell.focusedId() == row(12));
     CHECK(target->visible);
 }

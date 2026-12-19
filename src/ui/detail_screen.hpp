@@ -52,6 +52,7 @@ struct DetailModel {
     std::int64_t resumePositionNs = 0;
     std::optional<DetailProbe> probe;
     std::vector<DetailVersion> versions;
+    bool versionsLoading = false; // a request placeholder is not an edition
     std::string preferredVersionId; // the version Play opens; empty = none
     // Named obstruction that stops Play: the saved link is gone, or two saved
     // links render identically. Shown instead of a resume position, because a
@@ -68,6 +69,8 @@ class DetailScreen {
 public:
     static constexpr std::string_view kPlayId = "detail-play";
     static constexpr std::string_view kStartOverId = "detail-start-over";
+    static constexpr std::string_view kVersionsId = "detail-versions";
+    static constexpr std::string_view kVersionsBackId = "versions-back";
 
     DetailScreen(DetailModel model, FrameTime now);
     // Rebuilds from a newer snapshot while keeping focus when it still names a
@@ -79,9 +82,11 @@ public:
     const FocusGraph& graph() const { return graph_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+    bool versionsOpen() const { return versionsOpen_; }
+    void openVersions(FrameTime now);
 
     struct Result {
-        enum class Kind { None, Play, Back, StartOver };
+        enum class Kind { None, Play, Back, StartOver, OpenVersions, CloseVersions };
         Kind kind = Kind::None;
         std::string versionId; // the exact version to start, set only for Play/StartOver
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
@@ -95,6 +100,8 @@ public:
 
 private:
     void build(std::string_view focusId);
+    void buildVersions(std::string_view focusId);
+    void closeVersions();
     const DetailVersion* versionFor(std::string_view versionId) const;
     std::optional<std::int64_t> checkpointPosition() const;
     bool resumeOfferable() const;
@@ -104,6 +111,7 @@ private:
     VersionPicker picker_;
     std::string status_;
     int versionStart_ = 0;
+    bool versionsOpen_ = false;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

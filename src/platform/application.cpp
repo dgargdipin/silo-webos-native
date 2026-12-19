@@ -954,10 +954,10 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
     clearRecovery();
     retryRequest_.reset();
     finishAttempt();
-    if (choice == ui::RecoverySheet::Choice::Versions && !wasDirectPlay)
-        shell_->openVersionsForSource(sourceId, uri, now);
-    // For a direct-play attempt the Detail route stays underneath the player,
-    // so leaving the recovery sheet already returns to its version list.
+    if (choice == ui::RecoverySheet::Choice::Versions) {
+        if (wasDirectPlay) shell_->openDetailVersions(now);
+        else shell_->openVersionsForSource(sourceId, uri, now);
+    }
 }
 
 void Application::saveTrackPreference(media::TrackPreference preference) {

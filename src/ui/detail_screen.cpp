@@ -21,6 +21,20 @@ constexpr int kProgressHeight = 8;
 constexpr int kActionHeight = 64;
 constexpr std::string_view kVersionTitleId = "detail-versions-title";
 
+Element action(std::string_view id, std::string text, int width) {
+    Element e;
+    e.id = std::string(id);
+    e.type = ElementType::Button;
+    e.text = std::move(text);
+    e.focusable = true;
+    e.style.centered = true;
+    e.style.decoration = Decoration::Action;
+    e.style.width = AxisSize{theme::typeScale(width)};
+    e.style.height = AxisSize{kActionHeight};
+    e.style.text = theme::roleStyle(TextRole::Control, 28);
+    return e;
+}
+
 Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
               bool wrap = false, int maxLines = 1, int boxBase = 0) {
     Element e;
@@ -123,6 +137,10 @@ void DetailScreen::build(std::string_view focusId) {
     rows.reserve(model_.versions.size());
     for (const DetailVersion& version : model_.versions) rows.push_back(version.row);
     picker_ = VersionPicker(std::move(rows));
+    if (versionsOpen_) {
+        buildVersions(focusId);
+        return;
+    }
 
     root_ = Element{};
     root_.id = "detail-root";
@@ -156,7 +174,8 @@ void DetailScreen::build(std::string_view focusId) {
         !model_.linkProblem.empty()
             ? model_.linkProblem
             : model_.resumeLabel.empty()
-                  ? (checkpointPosition() ? std::string(strings::kResumePrefix) +
+                  ? (model_.versionsLoading ? "Loading versions…" :
+                     checkpointPosition() ? std::string(strings::kResumePrefix) +
                                                 hmsLabel(*checkpointPosition())
                                           : std::string(strings::kNoResumePoint))
                   : model_.resumeLabel;
@@ -210,7 +229,24 @@ void DetailScreen::build(std::string_view focusId) {
         actions.children.push_back(std::move(startOver));
         graph_.landingOrder.push_back(std::string(kStartOverId));
     }
+    const bool showVersions = !model_.versionsLoading && !picker_.rows().empty();
+    if (showVersions) {
+        actions.children.push_back(action(kVersionsId, "Versions", 184));
+        graph_.landingOrder.push_back(std::string(kVersionsId));
+    }
+    for (std::size_t i = 0; i < graph_.landingOrder.size(); ++i) {
+        auto& neighbors = graph_.neighbors[graph_.landingOrder[i]];
+        if (i > 0) neighbors.left = graph_.landingOrder[i - 1];
+        if (i + 1 < graph_.landingOrder.size()) neighbors.right = graph_.landingOrder[i + 1];
+        if (graph_.landingOrder[i] != kVersionsId && showVersions)
+            neighbors.down = std::string(kVersionsId);
+        else if (graph_.landingOrder[i] == kVersionsId && i > 0)
+            neighbors.up = graph_.landingOrder.front();
+    }
     root_.children.push_back(std::move(actions));
+    if (picker_.rows().empty() && model_.linkProblem.empty())
+        root_.children.push_back(label("detail-no-version", "No saved version for this item",
+                                      kLineHeight));
 
     // The probe's own summary. Absent until an attempt reported it; a fact the
     // probe could not report is named "unknown", never filled from the URI.
@@ -242,76 +278,89 @@ void DetailScreen::build(std::string_view focusId) {
         root_.children.push_back(std::move(section));
     }
 
-    Element versions;
-    versions.id = "detail-versions";
-    versions.style.flow = Flow::Column;
-    versions.style.gap = 8;
-    versions.style.width = AxisSize{1240};
-    if (picker_.rows().empty()) {
-        versions.children.push_back(
-            label("detail-no-version", "No saved version for this item", kLineHeight));
-    } else {
-        versions.children.push_back(
-            label(std::string(kVersionTitleId), "Versions", 28, TextRole::Heading));
-        const auto stableRowId = [this](int index) {
-            return VersionPicker::rowIdFor(picker_.rows()[index].id);
-        };
-        // Fit complete rows between the action area and the persistent
-        // status line. Scroll by identity before attempting focus restore.
-        int room = 1080 - kTopPadding - theme::typeScale(28+kLineHeight) - 72;
-        for (const auto& child : root_.children)
-            room -= child.style.height.px.value_or(0) + kSectionGap;
-        const int count = int(picker_.rows().size());
-        const int visible = std::max(1,room / 64);
-        int target = canPlay ? 0 : picker_.nextSelectable(-1,1).value_or(0);
-        for (int i=0; i<count; ++i)
-            if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
-        versionStart_ = std::clamp(versionStart_, std::max(0,target-visible+1),target);
-        versionStart_ = std::min(versionStart_, std::max(0,count-visible));
-        if (count > visible)
-            versions.children.front().text += "   " + std::to_string(versionStart_+1) +
-                "–" + std::to_string(std::min(count,versionStart_+visible)) + " of " + std::to_string(count);
-        for (int i = versionStart_; i < std::min(count,versionStart_+visible); ++i) {
-            const std::string id = stableRowId(i);
-            if (picker_.rows()[i].available) {
-                graph_.landingOrder.push_back(id);
-                versions.children.push_back(picker_.rowElement(i));
-                const std::optional<int> up = picker_.nextSelectable(i, -1);
-                const std::optional<int> down = picker_.nextSelectable(i, 1);
-                graph_.neighbors[id] = Neighbors{
-                    up ? stableRowId(*up) : std::string(),
-                    down ? stableRowId(*down) : std::string(), {}, {}};
-            } else {
-                versions.children.push_back(picker_.rowElement(i));
-            }
-        }
-    }
-    root_.children.push_back(std::move(versions));
     Element statusLabel = label("detail-status", status_, kLineHeight, TextRole::Body);
     statusLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(statusLabel));
-
-    // The action row sits above the list; Down from either action walks the
-    // list in the picker's order.
-    if (canPlay) {
-        const std::optional<int> first = picker_.nextSelectable(-1, 1);
-        const std::string firstId =
-            first ? VersionPicker::rowIdFor(picker_.rows()[*first].id) : std::string();
-        Neighbors& play = graph_.neighbors[std::string(kPlayId)];
-        play = Neighbors{{}, firstId, {}, {}};
-        if (offerResume) play.right = std::string(kStartOverId);
-        if (offerResume) {
-            Neighbors& startOver = graph_.neighbors[std::string(kStartOverId)];
-            startOver = Neighbors{{}, firstId, std::string(kPlayId), {}};
-        }
-        if (first) {
-            Neighbors& row = graph_.neighbors[VersionPicker::rowIdFor(picker_.rows()[*first].id)];
-            row.up = std::string(kPlayId);
-        }
-    }
-
     solveLayout(root_, LayoutConstraints{1920, 1080});
     focus_.restore(root_, graph_, focusId);
+}
+
+void DetailScreen::openVersions(FrameTime now) {
+    if (versionsOpen_) return;
+    (void)now;
+    versionsOpen_ = true;
+    versionStart_ = 0;
+    build({});
+    animator_.reset(focus_.focusedId());
+}
+
+void DetailScreen::closeVersions() {
+    versionsOpen_ = false;
+    build(kVersionsId);
+    animator_.reset(focus_.focusedId());
+}
+
+void DetailScreen::buildVersions(std::string_view focusId) {
+    root_ = Element{};
+    root_.id = "versions-root";
+    root_.style.flow = Flow::Column;
+    root_.style.padding = Insets{kSafeX, 64, kSafeX, 36};
+    root_.style.gap = 16;
+    root_.style.background = theme::surface();
+    root_.children.push_back(label(std::string(kVersionTitleId), "Versions", 54,
+                                  TextRole::Title, false, 1, 70));
+    root_.children.push_back(label("detail-title", model_.title, 28,
+                                  TextRole::Body, false, 1, 38));
+    root_.children.push_back(action(kVersionsBackId, "Back", 144));
+
+    graph_ = FocusGraph{};
+    const std::string back(kVersionsBackId);
+    graph_.landingOrder.push_back(back);
+    const auto stableRowId = [this](int index) {
+        return VersionPicker::rowIdFor(picker_.rows()[index].id);
+    };
+    const int count = static_cast<int>(picker_.rows().size());
+    const int pageSize = theme::largeText() ? 8 : 9;
+    const auto first = picker_.nextSelectable(-1, 1);
+    const std::string firstId = first ? stableRowId(*first) : back;
+    std::string targetId = focusId.empty() ? firstId : std::string(focusId);
+    int targetRow = -1;
+    for (int i = 0; i < count; ++i)
+        if (picker_.rows()[i].available && stableRowId(i) == targetId) targetRow = i;
+    if (targetRow < 0) {
+        targetId = back; // never transfer selection to a newly available edition
+    } else {
+        versionStart_ = std::clamp(versionStart_, std::max(0, targetRow - pageSize + 1), targetRow);
+    }
+    versionStart_ = std::clamp(versionStart_, 0, std::max(0, count - pageSize));
+    const int end = std::min(count, versionStart_ + pageSize);
+
+    Element versions;
+    versions.id = "versions-list";
+    versions.style.flow = Flow::Column;
+    versions.style.width = AxisSize{1450};
+    versions.style.gap = 8;
+    versions.children.push_back(label("versions-count",
+        count == 0 ? "No versions available"
+                   : std::to_string(versionStart_ + 1) + "–" + std::to_string(end) + " of " +
+                         std::to_string(count), 24, TextRole::Caption, false, 1, 36));
+    for (int i = versionStart_; i < end; ++i) {
+        versions.children.push_back(picker_.rowElement(i));
+        if (!picker_.rows()[i].available) continue;
+        const auto up = picker_.nextSelectable(i, -1);
+        const auto down = picker_.nextSelectable(i, 1);
+        const auto id = stableRowId(i);
+        graph_.landingOrder.push_back(id);
+        graph_.neighbors[id] = Neighbors{up ? stableRowId(*up) : back,
+                                        down ? stableRowId(*down) : std::string(), {}, {}};
+    }
+    if (first) graph_.neighbors[back].down = firstId;
+    root_.children.push_back(std::move(versions));
+    auto statusLabel = label("detail-status", status_, kLineHeight, TextRole::Body, true, 2, 70);
+    statusLabel.style.text.color = theme::textMuted();
+    root_.children.push_back(std::move(statusLabel));
+    solveLayout(root_, LayoutConstraints{1920, 1080});
+    focus_.restore(root_, graph_, targetId);
 }
 
 const DetailVersion* DetailScreen::versionFor(std::string_view versionId) const {
@@ -330,6 +379,14 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
         case RemoteKey::Enter: {
             const std::string& id = focus_.focusedId();
             const std::optional<std::int64_t> checkpoint = checkpointPosition();
+            if (!versionsOpen_ && id == kVersionsId) {
+                openVersions(now);
+                return {Result::Kind::OpenVersions, {}};
+            }
+            if (versionsOpen_ && id == kVersionsBackId) {
+                closeVersions();
+                return {Result::Kind::CloseVersions, {}};
+            }
             if (id == kPlayId) {
                 Result result{Result::Kind::Play, model_.preferredVersionId};
                 if (checkpoint) {
@@ -345,7 +402,7 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                 return result;
             }
             if (const std::optional<std::string> selected = picker_.selectedIdForRow(id);
-                selected.has_value() && versionFor(*selected) != nullptr) {
+                versionsOpen_ && selected.has_value() && versionFor(*selected) != nullptr) {
                 Result result{Result::Kind::Play, *selected};
                 if (checkpoint && *selected == model_.preferredVersionId) {
                     result.intent = media::PlayIntent::ResumeExact;
@@ -356,6 +413,10 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             return {};
         }
         case RemoteKey::Back:
+            if (versionsOpen_) {
+                closeVersions();
+                return {Result::Kind::CloseVersions, {}};
+            }
             return {Result::Kind::Back, {}};
         case RemoteKey::Up:
         case RemoteKey::Down:

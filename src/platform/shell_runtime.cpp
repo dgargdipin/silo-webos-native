@@ -397,7 +397,8 @@ ShellRuntime::PresentedInteraction ShellRuntime::currentPresentedInteraction() c
     PresentedInteraction out;
     if (exitConfirm_) out.owner = "exit-confirm";
     else if (addScreen_) out.owner = "add-source";
-    else if (route_ == "detail" && detailScreen_) out.owner = "detail";
+    else if (route_ == "detail" && detailScreen_)
+        out.owner = detailScreen_->versionsOpen() ? "detail-versions" : "detail";
     else if (route_ == "search" && searchScreen_) out.owner = "search";
     else if (route_ == "ether-settings" && etherSettingsScreen_) out.owner = "ether-settings";
     else if (route_ == "sources") out.owner = topBarFocused_ ? "topbar" : "sources";
@@ -1242,22 +1243,24 @@ bool ShellRuntime::hasVersionsForSource(const std::string& sourceId,
     return built && !built->model.versions.empty();
 }
 
+bool ShellRuntime::openDetailVersions(ui::FrameTime now) {
+    if (route_ != "detail" || !detailScreen_) return false;
+    if (detailScreen_->versionsOpen()) return true;
+    invalidatePlayIntent();
+    detailScreen_->openVersions(now);
+    ++routeGeneration_;
+    publishPresentedInteraction(true);
+    return true;
+}
+
 bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                          ui::FrameTime now) {
     invalidatePlayIntent();
-    const auto focusVersions = [this, now] {
-        if (route_ != "detail" || !detailScreen_) return;
-        // Landing on the primary Play action means Down reaches the version
-        // list; if the viewer came from a version row focus is already there.
-        if (detailScreen_->focusedId() == std::string(ui::DetailScreen::kPlayId))
-            detailScreen_->handleKey(ui::RemoteKey::Down, now);
-    };
     if (route_ == "detail" && detailScreen_ && (!uri.empty() || !sourceId.empty())) {
         for (const media::MediaSource& source : detailSources_) {
             if ((!sourceId.empty() && sourceStableId(source) == sourceId) ||
                 (sourceId.empty() && !uri.empty() && source.uri == uri)) {
-                focusVersions();
-                return true;
+                return openDetailVersions(now);
             }
         }
     }
@@ -1289,8 +1292,7 @@ bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std:
         }
     }
     if (itemId.empty() || !openDetail(itemId, now)) return false;
-    focusVersions();
-    return true;
+    return openDetailVersions(now);
 }
 
 bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
@@ -1520,6 +1522,7 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
         version.row.id = "ether:pending";
         version.row.available = false;
         if (etherDetailState_ == ether::CatalogueState::Loading) {
+            out.model.versionsLoading = true;
             version.row.label = "Ether versions loading";
             version.row.reason = "loading";
         } else {
@@ -1876,6 +1879,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             version.row.id = "ether:pending";
             version.row.available = false;
             if (etherDetailState_ == ether::CatalogueState::Loading) {
+                out.model.versionsLoading = true;
                 version.row.label = "Ether versions loading";
                 version.row.reason = "loading";
             } else {
@@ -2037,6 +2041,7 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
         gone.title = media::displayTitle(detailItemId_);
         gone.linkProblem = "This title is no longer saved";
         detailScreen_->refresh(std::move(gone), now);
+        if (route_ == "detail") publishPresentedInteraction(true);
         return;
     }
     detailVersions_ = built->model.versions;
@@ -3224,6 +3229,17 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                             detailScreen_->setStatus("That version cannot play");
                         }
                         break;
+                    case ui::DetailScreen::Result::Kind::OpenVersions:
+                    case ui::DetailScreen::Result::Kind::CloseVersions:
+                        if (pendingEtherGrant_) {
+                            etherGrantStatus_.clear();
+                            etherGrantReasonCode_.clear();
+                            detailScreen_->setStatus({});
+                        }
+                        invalidatePlayIntent();
+                        ++routeGeneration_; // do not feed keys queued for the previous surface
+                        publishPresentedInteraction(true);
+                        break;
                     case ui::DetailScreen::Result::Kind::Back:
                         invalidatePlayIntent();
                         cancelEtherDetailRequest();
@@ -3485,6 +3501,9 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     if (exitConfirm_) {
         s.ui.topLayer = "exit-confirm";
         s.ui.topLayerFocus = exitConfirm_->focusedId();
+    } else if (route_ == "detail" && detailScreen_ && detailScreen_->versionsOpen()) {
+        s.ui.topLayer = "detail-versions";
+        s.ui.topLayerFocus = detailScreen_->focusedId();
     } else {
         s.ui.topLayer = "none";
         s.ui.topLayerFocus.clear();

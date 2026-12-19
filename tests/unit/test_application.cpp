@@ -1557,6 +1557,9 @@ TEST_CASE("the display title comes from the filename parameter and never the tok
     CHECK(element(app.snapshot(), "detail-title")->text == "Rocky Balboa.mkv");
     // The transport value stays separate and redacted: the version row still
     // names the delivery path, and no viewer label carries the token.
+    press(app, ui::RemoteKey::Down, 16ms);
+    press(app, ui::RemoteKey::Enter, 32ms);
+    REQUIRE(app.snapshot().state.ui.topLayer == "detail-versions");
     const debugapi::Element* version = firstVersionRow(app.snapshot());
     REQUIRE(version != nullptr);
     CHECK(version->text.find("token=***") != std::string::npos);
@@ -1607,6 +1610,9 @@ TEST_CASE("an unavailable version cannot play") {
     rt.step(t0);
     REQUIRE(rt.route() == "detail");
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
+    rt.step(t0);
+    REQUIRE(rt.snapshot(0, 0).ui.topLayer == "detail-versions");
     const ui::Element* row = firstVersionRow(rt);
     REQUIRE(row != nullptr);
     CHECK(row->text.find("source is unavailable") != std::string::npos);
@@ -2466,17 +2472,48 @@ TEST_CASE("leaving playback restores focus to the played version and Home card")
     REQUIRE(app.snapshot().state.route == "detail");
     CHECK(app.snapshot().state.focusedElement == "detail-play");
     press(app, ui::RemoteKey::Down, 16ms);
+    press(app, ui::RemoteKey::Enter, 32ms); // open Versions
     const std::string playedRow = app.snapshot().state.focusedElement;
     REQUIRE(playedRow.rfind("version-row-", 0) == 0);
-    press(app, ui::RemoteKey::Enter, 32ms); // Play that exact version
+    CHECK(app.snapshot().state.ui.topLayer == "detail-versions");
+    press(app, ui::RemoteKey::Enter, 48ms); // Play that exact version
     REQUIRE(app.snapshot().playerOwnsSurface);
-    press(app, ui::RemoteKey::Back, 48ms); // hide the chrome
-    press(app, ui::RemoteKey::Back, 64ms); // leave playback -> Detail
+    press(app, ui::RemoteKey::Back, 64ms); // hide the chrome
+    press(app, ui::RemoteKey::Back, 80ms); // leave playback -> Detail
     CHECK(player.stopCalls == 1);
     REQUIRE(app.snapshot().state.route == "detail");
     CHECK(app.snapshot().state.focusedElement == playedRow);
-    press(app, ui::RemoteKey::Back, 80ms); // Detail -> Home
+    press(app, ui::RemoteKey::Back, 96ms); // Versions -> Detail
+    CHECK(app.snapshot().state.focusedElement == "detail-versions");
+    press(app, ui::RemoteKey::Back, 112ms); // Detail -> Home
     REQUIRE(app.snapshot().state.route == "home");
+    CHECK(app.snapshot().state.focusedElement == "home-ra-0");
+    removeSources(list);
+}
+
+TEST_CASE("Versions admits no queued activation from the Detail surface") {
+    const auto list = sourcesWithOneMedia("versions-input-owner");
+    StubPlayer player;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    press(app, ui::RemoteKey::Enter, 0ms);
+    REQUIRE(app.snapshot().state.route == "detail");
+    press(app, ui::RemoteKey::Down, 16ms);
+    REQUIRE(app.snapshot().state.focusedElement == "detail-versions");
+    const auto first = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
+    const auto stale = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
+    REQUIRE(first.accepted);
+    REQUIRE(stale.accepted);
+    app.step(kStart + 32ms, kReady);
+    REQUIRE(app.snapshot().state.ui.topLayer == "detail-versions");
+    CHECK(app.completion(first.id).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(stale.id).state != ShellRuntime::CommandResult::State::Applied);
+    CHECK_FALSE(app.snapshot().playerOwnsSurface);
+    CHECK(player.calls.empty());
+    press(app, ui::RemoteKey::Back, 48ms);
+    CHECK(app.snapshot().state.route == "detail");
+    CHECK(app.snapshot().state.focusedElement == "detail-versions");
+    press(app, ui::RemoteKey::Back, 64ms);
+    CHECK(app.snapshot().state.route == "home");
     CHECK(app.snapshot().state.focusedElement == "home-ra-0");
     removeSources(list);
 }
@@ -2495,10 +2532,11 @@ TEST_CASE("Dolby Vision Profile 7 with an enhancement layer is refused at the st
     press(app, ui::RemoteKey::Enter, 0ms); // Home card -> Detail
     REQUIRE(app.snapshot().state.route == "detail");
     press(app, ui::RemoteKey::Down, 16ms);
+    press(app, ui::RemoteKey::Enter, 32ms); // Versions
     const std::string dvRow = app.snapshot().state.focusedElement;
     REQUIRE(dvRow.rfind("version-row-", 0) == 0);
-    press(app, ui::RemoteKey::Enter, 32ms); // probe the chosen version
-    app.step(kStart + 48ms, kReady);        // poll answers: the start decision refuses
+    press(app, ui::RemoteKey::Enter, 48ms); // probe the chosen version
+    app.step(kStart + 64ms, kReady);        // poll answers: the start decision refuses
 
     // Nothing was played raw: no Play reached the session. The producer and
     // plane are retired on refusal, never kept behind the refusal sheet.
@@ -2551,9 +2589,10 @@ TEST_CASE("Dolby Vision Profile 7 refusal Versions action reaches the version li
                                  stream(1, player::StreamKind::Audio, "aac", "eng", 2)};
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     press(app, ui::RemoteKey::Enter, 0ms); // Home -> Detail
-    press(app, ui::RemoteKey::Down, 16ms); // version row
-    press(app, ui::RemoteKey::Enter, 32ms);
-    app.step(kStart + 48ms, kReady);
+    press(app, ui::RemoteKey::Down, 16ms); // Versions action
+    press(app, ui::RemoteKey::Enter, 32ms); // open Versions
+    press(app, ui::RemoteKey::Enter, 48ms); // probe the chosen row
+    app.step(kStart + 64ms, kReady);
     REQUIRE(app.recoverySheet() != nullptr);
     REQUIRE(app.snapshot().state.focusedElement ==
             std::string(ui::RecoverySheet::kVersionsId));

@@ -293,6 +293,7 @@ public:
     // opens Detail for that saved/library source. Never starts a version.
     bool openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                ui::FrameTime now);
+    bool openDetailVersions(ui::FrameTime now);
     // True when openVersionsForSource can show a version list for this exact
     // source. A direct-source attempt with no saved/library entry returns
     // false so recovery offers an honest Back instead of a fake Versions action.

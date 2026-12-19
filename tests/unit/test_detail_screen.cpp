@@ -53,8 +53,8 @@ TEST_CASE("m5 detail shows the library's title, resume state and saved versions"
     CHECK(element(screen, "detail-play")->text == "Resume 0:41:12");
     REQUIRE(element(screen, "detail-start-over") != nullptr);
     CHECK(element(screen, "detail-start-over")->text == "Start Over");
-    CHECK(element(screen, ui::VersionPicker::rowIdFor("file:/media/film.mkv:1:2"))->text ==
-          "/media/film.mkv (local)");
+    CHECK(element(screen, ui::VersionPicker::rowIdFor("file:/media/film.mkv:1:2")) == nullptr);
+    REQUIRE(element(screen, "detail-versions") != nullptr);
     CHECK(screen.focusedId() == "detail-play");
 
     // Enter on the action starts the preferred version, by exact id.
@@ -158,15 +158,16 @@ TEST_CASE("m5 an unavailable version is shown with its reason and cannot play") 
     };
     model.preferredVersionId = "here";
     DetailScreen screen(model, kNow);
-    // The unavailable row is visible with its reason, and not focusable.
+    // The unavailable row is visible in Versions, with its reason, and is not focusable.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    REQUIRE(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::OpenVersions);
     const std::string goneRow = ui::VersionPicker::rowIdFor("gone");
     const std::string hereRow = ui::VersionPicker::rowIdFor("here");
     REQUIRE(element(screen, goneRow) != nullptr);
     CHECK(element(screen, goneRow)->text ==
           "/media/gone.mkv (local) - source is unavailable");
     CHECK_FALSE(element(screen, goneRow)->focusable);
-    // Down skips it: focus lands on the version that can start.
-    CHECK(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    // Opening skips it: focus lands on the version that can start.
     CHECK(screen.focusedId() == hereRow);
     const DetailScreen::Result play = press(screen, RemoteKey::Enter);
     CHECK(play.kind == DetailScreen::Result::Kind::Play);
@@ -180,8 +181,11 @@ TEST_CASE("m5 detail with no playable version offers no play action") {
     DetailScreen screen(model, kNow);
     CHECK(element(screen, "detail-play") == nullptr);
     CHECK(element(screen, "detail-no-version") == nullptr); // the row itself is the truth
-    CHECK(screen.focusedId().empty()); // nothing to activate; Back still works
-    CHECK(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-versions");
+    CHECK(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::OpenVersions);
+    CHECK(screen.focusedId() == "versions-back");
+    CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::CloseVersions);
+    CHECK(screen.focusedId() == "detail-versions");
     CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::Back);
 }
 
@@ -200,6 +204,7 @@ TEST_CASE("m5 detail keeps focus when the probe summary arrives behind the playe
     model.preferredVersionId = "v1";
     DetailScreen screen(model, kNow);
     REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    REQUIRE(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::OpenVersions);
     const std::string v1Row = ui::VersionPicker::rowIdFor("v1");
     REQUIRE(screen.focusedId() == v1Row);
 
@@ -210,6 +215,9 @@ TEST_CASE("m5 detail keeps focus when the probe summary arrives behind the playe
     model.probe = probe;
     screen.refresh(model, kNow);
     CHECK(screen.focusedId() == v1Row);
+    CHECK(element(screen, "detail-probe-video") == nullptr);
+    REQUIRE(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::CloseVersions);
+    CHECK(screen.focusedId() == "detail-versions");
     CHECK(element(screen, "detail-probe-video")->text == "h264 · 1280x720");
 }
 
@@ -222,6 +230,7 @@ TEST_CASE("h1 detail binds focus and activation to the stable version id across 
     DetailScreen screen(model, kNow);
     REQUIRE(screen.focusedId() == "detail-play");
     REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    REQUIRE(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::OpenVersions);
     const std::string v1Row = ui::VersionPicker::rowIdFor("v1");
     REQUIRE(screen.focusedId() == v1Row);
     CHECK(press(screen, RemoteKey::Enter).versionId == "v1");
@@ -240,8 +249,9 @@ TEST_CASE("h1 detail binds focus and activation to the stable version id across 
     model.versions = {version("v2", "second cut")};
     model.preferredVersionId = "v2";
     screen.refresh(model, kNow);
-    CHECK(screen.focusedId() == "detail-play");
-    CHECK(press(screen, RemoteKey::Enter).versionId == "v2");
+    CHECK(screen.focusedId() == "versions-back");
+    CHECK(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::CloseVersions);
+    CHECK(screen.focusedId() == "detail-versions");
 }
 
 TEST_CASE("m1 status text is not a checkpoint and Detail carries explicit intents") {
@@ -272,4 +282,43 @@ TEST_CASE("m1 status text is not a checkpoint and Detail carries explicit intent
     CHECK(startOver.kind == DetailScreen::Result::Kind::StartOver);
     CHECK(startOver.intent == media::PlayIntent::StartOver);
     CHECK(startOver.checkpointNs == std::optional<std::int64_t>(0));
+}
+
+TEST_CASE("Versions scrolls before choosing an edition outside the first page") {
+    DetailModel model;
+    model.title = "Film";
+    for (int i = 1; i <= 14; ++i) {
+        const auto id = std::to_string(i);
+        model.versions.push_back(version(id, "Cut " + id, i != 9, "Unavailable"));
+    }
+    model.preferredVersionId = "1";
+    DetailScreen screen(model, kNow);
+    press(screen, RemoteKey::Down);
+    CHECK(screen.focusedId() == "detail-versions");
+    press(screen, RemoteKey::Up);
+    CHECK(screen.focusedId() == "detail-play");
+    press(screen, RemoteKey::Down);
+    REQUIRE(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::OpenVersions);
+    CHECK(element(screen, ui::VersionPicker::rowIdFor("10")) == nullptr);
+    for (int i = 0; i < 8; ++i) press(screen, RemoteKey::Down);
+    REQUIRE(screen.focusedId() == ui::VersionPicker::rowIdFor("10"));
+    REQUIRE(element(screen, screen.focusedId()) != nullptr);
+    CHECK(press(screen, RemoteKey::Enter).versionId == "10");
+}
+
+TEST_CASE("A loading placeholder never takes focus from the arriving primary action") {
+    DetailModel model;
+    model.title = "Film";
+    model.versionsLoading = true;
+    model.versions = {version("pending", "Loading", false)};
+    DetailScreen screen(model, kNow);
+    CHECK(element(screen, "detail-versions") == nullptr);
+    CHECK(element(screen, "detail-play") == nullptr);
+    CHECK(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::None);
+    model.versionsLoading = false;
+    model.versions = {version("1", "Cut 1")};
+    model.preferredVersionId = "1";
+    screen.refresh(model, kNow);
+    REQUIRE(screen.focusedId() == "detail-play");
+    CHECK(press(screen, RemoteKey::Enter).versionId == "1");
 }
