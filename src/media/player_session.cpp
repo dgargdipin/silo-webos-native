@@ -71,7 +71,7 @@ std::string redactDirectPlayFailure(const std::string& text) {
 void refreshDirectPlayClaim(SessionSnapshot& snapshot) {
     DirectPlayEvidence& dp = snapshot.directPlay;
     if (!dp.active) return;
-    dp.playing = dp.bytesVerified && snapshot.playingObserved && snapshot.firstFrameSeen &&
+    dp.playing = dp.playing && dp.bytesVerified && snapshot.playingObserved && snapshot.firstFrameSeen &&
                  dp.failureReason.empty();
     dp.originalFileClaim = dp.playing;
     dp.claim = dp.playing ? std::string(kDirectPlayOriginalFileClaim) : std::string();
@@ -263,10 +263,18 @@ void PlayerSession::publish() {
     }
     // The track the pipeline is proven to decode comes from the selection
     // result, never from the request.
+    // A failed audio switch may have reloaded the old track under a new
+    // producer revision without another viewer action.
+    key_ = core_->attemptKey();
     audioSelection_ = core_->audioSelection();
     if (audioSelection_.activeIndex >= 0) snapshot_.audioStream = audioSelection_.activeIndex;
     const player::CoreSnapshot& c = core_->snapshot();
     const player::PipelineStats st = pipeline_ ? pipeline_->stats() : player::PipelineStats{};
+    // A PLAYING callback and one frozen frame do not establish progression.
+    const bool advanced = snapshot_.segment == c.segment && snapshot_.hasObservedPosition &&
+                          c.hasPresentation && c.presentationNs > snapshot_.observedPositionNs;
+    snapshot_.directPlay.playing = snapshot_.segment == c.segment &&
+                                   (advanced || snapshot_.directPlay.playing);
     snapshot_.segment = c.segment;
     snapshot_.holdReason = c.holdReason;
     snapshot_.terminalReason = c.terminalReason;
@@ -281,9 +289,12 @@ void PlayerSession::publish() {
     snapshot_.requestedPositionNs = c.requestedStartNs;
     snapshot_.hasObservedPosition = c.hasPresentation;
     snapshot_.observedPositionNs = c.hasPresentation ? c.presentationNs : 0;
-    snapshot_.hasPosition = c.hasVerifiedPosition;
-    snapshot_.positionNs = c.hasVerifiedPosition ? c.verifiedPositionNs : 0;
-    snapshot_.positionVerified = c.hasVerifiedPosition;
+    // Keep the landing in diagnostics, but wait for motion before publishing
+    // it as a new checkpoint. A stalled seek into the credits is not a finish.
+    snapshot_.hasPosition = c.hasVerifiedPosition &&
+                            (!c.hasLanding || c.verifiedPositionNs > c.landingNs);
+    snapshot_.positionNs = snapshot_.hasPosition ? c.verifiedPositionNs : 0;
+    snapshot_.positionVerified = snapshot_.hasPosition;
     snapshot_.hasLanding = c.hasLanding;
     snapshot_.landingNs = c.landingNs;
     snapshot_.landingTargetNs = c.landingTargetNs;
@@ -646,7 +657,7 @@ bool PlayerSession::continueOpen(int64_t startNs, int audioIndex) {
     route_ = plan;
     snapshot_.error.clear();
     std::string error;
-    if (!startCore(audioIndex, startNs, error)) {
+    if (!startCore(plan.audio.streamIndex, startNs, error)) {
         snapshot_.error = error;
         return false;
     }
@@ -774,6 +785,7 @@ bool PlayerSession::disableSubtitles() {
     player::SelectionResult result;
     const bool disabled = subtitle_->disable(key_, result);
     subtitleSelection_ = result;
+    if (disabled) subtitleSelection_.appliedKnown = true;
     // Off is admitted, so the picture goes away here: the cleared frame the
     // service published is handed to the display on this call.
     pumpSubtitleOverlay();
@@ -840,7 +852,11 @@ void PlayerSession::syncSubtitles() {
     player::SelectionResult observed = subtitleSelection_;
     const player::SubtitleService::State state = subtitle_->state();
     observed.applied = state.selected;
-    observed.appliedKnown = state.selected >= 0;
+    // A successful explicit Off is a known selection, distinct from a
+    // session that has never been asked to configure subtitles.
+    observed.appliedKnown = state.selected >= 0 ||
+                            (observed.requested < 0 && observed.appliedKnown &&
+                             observed.error.empty());
     observed.revision = state.revision;
     subtitleSelection_ = observed;
     snapshot_.subtitles = state;

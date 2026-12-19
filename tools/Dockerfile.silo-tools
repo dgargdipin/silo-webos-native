@@ -21,6 +21,6 @@ FROM gcc:bookworm@sha256:9ca91b05c7b07d2979f16413e8b2cd6ec8a7c80ffca4121ccab0aeb
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       cmake meson ninja-build ccache file pkg-config curl \
-      libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev \
+      libjpeg-dev libpng-dev libfreetype-dev libfontconfig-dev libfribidi-dev libharfbuzz-dev \
  && rm -rf /var/lib/apt/lists/*
 ENV SILO_TOOLS_IMAGE=1

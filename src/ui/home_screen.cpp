@@ -23,9 +23,9 @@ int captionHeight() {
     return theme::kHomeCaptionGap + theme::typeScale(theme::kHomeCaptionTitleSize) +
            theme::kHomeCaptionLineGap + theme::typeScale(theme::kHomeCaptionSubtitleSize);
 }
-constexpr int kMarqueeHeight = theme::kHomeRowBandTopY - theme::kHomeTopBarSlotHeight;
+constexpr int kMarqueeHeight = theme::kRowBandStartY - theme::kHomeTopBarSlotHeight;
 constexpr int kRowsBandHeight =
-    theme::kCanvasHeight - theme::kHomeRowBandTopY;
+    theme::kCanvasHeight - theme::kRowBandStartY;
 constexpr int kRowGap = 24;
 constexpr std::string_view kCwPrefix = "home-cw-";
 constexpr std::string_view kRaPrefix = "home-ra-";
@@ -70,15 +70,15 @@ std::string cardSecondLine(const HomeCard& card) {
 std::string marqueeMeta(const HomeCard& card, const std::string& second) {
     std::vector<std::string> parts;
     if (!card.badge.empty()) parts.push_back(card.badge);
-    if (card.year > 0) parts.push_back(std::to_string(card.year));
+    if (card.year > 0 && card.badge != std::to_string(card.year)) parts.push_back(std::to_string(card.year));
     if (!card.contentType.empty()) parts.push_back(card.contentType);
     if (card.runtimeMinutes > 0) parts.push_back(std::to_string(card.runtimeMinutes) + "m");
     if (!card.seriesLabel.empty()) parts.push_back(card.seriesLabel);
     if (card.positionSeconds > 0 && card.durationSeconds > 0) {
-        parts.push_back("Resume");
+        if (card.positionSeconds >= 10) parts.push_back("Resume");
         const std::string caption = resumeCaption(card);
         if (!caption.empty()) parts.push_back(caption);
-    } else if (!second.empty()) {
+    } else if (!second.empty() && std::find(parts.begin(),parts.end(),second) == parts.end()) {
         parts.push_back(second);
     }
     std::string out;
@@ -596,10 +596,9 @@ Element HomeScreen::marqueeElement() const {
     marquee.focusable = false;
     marquee.style.flow = Flow::Column;
     marquee.style.height = AxisSize{kMarqueeHeight};
-    marquee.style.padding = Insets{0, 0, 0, 56};
+    marquee.style.padding = Insets{0, 0, 0, theme::largeText() ? 20 : 48};
     marquee.style.gap = 0;
     marquee.style.clipChildren = true;
-    marquee.style.background = theme::surface();
 
     // Technical connection state is a quiet, muted line separate from the
     // editorial title/meta hierarchy (never competing with the hero copy).
@@ -608,6 +607,8 @@ Element HomeScreen::marqueeElement() const {
                                false, 1, 20);
         status.style.width = AxisSize{theme::kMarqueeContentWidth};
         status.style.text.color = theme::textMuted();
+        status.style.text.hidden = model_.etherStatus.starts_with("Ether: loaded") ||
+                                   model_.etherStatus.starts_with("Ether: not configured");
         marquee.children.push_back(std::move(status));
     }
     if (!model_.etherSaveStatus.empty()) {
@@ -632,7 +633,7 @@ Element HomeScreen::marqueeElement() const {
     tick.type = ElementType::Container;
     tick.style.width = AxisSize{theme::kMarqueeTickWidth};
     tick.style.height = AxisSize{theme::kMarqueeTickHeight};
-    tick.style.background = theme::textPrimary();
+    tick.style.background = Rgb{160,202,240};
     marquee.children.push_back(std::move(tick));
 
     const HomeCard* card = previewCard();
@@ -640,18 +641,29 @@ Element HomeScreen::marqueeElement() const {
     const std::string second = card ? cardSecondLine(*card) : std::string();
     const std::string meta = card ? marqueeMeta(*card, second) : std::string();
 
+    if (!card && rows_.empty()) {
+        auto welcome = label("home-welcome", "Your library", 72, TextRole::Title, false, 1, 94);
+        marquee.children.push_back(std::move(welcome));
+    }
     Element eyebrowLabel = label("home-marquee-eyebrow", eyebrow,
                                  theme::kMarqueeEyebrowSize, TextRole::Caption);
+    eyebrowLabel.style.text.color = Rgb{192,206,222};
+    eyebrowLabel.style.height = AxisSize{card ? theme::typeScale(38) : 0};
     eyebrowLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(eyebrowLabel));
 
+    const bool longTitle = card && card->title.size() > (theme::largeText() ? 14 : 18);
     Element title = label("home-marquee-title", card ? card->title : std::string(),
-                          theme::kMarqueeTitleSize, TextRole::Title);
+                          longTitle ? 58 : theme::kMarqueeTitleSize, TextRole::Title,
+                          longTitle, longTitle ? 2 : 1);
+    title.style.height = AxisSize{card ? theme::typeScale(longTitle ? 140 : 108) : 0};
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 
     Element metaLabel =
         label("home-marquee-meta", meta, theme::kMarqueeMetaSize, TextRole::Caption);
+    metaLabel.style.height = AxisSize{meta.empty() ? 0 : theme::typeScale(46)};
+    metaLabel.style.text.color = Rgb{210,212,219};
     metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(metaLabel));
 
@@ -661,6 +673,8 @@ Element HomeScreen::marqueeElement() const {
     Element synopsisLabel = label("home-marquee-synopsis", synopsis,
                                   theme::kMarqueeSynopsisSize, TextRole::Body, true, 2,
                                   theme::kMarqueeSynopsisSize * 2 + 8);
+    synopsisLabel.style.text.color = Rgb{192,194,204};
+    synopsisLabel.style.height = AxisSize{synopsis.empty() ? 0 : theme::typeScale(64)};
     synopsisLabel.style.width = AxisSize{theme::kMarqueeSynopsisMaxWidth};
     marquee.children.push_back(std::move(synopsisLabel));
     return marquee;
@@ -683,6 +697,9 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     slot.style.padding = Insets{kProgressInsetX, 0, kProgressInsetX, kProgressInsetY};
     slot.style.gap = 0;
     slot.style.background = theme::surfaceRaised();
+    slot.style.decoration = Decoration::Cover;
+    slot.style.artwork = row.thumbnail ? (card.stillUrl.empty() ? card.backdropUrl : card.stillUrl)
+                                       : card.posterUrl;
     // The title is already drawn once in the caption below; a no-art card must
     // not repeat it over the empty poster-surface placeholder.
     slot.style.text = theme::roleStyle(TextRole::Caption, theme::kTextCaption);
@@ -726,7 +743,7 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     if (!second.empty()) {
         Element sub =
             label(id + "-subtitle", second, theme::kHomeCaptionSubtitleSize, TextRole::Caption);
-        sub.style.background.reset();
+        sub.style.text.color = theme::textMuted();
         caption.children.push_back(std::move(sub));
     }
     column.children.push_back(std::move(caption));
@@ -736,6 +753,12 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
 void HomeScreen::build() {
     root_ = Element{};
     root_.id = "home-root";
+    root_.style.decoration = Decoration::Hero;
+    if (const auto* card = previewCard()) {
+        root_.style.artwork = card->backdropUrl.empty() ? card->stillUrl : card->backdropUrl;
+        root_.text = card->title;
+        root_.style.text.hidden = true;
+    }
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{kSafeX, kTopPad, kSafeX, 0};
     root_.style.gap = 0;
@@ -755,7 +778,7 @@ void HomeScreen::build() {
     rows.style.flow = Flow::Column;
     rows.style.height = AxisSize{kRowsBandHeight};
     rows.style.gap = kRowGap;
-    rows.style.clipChildren = true;
+    rows.style.clipChildren = false;
 
     graph_ = FocusGraph{};
     if (rows_.empty()) {
@@ -764,7 +787,9 @@ void HomeScreen::build() {
         add.id = std::string(kAddCardId);
         add.text = std::string(strings::kAddSource);
         add.focusable = true;
-        add.style.width = AxisSize{260};
+        add.style.width = AxisSize{theme::largeText() ? 304 : 260};
+        add.style.centered = true;
+        add.style.decoration = Decoration::Action;
         add.style.height = AxisSize{64};
         add.style.background = theme::surfaceRaised();
         add.style.text = theme::roleStyle(TextRole::Control, 26);
@@ -797,7 +822,7 @@ void HomeScreen::build() {
         strip.style.flow = Flow::Row;
         strip.style.gap = theme::kHomeCardGap;
         strip.style.height = AxisSize{stripHeightFor(row.thumbnail)};
-        strip.style.clipChildren = true;
+        strip.style.clipChildren = false;
 
         const int start = std::clamp(windowStart_[focusedRow], 0, std::max(0, count - 1));
         const int end = std::min(count, start + visible);
@@ -813,15 +838,30 @@ void HomeScreen::build() {
         rowBox.children.push_back(std::move(strip));
         rows.children.push_back(std::move(rowBox));
 
-        // A non-focusable header peek of the next shelf keeps the vertical
-        // scroll legible without painting its cards outside the viewport.
+        // Preview the next shelf without exposing off-screen activation targets.
         for (int r = focusedRow + 1; r < (int)rows_.size(); ++r) {
             Element peek;
             peek.id = railId(r);
             peek.style.flow = Flow::Column;
-            peek.style.height = AxisSize{theme::typeScale(theme::kHomeHeaderHeight)};
+            peek.style.height = AxisSize{rowHeightFor(rows_[r])};
+            peek.style.gap = theme::kHomeHeaderGap;
             peek.children.push_back(
                 label(titleId(r), rows_[r].title, theme::kHomeHeaderHeight, TextRole::Heading));
+            Element preview;
+            preview.id = cardsId(r) + "-peek";
+            preview.style.flow = Flow::Row;
+            preview.style.gap = theme::kHomeCardGap;
+            const auto& next = rows_[r];
+            const int last = std::min(int(next.cards.size()), windowStart_[r] + visibleCardsFor(next.thumbnail));
+            for (int i = windowStart_[r]; i < last; ++i) {
+                auto column = cardElement(r,i,next.cards[i]);
+                auto tile = std::move(column.children.front());
+                tile.id += "-peek";
+                tile.focusable = false;
+                tile.children.clear();
+                preview.children.push_back(std::move(tile));
+            }
+            peek.children.push_back(std::move(preview));
             rows.children.push_back(std::move(peek));
             break;
         }

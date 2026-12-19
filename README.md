@@ -1,9 +1,28 @@
 # Silo — native webOS client
 
-C++20 native webOS TV app (`dev.ether.silowebos.native`). M0 proves the
-toolchain: cross-compiled hello frame (Wayland/EGL) + flag/token-gated
-debug server, static FFmpeg/libass, IPK packaging. See `progress.md` (M0
-exit record) and `docs/superpowers/plans/2026-12-11-native-cpp-m0-toolchain.md`.
+Silo is a C++20 media client for LG webOS. Its Wayland and GLES interface uses
+a 1920 × 1080 canvas. The Starfish video pipeline receives the source dimensions
+independently. See the [review and device checklist](docs/native-review.md).
+
+## Run the native interface locally
+
+From the repository root on Linux with Docker, use the commands below.
+The first build uses the host FFmpeg and libass archives when available.
+
+```sh
+tools/native-preview.sh --live
+tools/native-preview.sh down enter back up
+tools/native-preview.sh --empty
+```
+
+Open [the preview](http://127.0.0.1:8098/) with the live command running.
+Use arrows, Enter and Escape. Refresh takes a fresh capture after delayed artwork
+or data arrives. The other commands write 1920 × 1080 PNGs under
+`build-preview/screens/`. The demo uses a temporary state directory and a
+loopback Ether fixture. Optional example images come from the sibling
+`silo-webos-tv/web/public/images/collection-templates` directory. No artwork
+or demo credentials ship with the IPK. Host snapshots exercise native layout,
+input, text and GLES paint. Device playback and timing require an LG TV.
 
 Vendored single-header deps are pinned in `third_party/MANIFEST.md`;
 FFmpeg/libass are **not** vendored — `tools/build-ffmpeg.sh` fetches and
@@ -52,18 +71,15 @@ Cross configure is **fatal** if FFmpeg/libass are missing (run step 3);
 `src/main.cpp` calls `avformat_version()` / `ass_library_version()`, so
 the final link provably consumes both static archives.
 
-### 5. Stage `/tmp/silo-pkg` and package the IPK
+### 5. Stage and package the IPK
 
-`tools/package-ipk.sh` takes a staging dir (default `/tmp/silo-pkg`)
-containing: `silo` (ELF, executable), `appinfo.json`, `package.json`,
-`icon.png`, `largeIcon.png`, `lib/libatomic.so.1`.
+The staging script copies the font, ARM runtime dependencies, artwork codecs
+and license files from the repository and SDK. It expects an empty directory.
 
 ```sh
-SDKROOT=$HOME/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot
-rm -rf /tmp/silo-pkg && mkdir -p /tmp/silo-pkg/lib
-cp build/silo appinfo.json package.json icon.png largeIcon.png /tmp/silo-pkg/
-cp "$SDKROOT/arm-webos-linux-gnueabi/lib/libatomic.so.1" /tmp/silo-pkg/lib/
-tools/package-ipk.sh   # → ./dev.ether.silowebos.native_0.1.0_arm.ipk
+stage=$(mktemp -d)
+tools/stage-native.sh "$stage"
+tools/package-ipk.sh "$stage" build/dev.ether.silowebos.native_0.1.0_arm.ipk
 ```
 
 Install/launch still go through the laptop's `ares-install -d tv` /

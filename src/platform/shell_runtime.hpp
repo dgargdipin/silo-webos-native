@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "ether/catalog.hpp"
+#include "ether/artwork.hpp"
 #include "media/play_intent.hpp"
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
@@ -365,6 +366,8 @@ private:
     // Ether catalogue state owned off the frame thread; the screens read only
     // the immutable snapshots published by step().
     std::unique_ptr<ether::CatalogueService> catalogue_;
+    ether::Artwork artwork_;
+    ether::Transport artworkTransport_;
     ether::EtherSettings etherSettings_;
     std::function<void(const ether::EtherSettings&)> etherSettingsSink_;
     std::unique_ptr<ether::SettingsWriter> settingsWriter_;

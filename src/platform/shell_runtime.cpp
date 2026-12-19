@@ -137,21 +137,39 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
     std::string label;
     const auto append = [&label](const std::string& part) {
         if (part.empty()) return;
-        if (!label.empty()) label += " ";
+        if (!label.empty()) label += "  ·  ";
         label += part;
     };
     append(version.resolution);
+    if (version.hdr) append("HDR");
     std::string codecs = version.videoCodec;
     if (!version.audioCodec.empty()) {
         if (!codecs.empty()) codecs += "/";
         codecs += version.audioCodec;
     }
     append(codecs);
-    if (version.hdr) append("HDR");
     append(version.container);
-    if (version.durationSeconds > 0) append(std::to_string(version.durationSeconds) + "s");
-    if (version.fileSize > 0) append(std::to_string(version.fileSize) + " bytes");
-    if (version.bitrateKbps > 0) append(std::to_string(version.bitrateKbps) + " kbps");
+    if (version.durationSeconds > 0) {
+        const auto minutes = version.durationSeconds / 60;
+        std::string duration;
+        if (minutes >= 60) duration = std::to_string(minutes / 60) + "h";
+        if (minutes % 60) {
+            if (!duration.empty()) duration += " ";
+            duration += std::to_string(minutes % 60) + "m";
+        }
+        append(minutes ? duration : std::to_string(version.durationSeconds) + "s");
+    }
+    const auto decimal = [](int64_t n, int64_t unit) {
+        const auto tenth = (n % unit) * 10 / unit;
+        return std::to_string(n / unit) + (tenth ? "." + std::to_string(tenth) : "");
+    };
+    if (version.fileSize >= 1'000'000'000)
+        append(decimal(version.fileSize, 1'000'000'000) + " GB");
+    else if (version.fileSize >= 1'000'000)
+        append(decimal(version.fileSize, 1'000'000) + " MB");
+    else if (version.fileSize > 0)
+        append(std::to_string(version.fileSize) + " bytes");
+    if (version.bitrateKbps > 0) append(decimal(version.bitrateKbps, 1000) + " Mbps");
     append(version.fileName);
     return label.empty() ? "Ether edition" : label;
 }
@@ -361,57 +379,10 @@ std::string ShellRuntime::presentedTargetId() const {
     }
     if (route_ == "home") {
         if (topBarFocused_) return topBarFocusId_;
-        const std::string& focused = homeScreen_->focusedId();
-        const ui::HomeModel model = homeModel();
-        std::size_t index = 0;
-        if (parsePrefixedIndex(focused, "home-cw-", index) &&
-            index < model.continueWatching.size())
-            return "card:" + model.continueWatching[index].id;
-        if (parsePrefixedIndex(focused, "home-ra-", index) && index < model.recentlyAdded.size())
-            return "card:" + model.recentlyAdded[index].id;
-        if (focused.rfind("home-ether-", 0) == 0) {
-            const std::size_t dash = focused.rfind('-');
-            if (dash != std::string::npos) {
-                const std::string sectionPart =
-                    focused.substr(std::string("home-ether-").size(),
-                                   dash - std::string("home-ether-").size());
-                const std::string cardPart = focused.substr(dash + 1);
-                std::size_t cardIndex = 0;
-                if (parsePrefixedIndex("c" + cardPart, "c", cardIndex)) {
-                    std::size_t sectionIndex = 0;
-                    bool ok = false;
-                    std::string digits = sectionPart;
-                    if (!digits.empty()) {
-                        ok = true;
-                        sectionIndex = 0;
-                        for (char c : digits) {
-                            if (c < '0' || c > '9') { ok = false; break; }
-                            sectionIndex = sectionIndex * 10 + static_cast<std::size_t>(c - '0');
-                        }
-                    }
-                    if (ok) {
-                        std::size_t etherRow = 0;
-                        for (const ui::HomeRow& section : model.etherSections) {
-                            std::vector<const ui::HomeCard*> cards;
-                            std::set<std::string> seen;
-                            for (const ui::HomeCard& card : section.cards) {
-                                if (card.id.empty() || !seen.insert(card.id).second) continue;
-                                cards.push_back(&card);
-                                if (cards.size() >= 20) break;
-                            }
-                            if (cards.empty()) continue;
-                            if (etherRow == sectionIndex) {
-                                if (cardIndex < cards.size())
-                                    return "card:" + cards[cardIndex]->id;
-                                break;
-                            }
-                            ++etherRow;
-                        }
-                    }
-                }
-            }
-        }
-        return focused;
+        // The retained row already knows the identity. Never rebuild a
+        // catalogue or parse ordinal element IDs to dispatch a remote key.
+        if (const auto* card = homeScreen_->focusedCard()) return "card:" + card->id;
+        return homeScreen_->focusedId();
     }
     return homeScreen_ ? homeScreen_->focusedId() : std::string();
 }
@@ -467,6 +438,8 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     etherGrantStatus_.clear();
     etherGrantReasonCode_.clear();
     etherSettings_ = session.settings();
+    artworkTransport_ = session.transport();
+    artwork_.configure(etherSettings_, artworkTransport_);
     catalogue_->applySession(std::move(session));
     // A new session generation fences every old-scope/credential Detail result
     // and clears the stale Detail tracking (never leave old-scope metadata on
@@ -679,16 +652,33 @@ void ShellRuntime::setProbeSummary(ProbeSummary summary) {
 
 ui::HomeModel ShellRuntime::homeModel() const {
     ui::HomeModel model;
+    const auto page = catalogue_ ? catalogue_->cachedHome() : std::nullopt;
+    const auto scope = etherProfileScope();
     // Continue Watching: unfinished entries with an observed position, most
     // recent first (the library already orders by its last update). A watched
     // entry is retired from the rail, not merely drawn at 100%.
     if (library_) {
-        for (const media::LibraryEntry& entry : library_->recent(kMaxContinueWatching)) {
+        for (const media::LibraryEntry& entry : library_->recent(library_->entries().size())) {
             if (entry.watched || entry.positionNs <= 0) continue;
             ui::HomeCard card;
             card.id = entry.id;
-            if (etherSelectorForItem(entry.id)) {
+            if (const auto selector = etherSelectorForItem(entry.id)) {
+                if (selector->scopeKey != scope) continue;
                 card.title = etherEntryTitle(entry);
+                if (page) {
+                    for (const auto& section : page->sections) {
+                        auto match = std::find_if(section.items.begin(), section.items.end(),
+                            [&](const auto& item) { return item.contentId == selector->itemId; });
+                        if (match == section.items.end()) continue;
+                        card.backdropUrl = match->backdropUrl;
+                        card.stillUrl = match->stillUrl;
+                        card.overview = match->overview;
+                        card.year = match->year;
+                        card.runtimeMinutes = match->runtimeMinutes;
+                        card.seriesLabel = match->seriesTitle;
+                        if (!card.backdropUrl.empty()) break;
+                    }
+                }
             } else {
                 card.title =
                     entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
@@ -703,6 +693,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
                 card.progressFraction =
                     static_cast<float>(entry.positionNs) / static_cast<float>(entry.durationNs);
             model.continueWatching.push_back(std::move(card));
+            if (model.continueWatching.size() >= kMaxContinueWatching) break;
         }
     }
     // Recently Added: the saved sources, newest first. The store keeps insertion
@@ -724,7 +715,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
     model.etherSaveStatus = etherSettingsSaveText();
     model.homeStatus = homeStatus_;
     if (catalogue_) {
-        if (const std::optional<ether::HomePage> page = catalogue_->cachedHome()) {
+        if (page) {
             for (const ether::HomeSection& section : page->sections) {
                 if (droppedEtherSection(section)) continue;
                 ui::HomeRow row;
@@ -971,6 +962,7 @@ void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
         route_ == "detail" && detailScreen_ && !staleDetailId.empty() &&
         (detailItemId_ == staleDetailId || detailItemId_.rfind("ether-direct|", 0) == 0);
     etherSettings_ = next;
+    artwork_.configure(etherSettings_, artworkTransport_);
     cancelPendingEtherGrant();
     pendingPlay_.reset();
     cancelPendingEtherRenewals();
@@ -1131,6 +1123,8 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
     }
     if (library_) {
         for (const media::LibraryEntry& entry : library_->entries()) {
+            const auto selector = media::parseDirectPlaySelector(entry.id);
+            if (selector && selector->scopeKey != etherProfileScope()) continue;
             ui::SearchItem item;
             item.key = "library:" + entry.id;
             item.title = entry.title.empty() ? media::displayTitle(entry.sourceUri) : entry.title;
@@ -1491,14 +1485,6 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                         break;
                     }
                 }
-            } else if (!out.model.preferredVersionId.empty()) {
-                // The exact pin carries edition/representation without a fresh
-                // file offer; the catalogue's only concrete row is the same
-                // exact edition when there is exactly one version.
-                std::size_t available = 0;
-                for (const auto& version : out.model.versions)
-                    if (version.row.available) ++available;
-                if (available == 1) matched = true;
             }
             if (!matched) {
                 out.model.preferredVersionId.clear();
@@ -1557,11 +1543,23 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
 std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     const std::string& itemId) const {
     DetailBuild out;
+    auto attachArtwork = [&](const std::string& contentId) {
+        if (const auto home = catalogue_->cachedHome()) {
+            for (const auto& section : home->sections)
+                for (const auto& card : section.items)
+                    if (card.contentId == contentId) {
+                        out.model.overview = card.overview;
+                        out.model.backdropUrl = card.backdropUrl.empty() ? card.stillUrl : card.backdropUrl;
+                        if (!out.model.backdropUrl.empty()) return;
+                    }
+        }
+    };
     const media::LibraryEntry* entry = library_ ? library_->find(itemId) : nullptr;
     if (entry) {
         if (const std::optional<media::DirectPlaySelector> selector =
                 etherSelectorForItem(entry->id)) {
             buildEtherDetail(itemId, *selector, entry, out);
+            if (selector->scopeKey == etherProfileScope()) attachArtwork(selector->itemId);
             return out;
         }
     }
@@ -1618,6 +1616,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         if (entryLink && linkProblem.empty() && resumeOfferable(*entry)) {
             out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
                                     timestampLabel(entry->positionNs);
+            if (entry->identityStrength == media::IdentityStrength::Uncertain)
+                out.model.resumeLabel += " · unverified link";
             out.model.resumePositionNs = entry->positionNs;
             out.model.checkpointNs = entry->positionNs;
         }
@@ -1628,6 +1628,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         if (!saved) {
             if (!isCatalogueItem(itemId)) return std::nullopt; // neither store knows this item
             out.model.itemId = itemId;
+            attachArtwork(itemId);
             if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId))
                 out.model.title = detail->title;
             if (out.model.title.empty()) {
@@ -1660,7 +1661,10 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         break;
                     }
                 }
-                if (matched == nullptr) {
+                if (matched == nullptr && std::count_if(sourcesModel_.sources().begin(),
+                    sourcesModel_.sources().end(), [&](const auto& candidate) {
+                        return media::redactUri(candidate.uri) == path;
+                    }) == 1) {
                     for (const media::LibraryEntry& e : library_->entries()) {
                         if (!e.sourceId.empty()) continue;
                         if (e.sourceUri != path && e.sourceUri != saved->uri) continue;
@@ -1675,6 +1679,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     if (resumeOfferable(*matched)) {
                         out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
                                                 timestampLabel(matched->positionNs);
+                        if (matched->identityStrength == media::IdentityStrength::Uncertain)
+                            out.model.resumeLabel += " · unverified link";
                         out.model.resumePositionNs = matched->positionNs;
                         out.model.checkpointNs = matched->positionNs;
                     }
@@ -2059,6 +2065,16 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
             ? &memIt->second
             : nullptr;
     const media::DirectPlayPin* durable = lookupPin(scopeKey, itemId);
+    // A title can have several cuts in Continue Watching. Resolve the one
+    // selected on screen before considering any title-wide recent choice.
+    const auto selector = etherSelectorForItem(detailItemId_);
+    const auto* exact = selector && selector->itemId == itemId && selector->scopeKey == scopeKey
+                            ? findPinForSelector(*selector) : nullptr;
+    if (intent == media::PlayIntent::ResumeExact && selector && !exact) {
+        if (detailScreen_) detailScreen_->setStatus("Pinned version unavailable");
+        return false;
+    }
+    const bool useExact = exact && intent == media::PlayIntent::ResumeExact;
     // Exact Retry/Resume uses the pinned selector for the exact same edition
     // row (or the pinned Auto selection when retrying an Auto attempt). An
     // explicit row that does not match the pin is a fresh explicit choice.
@@ -2071,7 +2087,7 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
     const bool durableMatch = !memMatch && durable != nullptr && durable->pinned() &&
                               !fileId.empty() && !durable->fileId.empty() &&
                               durable->fileId == fileId;
-    if (!emptyRetry && !memMatch && !durableMatch && !ether::isExplicitFileOffer(fileId)) {
+    if (!useExact && !emptyRetry && !memMatch && !durableMatch && !ether::isExplicitFileOffer(fileId)) {
         etherGrantReasonCode_ = ether::isAutoPlaceholderFileId(fileId)
                                     ? "ether_auto_placeholder_rejected"
                                     : "ether_explicit_offer_required";
@@ -2099,16 +2115,28 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
     }
     if (versionRowId == "ether:auto") pending.versionLabel = "Auto";
     uint64_t requestId = 0;
-    if (emptyRetry || memMatch || durableMatch) {
+    if (useExact) {
+        pending.selection = exact->selection;
+        pending.exactPinned = true;
+        pending.fileId = exact->fileId;
+        pending.oldGrantGeneration = 1;
+        requestId = catalogue_->requestDirectPlayExactPinned(
+            itemId, exact->editionId, exact->representationId, exact->byteLength,
+            exact->strongEtag);
+    } else if (emptyRetry || memMatch || durableMatch) {
         // Exact Retry/Resume: pinned selector, never file_id, fresh authorization.
         pending.selection = "explicit";
         pending.exactPinned = true;
-        if (emptyRetry && mem != nullptr) {
+        if (emptyRetry && mem != nullptr && (mem->selection == "auto" || mem->fileId.empty())) {
+            pending.selection = mem->selection;
+            pending.fileId = mem->fileId;
             pending.oldGrantGeneration = mem->grantGeneration;
             requestId = catalogue_->requestDirectPlayExactPinned(
                 itemId, mem->editionId, mem->representationId, mem->byteLength,
                 mem->strongEtag);
         } else if (emptyRetry && durable != nullptr) {
+            pending.selection = durable->selection;
+            pending.fileId = durable->fileId;
             pending.oldGrantGeneration = 1;
             requestId = catalogue_->requestDirectPlayExactPinned(
                 itemId, durable->editionId, durable->representationId, durable->byteLength,
@@ -2166,7 +2194,7 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
         (mem != nullptr && (mem->selection == "auto" || mem->fileId.empty())) ||
         (durable != nullptr && durable->pinned() &&
          (durable->selection == "auto" || durable->fileId.empty()));
-    if (autoPinned)
+    if (autoPinned || intent == media::PlayIntent::ResumeExact)
         return requestEtherGrant(itemId, {}, versionRowId, intent, checkpointNs);
     invalidatePlayIntent();
     PendingEtherGrant pending;
@@ -2271,6 +2299,7 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
                     result.directPlayDeadline.at.time_since_epoch())
                     .count();
         }
+        if (pending.exactPinned && pending.selection == "auto") binding.selection = "auto";
         binding.displayTitle = pending.title;
         binding.versionLabel = pending.versionLabel;
         media::MediaSource source;
@@ -2333,7 +2362,7 @@ bool ShellRuntime::requestEtherExactBinding(const media::DirectPlayBinding& prio
     PendingEtherGrant pending;
     pending.itemId = prior.itemId;
     pending.fileId = prior.fileId;
-    pending.selection = "explicit";
+    pending.selection = prior.selection;
     pending.exactPinned = true;
     pending.title = prior.displayTitle;
     pending.versionLabel = prior.versionLabel;
@@ -2716,6 +2745,7 @@ void ShellRuntime::settleRecovery(const std::string& targetSourceId, ui::FrameTi
 }
 
 void ShellRuntime::setSourceStatus(const std::string& text) {
+    if (route_ == "search" && searchScreen_) searchScreen_->setStatus(text);
     sourcesScreen_->setStatus(text);
     if (detailScreen_) detailScreen_->setStatus(text);
     invalidateChrome();
@@ -2782,9 +2812,14 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     context.background = clear;
     const ui::PoseSource pose = poseFor(now);
     context.pose = &pose;
+    artwork_.beginFrame();
+    context.artwork = [this](std::string_view path, bool hero) {
+        return artwork_.lookup(path, hero);
+    };
     painter_.beginFrame();
     painter_.append(root(), context);
     const ui::UiFrame painted = painter_.finish();
+    artwork_.endFrame();
     frame.rectangles.insert(frame.rectangles.end(), painted.rectangles.begin(),
                             painted.rectangles.end());
     frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
@@ -2796,17 +2831,18 @@ void ShellRuntime::stopAcceptingCommands() { closing_.store(true); }
 
 void ShellRuntime::requestNetworkStop() {
     closing_.store(true);
+    artwork_.stop();
     if (catalogue_) catalogue_->requestStop();
     if (settingsWriter_) settingsWriter_->requestStop();
 }
 
 bool ShellRuntime::shutdownSettled() const {
-    return (!catalogue_ || catalogue_->stopped()) &&
+    return artwork_.stopped() && (!catalogue_ || catalogue_->stopped()) &&
            (!settingsWriter_ || settingsWriter_->stopped());
 }
 
 bool ShellRuntime::joinShutdownIfStopped() {
-    bool done = true;
+    bool done = artwork_.stopped();
     if (catalogue_ && !catalogue_->joinIfStopped()) done = false;
     if (settingsWriter_ && !settingsWriter_->joinIfStopped()) done = false;
     return done;
@@ -2905,6 +2941,10 @@ void ShellRuntime::playerInputChanged() {
 }
 
 void ShellRuntime::setPlayerSurfaceOwned(bool owned) {
+    if (owned) {
+        artwork_.beginFrame();
+        artwork_.endFrame();
+    }
     playerSurfaceOwned_ = owned;
     ++playIntentGeneration_;
     pendingPlay_.reset();
@@ -2983,9 +3023,6 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
             const int activationCode = cmd.key == ui::RemoteKey::Enter ? 0 : (activation ? 1 : -1);
             const auto guardShellActivation = [&]() -> bool {
                 if (!activation) return true;
-                // Sources owns its own stable-row discipline (M5 lane); keep
-                // its established same-frame navigation/activation contract.
-                if (cmd.interactionOwner == "sources") return true;
                 if (!interactionStillPresented(cmd)) {
                     finishCommand(cmd.id, CommandResult::State::Cancelled,
                                   "presented interaction changed", routeGeneration_);

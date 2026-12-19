@@ -1,6 +1,8 @@
 #pragma once
 
 #include <span>
+#include <array>
+#include <vector>
 #include <string>
 
 #include "ui/paint.hpp"
@@ -20,6 +22,13 @@ public:
     void draw(int width, int height, std::span<const ui::PaintRect> paint);
 
 private:
+    struct Texture {
+        std::weak_ptr<const ui::Image> owner;
+        unsigned name;
+    };
+    unsigned texture(const std::shared_ptr<const ui::Image>& image, bool& uploaded);
+    std::vector<Texture> textures_;
+    std::vector<std::array<float, 15>> vertices_;
     unsigned int program_ = 0;
 };
 

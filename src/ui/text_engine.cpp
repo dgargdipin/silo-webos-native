@@ -2,6 +2,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_OUTLINE_H
 
 #include <algorithm>
 #include <filesystem>
@@ -207,6 +208,9 @@ TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px) cons
         lookup.error = "FT_Load_Char failed for U+" + std::to_string((unsigned)codepoint);
         return lookup;
     }
+    // Give display titles a heavier stroke without changing measured advances.
+    if (size >= 56 && face_->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
+        FT_Outline_Embolden(&face_->glyph->outline, size * 2);
     if (FT_Render_Glyph(face_->glyph, FT_RENDER_MODE_NORMAL) != 0) {
         lookup.error = "FT_Render_Glyph failed for U+" + std::to_string((unsigned)codepoint);
         return lookup;

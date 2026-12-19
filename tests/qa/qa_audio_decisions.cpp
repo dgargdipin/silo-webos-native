@@ -1,15 +1,11 @@
 #include <doctest.h>
 
 #include <chrono>
-#include <cstdio>
-#include <filesystem>
-#include <fstream>
 #include <memory>
 #include <string>
 #include <utility>
 
 #include "media/player_session.hpp"
-#include "media/sources_model.hpp"
 #include "platform/application.hpp"
 #include "tests/support/scripted_media_io.hpp"
 #include "tests/support/scripted_pipeline.hpp"
@@ -54,6 +50,13 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
         decision = session.snapshot().error;
         return platform::PlayerBinding::OpenState::AwaitingStartDecision;
     };
+    binding.probe = [&] {
+        platform::ProbeFacts facts;
+        facts.streams = session.inventory()->streams;
+        facts.audioChoiceRequired =
+            session.snapshot().disposition == player::RouteDisposition::AudioChoiceRequired;
+        return facts;
+    };
     // main.cpp forwards the start position and chosen audio route (or -1 for
     // the planned route) with no implicit track override.
     binding.start = [&](int64_t start, int audioIndex, std::string& why) {
@@ -68,16 +71,13 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
     binding.active = [&] { return session.snapshot().phase != media::SessionPhase::Terminal; };
     binding.playingObserved = [&] { return session.snapshot().playingObserved; };
     ui::FrameTime now{};
-    const std::filesystem::path sourcesPath =
-        std::filesystem::temp_directory_path() / "silo-qa-audio-decisions-sources.json";
-    media::SourcesModel sources;
-    std::string sourceError;
-    REQUIRE_MESSAGE(sources.add("https://cdn.test/remux.mkv", sourceError), sourceError);
-    REQUIRE(sources.save(sourcesPath.string()).status == media::StoreStatus::Ok);
-    auto shell = std::make_unique<platform::ShellRuntime>(now, sourcesPath.string());
-    platform::Application app(std::move(shell), std::move(binding));
-    std::remove(sourcesPath.string().c_str());
-    REQUIRE(app.enqueue(RemoteKey::Enter));
+    platform::Application app(std::make_unique<platform::ShellRuntime>(now), std::move(binding));
+    REQUIRE(app.submit({platform::AppCommand::Kind::AddSource, RemoteKey::Enter,
+                        "https://cdn.test/remux.mkv"}).accepted);
+    now += std::chrono::milliseconds(16);
+    app.step(now, {true, "qa-window"});
+    REQUIRE(app.submit({platform::AppCommand::Kind::OpenSource, RemoteKey::Enter,
+                        "https://cdn.test/remux.mkv"}).accepted);
     for (int i = 0; i < 2; ++i) {
         now += std::chrono::milliseconds(16);
         app.step(now, {true, "qa-window"});
@@ -89,31 +89,11 @@ TEST_CASE("QA Play keeps a required audio choice open for the remote") {
     CAPTURE(decision);
     CAPTURE(status);
     CAPTURE(app.snapshot().state.route);
+    CHECK(app.snapshot().state.ui.hudMenu == "audio");
     CHECK(io.prepares == 0);
     CHECK(io.closes == 0);
     CHECK(app.snapshot().playerOwnsSurface);
 }
-
-namespace {
-// ScriptedPipeline has no codec switching support. Keep its real callback
-// handling and allow the same-codec AAC language change in this test.
-struct LanguagePipeline final : player::PipelineAdapter {
-    explicit LanguagePipeline(testsupport::VirtualClock& clock)
-        : pipe(clock, {.inlineLoadCompleted = 1, .playingBeforePlayReturns = true,
-                       .framePerAcceptedVideo = true}) {}
-    testsupport::ScriptedPipeline pipe;
-    bool load(const player::LoadSpec& spec, std::string& err) override { return pipe.load(spec, err); }
-    bool play() override { return pipe.play(); }
-    bool pause() override { return pipe.pause(); }
-    bool unload(int ms, std::string& err) override { return pipe.unload(ms, err); }
-    bool flush() override { return pipe.flush(); }
-    void armSeek() override { pipe.armSeek(); }
-    bool pushEos() override { return pipe.pushEos(); }
-    bool changeAudioCodec(const std::string& codec, const std::string&) override { return codec == "AAC"; }
-    player::FeedResult feed(const player::Packet& packet) override { return pipe.feed(packet); }
-    player::PipelineStats stats() const override { return pipe.stats(); }
-};
-} // namespace
 
 /// Select French, then try to go back to English while the producer is
 /// still switching. A refused second choice cannot be reported as applied.
@@ -134,7 +114,9 @@ TEST_CASE("QA a second language request cannot take credit for the first switch"
     REQUIRE(french >= 0);
     testsupport::VirtualClock clock;
     testsupport::ScriptedMediaIo io;
-    LanguagePipeline pipe(clock);
+    testsupport::ScriptedPipeline pipe(clock, {.inlineLoadCompleted = 1,
+                                               .playingBeforePlayReturns = true,
+                                               .framePerAcceptedVideo = true});
     player::PlaybackCore core(io, {1, 1}, inventory, pipe, {.clockNs = [&] { return clock.nowNs(); }});
     const auto tick = [&] { core.tick(clock.advance(16'000'000)); };
     REQUIRE_MESSAGE(core.start({}, error), error);
@@ -152,10 +134,12 @@ TEST_CASE("QA a second language request cannot take credit for the first switch"
     REQUIRE(io.selection->audio == french);
     io.completeSelect();
     tick();
-    REQUIRE(io.seekTargetNs.has_value());
-    io.pushVideo(video, *io.seekTargetNs);
-    io.pushAudio(french, *io.seekTargetNs);
-    tick();
+    // A switch now repositions the reader through prepare on reload.
+    REQUIRE(io.prepares == 2);
+    REQUIRE(io.selection->startNs == 0);
+    io.pushVideo(video, io.selection->startNs);
+    io.pushAudio(french, io.selection->startNs);
+    for (int frame = 0; frame < 4; ++frame) tick();
     const auto& result = core.audioSelection();
     REQUIRE(core.route().audio.streamIndex == french);
     CAPTURE(error);

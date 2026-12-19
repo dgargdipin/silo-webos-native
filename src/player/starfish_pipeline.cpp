@@ -171,6 +171,7 @@ public:
             // call after this unless the load transaction carried it.
             stats_.playRequests = 0;
             stats_.playDuplicates = 0;
+            stats_.resumeAccepted = false;
             stats_.playCalls = 0;
             stats_.initialPlayPending = false;
             stats_.startup.clear();

@@ -42,7 +42,7 @@ int audioCodecPriority(const std::string& ffmpegCodecName) {
     if (ffmpegCodecName == "dtshd_ma_x_imax") return 10;
     if (ffmpegCodecName == "dtshd_ma_x") return 9;
     if (ffmpegCodecName == "flac") return 8;
-    if (ffmpegCodecName == "truehd") return 7;
+    if (ffmpegCodecName == "truehd" || ffmpegCodecName == "mlp") return 7;
     if (ffmpegCodecName == "alac") return 6;
     if (ffmpegCodecName.rfind("pcm_", 0) == 0) return 6;
     if (ffmpegCodecName == "dtshd_ma") return 6;
@@ -232,9 +232,9 @@ std::string audioOptInfoJson(const std::string& wireCodec, int channels,
     json opt;
     if (wireCodec == "AAC") {
         opt["aacInfo"] = {{"channels", channels},
-                          {"profile", aacProfile + 1},
                           {"format", hasExtradata ? "raw" : "adts"},
                           {"frequency", sampleRate / 1000.0}};
+        if (aacProfile >= 0 && aacProfile < 255) opt["aacInfo"]["profile"] = aacProfile + 1;
     } else if (wireCodec == "AC3" || wireCodec == "AC3 PLUS") {
         opt["ac3PlusInfo"] = {{"channels", channels}, {"frequency", sampleRate / 1000.0}};
     } else if (wireCodec == "DTS" || wireCodec == "DTSX" || wireCodec == "DTSE") {
@@ -360,7 +360,7 @@ std::string buildHdrInfoPayload(const HdrMetadata& hdr) {
     }
     if (sei.empty() && hdrType == "none") return {};
     json out;
-    out["hdrType"] = hdrType;
+    if (hdr.colorTransfer != 2) out["hdrType"] = hdrType;
     // The VUI fields ride along whether or not static mastering SEI exists:
     // they are separate observations of the same stream, and dropping them
     // left an HLG declaration with no primaries, matrix or range at all. A

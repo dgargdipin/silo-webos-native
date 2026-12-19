@@ -460,7 +460,7 @@ private:
     void refreshSnapshot();
     void resetPreferenceTracking();
     void evaluateTrackPreferences();
-    void applyRestoredSubtitle();
+    void applyRestoredSubtitle(ui::FrameTime now);
     void applyRestoredSubtitleControls();
     void syncSubtitleOptionsModel();
     bool saveSubtitleControlsPreference(ui::FrameTime now);
@@ -508,6 +508,7 @@ private:
         std::string identity;
         media::IdentityStrength identityStrength = media::IdentityStrength::Unknown;
         std::optional<media::DirectPlayBinding> directPlay;
+        int audioIndex = -1;
         std::int64_t positionNs = 0;
     };
     std::optional<RetryRequest> retryRequest_;

@@ -1,5 +1,7 @@
 #include "platform/frame_png.hpp"
 
+#include <array>
+
 namespace platform {
 namespace {
 
@@ -11,11 +13,19 @@ void put32(std::string& s, uint32_t v) {
 }
 
 uint32_t crc32(const uint8_t* data, size_t len) {
+    static constexpr auto table = [] {
+        std::array<uint32_t, 256> entries{};
+        for (uint32_t i = 0; i < entries.size(); ++i) {
+            uint32_t word = i;
+            for (int k = 0; k < 8; ++k)
+                word = (word >> 1) ^ ((word & 1) ? 0xEDB88320u : 0u);
+            entries[i] = word;
+        }
+        return entries;
+    }();
     uint32_t crc = 0xFFFFFFFFu;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        for (int k = 0; k < 8; ++k) crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1));
-    }
+    for (size_t i = 0; i < len; ++i)
+        crc = (crc >> 8) ^ table[(crc ^ data[i]) & 255];
     return crc ^ 0xFFFFFFFFu;
 }
 

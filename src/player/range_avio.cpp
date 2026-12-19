@@ -75,6 +75,8 @@ struct ResponseMeta {
     int status = 0;
     std::string contentRange;
     std::string etag;
+    bool etagSeen = false;
+    bool conflictingEtag = false;
     std::string lastModified;
     std::string contentEncoding;
     std::string retryAfter;
@@ -112,6 +114,7 @@ size_t writeCb(void* p, size_t n, size_t m, void* u) {
     if (s->stop.stop_requested() || (s->abort && s->abort->load())) return 0; // abort
     if (s->meta->status == 200) return 0;        // abort: whole-body response
     const size_t bytes = n * m;
+    if (s->meta->status >= 300) return bytes; // redirects and error pages are not media
     if (bytes > s->cap - s->body.size()) {
         s->overflow = true;
         return 0; // abort: server sent more than the requested window
@@ -229,7 +232,12 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
         return v;
     };
     if (low.rfind("content-range:", 0) == 0) hs->contentRange = value("content-range:");
-    else if (low.rfind("etag:", 0) == 0) hs->etag = value("etag:");
+    else if (low.rfind("etag:", 0) == 0) {
+        const auto tag = value("etag:");
+        if (hs->etagSeen && hs->etag != tag) hs->conflictingEtag = true;
+        hs->etagSeen = true;
+        hs->etag = tag;
+    }
     else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
     else if (low.rfind("content-encoding:", 0) == 0) hs->contentEncoding = value("content-encoding:");
     else if (low.rfind("retry-after:", 0) == 0) hs->retryAfter = value("retry-after:");
@@ -635,8 +643,35 @@ static FetchOutcome fetch(CURL*& handle, const FetchOptions& opts,
     curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf.data());
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, reqHeaders);
     const int64_t boundedMs = timeoutMs < 1 ? 1 : timeoutMs;
-    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, (long)boundedMs);
-    const CURLcode rc = curl_easy_perform(c);
+    // Check a grant redirect before curl can forward If-Match or fetch
+    // media from a third party. All hops share the original time budget.
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, opts.hasGrant ? 0L : 1L);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(boundedMs);
+    CURLcode rc = CURLE_OK;
+    bool refusedHop = false;
+    for (long hop = 0;; ++hop) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) {
+            rc = CURLE_OPERATION_TIMEDOUT;
+            break;
+        }
+        curl_easy_setopt(c, CURLOPT_TIMEOUT_MS,
+                         static_cast<long>(std::chrono::ceil<std::chrono::milliseconds>(remaining).count()));
+        rc = curl_easy_perform(c);
+        if (!opts.hasGrant || rc != CURLE_OK || meta.status < 300 || meta.status >= 400) break;
+        char* url = nullptr;
+        curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &url);
+        const std::string next = url ? url : "";
+        if (hop >= kMaxRedirects || next.empty() || urlOrigin(next) != urlOrigin(requestUrl) ||
+            !RangeAvio::redirectHopAllowed(requestSecure, next)) {
+            refusedHop = true;
+            break;
+        }
+        rc = curl_easy_setopt(c, CURLOPT_URL, next.c_str());
+        if (rc != CURLE_OK) break;
+        meta = ResponseMeta{};
+        sink.body.clear();
+    }
     curl_easy_setopt(c, CURLOPT_HTTPHEADER, (struct curl_slist*)nullptr);
     if (reqHeaders) curl_slist_free_all(reqHeaders);
     curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &http);
@@ -647,6 +682,14 @@ static FetchOutcome fetch(CURL*& handle, const FetchOptions& opts,
     if (control.stop.stop_requested() || (control.abort && control.abort->load()) ||
         rc == CURLE_ABORTED_BY_CALLBACK) {
         return FetchOutcome::Cancelled;
+    }
+    if (refusedHop) {
+        detail = "redirect refused: untrusted or excessive grant redirect";
+        return FetchOutcome::TerminalTransport;
+    }
+    if (meta.conflictingEtag && http == 206) {
+        detail = "resource changed: conflicting ETag headers";
+        return FetchOutcome::TerminalTransport;
     }
     if (meta.status == 200 || http == 200) {
         detail = opts.hasGrant
@@ -827,6 +870,13 @@ bool syncRefillDeadlineLocked(RangeImpl* im, int64_t now) {
 }
 
 bool renewalDueLocked(RangeImpl* im, int64_t now) {
+    // All remaining bytes are already verified. There is no legal range
+    // starting at EOF to probe. Seeking outside clears the window and wakes us.
+    if (im->grantLength > 0 &&
+        (im->pos >= im->grantLength ||
+         (im->pos >= im->windowPos &&
+          im->grantLength - im->windowPos == static_cast<int64_t>(im->window.size()))))
+        return false;
     if (im->expirySignal) return true;
     if (!im->expiryConfigured) return false;
     return now >= im->renewalDueAtNs;
@@ -1217,8 +1267,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                                     : "strict range policy: " +
                                           std::string(meta.etag.empty()
                                                           ? std::string("ETag is missing")
-                                                          : "ETag is not a quoted strong validator: " +
-                                                                shortField(meta.etag)));
+                                                          : "ETag is not a quoted strong validator"));
                         }
                         if (!identityContentEncoding(meta.contentEncoding)) {
                             return failTerminal(
@@ -1374,11 +1423,8 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         }
                         if (observed == held) return true;
                         im->lastError =
-                            std::string("resource changed mid-stream: ") + name + " " +
-                            shortField(held) +
-                            (observed.empty()
-                                 ? " is missing from this response"
-                                 : " -> " + shortField(observed));
+                            std::string("resource changed mid-stream: ") + name +
+                            (observed.empty() ? " is missing from this response" : " changed");
                         return false;
                     };
                     if (!checkValidator(meta.etag, im->etag, "ETag")) {

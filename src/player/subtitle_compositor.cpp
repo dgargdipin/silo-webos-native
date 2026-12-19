@@ -539,7 +539,7 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
     frame.y = y0;
     frame.width = x1 - x0;
     frame.height = y1 - y0;
-    frame.renderSerial = ++renderSerial_;
+    bool hasInk = false;
     frame.rgba.assign((size_t)frame.width * frame.height * 4u, 0);
     for (const Layer& layer : layers) {
         for (int y = 0; y < layer.h; ++y) {
@@ -551,11 +551,15 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
                 if (dx < 0 || dx >= frame.width) continue;
                 const int sx = (int)((int64_t)x * layer.srcW / layer.w);
                 const uint8_t* src = layer.rgba + ((size_t)sy * layer.srcW + sx) * 4u;
+                hasInk |= src[3] != 0;
                 blendPixel(frame.rgba.data() + ((size_t)dy * frame.width + dx) * 4u, src[0],
                            src[1], src[2], src[3]);
             }
         }
     }
+    frame.visible = hasInk;
+    if (hasInk) frame.renderSerial = ++renderSerial_;
+    else frame.rgba.clear();
     return frame;
 }
 

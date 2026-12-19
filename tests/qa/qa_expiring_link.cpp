@@ -14,7 +14,8 @@
 /// A signed link expires after the film has started. A rejected refill must
 /// surface as HTTP 403, never clean EOF that could retire the resume point.
 TEST_CASE("QA a signed link expiring during playback is a read error") {
-    std::ifstream file(SILO_FIXTURE_DIR "/spike-long-aac.mkv", std::ios::binary);
+    // Leave media beyond both the initial 2 MiB range and its read-ahead.
+    std::ifstream file(SILO_FIXTURE_DIR "/chapter-fixture.mkv", std::ios::binary);
     REQUIRE(file.good());
     const std::string movie(std::istreambuf_iterator<char>{file}, {});
     std::atomic<bool> expired{false};
@@ -38,7 +39,7 @@ TEST_CASE("QA a signed link expiring during playback is a read error") {
     const bool opened = demux.openUrl(url, error);
     player::Packet packet;
     int packets = 0;
-    while (opened && packets < 10000 && demux.readNext(packet)) {
+    while (opened && packets < 20000 && demux.readNext(packet)) {
         ++packets;
         expired = true;
     }
@@ -46,7 +47,7 @@ TEST_CASE("QA a signed link expiring during playback is a read error") {
     listener.join();
     REQUIRE_MESSAGE(opened, error);
     REQUIRE(packets > 0);
-    REQUIRE(packets < 10000);
+    REQUIRE(packets < 20000);
     REQUIRE(denials.load() > 0);
     CAPTURE(packets);
     CAPTURE(demux.error());

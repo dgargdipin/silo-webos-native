@@ -100,6 +100,7 @@ struct UiFrame {
 // pose, the pose source that animates it, the glyph source, and the clip and
 // text colour the whole subtree inherits.
 struct PaintContext {
+    std::function<std::shared_ptr<const Image>(std::string_view, bool)> artwork;
     std::string_view focusedId;
     const PoseSource* pose = nullptr;   // null: neutral pose everywhere
     const TextEngine* engine = nullptr; // null: M2 bitmap font, painted as rects

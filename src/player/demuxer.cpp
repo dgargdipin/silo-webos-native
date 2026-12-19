@@ -26,6 +26,25 @@ extern "C" {
 namespace player {
 namespace {
 
+// Inspect the same length-prefixed HEVC samples the colour probe already
+// reads. A remux can drop dvcC/dvvC while leaving Dolby Vision RPU NALs.
+// Without a profile record we cannot infer a safe mode from the RPU alone.
+bool hasUnconfiguredRpu(const StreamInfo& info, const AVPacket& packet) {
+    if (info.hasDovi || info.codecName != "hevc" || info.extradata.size() < 23 ||
+        info.extradata[0] != 1 || packet.size <= 0 || !packet.data) return false;
+    const unsigned prefix = 1u + (info.extradata[21] & 3u);
+    const auto size = static_cast<size_t>(packet.size);
+    for (size_t pos = 0; size - pos >= prefix;) {
+        uint32_t length = 0;
+        for (unsigned i = 0; i < prefix; ++i) length = (length << 8) | packet.data[pos++];
+        if (length < 2 || length > size - pos) return false;
+        if (length > 2 && packet.data[pos] == 0x7c && packet.data[pos + 1] == 1 &&
+            packet.data[pos + 2] == 0x19) return true;
+        pos += length;
+    }
+    return false;
+}
+
 int64_t rescaleToNs(int64_t value, AVRational timeBase) {
     if (value == AV_NOPTS_VALUE) return 0;
     const AVRational kNs{1, 1000000000};
@@ -506,6 +525,7 @@ bool Demuxer::finishOpen(std::string& error) {
         if (avcodec_parameters_to_context(cctx, par) < 0) { avcodec_free_context(&cctx); break; }
         if (avcodec_open2(cctx, dec, nullptr) < 0) { avcodec_free_context(&cctx); break; }
         AVFrame* frame = av_frame_alloc();
+        if (!frame) { avcodec_free_context(&cctx); break; }
         bool got = false;
         for (int i = 0; i < 60 && !got; ++i) {
             if (cancelled()) break;
@@ -515,6 +535,7 @@ bool Demuxer::finishOpen(std::string& error) {
             int rc = av_read_frame(fmt, pk);
             if (rc < 0) { av_packet_free(&pk); break; }
             if (pk->stream_index == info.index) {
+                if (hasUnconfiguredRpu(info, *pk)) info.doviRecordMalformed = true;
                 if (avcodec_send_packet(cctx, pk) == 0) {
                     if (avcodec_receive_frame(cctx, frame) == 0) got = true;
                 }

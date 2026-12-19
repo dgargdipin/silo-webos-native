@@ -21,7 +21,7 @@ TEST_CASE("QA a shared modification date cannot authorize a different episode on
     });
     server.Get(R"(/([AB])\.mkv)", [](const httplib::Request& req, httplib::Response& res) {
         res.set_header("Last-Modified", "Tue, 05 May 2026 10:00:00 GMT");
-        res.set_content(std::string(1024 * 1024, req.path.at(1)), "video/x-matroska");
+        res.set_content(std::string(8 * 1024 * 1024, req.path.at(1)), "video/x-matroska");
     });
     const int port = server.bind_to_any_port("127.0.0.1");
     REQUIRE(port > 0);
@@ -39,7 +39,7 @@ TEST_CASE("QA a shared modification date cannot authorize a different episode on
     uint8_t byte = 0;
     REQUIRE(avio_read(io, &byte, 1) == 1);
     REQUIRE(byte == 'A');
-    constexpr int64_t offset = 512 * 1024;
+    constexpr int64_t offset = 6 * 1024 * 1024; // beyond the initial window and prefetch
     REQUIRE(avio_seek(io, offset, SEEK_SET) == offset);
     const int read = avio_read(io, &byte, 1);
     const std::string returned = read == 1 ? std::string(1, char(byte)) : "";

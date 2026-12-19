@@ -100,6 +100,7 @@ public:
     const std::string& focusedId() const { return focusedElementId_; }
     FocusPose pose(std::string_view id, FrameTime now) const;
 
+    const HomeCard* focusedCard() const;
     Result handleKey(RemoteKey key, FrameTime now);
 
 private:
@@ -147,7 +148,7 @@ private:
     void seedPreviewFromFocus();
     void applyPosition(Position target);
     FocusSnapshot snapshotFocus() const;
-    const HomeCard* focusedCard() const;
+
     const HomeCard* previewCard() const;
 
     HomeModel model_;

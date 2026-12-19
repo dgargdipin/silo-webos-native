@@ -43,29 +43,17 @@ int sourceIndexFor(const std::vector<media::MediaSource>& sources, std::string_v
     return -1;
 }
 
-// Local stand-in for the shared media::redactUri helper (T9 lane); switch to
-// that helper once it lands. Credentials and query/fragment are dropped so a
-// signed URL never reaches element text or /state.
-std::string redactForDisplay(const std::string& uri) {
-    std::string out = uri;
-    const auto schemeEnd = out.find("://");
-    if (schemeEnd != std::string::npos) {
-        const auto authorityStart = schemeEnd + 3;
-        const auto authorityEnd = out.find_first_of("/?#", authorityStart);
-        const auto at = out.rfind('@', authorityEnd);
-        if (at != std::string::npos && at >= authorityStart)
-            out.erase(authorityStart, at + 1 - authorityStart);
-    }
-    const auto params = out.find_first_of("?#");
+std::string sourceLabel(const media::MediaSource& source) {
+    const auto params = source.uri.find_first_of("?#");
+    const auto base = source.uri.substr(0, params);
+    std::string out = media::redactUri(base);
     if (params != std::string::npos) {
-        out.erase(params);
+        const auto title = media::displayTitle(source.uri);
+        if (!title.empty() && title != media::displayTitle(base) &&
+            title.find("://") == std::string::npos)
+            out = title + " · " + out;
         out += " (parameters redacted)";
     }
-    return out;
-}
-
-std::string sourceLabel(const media::MediaSource& source) {
-    std::string out = redactForDisplay(source.uri);
     if (!source.available) out += " - unavailable";
     return out;
 }

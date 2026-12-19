@@ -355,7 +355,8 @@ struct MediaIoWorker::Impl {
             return;
         }
         if (!applySelection(key, requested, attempt)) return;
-        if (requested.startNs > 0 && !seekTo(key, requested.startNs, attempt)) return;
+        // Re-preparing a route replaces a decoder even at position zero.
+        if ((requested.startNs > 0 || reading) && !seekTo(key, requested.startNs, attempt)) return;
         IoEvent event;
         event.kind = IoEvent::Kind::Prepared;
         event.key = key;

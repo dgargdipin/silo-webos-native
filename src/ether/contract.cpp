@@ -684,6 +684,13 @@ Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body) {
             out.effectiveMediaFileId = needId(r, plan, "effective_media_file_id");
             out.sourceMediaFileId = needId(r, source, "media_file_id");
         }
+        if (auto recipe = optionalMember(plan,"effective_recipe"); recipe && recipe->is_object()) {
+            for (const char* axis : {"width", "height"}) {
+                if (source.contains(axis) && recipe->contains(axis) &&
+                    source.at(axis) != recipe->at(axis))
+                    r.fail(ContractError::NotOriginalQuality, "delivery dimensions differ from the original");
+            }
+        }
         const json& selected = needObject(r, plan, "selected_tracks");
         if (!r.failed()) {
             const json& audio = needObject(r, selected, "audio");
@@ -722,7 +729,7 @@ Parsed<ProgressAck> parseProgressAck(const std::string& body) {
     if (decode(r, body, doc)) {
         out.outcome = needString(r, doc, "outcome");
         const bool carriesSample = !r.failed() && (out.outcome == "applied" || out.outcome == "replayed");
-        if (carriesSample) {
+        if (carriesSample || (out.outcome == "stopped" && doc.contains("accepted") && !doc.at("accepted").is_null())) {
             const json& accepted = needObject(r, doc, "accepted");
             if (!r.failed()) {
                 out.positionSeconds = needDouble(r, accepted, "position");

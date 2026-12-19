@@ -16,7 +16,7 @@ bool isSchemeChar(char c) {
 bool isUriDelimiter(char c) {
     switch (c) {
         case ' ': case '\t': case '\n': case '\r': case '\v': case '\f':
-        case '"': case '\'': case '<': case '>': case '{': case '}': case '`':
+        case '"': case '<': case '>': case '{': case '}': case '`':
             return true;
         default:
             return false;
@@ -63,7 +63,17 @@ std::string redactUri(std::string_view uri) {
     out.append(authority);
 
     const auto queryStart = tail.find('?');
-    out.append(tail.substr(0, queryStart));
+    auto path = tail.substr(0, queryStart);
+    while (!path.empty()) {
+        const auto slash = path.find('/');
+        const auto segment = path.substr(0,slash);
+        if (segment.starts_with("bcdn_token=") || segment.starts_with("hdnts=") ||
+            segment.starts_with("hdnea=")) out += "***";
+        else out.append(segment);
+        if (slash == path.npos) break;
+        out += '/';
+        path.remove_prefix(slash+1);
+    }
     if (queryStart == std::string_view::npos) return out;
 
     std::string_view remainder = tail.substr(queryStart + 1);

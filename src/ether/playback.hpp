@@ -65,13 +65,13 @@ struct OriginalPlayback {
 // ether::Transport the session uses, so nothing here opens a socket.
 class EtherPlaybackResolver {
 public:
-    EtherPlaybackResolver(Transport transport, const EtherSession& session);
+    EtherPlaybackResolver(Transport transport, EtherSession& session);
 
     OriginalPlayback resolveOriginal(const PlaybackStart& start) const;
 
 private:
     Transport transport_;
-    const EtherSession& session_;
+    EtherSession& session_;
 };
 
 } // namespace ether

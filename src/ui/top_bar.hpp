@@ -47,6 +47,10 @@ inline Element makeTopBarButton(std::string id, std::string text, const TopBarSt
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
+    e.style.text = theme::roleStyle(TextRole::Control, 25);
+    e.style.centered = true;
+    e.style.decoration = Decoration::Tab;
+    if (!selected && e.id != state.focusedId) e.style.text.color = Rgb{201,201,207};
     e.style.width = AxisSize{width};
     e.style.height = AxisSize{height};
     const bool focused = e.id == state.focusedId;
@@ -60,6 +64,7 @@ inline Element makeTopBarButton(std::string id, std::string text, const TopBarSt
 // row is at y=56, h=64. Wordmark is never focusable and never in focus order.
 inline Element buildTopBar(const TopBarState& state) {
     Element bar;
+    bar.style.decoration = Decoration::Navigation;
     bar.id = std::string(kTopBarId);
     bar.style.flow = Flow::Row;
     bar.style.height = AxisSize{theme::kTopBarHeight};
@@ -72,21 +77,26 @@ inline Element buildTopBar(const TopBarState& state) {
     wordmark.text = std::string(strings::kWordmark);
     wordmark.focusable = false;
     wordmark.style.width = AxisSize{theme::kTopBarWordmarkWidth};
-    wordmark.style.height = AxisSize{50};
+    wordmark.style.height = AxisSize{64};
     wordmark.style.text = theme::roleStyle(TextRole::Heading, 24);
     bar.children.push_back(std::move(wordmark));
+
+    Element leading;
+    leading.id = "topbar-leading";
+    leading.style.width = AxisSize{theme::largeText() ? 492 : 530};
+    bar.children.push_back(std::move(leading));
 
     // Search carries its label, so it gets room for the word rather than the
     // icon-width slot that previously let its glyphs overrun the neighbour.
     bar.children.push_back(makeTopBarButton(
         std::string(kTopBarSearchId), std::string(strings::kTopBarSearch), state,
-        104, theme::kTopBarIconSize, false));
+        theme::largeText() ? 160 : 138, theme::kTopBarHeight, false));
 
     bar.children.push_back(makeTopBarButton(
         std::string(kTopBarHomeId), std::string(strings::kTopBarHome), state, 136,
         theme::kTopBarHeight, state.selectedTab == "home"));
     bar.children.push_back(makeTopBarButton(
-        std::string(kTopBarSourcesId), std::string(strings::kTopBarSources), state, 168,
+        std::string(kTopBarSourcesId), std::string(strings::kTopBarSources), state, theme::largeText() ? 194 : 168,
         theme::kTopBarHeight, state.selectedTab == "sources"));
 
     Element spacer;
@@ -95,17 +105,27 @@ inline Element buildTopBar(const TopBarState& state) {
     bar.children.push_back(std::move(spacer));
 
     Element ether = makeTopBarButton(std::string(kTopBarEtherId),
-                                     std::string(strings::kTopBarEther), state, 148,
+                                     std::string(strings::kTopBarEther), state, 180,
                                      theme::kTopBarHeight, false);
     // Technical connection state sits in its own quiet line beneath the label
     // (never painted into the label's glyph box) and keeps the status colour
     // as its ink, passed through contrast-safe paint.
-    ether.style.padding = Insets{8, 34, 8, 0};
+    ether.style.text.hidden = true;
+    ether.style.padding = Insets{8, 2, 8, 0};
+    Element name;
+    name.id = "topbar-ether-name";
+    name.text = ether.text;
+    name.type = ElementType::Label;
+    name.style.centered = true;
+    name.style.text = theme::roleStyle(TextRole::Control, 23);
+    name.style.height = AxisSize{34};
+    ether.children.push_back(std::move(name));
     Element status;
     status.type = ElementType::Label;
     status.id = std::string(kTopBarEtherStatusId);
     status.text = state.etherState;
     status.focusable = false;
+    status.style.centered = true;
     status.style.height = AxisSize{22};
     status.style.text = theme::roleStyle(TextRole::Caption, 14);
     status.style.text.color = state.etherStateColor;

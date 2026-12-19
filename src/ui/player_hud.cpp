@@ -92,6 +92,7 @@ Element button(std::string_view id, std::string text, int width, int height) {
     Element e;
     e.type = ElementType::Button;
     e.id = id;
+    if (!text.empty()) { e.style.centered = true; e.style.decoration = Decoration::Action; }
     e.text = std::move(text);
     e.focusable = true;
     e.style.width = AxisSize{width};
@@ -310,6 +311,7 @@ void PlayerHud::build() {
     panel.style.gap = kPanelGap;
     panel.style.padding = Insets{kPanelPadding, kPanelPadding, kPanelPadding, kPanelPadding};
     panel.style.background = kPanelColor;
+    panel.style.decoration = Decoration::Panel;
     panel.children.push_back(label("player-hud-title", state_.title, kTitleHeight, TextRole::Heading));
     // The chapter being watched, then the next one with the time left until it:
     // both are facts the attempt observed, and each line is absent when its
@@ -331,7 +333,8 @@ void PlayerHud::build() {
     transport.push_back(std::string(kPlayId));
     transport.push_back(std::string(kSkipForwardId));
     if (chapters) transport.push_back(std::string(kPrevId));
-    if (chapters) transport.push_back(std::string(kNextId));
+    if (chapters && state_.positionNs && chapters_->nextIndex(*state_.positionNs) >= 0)
+        transport.push_back(std::string(kNextId));
     if (chapters) transport.push_back(std::string(kChaptersId));
     // A menu exists only for the tracks the file carries, so a file with none
     // offers no control that would open an empty list.
@@ -505,6 +508,12 @@ bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
     const int next = nextChapterIndex(state);
     const int drawnNext = nextChapterIndex(state_);
     if (next != drawnNext) return true;
+    if (hasChapters()) {
+        const auto canAdvance = [&](const auto& s) {
+            return s.positionNs && chapters_->nextIndex(*s.positionNs) >= 0;
+        };
+        if (canAdvance(state) != canAdvance(state_)) return true;
+    }
     if (!state.chapterName.empty()) return false;
     // The fallback chapter label is the current chapter's timestamp, so a
     // boundary crossing changes a drawn label even when nothing else did.
@@ -610,6 +619,9 @@ bool PlayerHud::openSubtitleOptions() {
 
 void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
     frameTime_ = now;
+    if (state.buffering || state_.buffering ||
+        (timelineShown_ && (!state.positionNs || !state_.positionNs)))
+        lastActivity_ = now;
     if (structuralChange(state)) {
         state_ = state;
         rebuild(now);
@@ -705,10 +717,15 @@ PlayerHud::Result PlayerHud::activate() {
     if (id == kSkipBackId) return seekRelative(false);
     if (id == kSkipForwardId) return seekRelative(true);
     if (id == kPlayId) return {Result::Kind::TogglePause, 0};
-    if (id == kPrevId) return chapterIndex() > 0 ? Result{Result::Kind::PrevChapter, 0} : Result{};
-    if (id == kNextId)
-        return chapterIndex() + 1 < chapters_->count() ? Result{Result::Kind::NextChapter, 0}
-                                                       : Result{};
+    if (id == kPrevId)
+        return state_.positionNs && chapters_->prevIndex(*state_.positionNs) >= 0
+                   ? Result{Result::Kind::PrevChapter, 0} : Result{};
+    if (id == kNextId && state_.positionNs) {
+        const int next = chapters_->nextIndex(*state_.positionNs);
+        if (next >= 0 && (!state_.durationNs || chapters_->jumpTarget(next) < *state_.durationNs))
+            return {Result::Kind::NextChapter, 0};
+        return {};
+    }
     if (id == kChaptersId) {
         openChapterMenu();
         // Never report an overlay that did not open.
@@ -811,7 +828,8 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
     }
 
     if (!visible_) {
-        if (key == RemoteKey::Enter) {
+        if (key == RemoteKey::Enter || key == RemoteKey::Right || key == RemoteKey::Left ||
+            key == RemoteKey::Down || key == RemoteKey::Up) {
             visible_ = true;
             animator_.retarget(focus_.focusedId(), now);
             return {};

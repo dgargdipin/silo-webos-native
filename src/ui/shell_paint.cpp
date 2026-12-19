@@ -270,8 +270,13 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     if (e.text.empty() || e.style.text.hidden) return true;
     const int px = resolvedTextPx(e);
     const TextStyle& ts = e.style.text;
-    const int x = box.x + kTextInset;
-    const int maxWidth = std::max(0, box.w - 2 * kTextInset);
+    const int pad = e.focusable && box.w > 220 && !e.style.centered ? 22 : kTextInset;
+    const int maxWidth = std::max(0, box.w - 2*pad);
+    int x = box.x + pad;
+    if (e.style.centered) {
+        const int length = measureTextWidth(engine, e.text, px);
+        x += std::max(0, (maxWidth-length)/2);
+    }
     const TextMetrics m = engine.metrics(px);
     const auto pushLine = [&](std::string_view line, int baseline) {
         int penX = x;
@@ -306,7 +311,26 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     // Non-wrapped labels (the common case) are laid out directly from the
     // source bytes without building temporary strings or per-frame vectors, so
     // a warm frame performs no heap allocation for text layout.
-    const std::string_view content = e.text;
+    std::string_view content = e.text;
+    // Scroll a long editable line with its caret. Keep the underlying value
+    // intact for edits and leave room for a couple of following characters.
+    if (e.id == "text-entry-value") {
+        const auto caret = content.rfind('|');
+        if (caret != content.npos) {
+            auto start = caret;
+            int available = maxWidth - engine.glyphAdvance('|', px);
+            if (caret + 1 < content.size()) available -= 2 * px;
+            while (start > 0) {
+                auto previous = start - 1;
+                while (previous && (content[previous] & 0xc0) == 0x80) --previous;
+                auto offset = previous;
+                available -= engine.glyphAdvance(nextUtf8(content, offset), px);
+                if (available < 0) break;
+                start = previous;
+            }
+            content.remove_prefix(start);
+        }
+    }
     int lineCount = 1;
     for (char c : content)
         if (c == '\n') ++lineCount;
@@ -498,22 +522,44 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
     Rect box = e.rect;
     Rgb background = inheritedBackground;
     Rgb textColor = inheritedText;
-    bool focused = false;
-    if (e.focusable) {
+    const auto kind = e.style.decoration;
+    const auto art = [&](bool hero) {
+        return context.artwork && !e.style.artwork.empty()
+            ? context.artwork(e.style.artwork, hero) : nullptr;
+    };
+    const auto tint = [&] {
+        constexpr Rgb palette[] = {{62,101,127},{126,81,75},{62,105,98},{112,89,133},
+                                   {78,87,135},{138,110,82},{64,96,116}};
+        uint32_t hash = 2166136261u;
+        for (unsigned char c : e.text) hash = (hash ^ c)*16777619u;
+        return palette[hash % std::size(palette)];
+    };
+    if (kind == Decoration::Hero && !theme::highContrast()) {
+        rectangles_.push_back({{0,0,theme::kCanvasWidth,790},tint(),0,kind,art(true)});
+    } else if (kind == Decoration::Cover) {
+        const auto posed = poseOf(e,context.focusedId,poseFor);
+        box = intersect(posed.box,clip);
+        if (box.w <= 0 || box.h <= 0) return;
+        const int radius = box.w > 240 ? 23 : 16;
+        if (posed.focused && theme::highContrast())
+            rectangles_.push_back({{box.x-6,box.y-6,box.w+12,box.h+12},theme::buttonFocused(),radius+6});
+        rectangles_.push_back({box,tint(),radius,kind,art(false),posed.focused ? 4 : 0,posed.box.h});
+    } else if (e.focusable) {
         const PosedBox posed = poseOf(e, context.focusedId, poseFor);
-        const Rect shadow = intersect(posed.shadow, clip);
         box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
-        if (posed.hasShadow && shadow.w > 0 && shadow.h > 0)
-            rectangles_.push_back(PaintRect{shadow, theme::shadow()});
-        focused = posed.focused;
-        background = focused ? theme::buttonFocused() : elementFill(e, false);
-        rectangles_.push_back(PaintRect{box, background});
-        if (focused) textColor = theme::focusedText();
-    } else if (e.style.background) {
+        const bool tab = kind == Decoration::Tab;
+        const bool capsule = tab || kind == Decoration::Action;
+        const int radius = capsule ? box.h/2 : std::min(16,box.h/3);
+        background = posed.focused ? theme::topBarFocused() :
+                     e.style.background.value_or(theme::surfaceRaised());
+        if (posed.focused) textColor = theme::kTextOnLight;
+        if (!tab || posed.focused || background != theme::topBarRest())
+            rectangles_.push_back({box,background,radius});
+    } else if (e.style.background && kind != Decoration::Navigation) {
         const Rect fill = intersect(box, clip);
         if (fill.w <= 0 || fill.h <= 0) return;
-        rectangles_.push_back(PaintRect{fill, *e.style.background});
+        rectangles_.push_back({fill,*e.style.background,kind == Decoration::Panel ? 28 : 0});
         background = *e.style.background;
     }
 

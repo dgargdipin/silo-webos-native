@@ -32,7 +32,7 @@ TEST_CASE("QA Back keeps a failed Unload visible on Sources") {
 
     ui::FrameTime now{};
     auto shell = std::make_unique<platform::ShellRuntime>(now, "", true);
-    auto* sources = shell.get();
+    bool stopping = false;
     platform::PlayerBinding binding;
     binding.open = [&](const std::string& uri, const auto& window, auto& why) {
         media::PlaybackRequest req;
@@ -51,13 +51,11 @@ TEST_CASE("QA Back keeps a failed Unload visible on Sources") {
     binding.hudModel = [] { return ui::PlayerHudModel{}; };
     binding.active = [&] { return session.snapshot().phase != media::SessionPhase::Terminal; };
     binding.playingObserved = [&] { return session.snapshot().playingObserved; };
-    binding.stop = [&](const std::string&, std::string& why) {
-        // main.cpp publishes cleanup failures to the list inside endSession
-        // and returns true from the stop binding after handling the command.
-        if (!session.stop(why, media::SessionOutcome::UserStop))
-            sources->setSourceStatus("Stop failed: " + why);
+    binding.stop = [&](const std::string&, std::string&) {
+        stopping = true;
         return true;
     };
+    binding.stopping = [&] { return stopping; };
     platform::Application app(std::move(shell), std::move(binding));
     const auto frame = [&] {
         now += std::chrono::milliseconds(16);
@@ -66,6 +64,11 @@ TEST_CASE("QA Back keeps a failed Unload visible on Sources") {
     REQUIRE(app.submit({platform::AppCommand::Kind::AddSource, RemoteKey::Enter,
                         "https://example.test/movie.mkv"}).accepted);
     frame();
+    for (auto key : {RemoteKey::Up, RemoteKey::Right, RemoteKey::Enter, RemoteKey::Down}) {
+        REQUIRE(app.enqueue(key));
+        frame();
+    }
+    REQUIRE(app.snapshot().state.route == "sources");
     REQUIRE(app.enqueue(RemoteKey::Enter));
     frame();
     REQUIRE(app.hud());
@@ -73,6 +76,12 @@ TEST_CASE("QA Back keeps a failed Unload visible on Sources") {
     frame();
     REQUIRE_FALSE(app.snapshot().state.ui.hudVisible);
     REQUIRE(app.enqueue(RemoteKey::Back));
+    frame();
+    // main.cpp returns to Sources first, then publishes teardown completion.
+    REQUIRE(stopping);
+    REQUIRE_FALSE(session.stop(error, media::SessionOutcome::UserStop));
+    stopping = false;
+    app.setSourceStatus("Stop failed: " + error);
     frame();
     REQUIRE(session.snapshot().cleanup == media::CleanupResult::Failed);
     REQUIRE_FALSE(app.snapshot().playerOwnsSurface);

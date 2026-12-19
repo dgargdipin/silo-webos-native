@@ -6,7 +6,7 @@
 
 #include "player/playback_core.hpp"
 #include "tests/support/scripted_media_io.hpp"
-#include "tests/support/virtual_clock.hpp"
+#include "tests/support/scripted_pipeline.hpp"
 
 namespace {
 // Single-load adapter. Use Starfish's own declaration and callback gates,
@@ -115,7 +115,9 @@ TEST_CASE("QA switching language survives queued English audio") {
     testsupport::ScriptedMediaIo io;
     io.publishSelectCompleted = true;
     testsupport::VirtualClock clock;
-    InlinePipeline pipe;
+    testsupport::ScriptedPipeline pipe(clock, {.inlineLoadCompleted = 1,
+                                               .playingBeforePlayReturns = true,
+                                               .framePerAcceptedVideo = true});
     player::PlaybackCore core(io, {1, 1}, inventory, pipe,
                               {.clockNs = [&] { return clock.nowNs(); }});
     const auto tick = [&] { core.tick(clock.advance(16'000'000)); };
@@ -150,11 +152,14 @@ TEST_CASE("QA switching language survives queued English audio") {
     CAPTURE(io.selection->audio);
     CAPTURE(core.snapshot().error);
     REQUIRE(core.snapshot().state != player::CoreState::Failed);
-    REQUIRE(io.seekTargetNs.has_value());
-    io.pushVideo(video, *io.seekTargetNs);
-    io.pushAudio(french, *io.seekTargetNs);
-    tick();
-    CHECK(pipe.lastAudio == french);
+    // A switch now repositions the reader through prepare on reload.
+    REQUIRE(io.prepares == 2);
+    REQUIRE(io.selection->startNs == 0);
+    io.pushVideo(video, io.selection->startNs);
+    io.pushAudio(french, io.selection->startNs);
+    for (int frame = 0; frame < 4; ++frame) tick();
+    REQUIRE_FALSE(pipe.ledger().entries().empty());
+    CHECK(pipe.ledger().entries().back().streamIndex == french);
     CHECK(core.audioSelection().state == player::AudioSelectionState::Applied);
     CHECK(core.audioSelection().activeIndex == french);
 }

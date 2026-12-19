@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdlib>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -13,12 +14,24 @@
 #include "platform/shell_runtime.hpp"
 #include "ui/theme.hpp"
 #include "platform/software_frame.hpp"
+#ifdef SILO_HAVE_MESA
+#include "platform/mesa_context.hpp"
+#include <GLES2/gl2.h>
+#include "platform/gles_shell.hpp"
+#include "platform/gles_text.hpp"
+#endif
 #include "ui/paint.hpp"
 #include "ui/shell_paint.hpp"
 
 namespace platform {
 
 int runHeadlessShell(const debugapi::Config& config) {
+#ifndef SILO_HAVE_MESA
+    if (std::getenv("SILO_NATIVE_PREVIEW")) {
+        std::fprintf(stderr, "Native preview needs -DSILO_M2_MESA=ON\n");
+        return 3;
+    }
+#endif
     using namespace std::chrono_literals;
     ui::FrameTime frameNow = std::chrono::steady_clock::now();
     // Mirror production: when a state directory is configured, the headless
@@ -38,6 +51,31 @@ int runHeadlessShell(const debugapi::Config& config) {
     }
     ShellRuntime runtime(frameNow, sourcesPath);
     if (stateWorker) runtime.setSourceStore(stateWorker.get());
+#ifdef SILO_HAVE_MESA
+    MesaContext mesa;
+    GlesShellPainter surfaces;
+    GlesTextPainter text;
+    ui::TextEngine engine;
+    const bool native = std::getenv("SILO_NATIVE_PREVIEW") != nullptr;
+    if (native) {
+        if (!mesa.init(1920,1080) || !surfaces.init() || !text.init() ||
+            !engine.setFontFile("tests/fixtures/DejaVuSans.ttf")) return 3;
+        runtime.setTextEngine(&engine);
+        if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir) {
+            const std::string base = std::string(dir) + "/";
+            auto library = std::make_shared<media::LibraryStore>();
+            std::string error;
+            if (!library->load(base + "library.json", error) ||
+                !library->loadPins(base + "direct_play_pins.json", error)) return 4;
+            runtime.setLibrary(library);
+            auto settings = ether::loadSettingsFile(base + "ether.json", {});
+            if (!settings.ok) return 4;
+            runtime.setEtherSession(ether::EtherSession([](const auto& request) {
+                return ether::perform(request, {}, request.cancel);
+            }, settings.settings));
+        }
+    }
+#endif
     debugapi::Server server;
     // A valid snapshot exists before the listener starts (pollers must
     // never observe the default empty state).
@@ -83,7 +121,10 @@ int runHeadlessShell(const debugapi::Config& config) {
                               {"routeGeneration", generation}}
             .dump();
     });
-    server.setScreenshotProvider([&runtime, &frameNow](std::string& png) {
+    server.setScreenshotProvider([&](std::string& png) {
+#ifdef SILO_HAVE_MESA
+        if (native) return readGlesFramePng(1920,1080,png);
+#endif
         // Same paint list the GLES backend draws on device; the host
         // reference rasterizes it deterministically.
         const std::vector<ui::PaintRect> paint =
@@ -99,6 +140,15 @@ int runHeadlessShell(const debugapi::Config& config) {
         const ui::FrameTime now = std::chrono::steady_clock::now();
         frameNow = now; // capture reads this same sample, not a later clock
         runtime.step(now);
+#ifdef SILO_HAVE_MESA
+        if (native) {
+            auto frame = runtime.paintFrame(now, ui::theme::surface());
+            surfaces.draw(1920,1080,frame.rectangles);
+            if (!frame.textOk || !text.sync(engine.atlas())) return 5;
+            text.draw(1920,1080,frame.glyphs);
+            glFinish(); // pace the surfaceless host like a blocking window swap
+        }
+#endif
         server.serviceScreenshot(); // rasterizes the just-sampled frame
         server.publishState(runtime.snapshot(++frames, 0));
         std::this_thread::sleep_for(16ms);

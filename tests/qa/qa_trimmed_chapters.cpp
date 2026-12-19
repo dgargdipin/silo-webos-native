@@ -23,7 +23,8 @@ TEST_CASE("QA Next cannot jump to a chapter cut out of the movie") {
     model.positionNs = position;
     ui::PlayerHud hud(std::move(model), {});
     REQUIRE(hud.focusedId() == "player-hud-play");
-    hud.handleKey(ui::RemoteKey::Right, {});
+    for (int step = 0; step < 3; ++step) hud.handleKey(ui::RemoteKey::Right, {});
+    REQUIRE(hud.focusedId() == "player-hud-chapter-next");
     const auto result = hud.handleKey(ui::RemoteKey::Enter, {});
     const int next = navigation.nextIndex(position);
     CAPTURE(hud.focusedId());

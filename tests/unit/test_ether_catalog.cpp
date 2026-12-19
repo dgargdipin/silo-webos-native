@@ -16,6 +16,7 @@
 #include <httplib/httplib.h>
 #include <nlohmann/json.hpp>
 
+#include "ether/artwork.hpp"
 #include "ether/catalog.hpp"
 #include "ether/session.hpp"
 #include "platform/debug_server.hpp"
@@ -326,9 +327,9 @@ TEST_CASE("ether-catalog: fixture catalogue loads on Home and Detail with real m
     CHECK(row.find("hevc/eac3") != std::string::npos);
     CHECK(row.find("HDR") != std::string::npos);
     CHECK(row.find("mkv") != std::string::npos);
-    CHECK(row.find("8280s") != std::string::npos);
-    CHECK(row.find("19044761600 bytes") != std::string::npos);
-    CHECK(row.find("18000 kbps") != std::string::npos);
+    CHECK(row.find("2h 18m") != std::string::npos);
+    CHECK(row.find("19 GB") != std::string::npos);
+    CHECK(row.find("18 Mbps") != std::string::npos);
     CHECK(row.find("Sanitized.Movie.2019.2160p.mkv") != std::string::npos);
     // A single exact edition is metadata only, never advertised as playable,
     // and there is no Play action in this build.
@@ -2395,3 +2396,65 @@ TEST_CASE("h2 Ether retry uses the exact prior pin; rotated grant for A succeeds
 }
 
 #endif // SILO_HAVE_LIBCURL
+
+TEST_CASE("Ether artwork limits the target to an issued image path under the configured prefix") {
+    ether::EtherSettings settings;
+    settings.baseUrl = "https://media.test/silo/";
+    CHECK(ether::artworkPath(settings, "/silo/api/v2/images/A_b-9?w=500", true) ==
+          "/api/v2/images/A_b-9?w=1920");
+    CHECK(ether::artworkPath(settings, "/api/v2/images/Ab", false) == "/api/v2/images/Ab?w=500");
+    for (const auto* path : {"https://other.test/api/v2/images/a", "//other.test/x",
+                            "/api/v2/images/..", "/api/v2/images/a/other", "/api/v2/images/%2f",
+                            "/api/v2/images/a?w=10&token=secret", "/api/v2/images/a#fragment"})
+        CHECK(ether::artworkPath(settings, path, false).empty());
+    CHECK_FALSE(ether::decodeArtwork("not an image", true));
+    CHECK_FALSE(ether::decodeArtwork("\xff\xd8truncated", false));
+    CHECK_FALSE(ether::decodeArtwork(std::string(4 * 1024 * 1024 + 1, 'x'), true));
+}
+
+TEST_CASE("Ether artwork cancels a stale profile, decodes PNG off-thread and reuses it") {
+    using namespace std::chrono_literals;
+    std::ifstream file(std::filesystem::path(SILO_FIXTURE_DIR) / "../../icon.png", std::ios::binary);
+    REQUIRE(file.good());
+    const std::string png(std::istreambuf_iterator<char>{file}, {});
+    std::atomic<int> requests{0};
+    std::atomic<bool> cancelled{false};
+    ether::EtherSettings settings;
+    settings.baseUrl = "https://media.test/silo";
+    settings.token = "fixture";
+    ether::Artwork artwork;
+    const auto transport = [&](const ether::HttpRequest& request) {
+        ether::HttpResponse reply;
+        if (request.url != "https://media.test/silo/api/v2/images/A?w=500") return reply;
+        if (++requests == 1) {
+            for (int i = 0; i < 2000 && !request.cancel.stop_requested(); ++i)
+                std::this_thread::sleep_for(1ms);
+            cancelled.store(request.cancel.stop_requested());
+        }
+        reply.status = 200;
+        reply.body = png;
+        return reply;
+    };
+    const auto frame = [&] {
+        artwork.beginFrame();
+        auto image = artwork.lookup("/api/v2/images/A", false);
+        artwork.endFrame();
+        return image;
+    };
+    artwork.configure(settings, transport);
+    CHECK_FALSE(frame());
+    for (int i = 0; i < 1000 && !requests.load(); ++i) std::this_thread::sleep_for(1ms);
+    REQUIRE(requests.load() == 1);
+    settings.profileId = "second";
+    artwork.configure(settings, transport);
+    std::shared_ptr<const ui::Image> decoded;
+    for (int i = 0; i < 1000 && !decoded; ++i) {
+        decoded = frame();
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(decoded);
+    CHECK(decoded->rgb.size() == 80 * 80 * 3);
+    CHECK(frame() == decoded);
+    CHECK(cancelled.load());
+    CHECK(requests.load() == 2);
+}

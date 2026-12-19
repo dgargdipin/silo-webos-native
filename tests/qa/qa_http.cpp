@@ -81,11 +81,11 @@ TEST_CASE("QA a late ETag cannot authorize a different redirect target on seek")
     });
     // Let httplib apply the actual requested byte range to each full body.
     host.server.Get("/cut-a.mkv", [](const auto&, auto& res) {
-        res.set_content(std::string(1024 * 1024, 'A'), "video/x-matroska");
+        res.set_content(std::string(8 * 1024 * 1024, 'A'), "video/x-matroska");
     });
     host.server.Get("/cut-b.mkv", [](const auto&, auto& res) {
         res.set_header("ETag", "\"cut-b\"");
-        res.set_content(std::string(1024 * 1024, 'B'), "video/x-matroska");
+        res.set_content(std::string(8 * 1024 * 1024, 'B'), "video/x-matroska");
     });
     player::RangeAvio input;
     std::string error;
@@ -94,7 +94,7 @@ TEST_CASE("QA a late ETag cannot authorize a different redirect target on seek")
     uint8_t byte = 0;
     REQUIRE(avio_read(io, &byte, 1) == 1);
     REQUIRE(byte == 'A');
-    constexpr int64_t offset = 512 * 1024;
+    constexpr int64_t offset = 6 * 1024 * 1024; // beyond the initial window and prefetch
     REQUIRE(avio_seek(io, offset, SEEK_SET) == offset);
     const int count = avio_read(io, &byte, 1);
     const std::string returned = count == 1 ? std::string(1, static_cast<char>(byte)) : "";

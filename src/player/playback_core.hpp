@@ -530,6 +530,7 @@ private:
     bool landingBaselineValid_ = false;
     uint64_t landingFrameBase_ = 0;
     uint64_t landingGeneration_ = 0;
+    uint64_t loadErrorBase_ = 0; // cumulative pipeline callbacks before this Load
     uint64_t lastFrameReady_ = 0;
     uint64_t eosRequestId_ = 0;
     uint64_t eosGeneration_ = 0;

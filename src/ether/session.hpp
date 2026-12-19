@@ -154,6 +154,7 @@ public:
     const EtherSettings& settings() const { return settings_; }
 
     const SessionStatus& status() const { return status_; }
+    void expire() { setStatus(SessionState::Expired, "Credential rejected"); }
 
     // GET <base>/api/v2/playback/capabilities (§4), the documented handshake.
     // Authenticated only when the document parses, is allowed and offers

@@ -124,6 +124,7 @@ std::string stopSession(const Transport& transport, const std::string& baseUrl,
     if (ack.value.outcome != "stopped") {
         return "playback/stop answered outcome \"" + ack.value.outcome + "\": not stopped";
     }
+    if (ack.value.stopId != stopId) return "playback/stop returned a different stop id: not stopped";
     return "playback/stop confirmed stopped";
 }
 
@@ -141,7 +142,7 @@ const char* playbackKindName(PlaybackKind kind) {
     return "Malformed";
 }
 
-EtherPlaybackResolver::EtherPlaybackResolver(Transport transport, const EtherSession& session)
+EtherPlaybackResolver::EtherPlaybackResolver(Transport transport, EtherSession& session)
     : transport_(std::move(transport)), session_(session) {}
 
 OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& start) const {
@@ -207,6 +208,7 @@ OriginalPlayback EtherPlaybackResolver::resolveOriginal(const PlaybackStart& sta
         case 201: // §6.3: a plan
             break;
         case 401:
+            session_.expire();
             return refuse(session_, PlaybackKind::Expired,
                           "playback/start answered HTTP 401: the credential or device grant was "
                           "refused, renew it before asking again (§8)");

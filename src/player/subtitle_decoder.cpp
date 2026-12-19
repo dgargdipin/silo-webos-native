@@ -49,8 +49,8 @@ std::string toAssChunk(const std::string& ass, int readOrder, bool& converted) {
     return std::to_string(readOrder) + "," + layer + "," + body.substr(pos);
 }
 
-// FFmpeg bitmap rects are paletted: data[0] = indices, data[1] = RGBA palette
-// (nb_colors entries of 4 bytes, R,G,B,A). Convert to straight RGBA pixels.
+// FFmpeg bitmap rects are paletted: data[0] = indices, data[1] = native-endian
+// ARGB words. Convert to straight RGBA pixels.
 SubtitleBitmapRect convertBitmap(const AVSubtitleRect* rect, int64_t startMs, int64_t durationMs) {
     SubtitleBitmapRect out;
     out.x = rect->x;
@@ -68,10 +68,12 @@ SubtitleBitmapRect convertBitmap(const AVSubtitleRect* rect, int64_t startMs, in
         for (int x = 0; x < rect->w; ++x) {
             const int idx = std::min((int)row[x], nb - 1);
             const uint8_t* pal = rect->data[1] + (size_t)idx * 4u;
-            dst[(size_t)x * 4u + 0] = pal[0];
-            dst[(size_t)x * 4u + 1] = pal[1];
-            dst[(size_t)x * 4u + 2] = pal[2];
-            dst[(size_t)x * 4u + 3] = pal[3];
+            uint32_t argb = 0;
+            std::memcpy(&argb,pal,sizeof(argb));
+            dst[x*4] = argb >> 16;
+            dst[x*4+1] = argb >> 8;
+            dst[x*4+2] = argb;
+            dst[x*4+3] = argb >> 24;
         }
     }
     return out;
@@ -99,6 +101,10 @@ void SubtitleDecoder::close() {
 
 bool SubtitleDecoder::supported(const StreamInfo& stream, std::string& detail) {
     const AVCodec* dec = avcodec_find_decoder_by_name(stream.codecName.c_str());
+    if (!dec && (stream.codecName == "hdmv_pgs_subtitle" || stream.codecName == "pgssub"))
+        dec = avcodec_find_decoder(AV_CODEC_ID_HDMV_PGS_SUBTITLE);
+    if (!dec && (stream.codecName == "dvd_subtitle" || stream.codecName == "vobsub"))
+        dec = avcodec_find_decoder(AV_CODEC_ID_DVD_SUBTITLE);
     if (!dec) {
         detail = "subtitle decoder not found: " + stream.codecName;
         return false;
@@ -117,6 +123,10 @@ bool SubtitleDecoder::open(const StreamInfo& stream, std::string& error) {
     bitmapCodec_ = SubtitleDecoder::isBitmapCodecName(stream.codecName);
     if (!supported(stream, error)) return false;
     const AVCodec* dec = avcodec_find_decoder_by_name(stream.codecName.c_str());
+    if (!dec && (stream.codecName == "hdmv_pgs_subtitle" || stream.codecName == "pgssub"))
+        dec = avcodec_find_decoder(AV_CODEC_ID_HDMV_PGS_SUBTITLE);
+    if (!dec && (stream.codecName == "dvd_subtitle" || stream.codecName == "vobsub"))
+        dec = avcodec_find_decoder(AV_CODEC_ID_DVD_SUBTITLE);
     AVCodecContext* ctx = avcodec_alloc_context3(dec);
     if (!ctx) {
         error = "avcodec_alloc_context3 failed";
@@ -138,6 +148,7 @@ bool SubtitleDecoder::open(const StreamInfo& stream, std::string& error) {
     if (stream.height > 0) ctx->height = stream.height;
     // Packet pts/duration are passed in ns (Demuxer rescaled them).
     ctx->time_base = AVRational{1, 1000000000};
+    ctx->pkt_timebase = ctx->time_base;
     const int rc = avcodec_open2(ctx, dec, nullptr);
     if (rc < 0) {
         char buf[256];

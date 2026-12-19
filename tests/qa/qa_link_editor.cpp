@@ -47,8 +47,8 @@ TEST_CASE("QA Add Source keeps the signed query out of the editing snapshot") {
     const auto editing = shell.snapshot(0, 0);
     REQUIRE(editing.route == "add-source");
     typeKey("done");
-    REQUIRE(shell.route() == "sources");
-    press(RemoteKey::Enter);
+    REQUIRE(shell.route() == "home");
+    REQUIRE(shell.openSavedSource(uri));
     const auto open = shell.takePendingOpen();
     REQUIRE(open.has_value());
     REQUIRE(open->uri == uri);

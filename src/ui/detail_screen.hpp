@@ -57,6 +57,8 @@ struct DetailModel {
     // links render identically. Shown instead of a resume position, because a
     // position cannot be carried to a different release.
     std::string linkProblem;
+    std::string backdropUrl;
+    std::string overview;
 };
 
 // The Detail route: title, resume state, the probe's own summary, and the
@@ -101,6 +103,7 @@ private:
     DetailModel model_;
     VersionPicker picker_;
     std::string status_;
+    int versionStart_ = 0;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

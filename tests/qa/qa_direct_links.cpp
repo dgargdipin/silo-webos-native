@@ -26,8 +26,8 @@ struct MovieServer {
         // This httplib version does not clamp a requested end beyond EOF.
         // Pad the small MP4 with a valid free box to fill one AVIO window.
         const auto end = movie.size();
-        REQUIRE(end + 8 <= 256 * 1024);
-        movie.resize(256 * 1024);
+        REQUIRE(end + 8 <= 2 * 1024 * 1024);
+        movie.resize(2 * 1024 * 1024);
         AV_WB32(movie.data() + end, movie.size() - end);
         movie.replace(end + 4, 4, "free");
         server.Get("/Movie.mp4", [movie = std::move(movie)](const auto&, auto& response) {

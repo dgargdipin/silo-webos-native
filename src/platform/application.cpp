@@ -1,6 +1,7 @@
 #include "platform/application.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <cctype>
 #include <chrono>
 #include <cstdlib>
@@ -355,16 +356,19 @@ bool Application::shouldOfferResume(media::IdentityStrength identityStrength, bo
 
 bool Application::shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
                                        bool naturalEnd) {
-    if (naturalEnd) return true; // the only retirement an unknown duration has
-    if (durationNs <= 0) return false;
-    // 95% of a known duration. Both operands stay far below the int64 range a
-    // 1080p runtime can reach (a 100-minute film is 6e12 ns).
-    return positionNs * 100 >= durationNs * kResumeRetirePercent;
+    if (durationNs <= 0) return naturalEnd;
+    // A truncated file can end cleanly at the demuxer. Require the final
+    // presentation to corroborate EOF when the container declares a duration.
+    const auto allowance = durationNs / 100 * (100 - kResumeRetirePercent) +
+                           durationNs % 100 * (100 - kResumeRetirePercent) / 100;
+    return positionNs >= durationNs - allowance;
 }
 
 std::string Application::audioRefusalText(
     std::string_view error, const std::vector<player::AudioCandidate>& audio) {
     if (audio.empty()) return std::string(error);
+    if (error.find("no channels or frequency") != std::string_view::npos)
+        return "The audio track is missing its channel count or sample rate";
     for (const player::AudioCandidate& candidate : audio)
         if (candidate.supported) return std::string(error);
     // Every track the file carries was refused by the route: the viewer is told
@@ -411,6 +415,8 @@ std::string Application::currentOverlaySignature() const {
         out += hud_->visible() ? "1" : "0";
         out += ":";
         out += hud_->focusedId();
+        if (const auto preview = hud_->scrubPreviewNs())
+            out += ":scrub:" + std::to_string(*preview);
         if (const ui::TrackMenu* menu = hud_->trackMenu()) {
             out += ":track-";
             out += menu->model().kind == ui::TrackMenuModel::Kind::Audio ? "audio" : "subs";
@@ -743,8 +749,10 @@ void Application::enterDirectPlayRecovery(const std::string& reasonCode,
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
-    recoveryPositionNs_.reset();
-    if (player_.verifiedPosition) recoveryPositionNs_ = player_.verifiedPosition();
+    recoveryPositionNs_ = pendingIntent_ == media::PlayIntent::ResumeExact
+                              ? pendingCheckpointNs_ : std::nullopt;
+    if (!recoveryPositionNs_ && player_.verifiedPosition)
+        recoveryPositionNs_ = player_.verifiedPosition();
     if (!recoveryPositionNs_) {
         const ui::PlayerHudModel model = currentHudModel();
         if (model.positionNs) recoveryPositionNs_ = model.positionNs;
@@ -762,6 +770,8 @@ void Application::enterDirectPlayRecovery(const std::string& reasonCode,
         request.identityStrength = probe_.identityStrength;
     }
     request.positionNs = recoveryPositionNs_.value_or(0);
+    if (player_.audioSelection && !probe_.streams.empty())
+        request.audioIndex = player_.audioSelection().activeIndex;
     retryRequest_ = std::move(request);
     if (player_.active && player_.active()) {
         std::string error;
@@ -806,6 +816,8 @@ void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now
         request.identityStrength = probe_.identityStrength;
     }
     request.positionNs = recoveryPositionNs_.value_or(0);
+    if (player_.audioSelection && !probe_.streams.empty())
+        request.audioIndex = player_.audioSelection().activeIndex;
     retryRequest_ = std::move(request);
     if (player_.active && player_.active()) {
         std::string error;
@@ -995,7 +1007,7 @@ void Application::notePreferenceRestored(bool audio, ui::FrameTime now) {
                   off ? "Restored saved subtitles off" : "Restored saved subtitle choice", now);
 }
 
-void Application::applyRestoredSubtitle() {
+void Application::applyRestoredSubtitle(ui::FrameTime now) {
     if (!restoredSubtitleTarget_ || !subtitleRestorePending_) return;
     std::string error;
     bool ok = false;
@@ -1008,6 +1020,9 @@ void Application::applyRestoredSubtitle() {
         subtitleRestorePending_ = false;
         preferenceSubtitle_.restored = false;
         preferenceSubtitle_.reason = "restore-refused";
+        publishNotice(PlaybackNoticeKind::Refusal,
+                      classifyCommon(PlaybackNoticeReason::SubtitleRefused, error),
+                      "subtitle.restore", choiceRefused("Subtitles", error), now);
     }
 }
 
@@ -1359,6 +1374,7 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
                                      : PlaybackNoticeReason::PauseRefused,
                               paused ? "transport.resume" : "transport.pause", text, now);
             } else {
+                presentedOverlay_.signature.clear(); // consume this frame's transport action
                 shell_->setSourceStatus(paused ? "Playing" : "Paused");
             }
             return;
@@ -1381,7 +1397,12 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
         }
         case ui::PlayerHud::Result::Kind::SeekRelative: {
             const std::optional<std::int64_t> position = model.positionNs;
-            if (position && !player_.seekTo(*position + result.positionNs, error)) {
+            if (!position) return;
+            const auto end = model.durationNs.value_or(std::numeric_limits<std::int64_t>::max());
+            if (end <= 0) return;
+            const auto base = std::clamp(*position, std::int64_t{0}, end);
+            const auto target = base + std::clamp(result.positionNs, -base, end - base);
+            if (!player_.seekTo(target, error)) {
                 shell_->setSourceStatus("Seek refused");
                 publishNotice(PlaybackNoticeKind::Refusal,
                               classifyCommon(PlaybackNoticeReason::SeekRefused, error), "seek",
@@ -1393,12 +1414,13 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
         }
         case ui::PlayerHud::Result::Kind::NextChapter:
         case ui::PlayerHud::Result::Kind::PrevChapter: {
-            if (!chapters_) return;
-            const std::int64_t position = model.positionNs.value_or(0);
+            if (!chapters_ || !positionNs_ || !model.positionNs) return;
+            const std::int64_t position = *positionNs_;
             const int index = result.kind == ui::PlayerHud::Result::Kind::NextChapter
                                   ? chapters_->nextIndex(position)
                                   : chapters_->prevIndex(position);
-            if (index < 0) return; // the ends never wrap
+            if (index < 0 || (model.durationNs && chapters_->jumpTarget(index) >= *model.durationNs))
+                return;
             requestedChapter_ = index;
             if (!player_.seekChapter(index, error)) {
                 shell_->setSourceStatus("Chapter seek refused");
@@ -1643,6 +1665,7 @@ void Application::openDecision(ui::FrameTime now) {
                          pendingDirectPlay_->editionId == prior.editionId &&
                          pendingDirectPlay_->representationId == prior.representationId &&
                          pendingDirectPlay_->byteLength == prior.byteLength &&
+                         pendingDirectPlay_->strongEtag == prior.strongEtag &&
                          pendingDirectPlay_->contentEncoding == prior.contentEncoding;
             sameEdition = !probe_.resourceIdentity.empty() &&
                           probe_.resourceIdentity == prior.identityKey() &&
@@ -1650,7 +1673,7 @@ void Application::openDecision(ui::FrameTime now) {
         } else {
             sameSource = pendingUri_ == req.uri && pendingSourceId_ == req.sourceId;
             sameEdition = !req.identity.empty() &&
-                          req.identityStrength != media::IdentityStrength::Unknown &&
+                          req.identityStrength == media::IdentityStrength::Verified &&
                           !probe_.resourceIdentity.empty() &&
                           probe_.resourceIdentity == req.identity &&
                           probe_.identityStrength == req.identityStrength;
@@ -1659,6 +1682,18 @@ void Application::openDecision(ui::FrameTime now) {
         pendingIntent_ = media::PlayIntent::PlayDefault;
         pendingCheckpointNs_.reset();
         if (sameSource && sameEdition) {
+            // The same verified bytes preserve stream indices. A live choice
+            // can be more recent than the last successful preference write.
+            if (req.audioIndex >= 0) {
+                CandidateTrack candidate;
+                if (candidateForStreamIndex(probe_, player::StreamKind::Audio, req.audioIndex,
+                                            candidate))
+                    decisionAudioIndex_ = req.audioIndex;
+                else {
+                    decisionAudioIndex_.reset();
+                    audioChoiceOwed_ = true;
+                }
+            }
             decisionStartNs_ = req.positionNs;
             resumeOfferPending_ = false;
             resume_.decision = "resume";
@@ -1703,6 +1738,8 @@ void Application::openDecision(ui::FrameTime now) {
             showStartDecision(now);
             return;
         }
+        enterRetryMismatchRecovery("This version changed. Choose Versions or Back", now);
+        return;
     }
     if (shouldOfferResume(identityKnown ? probe_.identityStrength
                                         : media::IdentityStrength::Unknown,
@@ -1760,7 +1797,8 @@ bool Application::refuseUnverifiedDolbyVisionProfile7(ui::FrameTime now) {
     // sheet whose Versions action is offered only when the source really has a
     // reachable version list; a direct source offers only Back.
     const bool versionsAvailable =
-        shell_ && shell_->hasVersionsForSource(pendingSourceId_, pendingUri_);
+        shell_ && shell_->hasVersionsForSource(pendingSourceId_, pendingUri_) &&
+        (pendingDirectPlay_ || shell_->focusedId().starts_with("version-row-"));
     recoveryReason_ = player::TerminalReason::None;
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
@@ -1943,7 +1981,7 @@ void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameT
                 probe_.identityStrength, media::TrackKind::Audio, candidate, revision);
         }
     }
-    applyRestoredSubtitle();
+    applyRestoredSubtitle(now);
     applyRestoredSubtitleControls();
 }
 int Application::chapterIndexForTarget(std::int64_t targetNs) const {
@@ -1991,6 +2029,8 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
             row.supported = route.supported;
             row.refusalReason = route.reason;
         }
+        if (!stream.title.empty() && !stream.language.empty() && stream.language != stream.title)
+            row.detail += " · " + stream.language;
         model.rows.push_back(std::move(row));
     }
     const auto rowOf = [&model](int streamIndex) {
@@ -2004,7 +2044,7 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
         if (selection.appliedKnown) model.activeIndex = rowOf(selection.applied);
         // A selection the session admitted but has not applied yet.
         if (selection.appliedKnown && selection.requested >= 0 &&
-            selection.requested != selection.applied)
+            selection.requested != selection.applied && selection.error.empty())
             model.pendingIndex = rowOf(selection.requested);
     } else {
         const player::AudioSelectionResult selection =
@@ -2083,6 +2123,9 @@ void Application::syncTrackModels(ui::FrameTime now) {
             subtitleRestorePending_ = false;
             preferenceSubtitle_.restored = false;
             preferenceSubtitle_.reason = "restore-refused";
+            publishNotice(PlaybackNoticeKind::Refusal,
+                          classifyCommon(PlaybackNoticeReason::SubtitleRefused, selection.error),
+                          "subtitle.restore", choiceRefused("Subtitles", selection.error), now);
         }
     }
     if (!player_.audioSelection) return;
@@ -2132,6 +2175,7 @@ void Application::syncTrackModels(ui::FrameTime now) {
                                              audio.activeIndex == restoredAudioIndex_ &&
                                              preferenceAudio_.applied.value_or(false);
                 if (!alreadyRestored) {
+                    audioPreferenceRestored_ = false;
                     media::TrackPreference preference = makeStreamPreference(
                         probe_, profileScope_, pendingSourceId_, probe_.resourceIdentity,
                         probe_.identityStrength, media::TrackKind::Audio, candidate,

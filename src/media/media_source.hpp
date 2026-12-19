@@ -67,6 +67,12 @@ inline std::string decode(std::string_view raw) {
 // Unsafe bytes become one separating space, runs collapse and the result is
 // bounded. A cut never splits a UTF-8 sequence, so the label stays drawable.
 inline std::string clean(std::string_view raw) {
+    // An allowlisted filename may itself be a signed URL. Strip the
+    // nested query before sanitizing delimiter characters into spaces.
+    if (raw.find("://") != raw.npos) {
+        raw = raw.substr(0, raw.find_first_of("?#"));
+        raw = raw.substr(raw.rfind('/') + 1);
+    }
     constexpr std::size_t kMaxBytes = 120;
     std::string out;
     out.reserve(raw.size());
@@ -81,6 +87,22 @@ inline std::string clean(std::string_view raw) {
             pendingSpace = false;
         }
         out.push_back(c);
+    }
+    // Keep valid UTF-8 intact. Replace malformed legacy filename bytes
+    // so one label cannot prevent the entire progress file from saving.
+    for (size_t i = 0; i < out.size();) {
+        const auto c = static_cast<unsigned char>(out[i]);
+        if (c < 128) { ++i; continue; }
+        const size_t n = c < 0xc2 ? 0 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c <= 0xf4 ? 4 : 0;
+        bool valid = n && i+n <= out.size();
+        for (size_t j=1; valid && j<n; ++j) valid = (out[i+j] & 0xc0) == 0x80;
+        if (valid) {
+            const auto b = static_cast<unsigned char>(out[i+1]);
+            valid = !(c == 0xe0 && b < 0xa0) && !(c == 0xed && b >= 0xa0) &&
+                    !(c == 0xf0 && b < 0x90) && !(c == 0xf4 && b >= 0x90);
+        }
+        if (!valid) out[i++] = '_';
+        else i += n;
     }
     if (out.size() > kMaxBytes) {
         std::size_t cut = kMaxBytes;

@@ -190,6 +190,12 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
             // Play() returns, and firmware that reports it only after
             // elementary data was submitted must not gate the first feed:
             // feedReady decides that, from Play acceptance.
+            if (state_.stats.resumeAccepted && state_.stats.playAccepted &&
+                !state_.stats.unloading) {
+                state_.stats.transportAllowsFeed = true;
+                publishFeedReadiness(state_.stats);
+                state_.stats.resumeAccepted = false;
+            }
             state_.stats.playingObserved = true;
             state_.stats.playingCallbacks++;
             state_.stats.lastEvent = "playingObserved";
@@ -198,7 +204,8 @@ CallbackDispatch::Actions CallbackDispatch::onEvent(uint64_t callbackContext, Ca
         case CallbackEvent::Paused:
             // A paused pipeline takes no elementary data: the transport closes
             // and only an accepted resume Play reopens it.
-            onTransportPause(state_.stats);
+            state_.stats.transportAllowsFeed = false;
+            publishFeedReadiness(state_.stats);
             state_.stats.lastEvent = "paused";
             state_.stats.startup.record(nowMs, state_.stats.generation, "pausedCallback");
             break;
@@ -288,7 +295,10 @@ bool CallbackDispatch::commitPlay(uint64_t callbackContext, bool ok) {
     // Acceptance authorizes bounded decoder input for this Load. The PLAYING
     // callback only reports that the pipeline reached PLAYING; it never
     // authorizes anything.
-    onInitialPlayReturn(state_.stats, ok);
+    if (state_.stats.playAccepted)
+        onResumePlayReturn(state_.stats, ok);
+    else
+        onInitialPlayReturn(state_.stats, ok);
     state_.stats.lastEvent = ok ? "play-accepted" : "play-refused";
     state_.stats.startup.record(monotonicMs(), state_.stats.generation, "playReturn",
                                ok ? "ok" : "refused");

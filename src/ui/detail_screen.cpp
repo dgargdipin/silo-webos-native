@@ -13,7 +13,7 @@ namespace ui {
 namespace {
 
 constexpr int kSafeX = 88;
-constexpr int kTopPadding = 64;
+constexpr int kTopPadding = 104;
 constexpr int kTitleHeight = 64;
 constexpr int kLineHeight = 32;
 constexpr int kSectionGap = 24;
@@ -129,8 +129,20 @@ void DetailScreen::build(std::string_view focusId) {
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{kSafeX, kTopPadding, kSafeX, 0};
     root_.style.gap = kSectionGap;
+    root_.style.decoration = Decoration::Hero;
+    root_.style.artwork = model_.backdropUrl;
+    root_.text = model_.title;
+    root_.style.text.hidden = true;
 
-    root_.children.push_back(label("detail-title", model_.title, kTitleHeight, TextRole::Title, true, 2));
+    Element heading = label("detail-title", model_.title, kTitleHeight, TextRole::Title, true, 2, 154);
+    heading.style.width = AxisSize{1060};
+    root_.children.push_back(std::move(heading));
+    if (!model_.overview.empty() && !model_.probe) {
+        auto summary = label("detail-overview", model_.overview, 24, TextRole::Body, true, 2, 64);
+        summary.style.width = AxisSize{880};
+        summary.style.text.color = Rgb{205,208,216};
+        root_.children.push_back(std::move(summary));
+    }
 
     // Resume state: the stored point when there is one, otherwise the fact
     // that nothing is stored. Neither is presented as "not started".
@@ -159,6 +171,7 @@ void DetailScreen::build(std::string_view focusId) {
         bar.style.background = theme::progress();
         progress.children.push_back(std::move(bar));
     }
+    progress.style.height = AxisSize{theme::typeScale(kLineHeight)+16};
     root_.children.push_back(std::move(progress));
 
     graph_ = FocusGraph{};
@@ -175,7 +188,9 @@ void DetailScreen::build(std::string_view focusId) {
         play.id = std::string(kPlayId);
         play.text = resumeButtonText();
         play.focusable = true;
-        play.style.width = AxisSize{280};
+        play.style.centered = true;
+        play.style.decoration = Decoration::Action;
+        play.style.width = AxisSize{offerResume ? theme::typeScale(318) : 216};
         play.style.height = AxisSize{kActionHeight};
         play.style.text = theme::roleStyle(TextRole::Control, 28);
         actions.children.push_back(std::move(play));
@@ -187,7 +202,9 @@ void DetailScreen::build(std::string_view focusId) {
         startOver.id = std::string(kStartOverId);
         startOver.text = std::string(strings::kStartOver);
         startOver.focusable = true;
-        startOver.style.width = AxisSize{220};
+        startOver.style.centered = true;
+        startOver.style.decoration = Decoration::Action;
+        startOver.style.width = AxisSize{theme::typeScale(220)};
         startOver.style.height = AxisSize{kActionHeight};
         startOver.style.text = theme::roleStyle(TextRole::Control, 28);
         actions.children.push_back(std::move(startOver));
@@ -221,6 +238,7 @@ void DetailScreen::build(std::string_view focusId) {
             section.children.push_back(
                 label("detail-probe-chapters", trackCount(probe.chapterCount, "chapter"),
                       kLineHeight));
+        section.style.height = AxisSize{int(section.children.size())*(theme::typeScale(kLineHeight)+4)};
         root_.children.push_back(std::move(section));
     }
 
@@ -228,6 +246,7 @@ void DetailScreen::build(std::string_view focusId) {
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
     versions.style.gap = 8;
+    versions.style.width = AxisSize{1240};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
@@ -237,7 +256,22 @@ void DetailScreen::build(std::string_view focusId) {
         const auto stableRowId = [this](int index) {
             return VersionPicker::rowIdFor(picker_.rows()[index].id);
         };
-        for (int i = 0; i < static_cast<int>(picker_.rows().size()); ++i) {
+        // Fit complete rows between the action area and the persistent
+        // status line. Scroll by identity before attempting focus restore.
+        int room = 1080 - kTopPadding - theme::typeScale(28+kLineHeight) - 72;
+        for (const auto& child : root_.children)
+            room -= child.style.height.px.value_or(0) + kSectionGap;
+        const int count = int(picker_.rows().size());
+        const int visible = std::max(1,room / 64);
+        int target = canPlay ? 0 : picker_.nextSelectable(-1,1).value_or(0);
+        for (int i=0; i<count; ++i)
+            if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
+        versionStart_ = std::clamp(versionStart_, std::max(0,target-visible+1),target);
+        versionStart_ = std::min(versionStart_, std::max(0,count-visible));
+        if (count > visible)
+            versions.children.front().text += "   " + std::to_string(versionStart_+1) +
+                "–" + std::to_string(std::min(count,versionStart_+visible)) + " of " + std::to_string(count);
+        for (int i = versionStart_; i < std::min(count,versionStart_+visible); ++i) {
             const std::string id = stableRowId(i);
             if (picker_.rows()[i].available) {
                 graph_.landingOrder.push_back(id);
@@ -331,6 +365,16 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                                         : key == RemoteKey::Down  ? Direction::Down
                                         : key == RemoteKey::Left  ? Direction::Left
                                                                   : Direction::Right;
+            const auto link = graph_.neighbors.find(focus_.focusedId());
+            if (link != graph_.neighbors.end() &&
+                (direction == Direction::Up || direction == Direction::Down)) {
+                const auto target = direction == Direction::Up ? link->second.up : link->second.down;
+                if (!target.empty() && !findElement(root_,target)) {
+                    build(target);
+                    animator_.retarget(focus_.focusedId(),now);
+                    return {};
+                }
+            }
             if (!focus_.move(root_, graph_, direction)) return {};
             animator_.retarget(focus_.focusedId(), now);
             return {};

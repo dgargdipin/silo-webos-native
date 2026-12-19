@@ -56,7 +56,12 @@ AudioCandidate makeCandidate(const StreamInfo& stream) {
     return candidate;
 }
 
-bool programmeEligible(const StreamInfo& stream) { return stream.role == StreamRole::Main; }
+bool programmeEligible(const StreamInfo& stream) {
+    if (stream.role != StreamRole::Main || stream.commentary) return false;
+    std::string label = stream.title;
+    std::transform(label.begin(),label.end(),label.begin(),[](unsigned char c) { return std::tolower(c); });
+    return label.find("commentary") == std::string::npos;
+}
 
 const char* firstCodecName(const std::vector<const StreamInfo*>& audios) {
     return audios.empty() ? "" : audios.front()->codecName.c_str();
@@ -264,7 +269,7 @@ RoutePlan planPlaybackRoute(const std::vector<StreamInfo>& streams, int64_t dura
     // would be a fidelity decision, so the viewer chooses.
     const std::string refusal =
         ": " + (preferredRoute.reason.empty() ? preferred->codecName : preferredRoute.reason);
-    if (alternativeSupported(false)) {
+    if (alternativeSupported(true)) {
         plan.disposition = RouteDisposition::AudioChoiceRequired;
         plan.error = "audio track choice required: " + preferred->codecName + refusal;
     } else {
@@ -403,6 +408,7 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     snap_.hdr.sourceMetadata = hdrMetadataObserved(route_.hdr);
     snap_.hdr.declarationSubmitted = !hdrPayload.empty();
     std::string loadError;
+    loadErrorBase_ = pipe_.stats().errors;
     if (!pipe_.load(load, loadError)) {
         error = "pipeline load failed: " + loadError;
         fail(error);
@@ -642,7 +648,7 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
                     out.attempt = FeedAttempt::Refused;
                     ++snap_.refused;
                 } else {
-                    fail("pipeline refused a packet");
+                    // Settle outside the pump so a reload cannot invalidate its head.
                     out.attempt = FeedAttempt::Failed;
                 }
             }
@@ -652,7 +658,7 @@ void PlaybackCore::feedQueues(int64_t nowNs) {
             return out;
         });
     if (r.failed) {
-        if (snap_.state != CoreState::Failed) fail("pipeline feed failed");
+        if (snap_.state != CoreState::Failed) audioSwitchFailure("pipeline refused a packet");
     }
 }
 
@@ -705,7 +711,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
                            (st.lastError.empty() ? std::string() : ": " + st.lastError));
         return;
     }
-    if (st.errors > 0 && !st.lastError.empty()) {
+    if (st.errors > loadErrorBase_ && !st.lastError.empty()) {
         audioSwitchFailure("pipeline error: " + st.lastError);
         return;
     }
@@ -733,7 +739,8 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             regressing_ = false;
             const bool inFile = presentationInFile(st.presentationPtsNs);
             if (!inFile) ++snap_.presentationOutOfFile;
-            if (!awaitingLanding_ && snap_.state != CoreState::Loading && inFile) {
+            if (!awaitingLanding_ && snap_.state != CoreState::Loading && inFile &&
+                transportObserved(st) && st.generation == snap_.segment) {
                 snap_.hasVerifiedPosition = true;
                 snap_.verifiedPositionNs = st.presentationPtsNs;
             }
@@ -765,6 +772,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
         // equality here.
         const bool moved =
             !landingBaselineValid_ ||
+            (landingBaselineNs_ < landingTargetNs_ && delta >= 0 && delta <= 100'000'000) ||
             distanceTo(st.presentationPtsNs, landingTargetNs_) <
                 distanceTo(landingBaselineNs_, landingTargetNs_);
         if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs &&
@@ -941,6 +949,11 @@ void PlaybackCore::pumpMedia(int64_t nowNs) {
     audioTail_ = videoQ_.empty() && (!pending_ || pending_->kind == StreamKind::Audio) &&
                  havePresentation_ &&
                  (!hasFedVideoPts_ || lastPresentationNs_ >= lastFedVideoPtsNs_);
+    // Pace decoder preroll from the requested time. A distant preceding
+    // keyframe must not exhaust the feed horizon before the target picture.
+    // This scheduler clock never supplies presentation evidence.
+    if (awaitingLanding_ && landingTargetNs_ > 0)
+        sched_.onPresentation(landingTargetNs_);
     sched_.setAudioTail(audioTail_);
     feedQueues(nowNs);
     if (tailProgressed_) {
@@ -1071,6 +1084,9 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     snap_.bufferedAudioBytes = audioQ_.bytes();
 
     const size_t target = videoQ_.limits().targetBytes;
+    // The packet cap may bind long before the byte goal for low-bitrate video.
+    const bool ready = !videoQ_.empty() &&
+        (!laneHasRoom(videoQ_) || (target && videoQ_.bytes() >= target));
     const size_t lowWater = videoLowWaterBytes();
     if (target > 0 && videoQ_.bytes() >= lowWater) cushionEstablished_ = true;
     // The same fact measured where it actually degrades: a lead that reached
@@ -1090,7 +1106,7 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
             // A seek invalidated the old goal: only this segment's own bytes (or
             // its verified end) can reopen a transport this layer paused.
             if (mediaEndIngested() ||
-                (target > 0 && videoQ_.bytes() >= target && videoQ_.bytes() > 0)) {
+                ready) {
                 resumeFromHold(nowNs);
             } else if (nowNs - holdSinceNs_ > cfg_.holdBudgetNs) {
                 holdTimedOut();
@@ -1141,7 +1157,7 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
             resumeFromHold(nowNs);
             return;
         }
-        if (target > 0 && videoQ_.bytes() >= target && videoQ_.bytes() > holdGoalBaseBytes_) {
+        if (ready && (!laneHasRoom(videoQ_) || videoQ_.bytes() > holdGoalBaseBytes_)) {
             resumeFromHold(nowNs);
             return;
         }
@@ -1156,7 +1172,7 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     // it is genuinely exhausted (at or below the 1/8 target low-water mark),
     // never for a brief dip that still has cushion left or a verified tail.
     const bool leadStarved = leadKnown && leadMs <= cfg_.starvedLeadMs;
-    const bool queueStarved = target > 0 && videoQ_.bytes() <= lowWater;
+    const bool queueStarved = !leadKnown && target > 0 && videoQ_.bytes() <= lowWater;
     if (snap_.state == CoreState::Playing && snap_.firstFrameSeen &&
         !audioSwitch_.active && !awaitingLanding_ && cushionEstablished_ &&
         !mediaEndIngested() && (leadStarved || queueStarved)) {
@@ -1247,6 +1263,7 @@ bool PlaybackCore::loadAudioRoute(const AudioRoute& audio, int streamIndex, int6
     fenceQueuedMedia();
 
     std::string loadError;
+    loadErrorBase_ = pipe_.stats().errors;
     if (!pipe_.load(loadSpecFor(audio, resumeNs), loadError)) {
         error = "pipeline load failed: " + loadError;
         return false;
@@ -1260,6 +1277,9 @@ bool PlaybackCore::loadAudioRoute(const AudioRoute& audio, int streamIndex, int6
     // attempt: the fence, the tail, the EOS and the presentation of the retired
     // pipeline's segment do not survive it.
     snap_.segment = pipe_.stats().generation;
+    snap_.hasPresentation = false;
+    snap_.playingObserved = false;
+    snap_.playAccepted = false;
     producerSetupAcknowledged_ = false;
     setupTargetNs_ = resumeNs;
     awaitingLanding_ = false;
@@ -1451,7 +1471,7 @@ void PlaybackCore::serviceAudioSwitch() {
     // fresh presentation from the new segment inside the landing tolerance.
     // Any one of them alone proves nothing.
     if (audioSwitch_.prepareAcked && audioSwitch_.window.qualifyingAccepted() &&
-        snap_.hasLanding) {
+        snap_.hasLanding && transportObserved(pipe_.stats())) {
         audioSwitch_.window.settle();
         audioSwitch_.active = false;
         // Proven by its own evidence: only now does the committed route move, to
@@ -1495,6 +1515,7 @@ bool PlaybackCore::pause(std::string& error) {
         return false;
     }
     endHold();
+    if (audioSwitch_.active) audioSwitch_.paused = true;
     snap_.state = CoreState::Paused;
     return true;
 }
@@ -1515,6 +1536,7 @@ bool PlaybackCore::resume(std::string& error) {
     // An accepted resume reopens feeding, but it is not transport observation:
     // stay pending (Loading -> SessionPhase::Starting) until a genuine PLAYING
     // callback arrives after this point.
+    if (audioSwitch_.active) audioSwitch_.paused = false;
     resumeTransportBase_ = transport;
     resumePending_ = true;
     snap_.state = CoreState::Loading;

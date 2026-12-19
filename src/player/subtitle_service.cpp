@@ -728,6 +728,14 @@ struct SubtitleService::Impl {
                 std::lock_guard<std::mutex> lock(mutex);
                 ++packetsDecoded;
             }
+            // Rotate before accepting the next cue. A flush after insertion
+            // used to drop the very first line of every new history window.
+            const auto makeRoom = [&] {
+                if (cueCount.load(std::memory_order_relaxed) >= cfg.maxCues) {
+                    compositor.flush();
+                    cueCount.store(0, std::memory_order_relaxed);
+                }
+            };
             for (const SubtitleTextChunk& chunk : decoded.text) {
                 if (chunk.ass.size() > cfg.maxChunkBytes) {
                     publishError(SubtitleError::Oversized,
@@ -736,6 +744,7 @@ struct SubtitleService::Impl {
                 }
                 SubtitleError error = SubtitleError::None;
                 std::string detail;
+                makeRoom();
                 if (!compositor.addTextChunk(chunk, error, detail)) {
                     // A styled cue this build cannot render is a visible error,
                     // never silently plain: libass owns the presentation.
@@ -748,6 +757,7 @@ struct SubtitleService::Impl {
             for (const SubtitleBitmapRect& rect : decoded.bitmaps) {
                 SubtitleError error = SubtitleError::None;
                 std::string detail;
+                makeRoom();
                 if (!compositor.addBitmapCue(rect, error, detail)) {
                     publishError(error, detail);
                     continue;
@@ -755,12 +765,7 @@ struct SubtitleService::Impl {
                 cueCount.fetch_add(1, std::memory_order_relaxed);
                 cuesDirty = true;
             }
-            if (cueCount.load(std::memory_order_relaxed) > cfg.maxCues) {
-                // Bounded history: a stream that never signals a clear must not
-                // grow the cue set without limit.
-                compositor.flush();
-                cueCount.store(0, std::memory_order_relaxed);
-            }
+
         }
     }
 

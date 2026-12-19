@@ -56,7 +56,11 @@ struct TextStyle {
     bool operator==(const TextStyle&) const = default;
 };
 
+enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel };
 struct Style {
+    Decoration decoration = Decoration::Plain;
+    std::string artwork; // private Ether image ticket, excluded from debug projections
+    bool centered = false;
     Flow flow = Flow::Column;
     AxisSize width, height;
     Insets padding;

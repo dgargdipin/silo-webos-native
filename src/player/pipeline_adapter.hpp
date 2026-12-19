@@ -234,6 +234,9 @@ struct PipelineStats {
     StartupTrace startup;   // ordered startup facts of the current attempt
     bool loaded = false;
     bool startupFailed = false; // Play() was rejected for this Load
+    // A resume accepted after Pause can precede the PAUSED callback.
+    // Only the matching later PLAYING observation may reconcile that race.
+    bool resumeAccepted = false;
     bool playAccepted = false;  // Play() itself succeeded for this Load
     bool playingObserved = false; // a PLAYING callback was seen (independent of Play())
     // Genuine PLAYING callbacks, cumulative. A resume baselines this count and
@@ -284,6 +287,7 @@ inline void publishFeedReadiness(PipelineStats& stats) {
 // Load, a refusal is terminal.
 inline void onInitialPlayReturn(PipelineStats& stats, bool accepted) {
     stats.playAccepted = accepted;
+    stats.resumeAccepted = false;
     stats.startupFailed = !accepted;
     stats.initialPlayPending = false;
     stats.transportAllowsFeed = accepted;
@@ -292,15 +296,18 @@ inline void onInitialPlayReturn(PipelineStats& stats, bool accepted) {
 // A resume Play ABI call returned: only its acceptance reopens a paused
 // transport.
 inline void onResumePlayReturn(PipelineStats& stats, bool accepted) {
+    stats.resumeAccepted = accepted;
     stats.playAccepted = accepted;
     stats.transportAllowsFeed = accepted;
     publishFeedReadiness(stats);
 }
 inline void onTransportPause(PipelineStats& stats) {
+    stats.resumeAccepted = false;
     stats.transportAllowsFeed = false;
     publishFeedReadiness(stats);
 }
 inline void onTransportTeardown(PipelineStats& stats) {
+    stats.resumeAccepted = false;
     stats.transportAllowsFeed = false;
     publishFeedReadiness(stats);
 }
