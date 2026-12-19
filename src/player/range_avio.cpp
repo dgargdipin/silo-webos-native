@@ -74,6 +74,8 @@ constexpr size_t kRollingWindows = 8;
 struct ResponseMeta {
     int status = 0;
     std::string contentRange;
+    bool contentRangeSeen = false;
+    bool repeatedContentRange = false;
     std::string etag;
     bool etagSeen = false;
     bool conflictingEtag = false;
@@ -231,8 +233,13 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
         while (!v.empty() && v.front() == ' ') v.erase(v.begin());
         return v;
     };
-    if (low.rfind("content-range:", 0) == 0) hs->contentRange = value("content-range:");
-    else if (low.rfind("etag:", 0) == 0) {
+    if (low.rfind("content-range:", 0) == 0) {
+        // Content-Range is a singleton; reject duplicates even if identical.
+        // A later field must never replace the byte mapping of the first.
+        if (hs->contentRangeSeen) hs->repeatedContentRange = true;
+        else hs->contentRange = value("content-range:");
+        hs->contentRangeSeen = true;
+    } else if (low.rfind("etag:", 0) == 0) {
         const auto tag = value("etag:");
         if (hs->etagSeen && hs->etag != tag) hs->conflictingEtag = true;
         hs->etagSeen = true;
@@ -690,6 +697,13 @@ static FetchOutcome fetch(CURL*& handle, const FetchOptions& opts,
     if (meta.conflictingEtag && http == 206) {
         detail = "resource changed: conflicting ETag headers";
         return FetchOutcome::TerminalTransport;
+    }
+    // Shared by primary, auxiliary and grant-renewal probe transfers.
+    if (meta.repeatedContentRange && http == 206) {
+        detail = opts.hasGrant
+                     ? "STRICT_GRANT_RANGE_REFUSED: repeated Content-Range in partial response"
+                     : "repeated Content-Range in partial response";
+        return FetchOutcome::Refused;
     }
     if (meta.status == 200 || http == 200) {
         detail = opts.hasGrant
