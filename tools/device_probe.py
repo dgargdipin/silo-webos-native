@@ -12,10 +12,12 @@ check names the observation that would make it pass. A step that observes
 nothing is a failure, not a pass - "the state did not change" is never success.
 """
 import json
+import math
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 BASE = "http://192.168.1.13:9999"
@@ -408,13 +410,75 @@ def scenario_home(gate):
     return gate
 
 
-def scenario_perf(gate):
-    try:
-        status, ack = call("/metrics/start", "POST", {})
-    except urllib.error.HTTPError as exc:
-        gate.check("a measurement window can be started", False, {"status": exc.code})
+def fresh_frame_measurement(report, run, since_frame):
+    """Use only a wholly fresh rolling window, not boot-lifetime histograms."""
+    if (not isinstance(report, dict) or report.get("schemaVersion") != 1 or
+            report.get("run") != run):
+        return None
+    window = report.get("rolling")
+    if not isinstance(window, dict):
+        return None
+    start, end = window.get("startFrame"), window.get("endFrame")
+    if type(start) is not int or type(end) is not int or not since_frame < start < end:
+        return None
+    scenes = {}
+    reported_scenes = window.get("scenes")
+    if not isinstance(reported_scenes, dict):
+        return None
+    for name, scene in reported_scenes.items():
+        metrics = scene.get("metrics") if isinstance(scene, dict) else None
+        interval = metrics.get("frameInterval") if isinstance(metrics, dict) else None
+        count = interval.get("count") if isinstance(interval, dict) else None
+        if type(count) is not int or count < 2:
+            continue
+        values = [interval.get(k) for k in ("p50Ms", "p95Ms", "p99Ms", "maxMs")]
+        if not all(type(v) in (int, float) and math.isfinite(v) and v >= 0 for v in values):
+            continue
+        if values != sorted(values):
+            continue
+        scenes[name] = {
+            "frames": scene.get("frames"),
+            "frameInterval": interval,
+            "overBudgetFrames": scene.get("overBudgetFrames"),
+            "droppedSamples": scene.get("droppedSamples"),
+        }
+    if not scenes:
+        return None
+    return {"run": run, "startFrame": start, "endFrame": end,
+            "budgetMs": report.get("budgetMs"), "scenes": scenes}
+
+
+def scenario_perf(gate, *, timeout=15, base=None):
+    first = (player(state(base)).get("frameBudget") or {})
+    run, since_frame = first.get("run"), first.get("endFrame")
+    valid = isinstance(run, str) and bool(run) and type(since_frame) is int
+    gate.check("the running app exposes a named frame-budget run", valid,
+               {"run": run, "endFrame": since_frame})
+    if not valid:
         return gate
-    gate.check("a measurement window can be started", status == 202 and bool(ack.get("id")), ack)
+    path = "/frame-budget?" + urllib.parse.urlencode({"run": run})
+    deadline = time.monotonic() + timeout
+    last = {}
+    while time.monotonic() < deadline:
+        try:
+            status, last = call(path, base=base)
+        except (OSError, ValueError) as exc:
+            gate.check("the matching frame-budget run is readable", False, str(exc))
+            return gate
+        reported_run = last.get("run") if isinstance(last, dict) else None
+        if status != 200 or reported_run != run:
+            gate.check("the matching frame-budget run is readable", False,
+                       {"status": status, "run": reported_run})
+            return gate
+        measured = fresh_frame_measurement(last, run, since_frame)
+        if measured is not None:
+            gate.check("fresh scene frame-interval samples were observed", True, measured)
+            gate.note(step="interpretation", scope="frame interval, not key-to-photon latency",
+                      thresholdEnforced=False)
+            return gate
+        time.sleep(0.25)
+    gate.check("fresh scene frame-interval samples were observed", False,
+               {"run": run, "baselineFrame": since_frame, "lastFrame": last.get("endFrame")})
     return gate
 
 
@@ -534,7 +598,7 @@ def main():
     gate = Gate()
     if require_build(gate, expect_commit=expected) is None:
         return gate.verdict()
-    if name == "home":
+    if name in ("home", "perf"):
         SCENARIOS[name](gate)
     else:
         SCENARIOS[name](gate, RANGE + "/" + args[1] if len(args) > 1 else RANGE + "/spike-clear.mkv")

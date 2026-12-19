@@ -46,5 +46,50 @@ class BuildPreflight(unittest.TestCase):
             self.assertEqual(device_probe.main(), 1)
 
 
+class PerformanceEvidence(unittest.TestCase):
+    @staticmethod
+    def report(run='boot-a', start=101, interval=True):
+        return {
+            'schemaVersion': 1,
+            'run': run,
+            'budgetMs': 16.6,
+            'endFrame': 160,
+            'rolling': {'startFrame': start, 'endFrame': 160, 'scenes': {'home': {
+                'frames': 60, 'droppedSamples': 0, 'overBudgetFrames': 3,
+                'metrics': {'frameInterval': {
+                    'count': 59, 'p50Ms': 16.6, 'p95Ms': 17, 'p99Ms': 21, 'maxMs': 24,
+                } if interval else None},
+            }}},
+        }
+
+    def test_only_a_wholly_new_measured_window_qualifies(self):
+        self.assertIsNotNone(device_probe.fresh_frame_measurement(self.report(), 'boot-a', 100))
+        for report in (self.report(run='boot-b'), self.report(start=99),
+                       self.report(interval=False)):
+            self.assertIsNone(device_probe.fresh_frame_measurement(report, 'boot-a', 100))
+
+    def test_perf_reads_the_matching_run_and_reports_observations(self):
+        gate = device_probe.Gate()
+        start = {'player': {'frameBudget': {'run': 'boot-a', 'endFrame': 100}}}
+        with patch.object(device_probe, 'state', return_value=start), \
+                patch.object(device_probe, 'call', return_value=(200, self.report())) as call, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            device_probe.scenario_perf(gate)
+            self.assertEqual(gate.verdict(), 0)
+            self.assertIn('"thresholdEnforced": false', out.getvalue())
+        call.assert_called_once_with('/frame-budget?run=boot-a', base=None)
+
+    def test_frozen_run_cannot_qualify(self):
+        gate = device_probe.Gate()
+        start = {'player': {'frameBudget': {'run': 'boot-a', 'endFrame': 100}}}
+        with patch.object(device_probe, 'state', return_value=start), \
+                patch.object(device_probe, 'call', return_value=(200, self.report(start=50))), \
+                patch.object(device_probe.time, 'monotonic', side_effect=[0, 1, 16]), \
+                patch.object(device_probe.time, 'sleep'), \
+                contextlib.redirect_stdout(io.StringIO()):
+            device_probe.scenario_perf(gate)
+            self.assertEqual(gate.verdict(), 1)
+
+
 if __name__ == '__main__':
     unittest.main()
