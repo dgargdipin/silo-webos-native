@@ -141,6 +141,8 @@ struct MediaVersion {
     int64_t durationSeconds = 0;
     int64_t fileSize = 0;
     int bitrateKbps = 0;
+    bool placeholder = false; // unresolved logical slot; no concrete release bound
+    bool autoSlot = false;    // unresolved Auto slot; play through selection "auto"
 };
 
 // GET /api/v2/catalog/items/{id} (and /api/v2/watch/{id}).

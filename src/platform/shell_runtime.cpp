@@ -1428,27 +1428,38 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 !detail->title.empty())
                 out.model.title = detail->title;
             int availableExplicit = 0;
+            bool hasAutoRow = false;
             for (const ether::MediaVersion& v : detail->versions) {
                 ui::DetailVersion version;
                 version.row.id = "ether:" + selector.itemId + ":" + v.fileId;
                 version.row.label = catalogueVersionLabel(v);
-                if (!ether::isExplicitFileOffer(v.fileId)) {
+                if (v.autoSlot) {
+                    version.row.id = "ether:auto";
+                    version.row.label = "Auto (Ether chooses one release)";
+                    version.row.available = true;
+                    version.row.reason.clear();
+                    hasAutoRow = true;
+                } else if (v.placeholder || !ether::isExplicitFileOffer(v.fileId)) {
                     version.row.available = false;
-                    version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
-                                             ? "ether_auto_placeholder_rejected"
-                                             : "ether_explicit_offer_required";
+                    version.row.reason = v.placeholder
+                                             ? "ether_version_slot_unresolved"
+                                             : (ether::isAutoPlaceholderFileId(v.fileId)
+                                                    ? "ether_auto_placeholder_rejected"
+                                                    : "ether_explicit_offer_required");
                 } else {
                     version.row.available = true;
                     version.row.reason.clear();
                     ++availableExplicit;
                 }
                 out.model.versions.push_back(std::move(version));
-                out.etherFileIds.push_back(v.fileId);
+                out.etherFileIds.push_back(v.autoSlot ? std::string{} : v.fileId);
                 if (out.model.versions.back().row.available &&
-                    out.model.preferredVersionId.empty())
+                    !v.autoSlot && out.model.preferredVersionId.empty())
                     out.model.preferredVersionId = out.model.versions.back().row.id;
             }
-            if (availableExplicit > 1) {
+            if (hasAutoRow && out.model.preferredVersionId.empty())
+                out.model.preferredVersionId = "ether:auto";
+            if (availableExplicit > 1 && !hasAutoRow) {
                 ui::DetailVersion autoVersion;
                 autoVersion.row.id = "ether:auto";
                 autoVersion.row.label = "Auto (Ether chooses one release)";
@@ -1745,30 +1756,41 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             }
             if (grantsSupported) {
                 int availableExplicit = 0;
+                bool hasAutoRow = false;
                 for (const ether::MediaVersion& v : detail->versions) {
                     ui::DetailVersion version;
                     version.row.id = "ether:" + itemId + ":" + v.fileId;
                     version.row.label = catalogueVersionLabel(v);
-                    if (!ether::isExplicitFileOffer(v.fileId)) {
+                    if (v.autoSlot) {
+                        version.row.id = "ether:auto";
+                        version.row.label = "Auto (Ether chooses one release)";
+                        version.row.available = true;
+                        version.row.reason.clear();
+                        hasAutoRow = true;
+                    } else if (v.placeholder || !ether::isExplicitFileOffer(v.fileId)) {
                         version.row.available = false;
-                        version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
-                                                 ? "ether_auto_placeholder_rejected"
-                                                 : "ether_explicit_offer_required";
+                        version.row.reason = v.placeholder
+                                                 ? "ether_version_slot_unresolved"
+                                                 : (ether::isAutoPlaceholderFileId(v.fileId)
+                                                        ? "ether_auto_placeholder_rejected"
+                                                        : "ether_explicit_offer_required");
                     } else {
                         version.row.available = true;
                         version.row.reason.clear();
                         ++availableExplicit;
                     }
                     out.model.versions.push_back(std::move(version));
-                    out.etherFileIds.push_back(v.fileId);
+                    out.etherFileIds.push_back(v.autoSlot ? std::string{} : v.fileId);
                     if (out.model.versions.back().row.available &&
-                        out.model.preferredVersionId.empty())
+                        !v.autoSlot && out.model.preferredVersionId.empty())
                         out.model.preferredVersionId = out.model.versions.back().row.id;
                 }
+                if (hasAutoRow && out.model.preferredVersionId.empty())
+                    out.model.preferredVersionId = "ether:auto";
                 // Auto is an explicit chooser row only when more than one
                 // concrete playable version exists. Explicit rows stay exact;
                 // Auto is never used to silently substitute another release.
-                if (availableExplicit > 1) {
+                if (availableExplicit > 1 && !hasAutoRow) {
                     ui::DetailVersion autoVersion;
                     autoVersion.row.id = "ether:auto";
                     autoVersion.row.label = "Auto (Ether chooses one release)";

@@ -561,6 +561,8 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
                     version.durationSeconds = static_cast<int64_t>(optDouble(r, entry, "duration"));
                     version.fileSize = static_cast<int64_t>(optDouble(r, entry, "file_size"));
                     version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
+                    version.placeholder = optBool(r, entry, "placeholder");
+                    version.autoSlot = optBool(r, entry, "auto_slot");
                     if (r.failed()) break;
                     out.versions.push_back(std::move(version));
                 }
