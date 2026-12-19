@@ -128,6 +128,27 @@ Rgb elementFill(const Element& e, bool focused) {
     return focused ? theme::buttonFocused() : theme::button();
 }
 
+std::string_view editableViewport(const TextEngine& engine, const Element& e,
+                                  int maxWidth, int px) {
+    std::string_view content = e.text;
+    if (e.id != "text-entry-value" && e.id != "search-query") return content;
+    const auto caret = content.rfind('|');
+    if (caret == content.npos) return content;
+    auto start = caret;
+    int remaining = maxWidth - engine.glyphAdvance('|', px);
+    if (caret + 1 < content.size()) remaining -= 2 * px;
+    while (start > 0) {
+        auto previous = start - 1;
+        while (previous && (content[previous] & 0xc0) == 0x80) --previous;
+        auto offset = previous;
+        remaining -= engine.glyphAdvance(nextUtf8(content, offset), px);
+        if (remaining < 0) break;
+        start = previous;
+    }
+    content.remove_prefix(start);
+    return content;
+}
+
 void appendEngineText(TextPainter& text, std::vector<PaintRect>& paint, const Element& e,
                       Rect box, Rect ancestorClip, Rgb color) {
     if (e.text.empty() || e.style.text.hidden) return;
@@ -140,7 +161,8 @@ void appendEngineText(TextPainter& text, std::vector<PaintRect>& paint, const El
     const TextStyle& ts = e.style.text;
     const TextMetrics m = text.engine->metrics(px);
     const std::vector<std::string> lines =
-        layoutTextLines(*text.engine, e.text, px, maxWidth, ts.wrap, ts.ellipsis,
+        layoutTextLines(*text.engine, editableViewport(*text.engine, e, maxWidth, px),
+                        px, maxWidth, ts.wrap, ts.ellipsis,
                         textLineLimit(box.h, m.lineHeight, ts.maxLines));
     if (lines.empty()) return;
     std::string joined;
@@ -313,26 +335,9 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     // Non-wrapped labels (the common case) are laid out directly from the
     // source bytes without building temporary strings or per-frame vectors, so
     // a warm frame performs no heap allocation for text layout.
-    std::string_view content = e.text;
     // Scroll a long editable line with its caret. Keep the underlying value
-    // intact for edits and leave room for a couple of following characters.
-    if (e.id == "text-entry-value") {
-        const auto caret = content.rfind('|');
-        if (caret != content.npos) {
-            auto start = caret;
-            int available = maxWidth - engine.glyphAdvance('|', px);
-            if (caret + 1 < content.size()) available -= 2 * px;
-            while (start > 0) {
-                auto previous = start - 1;
-                while (previous && (content[previous] & 0xc0) == 0x80) --previous;
-                auto offset = previous;
-                available -= engine.glyphAdvance(nextUtf8(content, offset), px);
-                if (available < 0) break;
-                start = previous;
-            }
-            content.remove_prefix(start);
-        }
-    }
+    // intact for edits; this is the same viewport as the software painter.
+    const std::string_view content = editableViewport(engine, e, maxWidth, px);
     int lineCount = 1;
     for (char c : content)
         if (c == '\n') ++lineCount;

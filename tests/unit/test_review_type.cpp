@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <string>
@@ -18,11 +19,13 @@
 #include "media/json_store.hpp"
 #include "media/library_store.hpp"
 #include "platform/shell_runtime.hpp"
+#include "ui/detail_screen.hpp"
 #include "ui/display_store.hpp"
 #include "ui/exit_confirm.hpp"
 #include "ui/glyph_atlas.hpp"
 #include "ui/home_screen.hpp"
 #include "ui/layout.hpp"
+#include "ui/search_screen.hpp"
 #include "ui/shell.hpp"
 #include "ui/shell_paint.hpp"
 #include "ui/theme.hpp"
@@ -102,6 +105,44 @@ ui::HomeCard card(std::string id, std::string title, std::optional<float> progre
     c.progressFraction = progress;
     c.badge = std::move(badge);
     return c;
+}
+
+void checkLabelInkIsSeparated(const ui::Element& root, const ui::TextEngine& engine,
+                              std::initializer_list<std::string> ids,
+                              std::string_view focused = {}) {
+    std::vector<std::pair<std::string, ui::Rect>> taken;
+    for (const auto& id : ids) {
+        CAPTURE(id);
+        const auto* node = ui::findElement(root, id);
+        REQUIRE(node != nullptr);
+        REQUIRE(node->visible);
+        REQUIRE_FALSE(node->style.text.hidden);
+        // Measure this label with the actual glyph painter and its solved
+        // clip, but without recursively attributing its children's ink to it.
+        ui::Element label = *node;
+        label.children.clear();
+        auto occupied = std::optional<ui::Rect>{};
+        for (const auto& glyph : paintQuads(label, engine, focused)) {
+            const auto ink = ui::intersect(glyph.dest, glyph.clip);
+            if (ink.w <= 0 || ink.h <= 0) continue;
+            if (!occupied) {
+                occupied = ink;
+                continue;
+            }
+            const auto prev = *occupied;
+            const int x = std::min(prev.x, ink.x), y = std::min(prev.y, ink.y);
+            const int right = std::max(prev.x + prev.w, ink.x + ink.w);
+            const int bottom = std::max(prev.y + prev.h, ink.y + ink.h);
+            occupied = ui::Rect{x, y, right - x, bottom - y};
+        }
+        REQUIRE(occupied.has_value()); // an accidentally hidden label cannot pass
+        for (const auto& [otherId, bounds] : taken) {
+            CAPTURE(otherId);
+            const auto overlap = ui::intersect(*occupied, bounds);
+            CHECK((overlap.w == 0 || overlap.h == 0));
+        }
+        taken.emplace_back(id, *occupied);
+    }
 }
 
 } // namespace
@@ -650,6 +691,83 @@ TEST_CASE("m4 no-art Home paints the title once and keeps labels/status from ove
         CHECK(vis == layer.dest);
         const ui::Rect inSlot = ui::intersect(layer.dest, slot->rect);
         CHECK(inSlot.w * inSlot.h == 0);
+    }
+}
+
+TEST_CASE("full editorial labels stay separated through Home, Detail and Versions") {
+    ThemeGuard theme;
+    FontEngine font;
+    const std::string longTitle =
+        "The Extraordinary Journey Through the Forgotten Valleys of the Northern Mountains";
+    const std::string synopsis =
+        "A young cartographer sets out to find the last pass through the mountains. "
+        "Her crew must decide which warnings to trust as their old charts fail.";
+    for (const bool large : {false, true}) {
+        CAPTURE(large);
+        ui::theme::setDisplaySettings({
+            .textSize = large ? ui::theme::TextSizePreset::Large
+                              : ui::theme::TextSizePreset::Normal,
+            .contrast = large ? ui::theme::ContrastPreset::High
+                              : ui::theme::ContrastPreset::Normal,
+            .reducedMotion = large});
+        ui::HomeModel home;
+        auto first = card("first", longTitle, 0.31f);
+        first.overview = synopsis;
+        first.positionSeconds = 1800;
+        first.durationSeconds = 6000;
+        home.continueWatching = {first, card("second", "Further Adventures Beyond the Last City")};
+        home.etherStatus = "Ether: offline";
+        ui::HomeScreen homeScreen(home, {});
+        checkLabelInkIsSeparated(homeScreen.root(), font.engine,
+            {"home-ether-status", "home-marquee-eyebrow", "home-marquee-title",
+             "home-marquee-meta", "home-marquee-synopsis", "home-cw-0-title",
+             "home-cw-0-subtitle", "home-cw-1-title"}, homeScreen.focusedId());
+
+        ui::DetailModel detail;
+        detail.title = longTitle;
+        detail.overview = synopsis;
+        detail.checkpointNs = 1800'000'000'000LL;
+        detail.progressFraction = 0.31f;
+        detail.versions = {{ui::VersionRow{"v1", "Director's Cut with all opening scenes", true, {}}, {}},
+                           {ui::VersionRow{"v2", "Theatrical Cut for international release", true, {}}, {}}};
+        detail.preferredVersionId = "v1";
+        ui::DetailScreen detailScreen(detail, {});
+        checkLabelInkIsSeparated(detailScreen.root(), font.engine,
+            {"detail-title", "detail-overview", "detail-resume", "detail-play",
+             "detail-start-over", "detail-versions"}, detailScreen.focusedId());
+        detailScreen.openVersions({});
+        checkLabelInkIsSeparated(detailScreen.root(), font.engine,
+            {"detail-versions-title", "detail-title", "versions-back", "versions-count",
+             ui::VersionPicker::rowIdFor("v1"), ui::VersionPicker::rowIdFor("v2")},
+            detailScreen.focusedId());
+    }
+}
+
+TEST_CASE("Search keeps the edit caret and newest character visible on a long line") {
+    ThemeGuard theme;
+    FontEngine font;
+    const std::string value = std::string(45, 'a') + "Z";
+    for (const bool large : {false, true}) {
+        CAPTURE(large);
+        ui::theme::setDisplaySettings({.textSize = large ? ui::theme::TextSizePreset::Large
+                                                         : ui::theme::TextSizePreset::Normal});
+        ui::SearchScreen search({}, {});
+        std::string error;
+        REQUIRE(search.commitText(value, error));
+        REQUIRE(search.query() == value);
+        const auto* query = ui::findElement(search.root(), "search-query");
+        REQUIRE(query != nullptr);
+        const int px = ui::theme::typeScale(query->style.text.basePx);
+        REQUIRE(ui::measureTextWidth(font.engine, query->text, px) > query->rect.w);
+        const auto glyphs = paintQuads(*query, font.engine);
+        for (const auto cp : {U'Z', U'|'}) {
+            const auto* glyph = font.engine.glyph(cp, px);
+            REQUIRE(glyph != nullptr);
+            const ui::Rect source{glyph->x, glyph->y, glyph->w, glyph->h};
+            CHECK(std::any_of(glyphs.begin(), glyphs.end(), [&source](const auto& q) {
+                return q.source == source && ui::intersect(q.dest, q.clip) == q.dest;
+            }));
+        }
     }
 }
 

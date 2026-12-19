@@ -16,6 +16,7 @@ TITLES = ['The Last Crossing', 'Orbit', 'Night Watch', 'Afterlight', 'The Archiv
           'Still Water', 'First Snow', 'Downriver', 'The Explorer', 'The Long Road']
 ART = ['adventure', 'science_fiction', 'thriller', 'drama', 'history',
        'mystery', 'war', 'fantasy', 'action', 'western']
+SYNOPSIS = 'A young cartographer sets out to find the last pass through the mountains before winter closes in.'
 
 
 def fixture(name):
@@ -26,7 +27,7 @@ def card(index):
     ident = f'{index+1:032x}'
     return dict(content_id=ident, play_content_id=ident, title=TITLES[index],
                 type='movie', year=2025-index, runtime=116+index,
-                overview='A young cartographer sets out to find the last pass through the mountains before winter closes in.',
+                overview=SYNOPSIS,
                 poster_url='/api/v2/images/' + ART[index], backdrop_url='/api/v2/images/' + ART[index])
 
 
@@ -264,11 +265,19 @@ if __name__ == '__main__':
     parser.add_argument('--live', action='store_true', help='browse native frames on localhost:8098')
     parser.add_argument('--appearance', choices=('standard', 'couch'), default='standard',
                         help='couch loads Large Text, High Contrast and Reduce Motion on launch')
+    parser.add_argument('--stress-text', action='store_true',
+                        help='use long editorial titles and synopsis in the test catalogue')
     parser.add_argument('--empty', action='store_true')
     parser.add_argument('--smoke', action='store_true',
                         help='assert Home → focused card → Detail → Versions → same focused card')
     parser.add_argument('keys', nargs='*')
     args = parser.parse_args()
+    if args.stress_text:
+        TITLES[:2] = [
+            'The Extraordinary Journey Through the Forgotten Valleys of the Northern Mountains',
+            'Orbit: A Long Voyage Across the Last Uncharted Regions of the Outer Solar System',
+        ]
+        SYNOPSIS += ' Her crew must decide which warnings to trust as their old charts fail. The journey becomes harder when no familiar landmark remains in sight.'
     if args.smoke and args.empty:
         parser.error('--smoke needs the populated catalogue fixture')
     args.out.mkdir(exist_ok=True, parents=True)
