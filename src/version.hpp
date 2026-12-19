@@ -2,12 +2,9 @@
 
 #include <string_view>
 
-// Stamped by CMake from `git describe` via SILO_VERSION (see CMakeLists.txt);
-// fallback keeps the header usable standalone (e.g. tarball builds).
-#ifndef SILO_VERSION
-#define SILO_VERSION "0.0.0-dev"
-#endif
+#include "silo_build_identity.hpp"
 
 namespace silo {
-inline std::string_view version() { return SILO_VERSION; }
-}  // namespace silo
+inline constexpr std::string_view version() noexcept { return build_identity::version; }
+inline constexpr std::string_view commit() noexcept { return build_identity::commit; }
+} // namespace silo

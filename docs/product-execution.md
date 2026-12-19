@@ -49,8 +49,9 @@ unchanged and offer a visible way to select a different edition.
 Record source SHA/dirty flag, package digest, runtime build ID, firmware, TV
 model, and fixture identity. Pass `--expect-commit=<built SHA>` to
 `tools/device_probe.py`; it stops before input on an unknown, dirty or
-mismatched build. The current shortened Git stamp only checks the source
-revision, not uniqueness of the IPK or running process.
+mismatched build. New builds report the full source revision; older short
+stamps remain readable. The source identity alone does not establish uniqueness
+of the IPK or running process.
 Test SDR, HDR10, HLG and qualified Dolby Vision
 profiles individually; leave unqualified P7 behavior explicitly gated. Test
 audible audio/AV sync, codec fallback requiring consent, subtitle compositing,

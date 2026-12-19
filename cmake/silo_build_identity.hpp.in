@@ -1,0 +1,8 @@
+#pragma once
+
+namespace silo::build_identity {
+inline constexpr char version[] = "@stamp_version@";
+inline constexpr char commit[] = "@stamp_commit@";
+inline constexpr bool dirty = @stamp_dirty@;
+inline constexpr bool gitStamped = @stamp_git_stamped@;
+} // namespace silo::build_identity

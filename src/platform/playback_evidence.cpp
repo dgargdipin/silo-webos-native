@@ -210,7 +210,7 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
     // when either side of a hash is unavailable instead of a guessed match.
     json run = json::parse(player::runIdentityJson(diagnostics.run), nullptr, false);
     if (!run.is_object()) run = json::object();
-    run["gitSha"] = std::string(silo::version());
+    run["gitSha"] = std::string(silo::commit());
     run["mode"] = nullString(diagnostics.mode);
     run["transportMode"] = nullString(diagnostics.transportMode);
     run["firmware"] = nullptr; // never observed by the player

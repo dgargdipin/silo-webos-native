@@ -20,56 +20,20 @@ find_package(Freetype REQUIRED)
 find_package(JPEG REQUIRED)
 find_package(PNG REQUIRED)
 
-# Version stamp: git describe (fallback for tarball/no-git trees).
-# Runs at configure time only; tools/host-build.sh reconfigures every run,
-# so the stamp stays fresh without a manual re-cmake.
+# Refresh identity at build time (including bare `ninja` invocations). The
+# generated header is content-stable and only stamp consumers include it.
 find_package(Git QUIET)
-if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-  execute_process(
-    COMMAND ${GIT_EXECUTABLE} describe --tags --always --dirty
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE SILO_VERSION
-    RESULT_VARIABLE _silo_git_rc
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-  if(_silo_git_rc EQUAL 0 AND SILO_VERSION)
-    set(SILO_GIT_STAMPED ON)
-  endif()
-endif()
-if(NOT SILO_VERSION)
-  set(SILO_VERSION "0.0.0-dev")
-endif()
-add_compile_definitions(SILO_VERSION="${SILO_VERSION}")
-if(SILO_GIT_STAMPED)
-  add_compile_definitions(SILO_GIT_STAMPED=1)
-endif()
-
-# Build identity for /diagnostics: the exact commit a report belongs to, and
-# whether the tree it was built from was dirty (/diagnostics build{}).
-set(SILO_COMMIT "unknown")
-set(SILO_DIRTY 0)
-if(GIT_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
-  execute_process(
-    COMMAND ${GIT_EXECUTABLE} rev-parse --short HEAD
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE SILO_COMMIT
-    RESULT_VARIABLE _silo_commit_rc
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-  if(NOT _silo_commit_rc EQUAL 0 OR NOT SILO_COMMIT)
-    set(SILO_COMMIT "unknown")
-  endif()
-  execute_process(
-    COMMAND ${GIT_EXECUTABLE} status --porcelain
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-    OUTPUT_VARIABLE _silo_status
-    OUTPUT_STRIP_TRAILING_WHITESPACE
-    ERROR_QUIET)
-  if(_silo_status)
-    set(SILO_DIRTY 1)
-  endif()
-endif()
-add_compile_definitions(SILO_COMMIT="${SILO_COMMIT}" SILO_DIRTY=${SILO_DIRTY})
+set(SILO_BUILD_IDENTITY_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(SILO_BUILD_IDENTITY_HEADER "${SILO_BUILD_IDENTITY_DIR}/silo_build_identity.hpp")
+add_custom_target(silo_build_identity
+  COMMAND "${CMAKE_COMMAND}"
+    "-DSILO_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+    "-DSILO_GIT=${GIT_EXECUTABLE}"
+    "-DSILO_IDENTITY_HEADER=${SILO_BUILD_IDENTITY_HEADER}"
+    -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/WriteBuildIdentity.cmake"
+  BYPRODUCTS "${SILO_BUILD_IDENTITY_HEADER}"
+  COMMENT "Checking Silo source identity"
+  VERBATIM)
 
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/adaptive_transport.cpp src/player/load_payload.cpp src/player/io_handoff.cpp
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
@@ -199,6 +163,11 @@ if(NOT CMAKE_CROSSCOMPILING)
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   add_test(NAME device_probe_build_gate COMMAND ${Python3_EXECUTABLE} -B
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_device_probe_build.py)
+  if(GIT_FOUND)
+    add_test(NAME build_identity_refresh COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_build_identity_refresh.py
+      "${CMAKE_COMMAND}" "${GIT_EXECUTABLE}")
+  endif()
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
     src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp src/ui/sources_screen.cpp
@@ -309,6 +278,8 @@ endif()
 
 foreach(target silo unit silo_shell_golden qa_tests)
   if(TARGET ${target})
+    add_dependencies(${target} silo_build_identity)
+    target_include_directories(${target} PRIVATE "${SILO_BUILD_IDENTITY_DIR}")
     target_link_libraries(${target} PRIVATE JPEG::JPEG PNG::PNG)
   endif()
 endforeach()

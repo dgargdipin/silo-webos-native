@@ -85,7 +85,7 @@ namespace {
 ether::EtherSettings defaultEtherSettings() {
     ether::EtherSettings settings;
     settings.clientName = "silo-webos-native";
-    settings.clientVersion = SILO_VERSION;
+    settings.clientVersion = silo::version();
     settings.deviceId = "silo-webos-native-tv";
     settings.deviceName = "webOS TV";
     settings.devicePlatform = "webos";
@@ -1822,7 +1822,7 @@ int main(int argc, char** argv) {
                     pj["schemaVersion"] = 1;
                     {
                         auto run = nlohmann::json::parse(player::runIdentityJson(runIdentity));
-                        run["gitSha"] = SILO_VERSION;
+                        run["gitSha"] = std::string(silo::commit());
                         run["mode"] = spike.mode;
                         run["firmware"] = nullptr;
                         run["elapsedMs"] = msSince(spike.startedAt);

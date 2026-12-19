@@ -261,14 +261,16 @@ def require_build(gate, base=None, expect_commit=None):
     build = diag.get("build") or {}
     gate.note(step="build", build=build, recorder=diag.get("recorder", {}).get("capacity"))
     running = build.get("commit")
-    valid = isinstance(running, str) and bool(re.fullmatch(r"[0-9a-f]{7,40}", running))
+    commit_pattern = r"(?:[0-9a-f]{7,40}|[0-9a-f]{64})"
+    valid = isinstance(running, str) and bool(re.fullmatch(commit_pattern, running))
     gate.check("diagnostics names a Git commit", valid, build)
     clean = build.get("dirty") is False
     gate.check("the running build is clean", clean, {"dirty": build.get("dirty")})
-    # The app currently embeds a shortened commit. A caller should normally
-    # pass the full SHA from the build manifest.
-    matches = (valid and bool(re.fullmatch(r"[0-9a-f]{7,40}", expect_commit or ""))
-               and (expect_commit == running or expect_commit.startswith(running)))
+    # Older builds publish a short stamp; a complete stamp is an exact match,
+    # never a prefix of a different hash format. Prefer a full manifest SHA.
+    matches = (valid and bool(re.fullmatch(commit_pattern, expect_commit or ""))
+               and (expect_commit == running or
+                    (len(running) < 40 and expect_commit.startswith(running))))
     gate.check("the running build is the expected commit", matches,
                {"running": running, "expected": expect_commit})
     return build if clean and matches else None

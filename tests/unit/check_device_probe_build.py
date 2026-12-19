@@ -25,6 +25,16 @@ class BuildPreflight(unittest.TestCase):
         self.assertIsNotNone(result)
         self.assertEqual(verdict, 0)
 
+    def test_complete_stamp_requires_exact_identity(self):
+        for stamp in ('3' * 40, '5' * 64):
+            with self.subTest(stamp_length=len(stamp)):
+                build = {'commit': stamp, 'dirty': False}
+                self.assertEqual(self.check_build(build, stamp), (build, 0))
+                self.assertEqual(self.check_build(build, stamp[:7]), (None, 1))
+                self.assertEqual(self.check_build(build, stamp[:-1] + '0'), (None, 1))
+        self.assertEqual(self.check_build({'commit': '3' * 40, 'dirty': False}, '3' * 64),
+                         (None, 1))
+
     def test_rejects_unknown_missing_dirty_or_wrong_build(self):
         for build, expected in (
             ({'commit': 'unknown', 'dirty': False}, self.expected),

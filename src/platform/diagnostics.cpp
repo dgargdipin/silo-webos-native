@@ -1,4 +1,5 @@
 #include "platform/diagnostics.hpp"
+#include "version.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -259,15 +260,9 @@ void Recorder::setMode(const char* mode) noexcept {
 
 BuildInfo Recorder::build() const noexcept {
     BuildInfo info;
-#ifdef SILO_VERSION
-    info.version = SILO_VERSION;
-#endif
-#ifdef SILO_COMMIT
-    info.commit = SILO_COMMIT;
-#endif
-#ifdef SILO_DIRTY
-    info.dirty = SILO_DIRTY;
-#endif
+    info.version = silo::build_identity::version;
+    info.commit = silo::build_identity::commit;
+    info.dirty = silo::build_identity::dirty;
 #ifdef SILO_HAVE_FFMPEG
     info.ffmpeg = true;
 #endif
