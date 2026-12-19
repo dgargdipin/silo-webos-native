@@ -327,6 +327,7 @@ void EtherSession::applySettings(const EtherSettings& settings) {
 
 bool EtherSession::refreshCapabilities(std::stop_token cancel) {
     capabilities_ = {};
+    if (status_.state == SessionState::Expired) return false;
     if (base_.empty()) {
         // Keep the settings refusal as the reason; it is the actual cause.
         setStatus(SessionState::Unconfigured, status_.reason);
@@ -385,6 +386,14 @@ HttpResponse EtherSession::getJson(const std::string& path,
                                    std::stop_token cancel) {
     HttpResponse failed;
     failed.error = HttpError::Transport;
+    if (status_.state == SessionState::Expired) {
+        // A local refusal is not a second server response. Preserve the
+        // credential rejection and do not send the expired bearer again.
+        failed.error = HttpError::Status;
+        failed.problem = ProblemFamily::Unauthorized;
+        failed.detail = status_.reason;
+        return failed;
+    }
     if (path.empty() || path.front() != '/') {
         failed.detail = "Ether route must be a server-relative path beginning with '/': " + redacted(path);
         return failed;

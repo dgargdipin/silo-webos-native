@@ -281,11 +281,12 @@ struct DirectPlayResult {
 };
 
 // Uses the same injectable Transport as EtherSession (no sockets opened here)
-// and maps credentials/installation_id from the session's capabilities. `session`
-// must outlive the client.
+// and maps credentials/installation_id from the session's capabilities. A
+// credential-level HTTP 401 expires that session. The owning thread must keep
+// the session alive for the lifetime of the client.
 class DirectPlayClient {
 public:
-    DirectPlayClient(Transport transport, const EtherSession& session);
+    DirectPlayClient(Transport transport, EtherSession& session);
 
     DirectPlayResult issueAuto(const std::string& itemId,
                                std::stop_token cancel = {}) const;
@@ -302,7 +303,7 @@ public:
 
 private:
     Transport transport_;
-    const EtherSession& session_;
+    EtherSession& session_;
 };
 
 } // namespace ether

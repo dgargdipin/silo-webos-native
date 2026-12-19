@@ -923,19 +923,39 @@ TEST_CASE("direct-play client maps frozen problems and HTTP failures") {
         CHECK(h.fake.requests.size() == 2); // no automatic retry
     }
 
-    SUBCASE("401/403 identity and authorization problems are terminal") {
+    SUBCASE("an explicit credential refusal expires the session but keeps the wire reason") {
         Harness h;
         h.fake.grant = reply(401, problemDoc("AUTH_REVOKED", 401, false).dump());
         auto out = h.client().issueAuto("12345");
         CHECK(out.error == ether::DirectPlayErrorKind::Problem);
         CHECK(out.reason == ether::DirectPlayReason::AuthRevoked);
         CHECK(!out.retryable);
+        CHECK(h.session.status().state == ether::SessionState::Expired);
+        CHECK(h.client().issueAuto("12345").error ==
+              ether::DirectPlayErrorKind::CredentialExpired);
+        CHECK_FALSE(h.session.refreshCapabilities());
+        CHECK(h.session.getJson("/api/v2/home/sections").problem ==
+              ether::ProblemFamily::Unauthorized);
+        CHECK(h.fake.requests.size() == 2); // handshake + refused POST only
+    }
 
+    SUBCASE("non-auth refusals leave the session available for another exact request") {
+        Harness h;
         h.fake.grant = reply(403, problemDoc("SCOPE_MISMATCH", 403, false).dump());
-        out = h.client().issueAuto("12345");
-        CHECK(out.error == ether::DirectPlayErrorKind::Problem);
-        CHECK(out.reason == ether::DirectPlayReason::ScopeMismatch);
-        CHECK(!out.retryable);
+        const auto refused = h.client().issueAuto("12345");
+        CHECK(refused.error == ether::DirectPlayErrorKind::Problem);
+        CHECK(refused.reason == ether::DirectPlayReason::ScopeMismatch);
+        CHECK_FALSE(refused.retryable);
+        CHECK(h.session.status().state == ether::SessionState::Authenticated);
+        const auto prior = ether::parseDirectPlayGrant(grantBody());
+        REQUIRE(prior.ok());
+        h.fake.renew = reply(410, problemDoc("GRANT_REVOKED", 410, false).dump());
+        const auto revoked = h.client().renew(prior.value);
+        CHECK(revoked.reason == ether::DirectPlayReason::GrantRevoked);
+        CHECK_FALSE(revoked.retryable);
+        CHECK(h.session.status().state == ether::SessionState::Authenticated);
+        h.fake.grant = reply(201, grantBody());
+        CHECK(h.client().issueAuto("12345").succeeded());
     }
 
     SUBCASE("temporary operational failures are retryable") {
@@ -959,16 +979,24 @@ TEST_CASE("direct-play client maps frozen problems and HTTP failures") {
         }
     }
 
-    SUBCASE("HTTP failures without a frozen problem body") {
+    SUBCASE("a bare HTTP 401 requires fresh authentication") {
         Harness h;
         h.fake.grant = reply(401, "");
-        auto out = h.client().issueAuto("12345");
+        const auto out = h.client().issueAuto("12345");
         CHECK(out.error == ether::DirectPlayErrorKind::CredentialExpired);
         CHECK(out.httpStatus == 401);
         CHECK(!out.retryable);
 
+        CHECK(h.session.status().state == ether::SessionState::Expired);
+        CHECK(h.client().issueAuto("12345").error ==
+              ether::DirectPlayErrorKind::CredentialExpired);
+        CHECK(h.fake.requests.size() == 2);
+    }
+
+    SUBCASE("non-auth HTTP failures without a frozen problem body") {
+        Harness h;
         h.fake.grant = reply(403, "");
-        out = h.client().issueAuto("12345");
+        auto out = h.client().issueAuto("12345");
         CHECK(out.error == ether::DirectPlayErrorKind::Forbidden);
         CHECK(!out.retryable);
 
@@ -977,6 +1005,7 @@ TEST_CASE("direct-play client maps frozen problems and HTTP failures") {
         CHECK(out.error == ether::DirectPlayErrorKind::HttpFailure);
         CHECK(out.retryable);
         CHECK(out.httpStatus == 503);
+        CHECK(h.session.status().state == ether::SessionState::Authenticated);
 
         h.fake.grant = reply(404, "");
         out = h.client().issueAuto("12345");

@@ -571,7 +571,7 @@ bool verifyRenewalGrant(const DirectPlayGrant& grant, const DirectPlayGrant& pre
     return true;
 }
 
-DirectPlayResult performPost(const Transport& transport, const EtherSession& session,
+DirectPlayResult performPost(const Transport& transport, EtherSession& session,
                              const std::string& path, long expectedStatus,
                              const DirectPlayRequestBody& built,
                              const std::function<bool(const DirectPlayGrant&, std::string&)>& verify,
@@ -618,14 +618,30 @@ DirectPlayResult performPost(const Transport& transport, const EtherSession& ses
     const auto requestStarted = std::chrono::steady_clock::now();
     const HttpResponse response = transport(request);
     const auto responseReceived = std::chrono::steady_clock::now();
-    if (cancel.stop_requested()) {
+    const bool gotHttpResponse =
+        response.error == HttpError::Ok || response.error == HttpError::Status;
+    const long status = response.status;
+    const auto parsedProblem = gotHttpResponse && (status < 200 || status >= 300)
+                                   ? parseDirectPlayProblem(response.body)
+                                   : DirectPlayParsed<DirectPlayProblem>{};
+    // A completed credential refusal still matters if Back cancels playback
+    // after the answer arrived. A different session generation is fenced by
+    // the owning worker. An edition/grant refusal (403/410) is not a sign-out.
+    const bool credentialRefused =
+        gotHttpResponse && status == 401 &&
+        (!parsedProblem.ok() ||
+         (parsedProblem.value.status == status &&
+          (parsedProblem.value.reasonCode == DirectPlayReason::AuthRequired ||
+           parsedProblem.value.reasonCode == DirectPlayReason::AuthRevoked)));
+    if (credentialRefused) session.expire();
+    if (cancel.stop_requested() && !credentialRefused) {
         return redactResult(
             refuse(DirectPlayErrorKind::TransportFailure, "direct-play request cancelled",
                    DirectPlayReason::Unknown, 0, false),
             session);
     }
 
-    if (response.error != HttpError::Ok && response.error != HttpError::Status) {
+    if (!gotHttpResponse) {
         const bool retryable =
             response.error == HttpError::Timeout || response.error == HttpError::Transport;
         const std::string why =
@@ -637,7 +653,6 @@ DirectPlayResult performPost(const Transport& transport, const EtherSession& ses
             session);
     }
 
-    const long status = response.status;
     if (status >= 200 && status < 300 && status != expectedStatus) {
         return redactResult(
             refuse(DirectPlayErrorKind::ContractInvalid,
@@ -648,7 +663,6 @@ DirectPlayResult performPost(const Transport& transport, const EtherSession& ses
     }
 
     if (status < 200 || status >= 300) {
-        const DirectPlayParsed<DirectPlayProblem> parsedProblem = parseDirectPlayProblem(response.body);
         if (parsedProblem.ok()) {
             if (parsedProblem.value.status == status) {
                 DirectPlayResult out = refuse(
@@ -1279,7 +1293,7 @@ std::string directPlayGrantSummary(const DirectPlayGrant& grant) {
 
 // --- Client -----------------------------------------------------------------
 
-DirectPlayClient::DirectPlayClient(Transport transport, const EtherSession& session)
+DirectPlayClient::DirectPlayClient(Transport transport, EtherSession& session)
     : transport_(std::move(transport)), session_(session) {}
 
 DirectPlayResult DirectPlayClient::issueAuto(const std::string& itemId,

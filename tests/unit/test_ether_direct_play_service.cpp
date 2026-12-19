@@ -382,6 +382,138 @@ TEST_CASE("direct-play service: negotiates grants and resolves auto/explicit/exa
     }
 }
 
+TEST_CASE("direct-play service: a credential refusal fences further traffic in its session") {
+    bool cancelIntent = false;
+    SUBCASE("an active viewer request gets the typed refusal") {}
+    SUBCASE("Back racing the answer cancels the request, not the credential refusal") {
+        cancelIntent = true;
+    }
+
+    FakeEther fake;
+    fake.holdGrant = true;
+    fake.grantStatus = 401;
+    fake.grant = problemDoc("AUTH_REVOKED", 401, false);
+    ether::CatalogueService catalogue;
+    const auto transport = [&](const ether::HttpRequest& request) { return fake(request); };
+    catalogue.applySession(ether::EtherSession(transport, settingsFor("profile-a")));
+    REQUIRE(waitFor([&] { return catalogue.status().state == ether::CatalogueState::Loaded; }));
+    const auto scope = catalogue.scope();
+    const auto generation = catalogue.generation();
+    REQUIRE(catalogue.directPlaySupported());
+
+    const auto revoked = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(revoked != 0);
+    REQUIRE(fake.waitForGrantStarted());
+    const auto queued = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(queued != 0);
+    REQUIRE(catalogue.requestDetail(kItemId) != 0);
+    if (cancelIntent) catalogue.cancel(revoked);
+    fake.releaseGrantGate();
+    if (!cancelIntent) {
+        const auto result = waitDirectPlay(catalogue, revoked);
+        REQUIRE(result.has_value());
+        CHECK(result->directPlayReason == ether::DirectPlayReason::AuthRevoked);
+        CHECK_FALSE(result->directPlayRetryable);
+    }
+    REQUIRE(waitFor([&] { return catalogue.status().state == ether::CatalogueState::Unauthorized; }));
+    const auto blocked = waitDirectPlay(catalogue, queued);
+    REQUIRE(blocked.has_value());
+    CHECK(blocked->directPlayError == ether::DirectPlayErrorKind::CredentialExpired);
+    CHECK(catalogue.status().reasonCode == "AUTH_REVOKED");
+    CHECK(catalogue.scope() == scope);
+    CHECK(catalogue.generation() == generation);
+    CHECK(catalogue.cachedHome().has_value());
+    CHECK_FALSE(catalogue.directPlaySupported());
+    CHECK(catalogue.requestDirectPlayAuto(kItemId) == 0);
+    CHECK(catalogue.requestHome() == 0);
+    CHECK(catalogue.requestDetail(kItemId) == 0);
+    REQUIRE(waitFor([&] {
+        while (auto result = catalogue.poll()) {
+            if (result->kind == ether::CatalogueRequestKind::Detail)
+                return result->state == ether::CatalogueState::Unauthorized;
+        }
+        return false;
+    }));
+    {
+        std::lock_guard<std::mutex> lock(fake.m);
+        CHECK(fake.grantPosts == 1);
+        fake.grantStatus = 201;
+        fake.grant = grantDoc();
+    }
+    for (const auto& url : requestUrls(fake))
+        CHECK(url.find("/api/v2/catalog/items/") == std::string::npos);
+
+    auto signedIn = settingsFor("profile-a");
+    signedIn.token = "replacement-credential";
+    catalogue.applySession(ether::EtherSession(transport, signedIn));
+    CHECK(catalogue.scope() == scope);
+    CHECK(catalogue.generation() > generation);
+    REQUIRE(waitFor([&] { return catalogue.directPlaySupported(); }));
+    const auto retry = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(retry != 0);
+    const auto success = waitDirectPlay(catalogue, retry);
+    REQUIRE(success.has_value());
+    CHECK(success->directPlayOk);
+    checkNoManagedCalls(fake);
+}
+
+TEST_CASE("direct-play service: a completed but undispatched grant stays private after revocation") {
+    FakeEther fake;
+    ether::CatalogueService catalogue;
+    catalogue.applySession(ether::EtherSession(
+        [&](const ether::HttpRequest& request) { return fake(request); }, settingsFor("a")));
+    REQUIRE(waitFor([&] { return catalogue.directPlaySupported(); }));
+    const auto unpublished = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(unpublished != 0);
+    REQUIRE(fake.waitForGrantStarted());
+    {
+        std::lock_guard<std::mutex> lock(fake.m);
+        fake.grantStatus = 401;
+        fake.grant = problemDoc("AUTH_REVOKED", 401, false);
+    }
+    const auto revoked = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(revoked != 0);
+    REQUIRE(waitFor([&] { return catalogue.status().state == ether::CatalogueState::Unauthorized; }));
+    const auto blocked = waitDirectPlay(catalogue, unpublished);
+    REQUIRE(blocked.has_value());
+    CHECK_FALSE(blocked->directPlayOk);
+    CHECK(blocked->directPlayGrant == nullptr);
+    CHECK(blocked->directPlayError == ether::DirectPlayErrorKind::CredentialExpired);
+    const auto refused = waitDirectPlay(catalogue, revoked);
+    REQUIRE(refused.has_value());
+    CHECK(refused->directPlayReason == ether::DirectPlayReason::AuthRevoked);
+}
+
+TEST_CASE("direct-play service: a late auth refusal cannot poison a replacement credential") {
+    FakeEther oldServer;
+    oldServer.holdGrant = true;
+    oldServer.grantStatus = 401;
+    oldServer.grant = problemDoc("AUTH_REVOKED", 401, false);
+    FakeEther newServer;
+    ether::CatalogueService catalogue;
+    catalogue.applySession(ether::EtherSession(
+        [&](const ether::HttpRequest& request) { return oldServer(request); }, settingsFor("a")));
+    REQUIRE(waitFor([&] { return catalogue.status().state == ether::CatalogueState::Loaded; }));
+    const auto original = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(original != 0);
+    REQUIRE(oldServer.waitForGrantStarted());
+    const auto oldScope = catalogue.scope();
+    auto signedIn = settingsFor("a");
+    signedIn.token = "new-token-same-scope";
+    catalogue.applySession(ether::EtherSession(
+        [&](const ether::HttpRequest& request) { return newServer(request); }, signedIn));
+    oldServer.releaseGrantGate();
+    CHECK(catalogue.scope() == oldScope);
+    REQUIRE(waitFor([&] { return catalogue.status().state == ether::CatalogueState::Loaded; }));
+    CHECK(catalogue.directPlaySupported());
+    while (auto result = catalogue.poll()) CHECK(result->requestId != original);
+    const auto id = catalogue.requestDirectPlayAuto(kItemId);
+    REQUIRE(id != 0);
+    const auto result = waitDirectPlay(catalogue, id);
+    REQUIRE(result.has_value());
+    CHECK(result->directPlayOk);
+}
+
 TEST_CASE("direct-play service: scope/profile change fences late grants") {
     FakeEther fake;
     fake.holdGrant = true;

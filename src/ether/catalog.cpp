@@ -162,6 +162,9 @@ void CatalogueService::applySession(EtherSession session) {
         if (sameScope) caches_.erase(scope_.key());
         if (!check.ok) {
             setStatusLocked(CatalogueState::Unconfigured, "unconfigured", check.reason, 0);
+        } else if (session_.status().state == SessionState::Expired) {
+            setStatusLocked(CatalogueState::Unauthorized, "credential_expired",
+                            session_.status().reason, 0);
         } else if (session_.settings().token.empty()) {
             setStatusLocked(CatalogueState::Unconfigured, "unconfigured",
                             "no bearer token: the catalogue route needs a viewer credential", 0);
@@ -252,6 +255,7 @@ void CatalogueService::setStatusLocked(CatalogueState state, std::string reasonC
 }
 
 std::uint64_t CatalogueService::enqueueLocked(CatalogueRequestKind kind, std::string contentId) {
+    if (session_.status().state == SessionState::Expired) return 0;
     if (pending_.size() >= kMaxPending) {
         setStatusLocked(CatalogueState::Offline, "queue_full",
                         "catalogue request queue is full", 0);
@@ -313,6 +317,7 @@ std::uint64_t CatalogueService::requestDetail(const std::string& contentId) {
 }
 
 std::uint64_t CatalogueService::enqueueGrantLocked(Request request) {
+    if (session_.status().state == SessionState::Expired) return 0;
     if (pending_.size() >= kMaxPending) {
         revision_.fetch_add(1);
         return 0;
@@ -389,6 +394,7 @@ std::uint64_t CatalogueService::requestDirectPlayRenew(uint64_t attempt,
         std::lock_guard<std::mutex> lock(mutex_);
         const SettingsCheck check = checkSettings(session_.settings());
         if (!check.ok || session_.settings().token.empty()) return 0;
+        if (session_.status().state == SessionState::Expired) return 0;
         const std::pair<uint64_t, uint64_t> key{attempt, oldGrantGeneration};
         const auto active = activeRenewals_.find(key);
         if (active != activeRenewals_.end()) return active->second;
@@ -480,6 +486,24 @@ std::optional<CatalogueResult> CatalogueService::poll() {
     if (results_.empty()) return std::nullopt;
     CatalogueResult result = std::move(results_.front());
     results_.pop_front();
+    if (result.directPlayOk && result.generation == generation_ &&
+        session_.status().state == SessionState::Expired) {
+        // The worker can finish a grant before the frame sees it, then learn
+        // about revocation on another request. Settle the undispatched grant
+        // as a local refusal without exposing its signed capability.
+        CatalogueResult blocked;
+        blocked.requestId = result.requestId;
+        blocked.generation = result.generation;
+        blocked.kind = result.kind;
+        blocked.scopeKey = std::move(result.scopeKey);
+        blocked.directPlayError = DirectPlayErrorKind::CredentialExpired;
+        blocked.directPlayReason = DirectPlayReason::AuthRequired;
+        blocked.directPlayReasonCode = "AUTH_REQUIRED";
+        blocked.directPlayDetail = session_.status().reason;
+        blocked.directPlayAttempt = result.directPlayAttempt;
+        blocked.directPlayOldGeneration = result.directPlayOldGeneration;
+        return blocked;
+    }
     return result;
 }
 
@@ -539,6 +563,13 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
     out.scopeKey = request.scopeKey;
     out.contentId = request.contentId;
 
+    if (response.status == 0 && response.problem == ProblemFamily::Unauthorized &&
+        session.status().state == SessionState::Expired) {
+        out.state = CatalogueState::Unauthorized;
+        out.reasonCode = "credential_expired";
+        out.reason = session.redacted(response.detail);
+        return out;
+    }
     if (response.status == 401 || response.status == 403) {
         out.state = CatalogueState::Unauthorized;
         out.reasonCode = "http_" + std::to_string(response.status);
@@ -696,6 +727,7 @@ void CatalogueService::run() {
         }
 
         if (request.kind == CatalogueRequestKind::DirectPlay) {
+            const bool wasExpired = session.status().state == SessionState::Expired;
             DirectPlayClient client(session.transport(), session);
             DirectPlayResult playResult;
             DirectPlayReason invalidReason = DirectPlayReason::Unknown;
@@ -729,30 +761,34 @@ void CatalogueService::run() {
                     playResult.detail = "unknown direct-play request";
                     break;
             }
-            if (isStale()) continue;
             CatalogueResult result =
                 directPlayResult(request, playResult, session, request.generation);
             std::lock_guard<std::mutex> lock(mutex_);
             activeRequestId_ = 0;
-            if (shuttingDown_ || request.generation != generation_ ||
-                request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
-                cancelled_.erase(request.id);
-                for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
-                    if (it->second == request.id)
-                        it = activeRenewals_.erase(it);
-                    else
-                        ++it;
-                }
-                continue;
-            }
+            const bool cancelled = cancelled_.erase(request.id) != 0;
             for (auto it = activeRenewals_.begin(); it != activeRenewals_.end();) {
                 if (it->second == request.id)
                     it = activeRenewals_.erase(it);
                 else
                     ++it;
             }
-            revision_.fetch_add(1);
-            results_.push_back(std::move(result));
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key())
+                continue;
+            const bool credentialWithdrawn =
+                !wasExpired && session.status().state == SessionState::Expired;
+            if (credentialWithdrawn) {
+                // Commit the worker's credential transition for this scope
+                // and generation, not the playback intent. Already queued
+                // requests finish locally under this now-expired session.
+                session_ = std::move(session);
+                capabilities_.reset();
+                status_.directPlaySupported = false;
+                setStatusLocked(CatalogueState::Unauthorized, result.directPlayReasonCode,
+                                result.directPlayDetail, status_.count);
+            }
+            if (credentialWithdrawn || !cancelled) revision_.fetch_add(1);
+            if (!cancelled) results_.push_back(std::move(result));
             continue;
         }
 
@@ -770,7 +806,8 @@ void CatalogueService::run() {
                 HttpResponse capResponse =
                     session.getJson(kHomeCapabilitiesPath, {}, cancel);
                 if (isStale()) continue;
-                if (capResponse.status == 401 || capResponse.status == 403) {
+                if (capResponse.status == 401 || capResponse.status == 403 ||
+                    capResponse.problem == ProblemFamily::Unauthorized) {
                     // Authentication was refused before any row request; classify
                     // this as the Home result without retrying or caching.
                     response = std::move(capResponse);
@@ -855,7 +892,8 @@ void CatalogueService::run() {
             caches_[request.scopeKey] = std::move(next);
             if (homeLoaded) {
                 setStatusLocked(CatalogueState::Loaded, "loaded", {}, result.count);
-            } else if (homeFailed) {
+            } else if (homeFailed && (result.reasonCode != "credential_expired" ||
+                                      status_.state != CatalogueState::Unauthorized)) {
                 setStatusLocked(result.state, result.reasonCode, result.reason, failureCount);
             }
             revision_.fetch_add(1);
