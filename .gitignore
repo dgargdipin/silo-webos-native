@@ -1,6 +1,7 @@
 /build-host/
 /build-preview/
 /build/
+__pycache__/
 # FFmpeg/libass build artifacts (tools/build-ffmpeg.sh; script is committed)
 /third_party/ffmpeg/
 /third_party/ffmpeg-host/
