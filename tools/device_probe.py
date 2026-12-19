@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Device batch runner. Runs ON a host with LAN access to the TV.
 
-    py -3 device_probe.py transport|chapters|resume|subs|perf|home
+    py -3 device_probe.py transport --expect-commit=GIT_SHA
     py -3 device_probe.py --self-test          # proves the gate FAILS when nothing happens
-    py -3 device_probe.py --base http://192.168.1.13:9999 ...
+    py -3 device_probe.py transport --base=http://TV:9999 --expect-commit=GIT_SHA
 
 Astra's H2 stands behind every rule here: this is a qualification gate, so it
 fails closed. It reads `ui.*` (which is where the app publishes chrome and
@@ -12,6 +12,7 @@ check names the observation that would make it pass. A step that observes
 nothing is a failure, not a pass - "the state did not change" is never success.
 """
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -257,11 +258,18 @@ def require_build(gate, base=None, expect_commit=None):
         return None
     build = diag.get("build") or {}
     gate.note(step="build", build=build, recorder=diag.get("recorder", {}).get("capacity"))
-    gate.check("diagnostics names the running build", bool(build.get("commit")), build)
-    if expect_commit:
-        gate.check("the running build is the expected commit", build.get("commit") == expect_commit,
-                   {"running": build.get("commit"), "expected": expect_commit})
-    return build
+    running = build.get("commit")
+    valid = isinstance(running, str) and bool(re.fullmatch(r"[0-9a-f]{7,40}", running))
+    gate.check("diagnostics names a Git commit", valid, build)
+    clean = build.get("dirty") is False
+    gate.check("the running build is clean", clean, {"dirty": build.get("dirty")})
+    # The app currently embeds a shortened commit. A caller should normally
+    # pass the full SHA from the build manifest.
+    matches = (valid and bool(re.fullmatch(r"[0-9a-f]{7,40}", expect_commit or ""))
+               and (expect_commit == running or expect_commit.startswith(running)))
+    gate.check("the running build is the expected commit", matches,
+               {"running": running, "expected": expect_commit})
+    return build if clean and matches else None
 
 
 def scenario_transport(gate, uri):
@@ -505,18 +513,27 @@ def frozen_self_test():
 def main():
     global BASE
     args = [a for a in sys.argv[1:]]
+    expected = None
     for a in list(args):
         if a.startswith("--base="):
             BASE = a.split("=", 1)[1]
+            args.remove(a)
+        elif a.startswith("--expect-commit="):
+            expected = a.split("=", 1)[1].lower()
             args.remove(a)
     if "--self-test" in args:
         return frozen_self_test()
     name = args[0] if args else "transport"
     if name not in SCENARIOS:
-        print("usage: device_probe.py [%s] [--self-test] [--base=URL]" % "|".join(SCENARIOS))
+        print("usage: device_probe.py [%s] --expect-commit=GIT_SHA [--base=URL]"
+              " or --self-test" % "|".join(SCENARIOS))
+        return 2
+    if not re.fullmatch(r"[0-9a-f]{7,40}", expected or ""):
+        print("qualification requires --expect-commit=GIT_SHA", file=sys.stderr)
         return 2
     gate = Gate()
-    require_build(gate)
+    if require_build(gate, expect_commit=expected) is None:
+        return gate.verdict()
     if name == "home":
         SCENARIOS[name](gate)
     else:

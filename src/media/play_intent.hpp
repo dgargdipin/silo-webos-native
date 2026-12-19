@@ -13,6 +13,12 @@ enum class PlayIntent {
     RetryExact,
 };
 
+// Both choices act on the checkpoint's selected cut; Start Over changes the
+// position, not the version offered to the viewer.
+inline bool isCheckpointIntent(PlayIntent intent) {
+    return intent == PlayIntent::ResumeExact || intent == PlayIntent::StartOver;
+}
+
 inline const char* playIntentName(PlayIntent intent) {
     switch (intent) {
         case PlayIntent::PlayDefault: return "play-default";

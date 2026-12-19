@@ -260,10 +260,15 @@ public:
     // intent from Detail/retry, its typed exact-edition checkpoint, and the
     // monotonic play-intent generation that admitted it. A superseded intent
     // can never be consumed or opened.
+    struct CheckpointEdition {
+        std::string identity;
+        media::IdentityStrength strength = media::IdentityStrength::Unknown;
+    };
     struct PendingPlay {
         media::MediaSource source;
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
         std::optional<std::int64_t> checkpointNs;
+        std::optional<CheckpointEdition> checkpointEdition;
         std::uint64_t generation = 0;
     };
     // An OpenSelected request from the Sources screen, consumed once by the
@@ -363,6 +368,7 @@ private:
     std::string detailReturnRoute_ = "home";
     std::vector<ui::DetailVersion> detailVersions_;
     std::vector<media::MediaSource> detailSources_;
+    std::optional<CheckpointEdition> detailCheckpointEdition_;
     // Ether catalogue state owned off the frame thread; the screens read only
     // the immutable snapshots published by step().
     std::unique_ptr<ether::CatalogueService> catalogue_;
@@ -416,6 +422,7 @@ private:
         std::uint64_t generation = 0;
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
         std::optional<std::int64_t> checkpointNs;
+        std::optional<CheckpointEdition> checkpointEdition;
     };
     std::optional<PendingEtherGrant> pendingEtherGrant_;
     struct PendingEtherRenewal {
@@ -486,7 +493,8 @@ private:
     std::uint64_t sourcesInteractionSignature_ = 0;
     void invalidatePlayIntent();
     void stagePendingPlay(const media::MediaSource& source, media::PlayIntent intent,
-                          std::optional<std::int64_t> checkpointNs);
+                          std::optional<std::int64_t> checkpointNs,
+                          std::optional<CheckpointEdition> checkpointEdition = std::nullopt);
     struct DetailBuild;
     std::optional<media::DirectPlaySelector> etherSelectorForItem(const std::string& itemId) const;
     std::string etherEntryTitle(const media::LibraryEntry& entry) const;
@@ -498,6 +506,7 @@ private:
     // the same order, so a selection starts the version the viewer saw.
     struct DetailBuild {
         ui::DetailModel model;
+        std::optional<CheckpointEdition> checkpointEdition;
         std::vector<media::MediaSource> sources;
         std::vector<std::string> etherFileIds;
     };

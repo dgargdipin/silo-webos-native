@@ -499,6 +499,7 @@ private:
     std::string pendingSourceId_;
     media::PlayIntent pendingIntent_ = media::PlayIntent::PlayDefault;
     std::optional<std::int64_t> pendingCheckpointNs_;
+    std::optional<ShellRuntime::CheckpointEdition> pendingCheckpointEdition_;
     std::uint64_t pendingPlayGeneration_ = 0;
     // Immutable exact Retry request captured when recovery was entered. A new
     // attempt may only start when its probe proves this same identity.

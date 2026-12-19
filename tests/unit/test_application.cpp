@@ -476,25 +476,33 @@ media::TrackPreference subtitleOffPreference(const std::string& sourceId,
 
 } // namespace
 
-TEST_CASE("physical and debug keys share one command order") {
+TEST_CASE("physical and debug keys share one command order without crossing the transport change") {
     const auto list = sourcesWithOneMedia("order");
     StubPlayer player;
     Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
     openAttempt(app, player);
-    // The physical remote enters the FIFO at id 6, the debug API at id 7: one
-    // sequence, one application order, one pollable id per key.
+    // The physical remote enters the FIFO at id 6, the debug API at id 7:
+    // both were admitted against the displayed Pause action.
     REQUIRE(app.enqueue(ui::RemoteKey::Enter)); // physical: pause
     const platform::CommandAck debug = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
-    REQUIRE(debug.accepted); // debug: resume
+    REQUIRE(debug.accepted); // debug: must not become Resume before the next frame
     CHECK(debug.id == 7); // four navigation keys, the open, then these two
     // Admitted, not executed: both are pending until the frame thread runs.
     CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Pending);
     CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::Pending);
     app.step(kStart, kReady);
     CHECK(app.completion(6).state == ShellRuntime::CommandResult::State::Applied);
-    CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::Applied);
-    // Application order is admission order: open (and the shared P7 probe
-    // check on an already-opened attempt), then Enter -> pause, Enter -> resume.
+    CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::NoEffect);
+    CHECK(app.completion(7).error == "interaction changed");
+    CHECK(player.calls == std::vector<std::string>{"open", "probe", "pause"});
+    // Once the paused frame is presented, a fresh debug OK may resume. The
+    // older debug activation must not be deferred and applied later.
+    const platform::CommandAck resume = app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}});
+    REQUIRE(resume.accepted);
+    CHECK(resume.id == 8);
+    app.step(kStart + 16ms, kReady);
+    CHECK(app.completion(resume.id).state == ShellRuntime::CommandResult::State::Applied);
+    CHECK(app.completion(7).state == ShellRuntime::CommandResult::State::NoEffect);
     REQUIRE(player.calls.size() == 4);
     CHECK(player.calls[0] == "open");
     CHECK(player.calls[1] == "probe");
@@ -3159,6 +3167,62 @@ TEST_CASE("m1 Detail Start Over with history starts at zero once without double-
     // No preemptive clearing of the saved history.
     REQUIRE(library->find(identity) != nullptr);
     CHECK(library->find(identity)->positionNs == kStoredNs);
+    removeSources(list);
+}
+
+TEST_CASE("saved cut identity survives Resume and Start Over through the open decision") {
+    constexpr std::int64_t position = 90'000'000'000LL;
+    constexpr std::int64_t duration = 600'000'000'000LL;
+    const auto list = sourcesWithOneMedia("checkpoint-cut-identity");
+    std::filesystem::path file = list;
+    const std::string path = file.replace_extension(".mkv").string();
+    auto library = std::make_shared<media::LibraryStore>();
+    const auto strength = media::IdentityStrength::Verified;
+    const auto source = media::sourceIdFor(path);
+    // A mutable link can accumulate history for two different cuts. The same
+    // timestamp on both records is not proof that B is the A on screen.
+    library->recordProgress("cut-A", "The cut selected in Home", media::redactUri(path),
+                            strength, position, duration, 2000, source);
+    library->recordProgress("cut-B", "Other cut at the same locator", media::redactUri(path),
+                            strength, position, duration, 1000, source);
+
+    for (bool startOver : {false, true}) {
+        for (bool replaced : {false, true}) {
+            CAPTURE(startOver);
+            CAPTURE(replaced);
+            StubPlayer player;
+            awaitStartDecision(player);
+            player.probeFacts.resourceIdentity = replaced ? "cut-B" : "cut-A";
+            // Production resumeFacts looks up the CURRENT attempt's identity.
+            player.resumeData.identity = player.probeFacts.resourceIdentity;
+            player.resumeData.positionNs = position;
+            Application app(std::make_unique<ShellRuntime>(kStart, list.string()),
+                            player.binding());
+            app.setLibrary(library);
+            REQUIRE(app.snapshot().state.focusedElement == "home-cw-0");
+            press(app, ui::RemoteKey::Enter, 0ms);
+            REQUIRE(app.snapshot().state.route == "detail");
+            REQUIRE(element(app.snapshot(), "detail-title") != nullptr);
+            REQUIRE(element(app.snapshot(), "detail-title")->text ==
+                    "The cut selected in Home");
+            if (startOver) press(app, ui::RemoteKey::Right, 16ms);
+            REQUIRE(app.snapshot().state.focusedElement ==
+                    (startOver ? "detail-start-over" : "detail-play"));
+            press(app, ui::RemoteKey::Enter, 32ms);
+            app.step(kStart + 48ms, kReady);
+            CHECK(player.opens == 1);
+            if (replaced) {
+                CHECK(player.startCalls == 0);
+                REQUIRE(app.recoverySheet() != nullptr);
+            } else {
+                CHECK(player.startCalls == 1);
+                CHECK(player.startPositionNs == (startOver ? 0 : position));
+                CHECK(app.resumePrompt() == nullptr);
+            }
+            REQUIRE(library->find("cut-A") != nullptr);
+            CHECK(library->find("cut-A")->positionNs == position);
+        }
+    }
     removeSources(list);
 }
 

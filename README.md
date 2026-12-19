@@ -6,11 +6,14 @@ independently. See the [review and device checklist](docs/native-review.md).
 
 ## Run the native interface locally
 
-From the repository root on Linux with Docker, use the commands below.
-The first build uses the host FFmpeg and libass archives when available.
+From the repository root on Linux with Docker, use the commands below. This
+preview is intentionally not a qualified media build: a clean checkout does
+not need the webOS SDK or the bundled FFmpeg/libass archives to browse
+the shell.
 
 ```sh
 tools/native-preview.sh --live
+tools/native-preview.sh --smoke
 tools/native-preview.sh down enter back up
 tools/native-preview.sh --empty
 ```
@@ -18,11 +21,26 @@ tools/native-preview.sh --empty
 Open [the preview](http://127.0.0.1:8098/) with the live command running.
 Use arrows, Enter and Escape. Refresh takes a fresh capture after delayed artwork
 or data arrives. The other commands write 1920 × 1080 PNGs under
-`build-preview/screens/`. The demo uses a temporary state directory and a
+`build-preview/screens/`, with a `routes.json` trace. The smoke command
+verifies Home → next visible item → Detail → Back to the same item.
+The demo uses a temporary state directory and a
 loopback Ether fixture. Optional example images come from the sibling
 `silo-webos-tv/web/public/images/collection-templates` directory. No artwork
 or demo credentials ship with the IPK. Host snapshots exercise native layout,
 input, text and GLES paint. Device playback and timing require an LG TV.
+
+On a Linux host with CMake, Ninja, Python 3 and development packages for
+FreeType, EGL, GLES2, curl, JPEG and PNG, the same loop can run without Docker:
+
+```sh
+cmake -S . -B build-preview -G Ninja -DSILO_M2_MESA=ON -DSILO_QUALIFIED_BUILD=OFF
+cmake --build build-preview --target silo
+python3 -B tools/native_preview.py --binary build-preview/silo --smoke --out build-preview/screens
+```
+
+Use the separately qualified host and TV builds for media testing. The preview
+does not instantiate a Starfish decoder or certify HDMI, Dolby Vision, audio,
+the physical remote, or TV frame timing.
 
 Vendored single-header deps are pinned in `third_party/MANIFEST.md`;
 FFmpeg/libass are **not** vendored — `tools/build-ffmpeg.sh` fetches and

@@ -106,6 +106,30 @@ ui::HomeCard card(std::string id, std::string title, std::optional<float> progre
 
 } // namespace
 
+TEST_CASE("TV text fits its own box without losing the visible prefix") {
+    ThemeGuard theme;
+    ui::theme::setDisplaySettings({});
+    FontEngine font;
+    constexpr int px = 20;
+    auto style = ui::theme::roleStyle(ui::TextRole::Body, px);
+    style.ellipsis = false;
+    const int advance = font.engine.glyphAdvance(U'W', px);
+    auto clipped = textElement("caption", "WWWW", {20, 30, 8 + 2 * advance, 40}, style);
+    CHECK(paintQuads(clipped, font.engine).size() == 2);
+
+    style.ellipsis = true;
+    style.wrap = true;
+    style.maxLines = 2;
+    auto wrapped = textElement("synopsis", "WWW\nsecond",
+                               {20, 30, 8 + 3 * advance, font.engine.metrics(px).lineHeight},
+                               style);
+    const auto quads = paintQuads(wrapped, font.engine);
+    REQUIRE(!quads.empty());
+    const auto* marker = font.engine.glyph(U'\u2026', px);
+    REQUIRE(marker);
+    CHECK(quads.back().source == ui::Rect{marker->x, marker->y, marker->w, marker->h});
+}
+
 TEST_CASE("m4 typography: Large changes glyph dimensions and size buckets keep cached placements") {
     ThemeGuard theme;
     ui::theme::setDisplaySettings({});

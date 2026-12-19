@@ -88,6 +88,8 @@ TEST_CASE("glyph atlas: capacity is hard and the least recently used cell is reu
     const int rows = (ui::GlyphAtlas::kCapacity + ui::GlyphAtlas::kColumns - 1) /
                      ui::GlyphAtlas::kColumns;
     CHECK(atlas.sheet().width == ui::GlyphAtlas::kColumns * ui::GlyphAtlas::kCellSize);
+    CHECK(atlas.sheet().width <= 4096);
+    CHECK(atlas.sheet().height <= 4096);
     CHECK(atlas.sheet().height == rows * ui::GlyphAtlas::kCellSize);
 }
 

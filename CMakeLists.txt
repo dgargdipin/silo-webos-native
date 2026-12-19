@@ -125,11 +125,14 @@ if(FFmpeg_FOUND)
 elseif(CMAKE_CROSSCOMPILING OR CMAKE_SYSROOT)
   message(FATAL_ERROR "FFmpeg not found for cross build — run tools/build-ffmpeg.sh")
 endif()
-# libcurl range AVIO (M1 task 12): only with FFmpeg (demuxer) + curl.
+# Ether catalogue/artwork needs curl even in a shell-only preview. Range AVIO
+# itself still requires both the media demuxer and curl.
 find_package(CURL QUIET)
-if(FFmpeg_FOUND AND CURL_FOUND)
+if(CURL_FOUND)
   target_link_libraries(silo PRIVATE CURL::libcurl)
   target_compile_definitions(silo PRIVATE SILO_HAVE_LIBCURL=1)
+endif()
+if(FFmpeg_FOUND AND CURL_FOUND)
   target_sources(silo PRIVATE src/player/range_avio.cpp)
   message(STATUS "silo: libcurl range AVIO enabled")
 endif()
@@ -194,6 +197,8 @@ if(NOT CMAKE_CROSSCOMPILING)
 
   # M2 golden driver (host-only): Home rects + three shell frames.
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME device_probe_build_gate COMMAND ${Python3_EXECUTABLE} -B
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/unit/check_device_probe_build.py)
   add_executable(silo_shell_golden tests/unit/shell_golden_driver.cpp
     src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp
     src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/text_engine.cpp src/ui/glyph_atlas.cpp src/ui/sources_screen.cpp
@@ -205,6 +210,9 @@ if(NOT CMAKE_CROSSCOMPILING)
   target_link_libraries(silo_shell_golden PRIVATE Threads::Threads Freetype::Freetype)
   option(SILO_M2_MESA "Build the Mesa llvmpipe golden backend (host experiment)" OFF)
   if(SILO_M2_MESA AND NOT CMAKE_CROSSCOMPILING)
+    if(NOT CURL_FOUND)
+      message(FATAL_ERROR "Native preview requires libcurl for its loopback catalogue fixture")
+    endif()
     find_library(EGL_LIBRARY NAMES EGL REQUIRED)
     find_library(GLESV2_LIBRARY NAMES GLESv2 REQUIRED)
     target_sources(silo PRIVATE src/platform/mesa_context.cpp src/platform/gles_shell.cpp src/platform/gles_text.cpp)
@@ -221,6 +229,11 @@ if(NOT CMAKE_CROSSCOMPILING)
       --mesa)
     set_tests_properties(m2_shell_mesa PROPERTIES ENVIRONMENT
       "EGL_PLATFORM=surfaceless;LIBGL_ALWAYS_SOFTWARE=1;GALLIUM_DRIVER=llvmpipe")
+    add_test(NAME native_preview_smoke COMMAND ${Python3_EXECUTABLE}
+      ${CMAKE_CURRENT_SOURCE_DIR}/tools/native_preview.py
+      --binary $<TARGET_FILE:silo> --out ${CMAKE_CURRENT_BINARY_DIR}/native-preview-smoke --smoke)
+    set_tests_properties(native_preview_smoke PROPERTIES
+      WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}" TIMEOUT 90)
     add_executable(silo_playback_golden tests/unit/playback_golden_driver.cpp
       src/platform/mesa_context.cpp src/platform/gles_shell.cpp src/platform/frame_png.cpp)
     target_include_directories(silo_playback_golden PRIVATE src third_party)

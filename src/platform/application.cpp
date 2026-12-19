@@ -912,6 +912,7 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
             retryRequest_.reset();
             pendingIntent_ = media::PlayIntent::PlayDefault;
             pendingCheckpointNs_.reset();
+            pendingCheckpointEdition_.reset();
             shell_->setSourceStatus("Direct play unavailable: retry could not be requested");
             return;
         }
@@ -1585,6 +1586,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
             retryRequest_.reset();
             pendingIntent_ = media::PlayIntent::PlayDefault;
             pendingCheckpointNs_.reset();
+            pendingCheckpointEdition_.reset();
             enterRetryMismatchRecovery("This version could not be opened; choose Versions or Back",
                                        now);
             return;
@@ -1593,6 +1595,7 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
         pendingDirectPlay_.reset();
         pendingIntent_ = media::PlayIntent::PlayDefault;
         pendingCheckpointNs_.reset();
+        pendingCheckpointEdition_.reset();
         phase_ = Phase::Idle;
         shell_->setSourceStatus("Cannot play: " + error);
         return;
@@ -1681,6 +1684,7 @@ void Application::openDecision(ui::FrameTime now) {
         retryRequest_.reset();
         pendingIntent_ = media::PlayIntent::PlayDefault;
         pendingCheckpointNs_.reset();
+        pendingCheckpointEdition_.reset();
         if (sameSource && sameEdition) {
             // The same verified bytes preserve stream indices. A live choice
             // can be more recent than the last successful preference write.
@@ -1705,9 +1709,24 @@ void Application::openDecision(ui::FrameTime now) {
     }
     const media::PlayIntent intent = pendingIntent_;
     const std::optional<std::int64_t> checkpoint = pendingCheckpointNs_;
+    const auto expectedEdition = std::move(pendingCheckpointEdition_);
     pendingIntent_ = media::PlayIntent::PlayDefault;
     pendingCheckpointNs_.reset();
+    pendingCheckpointEdition_.reset();
+    const bool sameCheckpointEdition =
+        expectedEdition && !expectedEdition->identity.empty() &&
+        expectedEdition->identity == probe_.resourceIdentity &&
+        expectedEdition->strength == probe_.identityStrength &&
+        probe_.identityStrength != media::IdentityStrength::Unknown;
+    if (media::isCheckpointIntent(intent) && !sameCheckpointEdition) {
+        enterRetryMismatchRecovery("This version changed. Choose Versions or Back", now);
+        return;
+    }
     if (intent == media::PlayIntent::StartOver) {
+        if (probe_.identityStrength != media::IdentityStrength::Verified) {
+            enterRetryMismatchRecovery("This version could not be verified", now);
+            return;
+        }
         // Explicit Start Over from Detail: zero once, no second confirmation,
         // and no preemptive clearing of the stored history.
         decisionStartNs_ = 0;
@@ -1724,21 +1743,22 @@ void Application::openDecision(ui::FrameTime now) {
         return;
     }
     if (intent == media::PlayIntent::ResumeExact) {
-        const bool validated =
-            identityKnown && probe_.identityStrength != media::IdentityStrength::Unknown &&
-            stored.positionNs >= kResumeOfferMinNs &&
-            (!checkpoint || *checkpoint == stored.positionNs);
-        if (validated) {
-            // The exact edition and checkpoint were already chosen and the
-            // probe just validated the same bytes: start directly.
-            decisionStartNs_ = stored.positionNs;
-            resume_.offeredPositionNs = stored.positionNs;
-            resumeOfferPending_ = false;
-            resume_.decision = "resume";
-            showStartDecision(now);
+        if (!identityKnown || !checkpoint || *checkpoint != stored.positionNs ||
+            !shouldOfferResume(probe_.identityStrength, stored.watched, stored.positionNs)) {
+            enterRetryMismatchRecovery("This resume point changed. Choose Versions or Back", now);
             return;
         }
-        enterRetryMismatchRecovery("This version changed. Choose Versions or Back", now);
+        resume_.offeredPositionNs = stored.positionNs;
+        // Equal weak identities only prove the same locator/length. Keep the
+        // existing uncertain warning and require an explicit answer.
+        if (probe_.identityStrength == media::IdentityStrength::Verified) {
+            decisionStartNs_ = stored.positionNs;
+            resume_.decision = "resume";
+        } else {
+            resume_.decision = "pending";
+            resumeOfferPending_ = true;
+        }
+        showStartDecision(now);
         return;
     }
     if (shouldOfferResume(identityKnown ? probe_.identityStrength
@@ -2263,6 +2283,7 @@ void Application::cancelPending(const std::string& status) {
     pendingDirectPlay_.reset();
     pendingIntent_ = media::PlayIntent::PlayDefault;
     pendingCheckpointNs_.reset();
+    pendingCheckpointEdition_.reset();
     pendingPlayGeneration_ = 0;
     retryRequest_.reset();
     hud_.reset();
@@ -2292,6 +2313,7 @@ void Application::finishAttempt() {
     retryRequest_.reset();
     pendingIntent_ = media::PlayIntent::PlayDefault;
     pendingCheckpointNs_.reset();
+    pendingCheckpointEdition_.reset();
     pendingPlayGeneration_ = 0;
     chapters_.reset();
     requestedChapter_ = -1;
@@ -2335,6 +2357,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             pendingDirectPlay_ = open->source.directPlay;
             pendingIntent_ = open->intent;
             pendingCheckpointNs_ = open->checkpointNs;
+            pendingCheckpointEdition_ = open->checkpointEdition;
             pendingPlayGeneration_ = open->generation;
             if (pendingIntent_ != media::PlayIntent::RetryExact) retryRequest_.reset();
             pendingAt_ = now;
@@ -2360,6 +2383,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 pendingDirectPlay_ = open->source.directPlay;
                 pendingIntent_ = open->intent;
                 pendingCheckpointNs_ = open->checkpointNs;
+                pendingCheckpointEdition_ = open->checkpointEdition;
                 pendingPlayGeneration_ = open->generation;
                 if (pendingIntent_ != media::PlayIntent::RetryExact) retryRequest_.reset();
                 pendingAt_ = now;
@@ -2377,6 +2401,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 pendingDirectPlay_.reset();
                 pendingIntent_ = media::PlayIntent::PlayDefault;
                 pendingCheckpointNs_.reset();
+                pendingCheckpointEdition_.reset();
                 pendingPlayGeneration_ = 0;
                 phase_ = Phase::Idle;
                 shell_->playerInputChanged();

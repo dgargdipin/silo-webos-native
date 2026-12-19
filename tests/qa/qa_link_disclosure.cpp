@@ -76,7 +76,19 @@ TEST_CASE("QA Continue Watching discloses an unverified link before resuming") {
     CAPTURE(warned);
     const auto startNs = starts.empty() ? -1 : starts.front();
     CAPTURE(startNs);
-    if (!warned) CHECK(starts.empty());
+    CHECK(warned);
+    REQUIRE(starts.empty());
+    REQUIRE(app.resumePrompt());
+    CHECK(app.resumePrompt()->focusedId() == ui::ResumePrompt::kResumeId);
+    bool confirmedWarning = false;
+    for (const auto& element : app.snapshot().state.elements)
+        if (element.visible && element.id == ui::ResumePrompt::kResumeId &&
+            element.text.find("could not be verified") != std::string::npos)
+            confirmedWarning = true;
+    CHECK(confirmedWarning);
+    REQUIRE(app.enqueue(RemoteKey::Enter));
+    frame();
+    REQUIRE(starts == std::vector<int64_t>{900 * second});
 }
 
 /// A media proxy wraps a signed origin URL in its file parameter. Keep

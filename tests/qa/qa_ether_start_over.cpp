@@ -142,7 +142,7 @@ TEST_CASE("QA Ether Start Over keeps the selected Continue Watching cut") {
         play = shell.takePendingPlay();
         return play || label("detail-status").starts_with("Direct play unavailable");
     }));
-    if (!play) return; // Declining is preferable to silently switching cuts.
+    REQUIRE_MESSAGE(play.has_value(), label("detail-status"));
     REQUIRE(play->source.directPlay);
     REQUIRE(play->intent == media::PlayIntent::StartOver);
     REQUIRE(play->checkpointNs.value_or(0) == 0);

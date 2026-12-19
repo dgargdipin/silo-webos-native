@@ -64,8 +64,12 @@ public:
     // production, including a 105 px Large-title glyph; anything larger is
     // refused rather than clipped (see insert).
     static constexpr int kCellSize = 128;
-    static constexpr int kColumns = 8;
+    // Bound both axes, not only bytes: a long, thin atlas can exceed the GPU's
+    // texture dimension even when it fits in memory.
+    static constexpr int kColumns = 24;
     static constexpr int kCapacity = 768; // hard cap, cells
+    static_assert(kColumns * kCellSize <= 4096 &&
+                  ((kCapacity + kColumns - 1) / kColumns) * kCellSize <= 4096);
 
     GlyphAtlas();
 

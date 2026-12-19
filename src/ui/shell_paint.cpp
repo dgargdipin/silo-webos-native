@@ -101,17 +101,15 @@ std::vector<std::string> layoutTextLines(const TextEngine& engine, std::string_v
                 lines[i] = ellipsizeText(engine, lines[i], maxWidth, px);
                 continue;
             }
-            std::string candidate = lines[i] + "\xE2\x80\xA6";
-            if (measureTextWidth(engine, candidate, px) <= maxWidth) {
-                lines[i] = std::move(candidate);
-            } else {
-                lines[i] = ellipsizeText(engine, lines[i], maxWidth, px);
-                if (lines[i].empty() && measureTextWidth(engine, "\xE2\x80\xA6", px) <= maxWidth)
-                    lines[i] = "\xE2\x80\xA6";
-            }
+            lines[i] = ellipsizeText(engine, lines[i] + "\xE2\x80\xA6", maxWidth, px);
         }
     }
     return lines;
+}
+
+int textLineLimit(int boxHeight, int lineHeight, int requested) {
+    const int fits = std::max(1, boxHeight / std::max(1, lineHeight));
+    return requested > 0 ? std::min(fits, requested) : fits;
 }
 
 int textOriginY(int boxY, int boxH, int lineHeight, int lineCount) {
@@ -137,10 +135,13 @@ void appendEngineText(TextPainter& text, std::vector<PaintRect>& paint, const El
     if (ownBox.w <= 0 || ownBox.h <= 0) return;
     const int x = box.x + kTextInset;
     const int maxWidth = std::max(0, box.w - 2 * kTextInset);
+    if (!maxWidth) return;
     const int px = resolvedTextPx(e);
     const TextStyle& ts = e.style.text;
+    const TextMetrics m = text.engine->metrics(px);
     const std::vector<std::string> lines =
-        layoutTextLines(*text.engine, e.text, px, maxWidth, ts.wrap, ts.ellipsis, ts.maxLines);
+        layoutTextLines(*text.engine, e.text, px, maxWidth, ts.wrap, ts.ellipsis,
+                        textLineLimit(box.h, m.lineHeight, ts.maxLines));
     if (lines.empty()) return;
     std::string joined;
     for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -157,7 +158,6 @@ void appendEngineText(TextPainter& text, std::vector<PaintRect>& paint, const El
     text.missingGlyphs += rendered.missingGlyphs;
     const CoverageSurface& coverage = rendered.coverage;
     if (coverage.width <= 0 || coverage.height <= 0) return;
-    const TextMetrics m = text.engine->metrics(px);
     const int linesCount = std::max(1, (int)rendered.lineAdvances.size());
     const int y = textOriginY(box.y, box.h, m.lineHeight, linesCount);
     const Rect dest{x, y, coverage.width, coverage.height};
@@ -272,12 +272,14 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     const TextStyle& ts = e.style.text;
     const int pad = e.focusable && box.w > 220 && !e.style.centered ? 22 : kTextInset;
     const int maxWidth = std::max(0, box.w - 2*pad);
+    if (!maxWidth) return true;
     int x = box.x + pad;
     if (e.style.centered) {
         const int length = measureTextWidth(engine, e.text, px);
         x += std::max(0, (maxWidth-length)/2);
     }
     const TextMetrics m = engine.metrics(px);
+    const int limit = textLineLimit(box.h, m.lineHeight, ts.maxLines);
     const auto pushLine = [&](std::string_view line, int baseline) {
         int penX = x;
         std::size_t at = 0;
@@ -299,7 +301,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     };
     if (ts.wrap) {
         const std::vector<std::string> lines =
-            layoutTextLines(engine, e.text, px, maxWidth, true, ts.ellipsis, ts.maxLines);
+            layoutTextLines(engine, e.text, px, maxWidth, true, ts.ellipsis, limit);
         if (lines.empty()) return true;
         const int y = textOriginY(box.y, box.h, m.lineHeight, (int)lines.size());
         for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -334,7 +336,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     int lineCount = 1;
     for (char c : content)
         if (c == '\n') ++lineCount;
-    if (ts.maxLines > 0 && lineCount > ts.maxLines) lineCount = ts.maxLines;
+    if (lineCount > limit) lineCount = limit;
     const int y = textOriginY(box.y, box.h, m.lineHeight, lineCount);
     const int ellipsisWidth =
         ts.ellipsis && maxWidth > 0 ? engine.glyphAdvance(0x2026, px) : 0;
@@ -346,7 +348,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
             newline == std::string_view::npos ? content.size() : newline;
         const bool moreAfterLine = lineEnd < content.size();
         const bool forcedTruncated =
-            ts.ellipsis && maxWidth > 0 && lineIndex + 1 == ts.maxLines && moreAfterLine;
+            ts.ellipsis && lineIndex + 1 == limit && moreAfterLine;
         // Find the displayed prefix. If measurement overflows (or the label
         // truncates remaining lines), reserve room for U+2026.
         std::size_t prefixEnd = lineStart;
@@ -386,9 +388,6 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                 used += advance;
                 prefixEnd = at;
             }
-        } else if (overflow) {
-            // No room even for the ellipsis: draw nothing on this line.
-            prefixEnd = lineStart;
         }
         const int baseline = y + lineIndex * m.lineHeight + m.ascent;
         if (!pushLine(content.substr(lineStart, prefixEnd - lineStart), baseline)) return false;

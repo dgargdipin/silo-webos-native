@@ -3,6 +3,7 @@
 import argparse
 import json
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -156,7 +157,9 @@ def run(directory):
         def state():
             return json.loads(http(base, '/state')[1])
 
-        def capture(name):
+        results = []
+
+        def capture(name, route=None, focus=None):
             target = state()['frames'] + (14 if name == 'home' else 3)
             wait_for(lambda: state()['frames'] >= target, timeout=40, what='native frames')
             time.sleep(.25)
@@ -165,17 +168,65 @@ def run(directory):
                 if code != 503:
                     break
                 time.sleep(.25)
-            assert code == 200 and png.startswith(b'\x89PNG'), (code,png[:80],state().get("frames"))
-            (args.out/(name+'.png')).write_bytes(png)
+            if (code != 200 or not png.startswith(b'\x89PNG\r\n\x1a\n') or
+                    len(png) < 24 or struct.unpack('>II', png[16:24]) != (1920, 1080)):
+                raise RuntimeError(f'{name}: no 1920×1080 GLES capture (HTTP {code})')
             st = state()
+            if route is not None and st['route'] != route:
+                raise RuntimeError(f"{name}: expected {route}, got {st['route']}")
+            if focus is not None and st['focusedElement'] != focus:
+                raise RuntimeError(f"{name}: expected focus {focus}, got {st['focusedElement']}")
+            (args.out/(name+'.png')).write_bytes(png)
+            results.append(dict(name=name, route=st['route'], focus=st['focusedElement'],
+                                frame=st['frames']))
             print(name, st['route'], st['focusedElement'])
+            return st, png
+
+        def press(key):
+            code, body = http(base, '/input', method='POST', body={'key': key})
+            if code != 200:
+                raise RuntimeError(f'{key} was not queued (HTTP {code})')
+            command = json.loads(body)['id']
+
+            def completed():
+                status, reply = http(base, f'/commands/{command}')
+                if status != 200:
+                    return None
+                result = json.loads(reply)
+                if result['state'] in ('pending', 'idle'):
+                    return None
+                return result
+
+            result = wait_for(completed, timeout=5, what=f'completion of {key}')
+            if result['state'] not in ('applied', 'no-effect'):
+                raise RuntimeError(f"{key} was not applied: {result['state']}")
 
         if not args.empty:
             wait_for(lambda: state()['focusedElement'] == 'home-cw-0', timeout=30)
-        capture('empty' if args.empty else 'home')
+        initial, home = capture('empty' if args.empty else 'home',
+                                route='home' if args.smoke else None)
+        if args.smoke:
+            press('right')
+            moved, _ = capture('focused-card', route='home')
+            if not moved['focusedElement'] or moved['focusedElement'] == initial['focusedElement']:
+                raise RuntimeError('Right did not change the focused Home card')
+            def element_text(snapshot, element_id):
+                return next((e['text'] for e in snapshot['elements']
+                             if e['id'] == element_id and e['visible']), None)
+
+            title = element_text(moved, moved['focusedElement'])
+            press('enter')
+            opened, detail = capture('detail', route='detail')
+            if not title or element_text(opened, 'detail-title') != title:
+                raise RuntimeError('Detail did not open the title shown on the focused card')
+            if home == detail:
+                raise RuntimeError('Home and Detail returned the same image')
+            press('back')
+            capture('restored-home', route='home', focus=moved['focusedElement'])
         for i, key in enumerate(args.keys):
-            assert http(base, '/input', method='POST', body={'key': key})[0] == 200
+            press(key)
             capture(str(i+1)+'-'+key)
+        (args.out / 'routes.json').write_text(json.dumps(results, indent=2) + '\n')
         if args.live:
             live(base)
     finally:
@@ -190,8 +241,12 @@ if __name__ == '__main__':
     parser.add_argument('--art', type=Path, default=Path('build-qa/demo-art'))
     parser.add_argument('--live', action='store_true', help='browse native frames on localhost:8098')
     parser.add_argument('--empty', action='store_true')
+    parser.add_argument('--smoke', action='store_true',
+                        help='assert native Home → focused card → Detail → same focused card')
     parser.add_argument('keys', nargs='*')
     args = parser.parse_args()
+    if args.smoke and args.empty:
+        parser.error('--smoke needs the populated catalogue fixture')
     args.out.mkdir(exist_ok=True, parents=True)
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server, tempfile.TemporaryDirectory() as work:
         threading.Thread(target=server.serve_forever, daemon=True).start()

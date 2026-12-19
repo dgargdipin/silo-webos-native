@@ -277,12 +277,18 @@ std::uint64_t homeInteractionSignature(const ui::HomeModel& model) {
     return h;
 }
 
-std::uint64_t detailInteractionSignature(const ui::DetailModel& model) {
+std::uint64_t detailInteractionSignature(
+    const ui::DetailModel& model,
+    const std::optional<ShellRuntime::CheckpointEdition>& checkpointEdition) {
     std::uint64_t h = 1469598103934665603ULL;
     h = mixHash(h, hashText("item:" + model.itemId));
     h = mixHash(h, hashText("pref:" + model.preferredVersionId));
     h = mixHash(h, hashText("link:" + model.linkProblem));
     h = mixHash(h, model.checkpointNs.value_or(model.resumePositionNs));
+    if (checkpointEdition) {
+        h = mixHash(h, hashText(checkpointEdition->identity));
+        h = mixHash(h, static_cast<std::uint64_t>(checkpointEdition->strength));
+    }
     h = mixHash(h, model.versions.size());
     for (const ui::DetailVersion& version : model.versions) {
         h = mixHash(h, hashText("v:" + version.row.id));
@@ -929,12 +935,14 @@ void ShellRuntime::invalidatePlayIntent() {
 }
 
 void ShellRuntime::stagePendingPlay(const media::MediaSource& source, media::PlayIntent intent,
-                                    std::optional<std::int64_t> checkpointNs) {
+                                    std::optional<std::int64_t> checkpointNs,
+                                    std::optional<CheckpointEdition> checkpointEdition) {
     PendingPlay pending;
     pending.source = source;
     pending.intent = intent;
     pending.checkpointNs = checkpointNs;
     pending.generation = playIntentGeneration_;
+    pending.checkpointEdition = std::move(checkpointEdition);
     pendingPlay_ = std::move(pending);
 }
 
@@ -1497,6 +1505,7 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                                              static_cast<float>(entry->durationNs);
             if (hasCheckpoint) {
                 out.model.checkpointNs = entry->positionNs;
+                out.checkpointEdition = CheckpointEdition{entry->id, entry->identityStrength};
                 out.model.resumePositionNs = entry->positionNs;
                 out.model.resumeLabel = std::string(ui::strings::kResumeFromPrefix) +
                                         timestampLabel(entry->positionNs);
@@ -1620,6 +1629,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 out.model.resumeLabel += " · unverified link";
             out.model.resumePositionNs = entry->positionNs;
             out.model.checkpointNs = entry->positionNs;
+            out.checkpointEdition = CheckpointEdition{entry->id, entry->identityStrength};
         }
         if (!linkProblem.empty()) out.model.linkProblem = linkProblem;
     } else {
@@ -1683,6 +1693,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                             out.model.resumeLabel += " · unverified link";
                         out.model.resumePositionNs = matched->positionNs;
                         out.model.checkpointNs = matched->positionNs;
+                        out.checkpointEdition =
+                            CheckpointEdition{matched->id, matched->identityStrength};
                     }
                 }
             }
@@ -1804,12 +1816,14 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.progressFraction.reset();
                     } else if (library_) {
                         if (const media::LibraryEntry* entry = library_->find(pin->identityKey())) {
-                            if (!entry->watched && entry->positionNs > 0) {
+                            if (resumeOfferable(*entry)) {
                                 out.model.resumeLabel =
                                     std::string(ui::strings::kResumeFromPrefix) +
                                     timestampLabel(entry->positionNs);
                                 out.model.resumePositionNs = entry->positionNs;
                                 out.model.checkpointNs = entry->positionNs;
+                                out.checkpointEdition =
+                                    CheckpointEdition{entry->id, entry->identityStrength};
                                 if (entry->durationNs > 0)
                                     out.model.progressFraction =
                                         static_cast<float>(entry->positionNs) /
@@ -1938,7 +1952,8 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailEtherFileIds_ = std::move(built->etherFileIds);
-    detailInteractionSignature_ = detailInteractionSignature(built->model);
+    detailCheckpointEdition_ = std::move(built->checkpointEdition);
+    detailInteractionSignature_ = detailInteractionSignature(built->model, detailCheckpointEdition_);
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
@@ -2016,6 +2031,7 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
         detailVersions_.clear();
         detailSources_.clear();
         detailEtherFileIds_.clear();
+        detailCheckpointEdition_.reset();
         ui::DetailModel gone;
         gone.itemId = detailItemId_;
         gone.title = media::displayTitle(detailItemId_);
@@ -2026,7 +2042,8 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
     detailVersions_ = built->model.versions;
     detailSources_ = std::move(built->sources);
     detailEtherFileIds_ = std::move(built->etherFileIds);
-    const std::uint64_t signature = detailInteractionSignature(built->model);
+    detailCheckpointEdition_ = std::move(built->checkpointEdition);
+    const std::uint64_t signature = detailInteractionSignature(built->model, detailCheckpointEdition_);
     const bool topologyChanged = signature != detailInteractionSignature_;
     detailInteractionSignature_ = signature;
     detailScreen_->refresh(std::move(built->model), now);
@@ -2065,16 +2082,29 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
             ? &memIt->second
             : nullptr;
     const media::DirectPlayPin* durable = lookupPin(scopeKey, itemId);
-    // A title can have several cuts in Continue Watching. Resolve the one
-    // selected on screen before considering any title-wide recent choice.
-    const auto selector = etherSelectorForItem(detailItemId_);
-    const auto* exact = selector && selector->itemId == itemId && selector->scopeKey == scopeKey
-                            ? findPinForSelector(*selector) : nullptr;
-    if (intent == media::PlayIntent::ResumeExact && selector && !exact) {
-        if (detailScreen_) detailScreen_->setStatus("Pinned version unavailable");
-        return false;
+    // Resolve the cut attached to the selected checkpoint for both Resume and
+    // Start Over. Neither a newer title-wide pin nor a reused offer id may
+    // replace it, even when the subsequent playback position is zero.
+    const bool useExact = media::isCheckpointIntent(intent);
+    std::optional<media::DirectPlayPin> exact;
+    if (useExact) {
+        if (detailCheckpointEdition_) {
+            const std::string& wanted = detailCheckpointEdition_->identity;
+            if (const auto selector = etherSelectorForItem(wanted);
+                selector && selector->itemId == itemId && selector->scopeKey == scopeKey) {
+                if (const auto* selected = findPinForSelector(*selector))
+                    exact = *selected;
+            }
+            if (!exact && mem && mem->identityKey() == wanted)
+                exact = media::directPlayPinFromBinding(*mem);
+        }
+        if (!exact) {
+            etherGrantReasonCode_ = "EDITION_UNAVAILABLE";
+            etherGrantStatus_ = "Pinned version unavailable";
+            if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+            return false;
+        }
     }
-    const bool useExact = exact && intent == media::PlayIntent::ResumeExact;
     // Exact Retry/Resume uses the pinned selector for the exact same edition
     // row (or the pinned Auto selection when retrying an Auto attempt). An
     // explicit row that does not match the pin is a fresh explicit choice.
@@ -2116,6 +2146,7 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
     if (versionRowId == "ether:auto") pending.versionLabel = "Auto";
     uint64_t requestId = 0;
     if (useExact) {
+        pending.checkpointEdition = detailCheckpointEdition_;
         pending.selection = exact->selection;
         pending.exactPinned = true;
         pending.fileId = exact->fileId;
@@ -2194,7 +2225,7 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
         (mem != nullptr && (mem->selection == "auto" || mem->fileId.empty())) ||
         (durable != nullptr && durable->pinned() &&
          (durable->selection == "auto" || durable->fileId.empty()));
-    if (autoPinned || intent == media::PlayIntent::ResumeExact)
+    if (autoPinned || media::isCheckpointIntent(intent))
         return requestEtherGrant(itemId, {}, versionRowId, intent, checkpointNs);
     invalidatePlayIntent();
     PendingEtherGrant pending;
@@ -2309,7 +2340,17 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
         source.versionId = binding.displayLabel();
         source.sourceId = binding.identityKey();
         source.directPlay = binding;
-        stagePendingPlay(source, pending.intent, pending.checkpointNs);
+        // Demand the same selection again at the grant boundary, before
+        // staging an open or mutating the durable pin.
+        if (pending.checkpointEdition &&
+            binding.identityKey() != pending.checkpointEdition->identity) {
+            etherGrantReasonCode_ = "EDITION_CHANGED";
+            etherGrantStatus_ = "Direct play unavailable: this version changed";
+            if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+            return;
+        }
+        stagePendingPlay(source, pending.intent, pending.checkpointNs,
+                         pending.checkpointEdition);
         etherPins_[catalogue_->scope().key() + "|" + pending.itemId] = binding;
         publishDirectPlayPin(binding, pending.title, pending.versionLabel);
         etherGrantStatus_.clear();
@@ -2482,7 +2523,9 @@ bool ShellRuntime::playVersion(const std::string& versionId, media::PlayIntent i
         if (i >= detailSources_.size()) return false;
         if (sourceStableId(detailSources_[i]) != versionId) return false;
         invalidatePlayIntent();
-        stagePendingPlay(detailSources_[i], intent, checkpointNs);
+        stagePendingPlay(detailSources_[i], intent, checkpointNs,
+                         media::isCheckpointIntent(intent) ? detailCheckpointEdition_
+                                                           : std::nullopt);
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
                     .a = static_cast<std::int64_t>(sourceCategoryOf(detailSources_[i].type))});
