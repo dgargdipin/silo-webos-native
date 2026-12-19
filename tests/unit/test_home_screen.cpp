@@ -88,11 +88,21 @@ TEST_CASE("m3 home screen rails navigate with clamped edges") {
     CHECK(ui::findElement(screen.root(), "home-cw-0")->text == "Title 0");
     CHECK(ui::findElement(screen.root(), "home-cw-0-subtitle")->text == "S1 E1");
 
-    // Focused 360x200 thumb rail card at the top of the lower row band.
-    CHECK(ui::findElement(screen.root(), "home-cw-0")->rect ==
-          ui::Rect{88, 652, 360, 200});
-    CHECK(ui::findElement(screen.root(), "home-cw-1")->rect ==
-          ui::Rect{488, 652, 360, 200});
+    // The lower row band starts at the canvas midpoint. Its header and gap
+    // precede a complete art slot; the next card is one slot and gap across.
+    REQUIRE(ui::findElement(screen.root(), "home-rows") != nullptr);
+    CHECK(ui::findElement(screen.root(), "home-rows")->rect.y == 540);
+    const int artTop = 540 + ui::theme::typeScale(36) + 20;
+    const struct {
+        const char* id;
+        ui::Rect rect;
+    } thumbnails[] = {{"home-cw-0", {88, artTop, 360, 200}},
+                      {"home-cw-1", {488, artTop, 360, 200}}};
+    for (const auto& thumbnail : thumbnails) {
+        CAPTURE(thumbnail.id);
+        REQUIRE(ui::findElement(screen.root(), thumbnail.id) != nullptr);
+        CHECK(ui::findElement(screen.root(), thumbnail.id)->rect == thumbnail.rect);
+    }
 
     // Left clamps at the rail start; Right stops at its end.
     CHECK(press(screen, RemoteKey::Left).kind == Kind::None);
@@ -112,7 +122,7 @@ TEST_CASE("m3 home screen rails navigate with clamped edges") {
     CHECK(screen.focusedId() == "home-ra-1");
     checkFocus(screen);
     CHECK(ui::findElement(screen.root(), "home-ra-1")->rect ==
-          ui::Rect{304, 652, 176, 264});
+          ui::Rect{304, artTop, 176, 264});
     CHECK(press(screen, RemoteKey::Down).kind == Kind::None); // bottom rail clamps
     CHECK(screen.focusedId() == "home-ra-1");
     CHECK(press(screen, RemoteKey::Up).kind == Kind::None);

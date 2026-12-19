@@ -2211,7 +2211,7 @@ TEST_CASE("h4 Ether Continue Watching opens from cold Home, revalidates exact pi
     CHECK(rt.snapshot(0, 0).player.find("NEW-H4-SECRET") == std::string::npos);
 }
 
-TEST_CASE("h4 Ether Continue Watching never substitutes an alternate or hides profile mismatch") {
+TEST_CASE("h4 Ether Continue Watching never substitutes an alternate or leaks another profile's history") {
     FixtureServer server;
     const std::string itemId = "content-h4-unavail";
     server.homeBody = homeWithTitle(itemId, "Home Card Title");
@@ -2237,12 +2237,13 @@ TEST_CASE("h4 Ether Continue Watching never substitutes an alternate or hides pr
                         "application/problem+json");
     });
     REQUIRE(server.start());
-    const media::DirectPlayPin pin = selectorPin(itemId, "Saved Ether Movie");
+    const std::string privateTitle = "Profile A private watch title";
+    const media::DirectPlayPin pin = selectorPin(itemId, privateTitle);
     auto library = std::make_shared<media::LibraryStore>();
     std::string error;
     REQUIRE(library->load("/nonexistent/silo-h4-unavail.json", error));
     REQUIRE(library->recordPin(pin));
-    library->recordProgress(pin.identityKey(), "Saved Ether Movie", "ether:opaque",
+    library->recordProgress(pin.identityKey(), privateTitle, "ether:opaque",
                             media::IdentityStrength::Verified, 60'000'000'000LL,
                             600'000'000'000LL, 2000, pin.identityKey());
 
@@ -2253,34 +2254,41 @@ TEST_CASE("h4 Ether Continue Watching never substitutes an alternate or hides pr
         return elementText(rt, "home-ether-status") == "Ether: loaded(1)";
     }));
     REQUIRE(rt.focusedId() == "home-cw-0");
-    CHECK(elementText(rt, "home-cw-0") == "Saved Ether Movie");
+    CHECK(elementText(rt, "home-cw-0") == privateTitle);
     press(rt, ui::RemoteKey::Enter);
     REQUIRE(rt.route() == "detail");
     REQUIRE(waitFor(rt, [&] {
         return elementText(rt, "detail-resume") == "Pinned version unavailable";
     }));
-    CHECK(elementText(rt, "detail-title") == "Saved Ether Movie");
+    CHECK(elementText(rt, "detail-title") == privateTitle);
     CHECK(elementText(rt, "detail-resume").find("no longer saved") == std::string::npos);
     CHECK(ui::findElement(rt.root(), "detail-play") == nullptr);
+    CHECK_FALSE(rt.takePendingOpen().has_value());
     CHECK(grants.load() == 0);
 
-    // Another profile never inherits the saved selector; it names the change
-    // and does not offer Play for an alternate edition.
+    // Another profile does not see the saved title, selector or checkpoint.
+    // The same item can still appear in its own catalogue as a fresh title.
     platform::ShellRuntime other(ui::FrameTime{});
     other.setLibrary(library);
     other.setEtherSession(sessionFor(server, "profile-b"));
     REQUIRE(waitFor(other, [&] {
         return elementText(other, "home-ether-status") == "Ether: loaded(1)";
     }));
-    REQUIRE(other.focusedId() == "home-cw-0");
-    CHECK(elementText(other, "home-cw-0") == "Saved Ether Movie");
+    REQUIRE(other.focusedId() == "home-ether-0-0");
+    CHECK(elementText(other, "home-ether-0-0") == "Home Card Title");
+    CHECK(ui::findElement(other.root(), "home-cw-0") == nullptr);
+    CHECK_FALSE(anyElementTextContains(other.snapshot(0, 0), privateTitle));
     press(other, ui::RemoteKey::Enter);
     REQUIRE(other.route() == "detail");
     REQUIRE(waitFor(other, [&] {
-        return elementText(other, "detail-resume") == "Saved for a different Ether profile";
+        return elementText(other, "detail-play") == "Play";
     }));
     CHECK(elementText(other, "detail-title") == "Saved Ether Movie");
-    CHECK(ui::findElement(other.root(), "detail-play") == nullptr);
+    CHECK_FALSE(anyElementTextContains(other.snapshot(0, 0), privateTitle));
+    CHECK_FALSE(elementText(other, "detail-resume").starts_with("Resume from "));
+    CHECK(ui::findElement(other.root(), "detail-start-over") == nullptr);
+    CHECK(ui::findElement(other.root(), "detail-progress") == nullptr);
+    CHECK_FALSE(other.takePendingOpen().has_value());
     CHECK(grants.load() == 0);
 }
 

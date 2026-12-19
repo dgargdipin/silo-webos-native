@@ -262,19 +262,27 @@ TEST_CASE("PlayerHud: chapter prev and next stop at the edges") {
     focusControl(hud, "player-hud-chapter-next");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextChapter);
 
-    // First chapter: there is no chapter before it.
+    // Inside the first chapter, Previous restarts the current chapter.
     model.positionNs = 10 * kSecond;
+    hud.update(model, kStart);
+    focusControl(hud, "player-hud-chapter-prev");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::PrevChapter);
+
+    // Exactly at its starting timestamp, nothing lies strictly earlier.
+    model.positionNs = 0;
     hud.update(model, kStart);
     focusControl(hud, "player-hud-chapter-prev");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::None);
     focusControl(hud, "player-hud-chapter-next");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextChapter);
 
-    // Last chapter: there is no chapter after it.
+    // Last chapter: there is no chapter after it, so Next is not exposed.
+    // In particular, a control that just disappeared must not keep focus.
+    REQUIRE(hud.focusedId() == "player-hud-chapter-next");
     model.positionNs = 130 * kSecond;
     hud.update(model, kStart);
-    focusControl(hud, "player-hud-chapter-next");
-    CHECK(press(hud, RemoteKey::Enter).kind == Kind::None);
+    CHECK(element(hud, "player-hud-chapter-next") == nullptr);
+    CHECK(hud.focusedId() != "player-hud-chapter-next");
     focusControl(hud, "player-hud-chapter-prev");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::PrevChapter);
 }

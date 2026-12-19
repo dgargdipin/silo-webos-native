@@ -760,11 +760,16 @@ TEST_CASE("m3 route change cancels commands admitted before it") {
 
     std::string error;
     std::uint64_t generation = 0;
-    // Up reaches the add row, Enter opens the add screen: that route change is
-    // the boundary a command admitted for the list must not cross.
+    // First present the add row. An Enter admitted before this focus change
+    // is intentionally stale, and would not exercise the route-generation gate.
     const std::uint64_t upId = rt.submit(platform::ShellRuntime::CommandOp::Key,
                                          ui::RemoteKey::Up, {}, error);
     REQUIRE(upId != 0);
+    rt.step(t0);
+    REQUIRE(rt.route() == "sources");
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    REQUIRE(rt.completion(upId, error, generation) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
     const std::uint64_t openId = rt.submit(platform::ShellRuntime::CommandOp::Key,
                                            ui::RemoteKey::Enter, {}, error);
     REQUIRE(openId != 0);
@@ -777,8 +782,6 @@ TEST_CASE("m3 route change cancels commands admitted before it") {
           platform::ShellRuntime::CommandResult::State::Pending);
     rt.step(t0);
     CHECK(rt.route() == "add-source");
-    CHECK(rt.completion(upId, error, generation) ==
-          platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.completion(openId, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Applied);
     CHECK(rt.completion(staleId, error, generation) ==
@@ -788,6 +791,7 @@ TEST_CASE("m3 route change cancels commands admitted before it") {
     media::SourcesModel stored;
     REQUIRE(stored.load(sourcesPath.string(), error));
     CHECK(stored.sources().size() == 1); // the cancelled add wrote nothing
+    CHECK_FALSE(rt.openSavedSource("http://host/late.mkv")); // nor a session-only source
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }
@@ -1036,23 +1040,31 @@ TEST_CASE("m3 a command queued for the source list never acts on the add screen"
     const ui::FrameTime t0{};
     platform::ShellRuntime rt(t0, sourcesPath.string());
     openSources(rt, t0);
-    // Fill one frame's budget on the list, then queue the activation that opens
-    // the add screen, then a key that was meant for the list.
-    for (int i = 0; i + 1 < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
-        REQUIRE(rt.enqueue(ui::RemoteKey::Down));
-    REQUIRE(rt.enqueue(ui::RemoteKey::Up)); // reaches the add row on the first frame
+    REQUIRE(rt.enqueue(ui::RemoteKey::Up));
+    rt.step(t0);
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    // Spend one frame's budget on keys that leave the presented add target
+    // unchanged. The next frame's OK and Down were both admitted for Sources.
+    for (int i = 0; i < platform::ShellRuntime::kMaxCommandsPerFrame; ++i)
+        REQUIRE(rt.enqueue(ui::RemoteKey::Left));
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     std::string error;
     const std::uint64_t stale =
         rt.submit(platform::ShellRuntime::CommandOp::Key, ui::RemoteKey::Down, {}, error);
     REQUIRE(stale != 0);
-    rt.step(t0); // the frame budget is spent on the Ups
-    rt.step(t0); // Enter opens the add screen and bumps the generation
-    CHECK(rt.route() == "add-source");
     std::uint64_t generation = 0;
+    rt.step(t0); // only the inert Left keys fit this frame
+    REQUIRE(rt.route() == "sources");
+    REQUIRE(rt.focusedId() == ui::SourcesScreen::kAddRowId);
+    REQUIRE(rt.completion(stale, error, generation) ==
+            platform::ShellRuntime::CommandResult::State::Pending);
+    const std::uint64_t admittedGeneration = generation;
+    rt.step(t0); // Enter opens the add screen and bumps the generation
+    REQUIRE(rt.route() == "add-source");
     CHECK(rt.completion(stale, error, generation) ==
           platform::ShellRuntime::CommandResult::State::Cancelled);
     CHECK(error == "route changed");
+    CHECK(generation != admittedGeneration);
     std::error_code ec;
     fs::remove(sourcesPath, ec);
 }
