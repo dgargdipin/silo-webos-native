@@ -110,23 +110,36 @@ TEST_CASE("ChapterNavigation: a position before the first chapter start has no c
     CHECK_FALSE(nav.isCurrent(0, 0));
 }
 
-TEST_CASE("ChapterNavigation: a chapter beyond the duration is clamped, not invented") {
-    const ChapterNavigation known({chapter(0, 30), chapter(100, 200, "Late")}, 60 * kSecond);
+TEST_CASE("ChapterNavigation: EOF and later chapter starts are omitted without reindexing") {
+    const std::vector<Chapter> source{chapter(100, 200, "Late"), chapter(0, 30),
+                                      chapter(59, 60, "Final picture"),
+                                      chapter(60, 75, "At end"), chapter(0, 30, "Opening")};
+    const ChapterNavigation known(source, 60 * kSecond);
     REQUIRE(known.count() == 2);
-    CHECK(known.entries()[1].startNs == 60 * kSecond);
+    CHECK(known.entries()[0].label == "0:00:00 - Opening");
+    CHECK(known.entries()[1].label == "0:00:59 - Final picture");
     CHECK(known.jumpTarget(0) == 0);
-    CHECK(known.jumpTarget(1) == 60 * kSecond);
+    CHECK(known.jumpTarget(1) == 59 * kSecond);
     CHECK(known.jumpTarget(-1) == -1);
     CHECK(known.jumpTarget(2) == -1);
+    CHECK(known.nextIndex(58 * kSecond) == 1);
+    CHECK(known.nextIndex(59 * kSecond) == -1);
+    CHECK(known.prevIndex(59 * kSecond) == 0);
+    CHECK(known.currentIndex(60 * kSecond) == 1);
 
-    // Several chapters past the end collapse onto the clamped start.
-    const ChapterNavigation pastEnd({chapter(0, 10), chapter(100, 110), chapter(200, 210)},
-                                    60 * kSecond);
-    CHECK(pastEnd.count() == 2);
+    // Nothing is fabricated when all starts lie outside the playable edit.
+    const ChapterNavigation allRemoved({chapter(60, 100), chapter(100, 110)}, 60 * kSecond);
+    CHECK(allRemoved.empty());
 
-    // Unknown duration: the container start is the target, unclamped.
-    const ChapterNavigation unknown({chapter(0, 30), chapter(100, 200)}, 0);
-    CHECK(unknown.jumpTarget(1) == 100 * kSecond);
+    // Unknown duration: keep actual starts, including what a later probe may
+    // prove to be beyond the playable file. A bound only removes a suffix.
+    const ChapterNavigation unknown(source, 0);
+    REQUIRE(unknown.count() == 4);
+    CHECK(unknown.jumpTarget(2) == 60 * kSecond);
+    CHECK(unknown.jumpTarget(3) == 100 * kSecond);
+    CHECK(unknown.countBefore(60 * kSecond) == 2);
+    CHECK(unknown.boundedTo(60 * kSecond).entries() == known.entries());
+    CHECK(unknown.boundedTo(-1).entries() == unknown.entries());
 }
 
 TEST_CASE("ChapterNavigation: duplicate and zero-length chapters collapse") {

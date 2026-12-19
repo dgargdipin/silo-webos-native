@@ -28,15 +28,19 @@ struct ChapterEntry {
 // as the requested chapter start).
 class ChapterNavigation {
 public:
-    // durationNs <= 0 means the duration is unknown: starts are not clamped
-    // to it. Chapters are sorted by start, clamped into [0, durationNs],
-    // deduplicated by start (a name wins over a fallback timestamp label) and
-    // labeled here, so every later comparison is index maths.
+    // durationNs <= 0 means the duration is unknown. Chapters are sorted,
+    // negative starts are clamped to 0, and starts at or beyond known EOF
+    // are omitted. Dedupe by start (a name beats a fallback label) preserves
+    // the remaining chapter order and indices.
     ChapterNavigation(std::vector<Chapter> chapters, int64_t durationNs);
 
     const std::vector<ChapterEntry>& entries() const { return entries_; }
     bool empty() const { return entries_.empty(); }
     int count() const { return static_cast<int>(entries_.size()); }
+    // A newly observed shorter duration can remove a suffix without changing
+    // the indices, starts or labels in the remaining addressable prefix.
+    int countBefore(int64_t observedDurationNs) const;
+    ChapterNavigation boundedTo(int64_t observedDurationNs) const;
 
     // Chapter whose span contains the position: the latest start at or before
     // it, so a chapter owns its start instant and the boundary belongs to the
@@ -49,8 +53,8 @@ public:
     // a chapter start goes to the chapter before it), -1 before the first;
     // never wraps.
     int prevIndex(int64_t positionNs) const;
-    // Start of `index` clamped to [0, durationNs]; -1 when index is not a
-    // chapter. This is the requested seek target, not a landing.
+    // Start of `index`, or -1 when index is not a chapter. This is the
+    // requested seek target, not a landing.
     int64_t jumpTarget(int index) const;
     // True when `index` is the chapter containing the position — the same
     // answer as currentIndex(), so at most one chapter is ever current. A seek

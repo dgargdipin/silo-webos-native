@@ -23,6 +23,8 @@ struct MovieRemote {
     platform::ProbeFacts probe;
     std::shared_ptr<media::LibraryStore> library = std::make_shared<media::LibraryStore>();
     std::vector<int64_t> starts;
+    std::vector<int64_t> chapterSeeks;
+    ui::PlayerHudModel hudModel;
     int probes = 0;
     std::unique_ptr<platform::Application> app;
 
@@ -53,7 +55,16 @@ struct MovieRemote {
         };
         binding.stop = [](const auto&, auto&) { return true; };
         binding.active = [] { return true; };
-        binding.hudModel = [] { return ui::PlayerHudModel{}; };
+        binding.hudModel = [this] { return hudModel; };
+        binding.seekTo = [this](int64_t target, auto&) {
+            chapterSeeks.push_back(target);
+            return true;
+        };
+        binding.seekChapter = [this](int index, auto&) {
+            REQUIRE(probe.chapters);
+            chapterSeeks.push_back(probe.chapters->jumpTarget(index));
+            return true;
+        };
         app = std::make_unique<platform::Application>(
             std::make_unique<platform::ShellRuntime>(now), std::move(binding));
         REQUIRE(app->submit({platform::AppCommand::Kind::AddSource, RemoteKey::Enter, uri}).accepted);
@@ -106,30 +117,48 @@ TEST_CASE("QA Start Over on a saved film cannot start a replacement download") {
 /// A trimmed film still lists the removed Credits. Open Chapters at
 /// 1:15, move down from Finale and press OK. No seek may target EOF.
 TEST_CASE("QA the Chapters list cannot seek to deleted credits") {
-    ui::PlayerHudModel model;
-    model.durationNs = 90 * second;
-    model.positionNs = 75 * second;
-    model.chapters = player::ChapterNavigation({
-        {0, 60 * second, "Opening"}, {60 * second, 120 * second, "Finale"},
-        {120 * second, 180 * second, "Credits"}}, *model.durationNs);
-    ui::PlayerHud hud(model, {});
-    for (int i = 0; i < 5 && hud.focusedId() != "player-hud-chapters"; ++i)
-        hud.handleKey(RemoteKey::Right, {});
-    REQUIRE(hud.focusedId() == "player-hud-chapters");
-    hud.handleKey(RemoteKey::Enter, {});
-    REQUIRE(hud.chapterMenu());
-    REQUIRE(hud.chapterMenu()->focusedIndex() == 1);
-    hud.handleKey(RemoteKey::Down, {});
-    const auto* menu = hud.chapterMenu();
-    REQUIRE(menu);
-    const auto* row = ui::findElement(menu->root(), menu->focusedId());
-    REQUIRE(row);
-    const auto label = row->text;
-    const auto result = hud.handleKey(RemoteKey::Enter, {});
-    CAPTURE(label);
-    CAPTURE(*model.durationNs);
-    if (result.kind == ui::PlayerHud::Result::Kind::SeekTo)
-        CHECK(result.positionNs < *model.durationNs);
+    enum class DurationArrival { Initial, OneFrameBeforeOk, WithOk };
+    for (const auto arrival : {DurationArrival::Initial, DurationArrival::OneFrameBeforeOk,
+                               DurationArrival::WithOk}) {
+        CAPTURE(static_cast<int>(arrival));
+        MovieRemote movie;
+        movie.hudModel.positionNs = 75 * second;
+        movie.hudModel.durationNs = (arrival == DurationArrival::Initial ? 90 : 180) * second;
+        movie.probe.chapters = std::make_shared<const player::ChapterNavigation>(
+            std::vector<player::Chapter>{{0, 60 * second, "Opening"},
+                                        {60 * second, 120 * second, "Finale"},
+                                        {120 * second, 180 * second, "Credits"}},
+            *movie.hudModel.durationNs);
+        REQUIRE(movie.app->submit({platform::AppCommand::Kind::OpenSource, RemoteKey::Enter, uri})
+                    .accepted);
+        movie.frame();
+        movie.frame();
+        const auto* hud = movie.app->hud();
+        REQUIRE(hud);
+        for (int i = 0; i < 5 && hud->focusedId() != "player-hud-chapters"; ++i)
+            movie.press(RemoteKey::Right);
+        REQUIRE(hud->focusedId() == "player-hud-chapters");
+        movie.press(RemoteKey::Enter);
+        REQUIRE(hud->chapterMenu());
+        REQUIRE(hud->chapterMenu()->focusedIndex() == 1);
+        movie.press(RemoteKey::Down);
+        REQUIRE(hud->chapterMenu());
+        if (arrival != DurationArrival::Initial) {
+            REQUIRE(hud->chapterMenu()->focusedIndex() == 2);
+            movie.hudModel.durationNs = 120 * second; // stale Credits is now exactly EOF
+            if (arrival == DurationArrival::OneFrameBeforeOk) movie.frame();
+            REQUIRE(hud->chapterMenu()->focusedIndex() == 2);
+            movie.press(RemoteKey::Enter);
+            CHECK(movie.chapterSeeks.empty());
+        } else {
+            // No deleted row was shown. The real Finale remains selectable.
+            REQUIRE(hud->chapterMenu()->focusedIndex() == 1);
+            CHECK(ui::findElement(hud->chapterMenu()->root(), "chapter-menu-row-2") == nullptr);
+            movie.press(RemoteKey::Enter);
+            CHECK(movie.chapterSeeks == std::vector<int64_t>{60 * second});
+        }
+        CHECK(hud->chapterMenu() == nullptr);
+    }
 }
 
 /// A concert requires an audio choice because its default is TrueHD.

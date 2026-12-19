@@ -1360,6 +1360,7 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
     // consumes Back; it goes away with the surface.
     syncSubtitleOptionsModel();
     const ui::PlayerHudModel model = currentHudModel();
+    const bool chapterMenuOwnedInput = hud_->topLayerName() == "chapters";
     const ui::PlayerHud::Result result = hud_->handleKey(key, now);
     std::string error;
     switch (result.kind) {
@@ -1380,6 +1381,13 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             return;
         }
         case ui::PlayerHud::Result::Kind::SeekTo: {
+            // Input is applied before HUD refresh. A duration observed in
+            // this frame may invalidate a chapter the displayed menu still
+            // offered. Refuse it, never clamp it to EOF or select a neighbor.
+            // An ordinary scrub commit retains its own semantics.
+            if (chapterMenuOwnedInput && model.durationNs && *model.durationNs > 0 &&
+                result.positionNs >= *model.durationNs)
+                return;
             // The chapter menu seeks by chapter: the index is what the session
             // records as requested, the target is only the jump it lands on.
             const int index = chapterIndexForTarget(result.positionNs);

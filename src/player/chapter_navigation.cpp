@@ -38,8 +38,10 @@ ChapterNavigation::ChapterNavigation(std::vector<Chapter> chapters, int64_t dura
     std::stable_sort(chapters.begin(), chapters.end(),
                      [](const Chapter& a, const Chapter& b) { return a.startNs < b.startNs; });
     for (const Chapter& chapter : chapters) {
-        int64_t start = std::max<int64_t>(0, chapter.startNs);
-        if (durationNs_ > 0) start = std::min(start, durationNs_);
+        const int64_t start = std::max<int64_t>(0, chapter.startNs);
+        // EOF is not a picture to seek to. Old chapter tables can survive a
+        // cut; do not turn their removed markers into new chapters at EOF.
+        if (durationNs_ > 0 && start >= durationNs_) break;
         if (!entries_.empty() && entries_.back().startNs == start) {
             // Same start is one chapter: a container duplicate, or a
             // zero-length chapter collapsing onto its neighbour. A real name
@@ -53,6 +55,24 @@ ChapterNavigation::ChapterNavigation(std::vector<Chapter> chapters, int64_t dura
         entry.label = chapterLabel(start, chapter.name);
         entries_.push_back(std::move(entry));
     }
+}
+
+int ChapterNavigation::countBefore(int64_t observedDurationNs) const {
+    if (observedDurationNs <= 0) return count();
+    const auto end = std::lower_bound(entries_.begin(), entries_.end(), observedDurationNs,
+                                      [](const ChapterEntry& entry, int64_t duration) {
+                                          return entry.startNs < duration;
+                                      });
+    return static_cast<int>(end - entries_.begin());
+}
+
+ChapterNavigation ChapterNavigation::boundedTo(int64_t observedDurationNs) const {
+    int64_t duration = durationNs_;
+    if (observedDurationNs > 0)
+        duration = duration > 0 ? std::min(duration, observedDurationNs) : observedDurationNs;
+    ChapterNavigation bounded({}, duration);
+    bounded.entries_.assign(entries_.begin(), entries_.begin() + countBefore(duration));
+    return bounded;
 }
 
 int ChapterNavigation::currentIndex(int64_t positionNs) const {
@@ -80,8 +100,7 @@ int ChapterNavigation::prevIndex(int64_t positionNs) const {
 
 int64_t ChapterNavigation::jumpTarget(int index) const {
     if (index < 0 || index >= count()) return -1;
-    const int64_t start = entries_[index].startNs;
-    return durationNs_ > 0 ? std::clamp<int64_t>(start, 0, durationNs_) : start;
+    return entries_[index].startNs;
 }
 
 bool ChapterNavigation::isCurrent(int index, int64_t positionNs) const {

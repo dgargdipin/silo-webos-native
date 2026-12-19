@@ -302,6 +302,79 @@ TEST_CASE("PlayerHud: a position before the first chapter still offers Next") {
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextChapter);
 }
 
+TEST_CASE("PlayerHud: shortening the film invalidates an already-open chapter row") {
+    PlayerHudModel model = playing("Movie", 75 * kSecond, 180 * kSecond);
+    model.chapters = numberedChapters(3);
+    PlayerHud hud(model, kStart);
+    focusControl(hud, "player-hud-chapters");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenChapterMenu);
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 1);
+    press(hud, RemoteKey::Down);
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 2);
+
+    // An updated duration makes the selected row exactly EOF. Leave its
+    // focus alone until OK rejects it; don't send a seek to a fallback row.
+    model.durationNs = 120 * kSecond;
+    hud.update(model, frameAt(16));
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 2);
+    CHECK(element(hud, "player-hud-chapter-next") == nullptr);
+    CHECK(element(hud, "player-hud-next-chapter") == nullptr);
+    CHECK(element(hud, "player-hud-chapter-tick-2") == nullptr);
+    CHECK(press(hud, RemoteKey::Enter, frameAt(32)).kind == Kind::None);
+    CHECK(hud.chapterMenu() == nullptr);
+
+    focusControl(hud, "player-hud-chapters", frameAt(48));
+    REQUIRE(press(hud, RemoteKey::Enter, frameAt(48)).kind == Kind::OpenChapterMenu);
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 1);
+    press(hud, RemoteKey::Down, frameAt(64));
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 1);
+    const auto result = press(hud, RemoteKey::Enter, frameAt(80));
+    CHECK(result.kind == Kind::SeekTo);
+    CHECK(result.positionNs == 60 * kSecond);
+}
+
+TEST_CASE("PlayerHud: replacing a chapter list never retargets an open row") {
+    PlayerHudModel model = playing("Movie", 75 * kSecond, 180 * kSecond);
+    model.chapters = numberedChapters(3);
+    PlayerHud hud(model, kStart);
+    focusControl(hud, "player-hud-chapters");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenChapterMenu);
+    press(hud, RemoteKey::Down);
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 2);
+
+    model.chapters = player::ChapterNavigation({chapter(0, 60, "Chapter 1"),
+        chapter(60, 100, "Chapter 2"), chapter(100, 180, "Different chapter")}, 180 * kSecond);
+    hud.update(model, frameAt(16));
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 2);
+    CHECK(press(hud, RemoteKey::Enter, frameAt(32)).kind == Kind::None);
+    CHECK(hud.chapterMenu() == nullptr);
+
+    focusControl(hud, "player-hud-chapters", frameAt(48));
+    REQUIRE(press(hud, RemoteKey::Enter, frameAt(48)).kind == Kind::OpenChapterMenu);
+    press(hud, RemoteKey::Down, frameAt(64));
+    const auto result = press(hud, RemoteKey::Enter, frameAt(80));
+    CHECK(result.kind == Kind::SeekTo);
+    CHECK(result.positionNs == 100 * kSecond);
+}
+
+TEST_CASE("PlayerHud: chapter controls retain real targets with unknown duration") {
+    PlayerHudModel model = playing("Movie", 75 * kSecond, std::nullopt);
+    model.chapters = player::ChapterNavigation({chapter(0, 60, "Opening"),
+        chapter(60, 120, "Finale"), chapter(120, 180, "Credits")}, 0);
+    PlayerHud hud(model, kStart);
+    focusControl(hud, "player-hud-chapter-prev");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::PrevChapter);
+    focusControl(hud, "player-hud-chapter-next");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextChapter);
+    focusControl(hud, "player-hud-chapters");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::OpenChapterMenu);
+    press(hud, RemoteKey::Down);
+    REQUIRE(hud.chapterMenu()->focusedIndex() == 2);
+    const auto result = press(hud, RemoteKey::Enter);
+    CHECK(result.kind == Kind::SeekTo);
+    CHECK(result.positionNs == 120 * kSecond);
+}
+
 TEST_CASE("PlayerHud: a file without chapters has no chapter controls") {
     PlayerHud hud(playing("Movie", 60 * kSecond, 600 * kSecond), kStart);
 

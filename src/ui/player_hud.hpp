@@ -192,7 +192,12 @@ private:
     // it, it stays for the attempt.
     bool timelineWanted(const HudPlaybackState& state) const;
     bool hasChapters() const;
-    int chapterIndex() const;
+    int chapterCount(const HudPlaybackState& state) const;
+    int chapterIndex(const HudPlaybackState& state) const;
+    // First addressable chapter after the displayed clock, independent of the
+    // countdown label's one-second threshold.
+    int addressableNextChapter(const HudPlaybackState& state) const;
+    int64_t addressableChapterTarget(int index) const;
     std::string chapterLabel() const;
     // First chapter starting after the observed position, -1 when there is
     // none or the time to it is under a second (that would read as 0:00:00).
@@ -203,6 +208,8 @@ private:
     void solveHudLayout();
     void placeChapterTicks();
     void openChapterMenu();
+    void closeChapterMenu();
+    bool sameMenuChapter(int index) const;
     bool hasAudioTracks() const;
     bool hasSubtitleTracks() const;
     Result activate();
@@ -226,6 +233,9 @@ private:
     FocusController focus_;
     FocusAnimator animator_;
     std::optional<ChapterMenu> menu_;
+    // The list the opened menu actually copied. A later index must not be
+    // interpreted as a different marker after an inventory update.
+    std::shared_ptr<const player::ChapterNavigation> menuChapters_;
     // Retained rather than re-created per opening: a warmed menu open and close
     // allocates nothing.
     TrackMenu trackMenu_;

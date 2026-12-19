@@ -135,27 +135,43 @@ bool PlayerHud::timelineWanted(const HudPlaybackState& state) const {
     return timelineShown_ || timelineKnown(state);
 }
 
-bool PlayerHud::hasChapters() const { return chapters_ && !chapters_->empty(); }
+bool PlayerHud::hasChapters() const { return chapterCount(state_) > 0; }
+
+int PlayerHud::chapterCount(const HudPlaybackState& state) const {
+    return chapters_ ? chapters_->countBefore(state.durationNs.value_or(0)) : 0;
+}
 
 bool PlayerHud::hasAudioTracks() const { return !audioTracks_.rows.empty(); }
 
 bool PlayerHud::hasSubtitleTracks() const { return !subtitleTracks_.rows.empty(); }
 
-int PlayerHud::chapterIndex() const {
-    if (!hasChapters() || !state_.positionNs) return -1;
-    return chapters_->currentIndex(*state_.positionNs);
+int PlayerHud::chapterIndex(const HudPlaybackState& state) const {
+    const int count = chapterCount(state);
+    if (count == 0 || !state.positionNs) return -1;
+    return std::min(chapters_->currentIndex(*state.positionNs), count - 1);
 }
 
 std::string PlayerHud::chapterLabel() const {
-    if (!state_.chapterName.empty()) return state_.chapterName;
-    const int index = chapterIndex();
+    const int index = chapterIndex(state_);
+    if (!state_.chapterName.empty() &&
+        (!state_.positionNs || index == chapters_->currentIndex(*state_.positionNs)))
+        return state_.chapterName;
     if (index < 0) return {};
     return player::chapterTimestampLabel(chapters_->entries()[index].startNs);
 }
 
-int PlayerHud::nextChapterIndex(const HudPlaybackState& state) const {
-    if (!hasChapters() || !state.positionNs) return -1;
+int PlayerHud::addressableNextChapter(const HudPlaybackState& state) const {
+    if (!chapters_ || !state.positionNs) return -1;
     const int next = chapters_->nextIndex(*state.positionNs);
+    return next >= 0 && next < chapterCount(state) ? next : -1;
+}
+
+int64_t PlayerHud::addressableChapterTarget(int index) const {
+    return index >= 0 && index < chapterCount(state_) ? chapters_->jumpTarget(index) : -1;
+}
+
+int PlayerHud::nextChapterIndex(const HudPlaybackState& state) const {
+    const int next = addressableNextChapter(state);
     if (next < 0) return -1;
     // Under a second to go floors to 0:00:00, so there is nothing to draw.
     return chapters_->entries()[next].startNs - *state.positionNs >= kSecondNs ? next : -1;
@@ -291,7 +307,7 @@ void PlayerHud::placeChapterTicks() {
     for (std::size_t i = 0; i < tickIds_.size() && i < entries.size(); ++i) {
         Element* tick = findElement(root_, tickIds_[i]);
         if (!tick) continue;
-        const std::int64_t start = std::clamp<std::int64_t>(entries[i].startNs, 0, duration);
+        const std::int64_t start = entries[i].startNs;
         int x = track->rect.x + int(std::lround(double(start) / double(duration) *
                                                double(track->rect.w)));
         x = std::clamp(x, track->rect.x, std::max(track->rect.x, track->rect.x + track->rect.w - 2));
@@ -302,7 +318,8 @@ void PlayerHud::placeChapterTicks() {
 
 void PlayerHud::build() {
     const bool timeline = hasTimeline();
-    const bool chapters = hasChapters();
+    const int visibleChapterCount = chapterCount(state_);
+    const bool chapters = visibleChapterCount > 0;
     const std::string chapter = chapters ? chapterLabel() : std::string();
     const int next = nextChapterIndex(state_);
 
@@ -339,7 +356,7 @@ void PlayerHud::build() {
     transport.push_back(std::string(kPlayId));
     transport.push_back(std::string(kSkipForwardId));
     if (chapters) transport.push_back(std::string(kPrevId));
-    if (chapters && state_.positionNs && chapters_->nextIndex(*state_.positionNs) >= 0)
+    if (addressableNextChapter(state_) >= 0)
         transport.push_back(std::string(kNextId));
     if (chapters) transport.push_back(std::string(kChaptersId));
     // A menu exists only for the tracks the file carries, so a file with none
@@ -379,9 +396,8 @@ void PlayerHud::build() {
         // chapter start fraction after solve; the ids are stable per chapter.
         tickIds_.clear();
         if (chapters) {
-            const std::vector<player::ChapterEntry>& entries = chapters_->entries();
-            tickIds_.reserve(entries.size());
-            for (std::size_t i = 0; i < entries.size(); ++i) {
+            tickIds_.reserve(visibleChapterCount);
+            for (int i = 0; i < visibleChapterCount; ++i) {
                 std::string id = std::string(kTickPrefix) + std::to_string(i);
                 Element tick;
                 tick.type = ElementType::Container;
@@ -509,23 +525,17 @@ bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
     if (state.title != state_.title || state.paused != state_.paused) return true;
     if (timelineWanted(state) != hasTimeline()) return true;
     if (state.chapterName != state_.chapterName) return true;
+    if (chapterCount(state) != chapterCount(state_)) return true;
     // The next chapter line names a chapter or names none: which chapter it
     // names is structural, its countdown is not.
     const int next = nextChapterIndex(state);
     const int drawnNext = nextChapterIndex(state_);
     if (next != drawnNext) return true;
-    if (hasChapters()) {
-        const auto canAdvance = [&](const auto& s) {
-            return s.positionNs && chapters_->nextIndex(*s.positionNs) >= 0;
-        };
-        if (canAdvance(state) != canAdvance(state_)) return true;
-    }
+    if ((addressableNextChapter(state) >= 0) != (addressableNextChapter(state_) >= 0)) return true;
     if (!state.chapterName.empty()) return false;
     // The fallback chapter label is the current chapter's timestamp, so a
     // boundary crossing changes a drawn label even when nothing else did.
-    const int index = hasChapters() && state.positionNs ? chapters_->currentIndex(*state.positionNs)
-                                                        : -1;
-    return index != chapterIndex();
+    return chapterIndex(state) != chapterIndex(state_);
 }
 
 void PlayerHud::updateClockLabels() {
@@ -579,7 +589,6 @@ void PlayerHud::setChapters(std::shared_ptr<const player::ChapterNavigation> cha
     // land focus without an animation from a clock this call does not have.
     build();
     animator_.reset(focus_.focusedId());
-    if (!hasChapters()) menu_.reset();
 }
 
 void PlayerHud::setTrackModel(TrackMenuModel model) {
@@ -643,10 +652,8 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
         solveLayout(bufferingNotice_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
     }
     if (menu_) {
-        if (hasChapters())
-            menu_->setCurrentIndex(chapterIndex());
-        else
-            menu_.reset(); // chapters vanished under an open overlay
+        const int index = chapterIndex(state_);
+        menu_->setCurrentIndex(sameMenuChapter(index) ? index : -1);
     }
     if (scrubActive_) {
         if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0) {
@@ -713,8 +720,23 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
 }
 
 void PlayerHud::openChapterMenu() {
-    if (!hasChapters()) return;
-    menu_.emplace(*chapters_, chapterIndex());
+    const int count = chapterCount(state_);
+    if (count == 0) return;
+    if (count == chapters_->count())
+        menu_.emplace(*chapters_, chapterIndex(state_));
+    else
+        menu_.emplace(chapters_->boundedTo(state_.durationNs.value_or(0)), chapterIndex(state_));
+    menuChapters_ = chapters_;
+}
+
+void PlayerHud::closeChapterMenu() {
+    menu_.reset();
+    menuChapters_.reset();
+}
+
+bool PlayerHud::sameMenuChapter(int index) const {
+    return addressableChapterTarget(index) >= 0 && menuChapters_ && index < menuChapters_->count() &&
+           menuChapters_->entries()[index] == chapters_->entries()[index];
 }
 
 PlayerHud::Result PlayerHud::activate() {
@@ -722,15 +744,13 @@ PlayerHud::Result PlayerHud::activate() {
     if (id == kSkipBackId) return seekRelative(false);
     if (id == kSkipForwardId) return seekRelative(true);
     if (id == kPlayId) return {Result::Kind::TogglePause, 0};
-    if (id == kPrevId)
-        return state_.positionNs && chapters_->prevIndex(*state_.positionNs) >= 0
+    if (id == kPrevId && chapters_)
+        return state_.positionNs &&
+                       addressableChapterTarget(chapters_->prevIndex(*state_.positionNs)) >= 0
                    ? Result{Result::Kind::PrevChapter, 0} : Result{};
-    if (id == kNextId && state_.positionNs) {
-        const int next = chapters_->nextIndex(*state_.positionNs);
-        if (next >= 0 && (!state_.durationNs || chapters_->jumpTarget(next) < *state_.durationNs))
-            return {Result::Kind::NextChapter, 0};
-        return {};
-    }
+    if (id == kNextId)
+        return addressableNextChapter(state_) >= 0 ? Result{Result::Kind::NextChapter, 0}
+                                                 : Result{};
     if (id == kChaptersId) {
         openChapterMenu();
         // Never report an overlay that did not open.
@@ -819,13 +839,16 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
         switch (menu_->handleKey(key, now)) {
             case ChapterMenu::Action::Selected: {
                 const int index = menu_->focusedIndex();
-                const std::int64_t start = chapters_ ? chapters_->jumpTarget(index) : -1;
-                menu_.reset();
-                if (start < 0) return {};
+                const std::int64_t start = addressableChapterTarget(index);
+                // Do not reinterpret a stale row as another chapter, or move
+                // it to the edited movie's new end. Reject just this OK.
+                const bool sameRow = sameMenuChapter(index);
+                closeChapterMenu();
+                if (!sameRow) return {};
                 return {Result::Kind::SeekTo, start};
             }
             case ChapterMenu::Action::Dismissed:
-                menu_.reset();
+                closeChapterMenu();
                 return {};
             case ChapterMenu::Action::None:
                 return {};

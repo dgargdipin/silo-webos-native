@@ -1,7 +1,5 @@
 #include <doctest.h>
 
-#include <utility>
-
 #include "ui/player_hud.hpp"
 
 /// Play an edit that ends at 90 seconds but retains the original chapter
@@ -20,16 +18,18 @@ TEST_CASE("QA Next cannot jump to a chapter cut out of the movie") {
     ui::PlayerHudModel model;
     model.chapters = navigation;
     model.durationNs = duration;
-    model.positionNs = position;
-    ui::PlayerHud hud(std::move(model), {});
+    model.positionNs = 50 * second;
+    ui::PlayerHud hud(model, {});
     REQUIRE(hud.focusedId() == "player-hud-play");
     for (int step = 0; step < 3; ++step) hud.handleKey(ui::RemoteKey::Right, {});
     REQUIRE(hud.focusedId() == "player-hud-chapter-next");
-    const auto result = hud.handleKey(ui::RemoteKey::Enter, {});
-    const int next = navigation.nextIndex(position);
-    CAPTURE(hud.focusedId());
-    CAPTURE(next);
-    CAPTURE(navigation.jumpTarget(next));
-    CAPTURE(duration);
-    CHECK_FALSE(result.kind == ui::PlayerHud::Result::Kind::NextChapter);
+    REQUIRE(navigation.jumpTarget(navigation.nextIndex(*model.positionNs)) == 60 * second);
+    CHECK(hud.handleKey(ui::RemoteKey::Enter, {}).kind == ui::PlayerHud::Result::Kind::NextChapter);
+
+    model.positionNs = position;
+    hud.update(model, {});
+    CHECK(navigation.nextIndex(position) == -1);
+    CHECK(hud.focusedId() != "player-hud-chapter-next");
+    CHECK(ui::findElement(hud.root(), "player-hud-chapter-next") == nullptr);
+    CHECK(ui::findElement(hud.root(), "player-hud-next-chapter") == nullptr);
 }
