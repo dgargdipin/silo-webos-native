@@ -3,8 +3,10 @@
 #include <cctype>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "ui/ether_settings_screen.hpp"
+#include "ui/layout.hpp"
 
 namespace {
 
@@ -59,7 +61,7 @@ void typeText(EtherSettingsScreen& screen, std::string_view text) {
     for (char c : text) REQUIRE(typeChar(screen, c));
 }
 
-// Only the grid's Done key leaves the editor; the grid closes behind it.
+// The grid's Done key leaves the editor without submitting the settings.
 void finishEditing(EtherSettingsScreen& screen) {
     REQUIRE(focusKey(screen, std::string(kDoneKey)));
     press(screen, RemoteKey::Enter);
@@ -211,7 +213,7 @@ TEST_CASE("es ether settings clears server and token when the URL is empty") {
     CHECK(screen.description().find("s3cret") == std::string::npos);
 }
 
-TEST_CASE("es ether settings moves between fields and actions and Back cancels") {
+TEST_CASE("es ether settings Back closes the keyboard before cancelling the settings draft") {
     EtherSettingsScreen screen;
     CHECK(screen.focusedId() == "ether-settings-url");
     press(screen, RemoteKey::Down);
@@ -232,7 +234,7 @@ TEST_CASE("es ether settings moves between fields and actions and Back cancels")
     CHECK(screen.focusedId() == "ether-settings-url");
     checkSingleFocus(screen);
 
-    // Back cancels from the field list, from the actions and from inside a grid.
+    // Back cancels from the parent field list and actions.
     const EtherSettingsScreen::Result fieldBack = screen.handleKey(RemoteKey::Back, kNow);
     CHECK(fieldBack.kind == EtherSettingsScreen::Result::Kind::Cancel);
     CHECK(fieldBack.settings.baseUrl.empty());
@@ -248,8 +250,18 @@ TEST_CASE("es ether settings moves between fields and actions and Back cancels")
     typeText(screen, "abc");
     checkSingleFocus(screen);
     const EtherSettingsScreen::Result gridBack = screen.handleKey(RemoteKey::Back, kNow);
-    CHECK(gridBack.kind == EtherSettingsScreen::Result::Kind::Cancel);
+    CHECK(gridBack.kind == EtherSettingsScreen::Result::Kind::None);
     CHECK(gridBack.settings.token.empty());
+    CHECK(screen.focusedId() == "ether-settings-token");
+    CHECK(elementText(screen, "ether-settings-token-value") == "***");
+    CHECK(ui::findElement(screen.root(), "text-entry") == nullptr);
+    press(screen, RemoteKey::Enter); // the draft is still there when reopened
+    CHECK(elementText(screen, "text-entry-value") == std::string("***") + ui::TextEntry::kCaretMark);
+    finishEditing(screen);
+    CHECK(screen.focusedId() == "ether-settings-token");
+    CHECK(elementText(screen, "ether-settings-token-value") == "***");
+    CHECK(screen.handleKey(RemoteKey::Back, kNow).kind ==
+          EtherSettingsScreen::Result::Kind::Cancel);
 
     // The Cancel button is a Cancel too, never a Submit.
     EtherSettingsScreen cancelScreen;
@@ -260,6 +272,61 @@ TEST_CASE("es ether settings moves between fields and actions and Back cancels")
     const EtherSettingsScreen::Result cancel = cancelScreen.handleKey(RemoteKey::Enter, kNow);
     CHECK(cancel.kind == EtherSettingsScreen::Result::Kind::Cancel);
     CHECK(cancel.settings.baseUrl.empty());
+}
+
+TEST_CASE("es Ether keyboard has an exclusive fully visible layout at Standard and Large text") {
+    struct Restore {
+        ui::theme::DisplaySettings value = ui::theme::displaySettings();
+        ~Restore() { ui::theme::setDisplaySettings(value); }
+    } restore;
+    for (auto size : {ui::theme::TextSizePreset::Normal, ui::theme::TextSizePreset::Large}) {
+        CAPTURE(static_cast<int>(size));
+        ui::theme::setDisplaySettings({.textSize = size});
+        EtherSettingsScreen screen({.baseUrl = "https://host:8090", .token = "private-test-token"});
+        for (const std::string_view fieldId : {"ether-settings-url", "ether-settings-token"}) {
+            CAPTURE(fieldId);
+            REQUIRE(screen.focusedId() == fieldId);
+            press(screen, RemoteKey::Enter);
+            CHECK(ui::findElement(screen.root(), "ether-settings-fields") == nullptr);
+            CHECK(ui::findElement(screen.root(), "ether-settings-save") == nullptr);
+            CHECK(ui::findElement(screen.root(), "ether-settings-cancel") == nullptr);
+            CHECK(ui::findElement(screen.root(), "ether-settings-display") == nullptr);
+            const ui::Element* editor = ui::findElement(screen.root(), "text-entry");
+            REQUIRE(editor != nullptr);
+            const ui::Element* toolbar = ui::findElement(screen.root(), "text-entry-row-2");
+            REQUIRE(toolbar != nullptr);
+            CHECK(ui::intersect(toolbar->rect, editor->rect) == toolbar->rect);
+            CHECK(toolbar->rect.y + toolbar->rect.h <= ui::theme::kCanvasHeight);
+            REQUIRE(toolbar->children.size() == 8);
+
+            std::vector<ui::Rect> keyRects;
+            ui::visitPreorder(screen.root(), [&](const ui::Element& element, const ui::Element*) {
+                CHECK(element.text.find("private-test-token") == std::string::npos);
+                if (!element.id.starts_with("text-entry-key-")) return;
+                CAPTURE(element.id);
+                CHECK(element.focusable);
+                CHECK(element.enabled);
+                CHECK(element.visible);
+                CHECK(element.rect.w > 0);
+                CHECK(element.rect.h > 0);
+                CHECK(ui::intersect(element.rect, editor->rect) == element.rect);
+                CHECK(ui::intersect(element.rect, element.clip) == element.rect);
+                for (const auto& prior : keyRects) {
+                    const auto overlap = ui::intersect(prior, element.rect);
+                    CHECK((overlap.w == 0 || overlap.h == 0));
+                }
+                keyRects.push_back(element.rect);
+            });
+            REQUIRE(keyRects.size() == 34);
+            REQUIRE(focusKey(screen, std::string(kDoneKey)));
+            const auto done = screen.handleKey(RemoteKey::Enter, kNow);
+            CHECK(done.kind == EtherSettingsScreen::Result::Kind::None);
+            CHECK(screen.focusedId() == fieldId);
+            CHECK(ui::findElement(screen.root(), "ether-settings-save") != nullptr);
+            CHECK(ui::findElement(screen.root(), kDoneKey) == nullptr);
+            if (fieldId == "ether-settings-url") press(screen, RemoteKey::Down);
+        }
+    }
 }
 
 TEST_CASE("es ether settings keeps exactly one focus target in the tree") {

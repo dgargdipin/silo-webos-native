@@ -111,8 +111,7 @@ ether::EtherSettings EtherSettingsScreen::current() const {
     return settings;
 }
 
-std::string EtherSettingsScreen::shownValue(const TextEntry& entry, bool editing) const {
-    if (editing) return entry.labelText(); // the caret marks where typing lands
+std::string EtherSettingsScreen::shownValue(const TextEntry& entry) const {
     if (!entry.masked()) return entry.value();
     std::string out; // one '*' per code point: length only, never the value
     for (char c : entry.value())
@@ -152,10 +151,19 @@ EtherSettingsScreen::Result EtherSettingsScreen::submit() {
     return Result{Result::Kind::Submit, settings, display_};
 }
 
+void EtherSettingsScreen::closeEditor() {
+    area_ = Area::Fields;
+    rebuild();
+    focus_.restore(root_, graph_, editingToken_ ? kTokenId : kUrlId);
+}
+
 EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameTime now) {
-    // Back leaves the route from any area, including inside a grid, and never
-    // submits. A previewed display change is reverted with the draft.
     if (key == RemoteKey::Back) {
+        if (area_ == Area::Editing) {
+            closeEditor(); // dismiss only the visible keyboard, not the draft
+            return {};
+        }
+        // Back on the parent cancels the draft and any display preview.
         theme::setDisplaySettings(originalDisplay_);
         display_ = originalDisplay_;
         return Result{Result::Kind::Cancel, {}};
@@ -163,15 +171,11 @@ EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameT
 
     if (area_ == Area::Editing) {
         TextEntry& entry = editingToken_ ? token_ : url_;
-        const std::string fieldId = editingToken_ ? kTokenId : kUrlId;
         const std::string before = entry.value();
         const TextEntry::Result result = entry.handleKey(key, now);
         if (entry.value() != before) error_.clear(); // a new edit dismisses the old reason
-        if (result == TextEntry::Result::Submitted) { // the grid's Done key
-            area_ = Area::Fields;
-            focus_.restore(root_, graph_, fieldId);
-        }
-        rebuild();
+        if (result == TextEntry::Result::Submitted) closeEditor();
+        else rebuild();
         return {};
     }
 
@@ -235,30 +239,37 @@ void EtherSettingsScreen::rebuild() {
     root_.style.padding = Insets{88, 88, 88, 0};
     root_.style.gap = 24;
 
+    Element errorLabel = label(kErrorId, error_, 28, TextRole::Body);
+    errorLabel.style.text.color = theme::textMuted();
+    if (area_ == Area::Editing) {
+        root_.children.push_back(label("ether-settings-title",
+                                      editingToken_ ? "Edit access token" : "Edit server URL",
+                                      48, TextRole::Heading));
+        root_.children.push_back(std::move(errorLabel));
+        Element grid = activeEntry().root();
+        grid.style.padding = Insets{};
+        // Reserve the complete, already laid-out TextEntry content (value,
+        // hint and every key row) rather than sharing a flex-height slot with
+        // the parent form. Its toolbar must never spill into a sibling.
+        const Rect& first = grid.children.front().rect;
+        const Rect& last = grid.children.back().rect;
+        grid.style.height = AxisSize{last.y + last.h - first.y};
+        grid.style.clipChildren = true;
+        root_.children.push_back(std::move(grid));
+        solveLayout(root_, LayoutConstraints{theme::kCanvasWidth, theme::kCanvasHeight});
+        return;
+    }
+
     root_.children.push_back(label("ether-settings-title", "Ether server", 48, TextRole::Heading));
 
     Element fields;
     fields.id = "ether-settings-fields";
     fields.style.flow = Flow::Column;
     fields.style.gap = 12;
-    const bool editing = area_ == Area::Editing;
-    fields.children.push_back(
-        field(kUrlId, "Server URL", shownValue(url_, editing && !editingToken_)));
-    fields.children.push_back(
-        field(kTokenId, "Access token", shownValue(token_, editing && editingToken_)));
+    fields.children.push_back(field(kUrlId, "Server URL", shownValue(url_)));
+    fields.children.push_back(field(kTokenId, "Access token", shownValue(token_)));
     root_.children.push_back(std::move(fields));
-
-    Element errorLabel = label(kErrorId, error_, 28, TextRole::Body);
-    errorLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(errorLabel));
-
-    if (editing) {
-        // The grid owns its own layout; clear its outer padding so it lines up
-        // with this route's title.
-        Element grid = activeEntry().root();
-        grid.style.padding = Insets{};
-        root_.children.push_back(std::move(grid));
-    }
 
     Element actions;
     actions.id = "ether-settings-actions";

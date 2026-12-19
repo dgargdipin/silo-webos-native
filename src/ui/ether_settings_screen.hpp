@@ -20,7 +20,8 @@ namespace ui {
 // Element ids: "ether-settings-url" / "ether-settings-token" (focusable field
 // rows) with "-label" and "-value" children, "ether-settings-error" (inline
 // reason, empty when none), "ether-settings-save" and "ether-settings-cancel".
-// While editing, the field's TextEntry grid is embedded and owns the keys.
+// The keyboard is a separate view: Done or Back returns to the same field
+// and retains the draft. Save or Cancel on the parent decides what to do.
 class EtherSettingsScreen {
 public:
     static constexpr std::string_view kTextSizeId = "ether-settings-text-size";
@@ -54,8 +55,9 @@ private:
 
     const TextEntry& activeEntry() const { return editingToken_ ? token_ : url_; }
     ether::EtherSettings current() const;
-    std::string shownValue(const TextEntry& entry, bool editing) const;
+    std::string shownValue(const TextEntry& entry) const;
     Result submit();
+    void closeEditor();
     void rebuild();
 
     TextEntry url_;
