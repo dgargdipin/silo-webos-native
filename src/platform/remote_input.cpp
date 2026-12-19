@@ -32,7 +32,11 @@ std::optional<ui::RemoteKey> RemoteInput::onKey(std::uint32_t evdevCode, bool pr
         const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(now - okDownAt_);
         return held.count() >= kLongPressMs ? ui::RemoteKey::LongPress : ui::RemoteKey::Enter;
     }
-    const bool backCode = evdevCode == KEY_BACK || evdevCode == KEY_ESC || evdevCode == KEY_EXIT;
+    // webOS sends the physical Back button as KEY_PREVIOUS (evdev 412 on the
+    // LG remote) in addition to the standard KEY_BACK/ESC/EXIT codes.
+    const bool backCode =
+        evdevCode == KEY_BACK || evdevCode == KEY_ESC || evdevCode == KEY_EXIT ||
+        evdevCode == KEY_PREVIOUS;
     if (backCode) {
         if (!pressed) {
             backDown_ = false;

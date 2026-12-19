@@ -449,6 +449,12 @@ TEST_CASE("m3 debug keys share the physical handler") {
     auto back2 = physical.onKey(KEY_BACK, true, t0 + 200ms);
     REQUIRE(back2.has_value());
     CHECK(*back2 == ui::RemoteKey::Back);
+    CHECK_FALSE(physical.onKey(KEY_BACK, false, t0 + 220ms).has_value());
+    // The LG webOS remote reports its Back button as KEY_PREVIOUS.
+    auto webosBack = physical.onKey(KEY_PREVIOUS, true, t0 + 300ms);
+    REQUIRE(webosBack.has_value());
+    CHECK(*webosBack == ui::RemoteKey::Back);
+    CHECK_FALSE(physical.onKey(KEY_PREVIOUS, false, t0 + 320ms).has_value());
     physical.reset();
     // reset during a hold swallows both releases
     CHECK_FALSE(physical.onKey(KEY_OK, true, t0).has_value());

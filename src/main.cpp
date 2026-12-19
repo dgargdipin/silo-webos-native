@@ -1402,13 +1402,17 @@ int main(int argc, char** argv) {
             beginEndSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
         };
-        playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
-                                   std::string& error) {
+        // `beginOpen` is scoped to this block, while the application invokes
+        // the binding lambdas after the block has ended: capture it by value
+        // (its own captures are main-scope locals that outlive the app).
+        playbackBinding.open = [beginOpen](const std::string& uri, const std::string& windowId,
+                                           std::string& error) {
             return beginOpen(uri, windowId, nullptr, error);
         };
-        playbackBinding.openGrant = [&](const std::string& uri, const std::string& windowId,
-                                        const media::DirectPlayBinding& binding,
-                                        std::string& error) {
+        playbackBinding.openGrant = [beginOpen](const std::string& uri,
+                                                const std::string& windowId,
+                                                const media::DirectPlayBinding& binding,
+                                                std::string& error) {
             return beginOpen(uri, windowId, &binding, error);
         };
         // The probe reports only what the session observed: the inventory is
