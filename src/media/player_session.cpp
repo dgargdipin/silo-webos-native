@@ -829,10 +829,11 @@ bool PlayerSession::selectAudio(int streamIndex) {
 
 player::SubtitleClockSample PlayerSession::subtitleClock() const {
     player::SubtitleClockSample sample;
-    // Only a presentation of the current segment is a clock; after a seek the
-    // retained sample belongs to the segment the attempt already left.
-    sample.hasPresentation = snapshot_.hasPosition && snapshot_.positionVerified;
-    sample.presentationNs = snapshot_.positionNs;
+    // A current segment's admitted landing is already the right subtitle
+    // clock. A frozen landing still is not resumable or advancing playback.
+    const auto display = snapshot_.displayPosition();
+    sample.hasPresentation = display.has_value();
+    sample.presentationNs = display.value_or(0);
     sample.playing = snapshot_.phase == SessionPhase::Playing;
     return sample;
 }

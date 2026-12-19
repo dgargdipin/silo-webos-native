@@ -8,6 +8,7 @@
 #include <fstream>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -351,6 +352,29 @@ TEST_CASE("m3 async session stale_generation_cannot_bootstrap_playback") {
     CHECK(fake->videoSubmissions.empty());
     std::string cleanupError;
     CHECK(session.stop(cleanupError));
+}
+
+TEST_CASE("a qualified current landing is a display clock but never a checkpoint") {
+    media::SessionSnapshot value;
+    value.phase = media::SessionPhase::Seeking;
+    value.hasObservedPosition = true;
+    value.observedPositionNs = 9'000'000'000LL; // arbitrary preroll is not a clock
+    CHECK_FALSE(value.displayPosition().has_value());
+    value.phase = media::SessionPhase::Playing;
+    CHECK_FALSE(value.displayPosition().has_value());
+    value.hasLanding = true;
+    value.firstFrameSeen = true;
+    value.landingNs = 3'000'000'000LL;
+    CHECK(value.displayPosition() == std::optional<std::int64_t>{value.landingNs});
+    CHECK_FALSE(value.positionVerified);
+    value.phase = media::SessionPhase::Paused;
+    CHECK(value.displayPosition() == std::optional<std::int64_t>{value.landingNs});
+    value.phase = media::SessionPhase::Playing;
+    value.positionNs = 3'100'000'000LL;
+    value.hasPosition = value.positionVerified = true;
+    CHECK(value.displayPosition() == std::optional<std::int64_t>{value.positionNs});
+    value.phase = media::SessionPhase::Switching;
+    CHECK_FALSE(value.displayPosition().has_value());
 }
 
 #endif // SILO_HAVE_FFMPEG

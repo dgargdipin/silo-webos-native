@@ -740,6 +740,19 @@ bool Application::directPlayFailure(std::string& reasonCode, std::string& detail
     return true;
 }
 
+std::optional<std::int64_t> Application::retryAnchorNs() const {
+    if (player_.verifiedPosition) {
+        if (const auto position = player_.verifiedPosition(); position) return position;
+    }
+    // A saved or previous exact retry anchor may outlive this attempt's first
+    // picture. HUD positions can include landings and never establish an
+    // anchor, even when an older binding does not expose verified evidence.
+    if (pendingIntent_ == media::PlayIntent::ResumeExact ||
+        pendingIntent_ == media::PlayIntent::RetryExact)
+        return pendingCheckpointNs_;
+    return std::nullopt;
+}
+
 void Application::enterDirectPlayRecovery(const std::string& reasonCode,
                                           const std::string& detail, ui::FrameTime now) {
     if (phase_ == Phase::Recovering || recoverySheet_) return;
@@ -749,15 +762,7 @@ void Application::enterDirectPlayRecovery(const std::string& reasonCode,
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
-    recoveryPositionNs_ = pendingIntent_ == media::PlayIntent::ResumeExact
-                              ? pendingCheckpointNs_ : std::nullopt;
-    if (!recoveryPositionNs_ && player_.verifiedPosition)
-        recoveryPositionNs_ = player_.verifiedPosition();
-    if (!recoveryPositionNs_) {
-        const ui::PlayerHudModel model = currentHudModel();
-        if (model.positionNs) recoveryPositionNs_ = model.positionNs;
-    }
-    if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    recoveryPositionNs_ = retryAnchorNs();
     RetryRequest request;
     request.uri = recoveryUri_;
     request.sourceId = recoverySourceId_;
@@ -797,13 +802,7 @@ void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
-    recoveryPositionNs_.reset();
-    if (player_.verifiedPosition) recoveryPositionNs_ = player_.verifiedPosition();
-    if (!recoveryPositionNs_) {
-        const ui::PlayerHudModel model = currentHudModel();
-        if (model.positionNs) recoveryPositionNs_ = model.positionNs;
-    }
-    if (!recoveryPositionNs_ && positionNs_) recoveryPositionNs_ = positionNs_;
+    recoveryPositionNs_ = retryAnchorNs();
     RetryRequest request;
     request.uri = recoveryUri_;
     request.sourceId = recoverySourceId_;

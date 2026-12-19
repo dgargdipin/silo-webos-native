@@ -2986,6 +2986,32 @@ TEST_CASE("refill timeout shows an interactive recovery sheet and Retry resumes 
     removeSources(list);
 }
 
+TEST_CASE("Retry never promotes the displayed seek landing into a progress anchor") {
+    const auto list = sourcesWithOneMedia("retry-display-only-landing");
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.probeFacts.resourceIdentity = "file:/tmp/retry-display-only-landing";
+    player.resumeData.identity = player.probeFacts.resourceIdentity;
+    player.positionNs = 60'000'000'000LL;
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    probeAttempt(app, player);
+    app.step(kStart + 32ms, kReady);
+    const auto* elapsed = element(app.snapshot(), "player-hud-elapsed");
+    REQUIRE(elapsed != nullptr);
+    CHECK(elapsed->text == player::chapterTimestampLabel(player.positionNs));
+    REQUIRE_FALSE(player.verifiedPosition.has_value());
+
+    player.terminalReason = player::TerminalReason::RefillTimeout;
+    player.active = false;
+    app.step(kStart + 48ms, kReady);
+    REQUIRE(app.recoverySheet() != nullptr);
+    press(app, ui::RemoteKey::Enter, 64ms);
+    app.step(kStart + 80ms, kReady);
+    REQUIRE(player.startCalls == 2);
+    CHECK(player.startPositionNs == 0);
+    removeSources(list);
+}
+
 TEST_CASE("refill recovery Back and Versions restore the prior screen and focus") {
     SUBCASE("remote Back takes the same route as the sheet Back action") {
         const auto list = sourcesWithOneMedia("refill-back");

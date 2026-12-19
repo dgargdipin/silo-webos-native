@@ -161,6 +161,24 @@ struct SessionSnapshot {
     int64_t landingTargetNs = 0;
     int64_t durationNs = 0;
     bool firstFrameSeen = false;
+    // A qualified landing can drive the timeline and captions before further
+    // advancement makes it safe to update progress. Never use this projection
+    // for a checkpoint, retry anchor, or a claim that transport has resumed.
+    std::optional<int64_t> displayPosition() const noexcept {
+        switch (phase) {
+            case SessionPhase::Starting:
+            case SessionPhase::Playing:
+            case SessionPhase::Pausing:
+            case SessionPhase::Paused:
+            case SessionPhase::Draining:
+                if (hasPosition && positionVerified) return positionNs;
+                if (hasLanding && hasObservedPosition && firstFrameSeen) return landingNs;
+                break;
+            default:
+                break;
+        }
+        return std::nullopt;
+    }
     // Observed transport and HDR evidence (all false/null = unknown).
     bool loadCompleted = false;
     bool playAccepted = false;

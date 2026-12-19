@@ -473,6 +473,7 @@ private:
     // passive buffering flag carried from the typed hold state.
     player::TerminalReason currentTerminalReason() const;
     ui::PlayerHudModel currentHudModel() const;
+    std::optional<std::int64_t> retryAnchorNs() const;
     // Enter / leave the typed terminal recovery sheet. Retry keeps the exact
     // immutable request for the fresh attempt; Back and Versions take the
     // ordinary leave-playback paths.
