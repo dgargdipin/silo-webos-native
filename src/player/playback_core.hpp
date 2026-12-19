@@ -203,8 +203,8 @@ struct HdrEvidence {
 struct CoreSnapshot {
     CoreState state = CoreState::Idle;
     std::string error;
-    // Presentation is published only from pipeline callbacks. `presentationNs`
-    // is the last sample observed, which may belong to a superseded segment.
+    // Presentation is published only from callbacks of the current segment.
+    // The retired segment's sample is retained privately for comparing landings.
     bool hasPresentation = false;
     int64_t presentationNs = 0;
     // Requested start/seek target. Never a substitute for an observation.
@@ -222,9 +222,9 @@ struct CoreSnapshot {
     int64_t landingTargetNs = 0;
     // Presentation that belongs to the current segment and was reached while
     // the attempt's own transport was observed (a genuine PLAYING callback). It
-    // is the ONLY fact a resume checkpoint or a watched retirement may use: a
-    // landing observed during preroll is a picture, not proof that playback
-    // resumed. See CoreSnapshot::hasLanding for the observation itself.
+    // can feed a resume checkpoint only with the session's eligibility rule:
+    // a seek landing also needs subsequent motion. A preroll picture cannot
+    // establish that transport resumed. See hasLanding for the observation.
     bool hasVerifiedPosition = false;
     int64_t verifiedPositionNs = 0;
     // Presentation samples outside this file's own duration, i.e. a media-time

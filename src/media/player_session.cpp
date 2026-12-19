@@ -270,9 +270,16 @@ void PlayerSession::publish() {
     if (audioSelection_.activeIndex >= 0) snapshot_.audioStream = audioSelection_.activeIndex;
     const player::CoreSnapshot& c = core_->snapshot();
     const player::PipelineStats st = pipeline_ ? pipeline_->stats() : player::PipelineStats{};
+    // A landed picture is diagnostic evidence, not a checkpoint. Playback has
+    // to move past it before it can replace/retire the original checkpoint.
+    const bool positionEligible = c.hasVerifiedPosition &&
+                                  (!c.hasLanding || c.verifiedPositionNs > c.landingNs);
     // A PLAYING callback and one frozen frame do not establish progression.
+    // Do not bridge a retired segment, nor count an unqualified current PTS.
     const bool advanced = snapshot_.segment == c.segment && snapshot_.hasObservedPosition &&
-                          c.hasPresentation && c.presentationNs > snapshot_.observedPositionNs;
+                          c.hasPresentation && positionEligible &&
+                          c.presentationNs == c.verifiedPositionNs &&
+                          c.presentationNs > snapshot_.observedPositionNs;
     snapshot_.directPlay.playing = snapshot_.segment == c.segment &&
                                    (advanced || snapshot_.directPlay.playing);
     snapshot_.segment = c.segment;
@@ -289,10 +296,7 @@ void PlayerSession::publish() {
     snapshot_.requestedPositionNs = c.requestedStartNs;
     snapshot_.hasObservedPosition = c.hasPresentation;
     snapshot_.observedPositionNs = c.hasPresentation ? c.presentationNs : 0;
-    // Keep the landing in diagnostics, but wait for motion before publishing
-    // it as a new checkpoint. A stalled seek into the credits is not a finish.
-    snapshot_.hasPosition = c.hasVerifiedPosition &&
-                            (!c.hasLanding || c.verifiedPositionNs > c.landingNs);
+    snapshot_.hasPosition = positionEligible;
     snapshot_.positionNs = snapshot_.hasPosition ? c.verifiedPositionNs : 0;
     snapshot_.positionVerified = snapshot_.hasPosition;
     snapshot_.hasLanding = c.hasLanding;

@@ -357,6 +357,11 @@ void PlaybackCore::armLanding(int64_t targetNs) {
     snap_.seekPending = true;
     snap_.hasLanding = false;
     snap_.hasVerifiedPosition = false;
+    // Keep the previous picture only in the private landing comparison. Once
+    // the segment changes, a public clock must not carry the retired picture
+    // under the new segment's identity.
+    snap_.hasPresentation = false;
+    snap_.presentationNs = 0;
     snap_.firstFrameSeen = false;
     havePresentation_ = false;
     regressing_ = false;
@@ -717,8 +722,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     }
 
     // Callback activity and presentation advancement are independent
-    // evidence: frames arriving is not media time moving.
-    if (st.frameReady != lastFrameReady_) {
+    // evidence: frames arriving is not media time moving, and a sample from
+    // a different pipeline generation cannot supply either fact for this one.
+    const bool currentGeneration = st.generation == snap_.segment;
+    if (currentGeneration && st.frameReady != lastFrameReady_) {
         lastFrameReady_ = st.frameReady;
         lastFrameCallbackNs_ = nowNs;
         lastProgressNs_ = nowNs;
@@ -730,7 +737,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             snap_.hdr.decodingObserved = true;
         }
     }
-    if (st.hasPresentationPts) {
+    if (currentGeneration && st.hasPresentationPts) {
         if (!havePresentation_ || st.presentationPtsNs > lastPresentationNs_) {
             havePresentation_ = true;
             lastPresentationNs_ = st.presentationPtsNs;
@@ -740,7 +747,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             const bool inFile = presentationInFile(st.presentationPtsNs);
             if (!inFile) ++snap_.presentationOutOfFile;
             if (!awaitingLanding_ && snap_.state != CoreState::Loading && inFile &&
-                transportObserved(st) && st.generation == snap_.segment) {
+                transportObserved(st)) {
                 snap_.hasVerifiedPosition = true;
                 snap_.verifiedPositionNs = st.presentationPtsNs;
             }

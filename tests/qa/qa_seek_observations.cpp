@@ -93,9 +93,17 @@ TEST_CASE("QA a frozen Ether skip cannot count as advancing playback") {
     CAPTURE(frozen.landingNs);
     CAPTURE(frozen.directPlay.claim);
     CHECK_FALSE(waiting.hasObservedPosition);
+    CHECK_FALSE(waiting.positionVerified);
+    CHECK(frozen.hasObservedPosition);
+    CHECK(frozen.observedPositionNs == frozen.landingNs);
+    CHECK_FALSE(frozen.positionVerified);
     CHECK_FALSE(frozen.directPlay.originalFileClaim);
     movie.picture(10'000 * ms + frame);
-    CHECK(movie.session.snapshot().directPlay.originalFileClaim);
+    const auto advancing = movie.session.snapshot();
+    CHECK(advancing.segment == frozen.segment);
+    CHECK(advancing.positionVerified);
+    CHECK(advancing.positionNs == 10'000 * ms + frame);
+    CHECK(advancing.directPlay.originalFileClaim);
 }
 
 /// Press Prev ch as the first frame of Act One appears 10 ms after the

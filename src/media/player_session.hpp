@@ -146,11 +146,10 @@ struct SessionSnapshot {
     bool dispositionKnown = false;
     std::vector<player::AudioCandidate> audioCandidates;
     // Requested, last observed and qualified positions are separate facts.
-    // positionNs is the last presentation observed; it is only checkpoint
-    // eligible when positionVerified is true: the sample belongs to the current
-    // segment, it is a position in this file, and the attempt's transport was
-    // genuinely observed (a landing during preroll is not a resumed playback).
-    // After a seek the pre-seek sample stays observed but is no longer eligible.
+    // observedPositionNs is the last presentation of the current segment and
+    // is unset while a new segment has no picture. positionNs is checkpoint
+    // eligible only with positionVerified: it belongs to this file, transport
+    // was genuinely observed, and after a landing the picture has advanced.
     int64_t requestedPositionNs = 0;
     bool hasObservedPosition = false;
     int64_t observedPositionNs = 0;

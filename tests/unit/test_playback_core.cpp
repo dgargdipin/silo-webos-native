@@ -2028,6 +2028,48 @@ TEST_CASE("core: a late genuine PLAYING makes the preroll position eligible") {
     CHECK(core.snapshot().error.empty());
 }
 
+TEST_CASE("core: fresh PLAYING cannot promote a foreign-generation preroll picture") {
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    adapter.reportPlayingObserved = false;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    const auto generation = core.snapshot().segment;
+
+    // Delayed stats from a different generation falsely put an unopened film
+    // near its end. They must not supply a frame or a clock for this load.
+    adapter.st.generation = generation + 1;
+    adapter.st.hasPresentationPts = true;
+    adapter.st.presentationPtsNs = 38'500'000'000LL;
+    adapter.st.frameReady = 1;
+    core.tick(clock.step());
+    CHECK(core.snapshot().state == player::CoreState::Loading);
+    CHECK_FALSE(core.snapshot().hasPresentation);
+    CHECK_FALSE(core.snapshot().firstFrameSeen);
+
+    // A genuine PLAYING observation for this generation arrives without a
+    // picture. It cannot retroactively turn the foreign snapshot into a seek,
+    // playback position, or completion near the end of this film.
+    adapter.st.generation = generation;
+    adapter.st.hasPresentationPts = false;
+    adapter.st.frameReady = 0;
+    adapter.observePlaying();
+    core.tick(clock.step());
+    REQUIRE(core.snapshot().state == player::CoreState::Playing);
+    CHECK_FALSE(core.snapshot().hasPresentation);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    CHECK_FALSE(core.snapshot().firstFrameSeen);
+
+    scriptPackets(io, 10);
+    runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; }, 200);
+    REQUIRE(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().segment == generation);
+    CHECK(core.snapshot().verifiedPositionNs < 1'000'000'000LL);
+}
+
 // Astra H9, adapter boundary: a pipeline that reports a position outside the
 // file it was fed is a mismatched media-time basis (the container's origin
 // reported absolutely, the shape that made a 45 s fixture verify 301.62 s), and

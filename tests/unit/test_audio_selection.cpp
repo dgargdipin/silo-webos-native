@@ -317,12 +317,23 @@ TEST_CASE("an audio change reloads the pipeline and resumes at the captured posi
     CHECK(f.snap().phase == media::SessionPhase::Playing);
     REQUIRE_FALSE(f.pipe->acceptedAudioStreams.empty());
     CHECK(f.pipe->acceptedAudioStreams.back() == 2);
-    // Landing evidence: the picture came back near where the switch began, and
-    // the position the viewer is at is verified again.
+    // The target track and first picture prove the switch applied; a frozen
+    // landing does not alone make a new checkpoint eligible.
     CHECK(f.snap().hasLanding);
     CHECK(f.snap().landingTargetNs == at);
     CHECK(f.snap().landingNs >= at - 500000000LL);
+    CHECK(f.snap().hasObservedPosition);
+    CHECK(f.snap().observedPositionNs == f.snap().landingNs);
+    CHECK_FALSE(f.snap().positionVerified);
+    const auto landing = f.snap();
+    constexpr int64_t nextFrame = 40000000LL;
+    f.io.pushVideo(0, at + nextFrame);
+    for (int i = 0; i < 4 && !f.snap().positionVerified; ++i)
+        f.session->tick(f.step());
     CHECK(f.snap().positionVerified);
+    CHECK(f.snap().positionNs == at + nextFrame);
+    CHECK(f.snap().segment == landing.segment);
+    CHECK(f.snap().landingNs == landing.landingNs);
 }
 
 TEST_CASE("a preparation acknowledgement alone does not apply a switch") {

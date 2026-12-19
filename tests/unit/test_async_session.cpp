@@ -210,7 +210,9 @@ TEST_CASE("m3 async session cancels a live worker and reports the acknowledged c
 }
 
 TEST_CASE("m3 async session seeks through the worker and lands in the new segment") {
-    const std::string media = fixture("spike-clear.mkv");
+    // Keep enough video beyond the 2 s target to observe post-landing motion;
+    // spike-clear ends at that target, so EOS can leave only a landing.
+    const std::string media = fixture("spike-long-aac.mkv");
     REQUIRE_FALSE(media.empty());
     player::MediaIoWorker worker;
     auto adapter = std::make_unique<FixtureAdapter>();
@@ -223,6 +225,7 @@ TEST_CASE("m3 async session seeks through the worker and lands in the new segmen
 
     REQUIRE(session.seekToNs(2000000000));
     CHECK(session.snapshot().phase == media::SessionPhase::Seeking);
+    CHECK_FALSE(session.snapshot().hasObservedPosition);
     CHECK_FALSE(session.snapshot().positionVerified);
     REQUIRE(runUntil(session, [&] {
         return session.snapshot().phase == media::SessionPhase::Playing &&
@@ -231,9 +234,18 @@ TEST_CASE("m3 async session seeks through the worker and lands in the new segmen
     // The landing came from a new segment, produced by the worker's own seek.
     CHECK(session.snapshot().segment > segment);
     CHECK(session.snapshot().landingTargetNs == 2000000000);
-    // A keyframe seek lands at or before the target, never at the start.
+    // The observed sample is from the seek, not the beginning of the movie.
     CHECK(session.snapshot().landingNs > 500000000);
-    CHECK(session.snapshot().positionVerified);
+    const auto landing = session.snapshot();
+    REQUIRE(landing.hasObservedPosition);
+    CHECK(landing.observedPositionNs == landing.landingNs);
+    CHECK_FALSE(landing.positionVerified);
+    // The landing proves where the new segment arrived, not that it moved.
+    // A later presentation from the same segment must qualify the clock.
+    REQUIRE(runUntil(session, [&] { return session.snapshot().positionVerified; }));
+    CHECK(session.snapshot().segment == landing.segment);
+    CHECK(session.snapshot().positionNs > landing.landingNs);
+    CHECK(session.snapshot().landingNs == landing.landingNs);
     std::string cleanupError;
     CHECK(session.stop(cleanupError));
 }
