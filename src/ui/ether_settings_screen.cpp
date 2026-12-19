@@ -157,6 +157,22 @@ void EtherSettingsScreen::closeEditor() {
     focus_.restore(root_, graph_, editingToken_ ? kTokenId : kUrlId);
 }
 
+bool EtherSettingsScreen::commitText(std::string_view text, bool done, std::string& error) {
+    if (area_ != Area::Editing) {
+        error = "no text field is active";
+        return false;
+    }
+    TextEntry& entry = editingToken_ ? token_ : url_;
+    if (!entry.commitUtf8(text, error)) {
+        rebuild();
+        return false;
+    }
+    error.clear();
+    if (done) closeEditor();
+    else rebuild();
+    return true;
+}
+
 EtherSettingsScreen::Result EtherSettingsScreen::handleKey(RemoteKey key, FrameTime now) {
     if (key == RemoteKey::Back) {
         if (area_ == Area::Editing) {

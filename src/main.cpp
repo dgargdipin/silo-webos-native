@@ -1990,6 +1990,18 @@ int main(int argc, char** argv) {
                 ack.error = admitted.error;
                 return ack;
             });
+            server.setTextHandler([app = application.get()](const std::string& text, bool done) {
+                debugapi::Server::CommandAck ack;
+                platform::AppCommand cmd;
+                cmd.kind = platform::AppCommand::Kind::Text;
+                cmd.text = text;
+                cmd.textDone = done;
+                const platform::CommandAck admitted = app->submit(cmd);
+                ack.accepted = admitted.accepted;
+                ack.id = admitted.id;
+                ack.error = admitted.error;
+                return ack;
+            });
             server.setSourceHandler([app = application.get()](const std::string& uri, bool add) {
                 debugapi::Server::CommandAck ack;
                 const platform::CommandAck admitted = app->submit(

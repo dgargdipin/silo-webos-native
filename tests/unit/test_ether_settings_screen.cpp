@@ -113,6 +113,44 @@ TEST_CASE("es ether settings types a url and a token through the grid and submit
     CHECK(elementText(screen, "ether-settings-error").empty());
 }
 
+TEST_CASE("es ether settings accepts committed text only while editing and done leaves the field") {
+    EtherSettingsScreen screen;
+    std::string error;
+    CHECK_FALSE(screen.commitText("https://host:8090", true, error));
+    CHECK(error == "no text field is active");
+
+    press(screen, RemoteKey::Enter); // edit the URL through the grid
+    REQUIRE(screen.focusedId().rfind("text-entry-key-", 0) == 0);
+    CHECK(screen.commitText("https://host:8090", false, error));
+    CHECK(error.empty());
+    CHECK(screen.focusedId().rfind("text-entry-key-", 0) == 0);
+    CHECK(ui::findElement(screen.root(), "ether-settings-url-value") == nullptr);
+    CHECK(elementText(screen, "text-entry-value") ==
+          "https://host:8090" + std::string(1, ui::TextEntry::kCaretMark));
+    CHECK(screen.commitText("", true, error)); // Done with no further text
+    CHECK(screen.focusedId() == "ether-settings-url");
+    CHECK(elementText(screen, "ether-settings-url-value") == "https://host:8090");
+
+    press(screen, RemoteKey::Down);
+    press(screen, RemoteKey::Enter); // edit the token
+    REQUIRE(screen.focusedId().rfind("text-entry-key-", 0) == 0);
+    CHECK(screen.commitText("tok-9a", false, error));
+    CHECK(elementText(screen, "text-entry-value") == "******|");
+    CHECK(screen.commitText("", true, error));
+    CHECK(screen.focusedId() == "ether-settings-token");
+    CHECK(elementText(screen, "ether-settings-token-value") == "******");
+
+    const std::string tooLong(ui::TextEntry::kMaxLength + 1, 'x');
+    press(screen, RemoteKey::Enter);
+    CHECK_FALSE(screen.commitText(tooLong, true, error));
+    CHECK(error == "Committed text is too long");
+    CHECK(screen.focusedId().rfind("text-entry-key-", 0) == 0);
+    CHECK(elementText(screen, "text-entry-error") == error);
+    // A failed commit left the editor open and the value unchanged.
+    CHECK(elementText(screen, "text-entry-value") == "******|");
+    CHECK(elementText(screen, "ether-settings-token-value") == "<missing>");
+}
+
 TEST_CASE("es ether settings refuses an invalid url inline and keeps the field") {
     struct Case {
         std::string baseUrl;

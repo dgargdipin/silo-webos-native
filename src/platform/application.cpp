@@ -465,8 +465,13 @@ CommandAck Application::submit(const AppCommand& cmd) {
         case AppCommand::Kind::AddSource: op = ShellRuntime::CommandOp::AddSource; break;
         case AppCommand::Kind::RemoveSource: op = ShellRuntime::CommandOp::RemoveSource; break;
         case AppCommand::Kind::OpenSource: op = ShellRuntime::CommandOp::OpenSource; break;
+        case AppCommand::Kind::Text: op = ShellRuntime::CommandOp::Text; break;
     }
-    ack.id = shell_->submit(op, cmd.key, cmd.uri, ack.error);
+    if (cmd.kind == AppCommand::Kind::Text) {
+        ack.id = shell_->submitText(cmd.text, cmd.textDone, ack.error);
+    } else {
+        ack.id = shell_->submit(op, cmd.key, cmd.uri, ack.error);
+    }
     ack.accepted = ack.id != 0;
     return ack;
 }

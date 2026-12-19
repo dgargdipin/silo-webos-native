@@ -40,10 +40,12 @@ struct WindowState {
 // One externally initiated command. Physical remote and debug API input both
 // become this, so they share one bounded FIFO and one id sequence.
 struct AppCommand {
-    enum class Kind { Key, AddSource, RemoveSource, OpenSource };
+    enum class Kind { Key, AddSource, RemoveSource, OpenSource, Text };
     Kind kind = Kind::Key;
     ui::RemoteKey key = ui::RemoteKey::Enter;
     std::string uri;
+    std::string text;
+    bool textDone = false;
 };
 
 // Admission of an AppCommand: queued, never applied.

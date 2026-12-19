@@ -9,6 +9,7 @@
 #include <nlohmann/json.hpp>
 
 #include "platform/debug_server.hpp"
+#include "ui/text_entry.hpp"
 
 // Real loopback HTTP against debugapi::Server: admission responses, strict
 // request validation, live command polling and credential-safe errors.
@@ -111,6 +112,88 @@ TEST_CASE("debug commands: /input without an admission handler is refused, never
     CHECK_FALSE(refused.contains("ok"));
     CHECK_FALSE(refused.contains("queued"));
     CHECK_FALSE(refused.contains("executed"));
+    srv.stop();
+}
+
+TEST_CASE("debug commands: /text is a 202 admission that never echoes the payload") {
+    debugapi::Config cfg = testConfig();
+    std::mutex mutex;
+    int calls = 0;
+    std::string seenText;
+    bool seenDone = false;
+    bool accept = true;
+    std::string refusal;
+    debugapi::Server srv;
+    srv.setTextHandler([&](const std::string& text, bool done) {
+        std::lock_guard<std::mutex> lk(mutex);
+        ++calls;
+        seenText = text;
+        seenDone = done;
+        debugapi::Server::CommandAck ack;
+        ack.accepted = accept;
+        ack.id = accept ? 91 : 0;
+        ack.error = accept ? std::string() : refusal;
+        return ack;
+    });
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    addAuth(cli);
+
+    const std::string tooLongText = std::string(ui::TextEntry::kMaxLength + 1, 'a');
+    for (const std::string& bad :
+         {std::string("not-json"), std::string("[]"), std::string("{}"),
+          std::string(R"({"text":7})"), std::string(R"({"text":"a","done":"yes"})"),
+          std::string(R"({"text":"a","what":1})"),
+          json{{"text", tooLongText}}.dump()}) {
+        auto res = cli.Post("/text", bad, "application/json");
+        REQUIRE(res);
+        CHECK(res->status == 400);
+        CHECK(json::parse(res->body).contains("error"));
+    }
+    { std::lock_guard<std::mutex> lk(mutex); CHECK(calls == 0); }
+
+    const std::string secret = "https://host:8090/silo?token=private-6f91";
+    auto res = cli.Post("/text", json{{"text", secret}, {"done", true}}.dump(),
+                        "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 202);
+    const json admitted = json::parse(res->body);
+    CHECK(admitted.value("queued", false));
+    CHECK(admitted.value("id", 0) == 91);
+    CHECK(admitted.value("textLength", 0) == secret.size());
+    CHECK(admitted.value("done", false));
+    CHECK(res->body.find("private-6f91") == std::string::npos);
+    CHECK(res->body.find("host:8090") == std::string::npos);
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        CHECK(calls == 1);
+        CHECK(seenText == secret);
+        CHECK(seenDone);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(mutex);
+        accept = false;
+        refusal = "no active text input";
+    }
+    res = cli.Post("/text", json{{"text", "private-6f91"}}.dump(), "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body).value("error", "") == "no active text input");
+    CHECK(res->body.find("private-6f91") == std::string::npos);
+    srv.stop();
+}
+
+TEST_CASE("debug commands: /text without a text handler is refused") {
+    debugapi::Config cfg = testConfig();
+    debugapi::Server srv;
+    REQUIRE(srv.start(cfg));
+    httplib::Client cli("127.0.0.1", srv.port());
+    addAuth(cli);
+    auto res = cli.Post("/text", R"({"text":"hello"})", "application/json");
+    REQUIRE(res);
+    CHECK(res->status == 503);
+    CHECK(json::parse(res->body).contains("error"));
     srv.stop();
 }
 

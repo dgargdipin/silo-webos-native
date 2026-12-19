@@ -1945,6 +1945,47 @@ TEST_CASE("m3 Home reaches the Ether settings route and Save updates the session
     CHECK(rt.etherProfileScope().find("http://127.0.0.1:1") != std::string::npos);
 }
 
+TEST_CASE("m4 debug text command fills the active ether field on the frame thread") {
+    const ui::FrameTime t0{};
+    platform::ShellRuntime rt(t0);
+    focusTopBarItem(rt, "topbar-ether", t0);
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied);
+    REQUIRE(rt.route() == "ether-settings");
+    REQUIRE(rt.focusedId() == "ether-settings-url");
+
+    std::string error;
+    const std::uint64_t notEditing = rt.submitText("https://host:8090", true, error);
+    REQUIRE(notEditing != 0);
+    rt.step(t0);
+    CHECK(rt.completion(notEditing).state ==
+          platform::ShellRuntime::CommandResult::State::Rejected);
+    CHECK(rt.completion(notEditing).error == "no text field is active");
+
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // edit URL
+    const std::uint64_t urlId = rt.submitText("https://host:8090", true, error);
+    REQUIRE(urlId != 0);
+    rt.step(t0);
+    CHECK(rt.completion(urlId).state == platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "ether-settings-url");
+    CHECK(elementTextIn(rt, "ether-settings-url-value") == "https://host:8090");
+
+    REQUIRE(pressNow(rt, ui::RemoteKey::Down, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // token
+    REQUIRE(pressNow(rt, ui::RemoteKey::Enter, t0) ==
+            platform::ShellRuntime::CommandResult::State::Applied); // edit token
+    const std::uint64_t tokenId = rt.submitText("tok-42", true, error);
+    REQUIRE(tokenId != 0);
+    rt.step(t0);
+    CHECK(rt.completion(tokenId).state == platform::ShellRuntime::CommandResult::State::Applied);
+    CHECK(rt.focusedId() == "ether-settings-token");
+    CHECK(elementTextIn(rt, "ether-settings-token-value") == "******");
+
+    CHECK(rt.submitText(std::string(ui::TextEntry::kMaxLength + 1, 'x'), false, error) == 0);
+    CHECK(error == "text too long");
+}
+
 TEST_CASE("m4 Ether settings save runs off-frame with visible pending then applies") {
     namespace fs = std::filesystem;
     static int counter = 0;

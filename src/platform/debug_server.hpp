@@ -234,6 +234,12 @@ public:
     void setKeySubmitHandler(std::function<CommandAck(ui::RemoteKey)> fn) {
         keySubmitHandler_ = std::move(fn);
     }
+    // The /text admission function: response is
+    // {"queued":true,"id":n,"textLength":k,"done":bool}. The payload is never
+    // echoed, logged, or carried in a refusal reason.
+    void setTextHandler(std::function<CommandAck(const std::string&, bool)> fn) {
+        textHandler_ = std::move(fn);
+    }
     // POST /sources {"url": ...} | {"remove": ...} enqueues a frame-thread
     // command; the HTTP response is an admission (202 + command id), never a
     // claim that the mutation happened.
@@ -335,6 +341,7 @@ private:
     std::function<void()> stateSerializeObserver_;
     std::function<bool(std::string&)> screenshotProvider_;
     std::function<CommandAck(ui::RemoteKey)> keySubmitHandler_;
+    std::function<CommandAck(const std::string&, bool)> textHandler_;
     std::function<CommandAck(const std::string&, bool)> sourceHandler_;
     std::function<CommandAck(const std::string&)> openHandler_;
     std::function<std::string(std::uint64_t)> commandLookup_;

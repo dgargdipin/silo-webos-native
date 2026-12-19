@@ -186,7 +186,7 @@ public:
     // externally initiated mutation goes through this one bounded FIFO and is
     // applied on the frame thread; the caller gets an id to poll, never a
     // claim that the work happened.
-    enum class CommandOp { Key, AddSource, RemoveSource, OpenSource };
+    enum class CommandOp { Key, AddSource, RemoveSource, OpenSource, Text };
     struct CommandResult {
         enum class State {
             Idle,
@@ -215,6 +215,10 @@ public:
     // invalid; otherwise the command id.
     std::uint64_t submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
                          std::string& error);
+    // Programmatic text entry (debug keyboard API): inserts text into the
+    // active text field on the frame thread. done finishes editing like the
+    // field's Done key. No text ever enters logs or error text.
+    std::uint64_t submitText(std::string text, bool done, std::string& error);
     // Pending until the frame thread applies it; then Applied, SessionOnly,
     // DurabilityUncertain, NoEffect, Rejected or Cancelled (route changed). Ids
     // outside the queue and the bounded completion retention report Expired.
@@ -536,6 +540,8 @@ private:
         CommandOp op = CommandOp::Key;
         ui::RemoteKey key = ui::RemoteKey::Enter;
         std::string uri;
+        std::string text;
+        bool textDone = false;
         std::uint64_t routeGeneration = 0;
         // Presented interaction captured at admission: activation is applied
         // only against the same visible, enabled target and layer revision.
@@ -567,6 +573,8 @@ private:
     // spent in the FIFO before it started.
     std::int64_t applyStartNs_ = 0;
     std::int64_t applyQueueDelayUs_ = 0;
+    std::uint64_t submitInternal(CommandOp op, ui::RemoteKey key, const std::string& uri,
+                                 std::string text, bool textDone, std::string& error);
     void applyCommand(const Command& cmd, ui::FrameTime now);
     // Visible route change: publishes the new id and invalidates work admitted
     // for the previous screen.

@@ -2898,18 +2898,50 @@ bool ShellRuntime::joinShutdownIfStopped() {
 
 std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::string& uri,
                                   std::string& error) {
+    return submitInternal(op, key, uri, {}, false, error);
+}
+
+std::uint64_t ShellRuntime::submitText(std::string text, bool done, std::string& error) {
+    constexpr std::size_t kMaxTextBytes = 2048;
+    if (closing_.load()) {
+        error = "application is closing";
+        return 0;
+    }
+    if (text.size() > kMaxTextBytes) {
+        error = "text too long";
+        SILO_EVENT(EventCode::CommandRejected,
+                   {.level = Level::Warn,
+                    .a = static_cast<std::int64_t>(CommandOp::Text),
+                    .b = static_cast<std::int64_t>(RejectReason::TextTooLong)});
+        return 0;
+    }
+    return submitInternal(CommandOp::Text, ui::RemoteKey::Enter, {}, std::move(text), done,
+                          error);
+}
+
+std::uint64_t ShellRuntime::submitInternal(CommandOp op, ui::RemoteKey key,
+                                           const std::string& uri, std::string text,
+                                           bool textDone, std::string& error) {
     constexpr std::size_t kMaxUriBytes = 2048;
     constexpr std::size_t kMaxCompletions = 256;
     if (closing_.load()) {
         error = "application is closing";
         return 0;
     }
-    if (uri.size() > kMaxUriBytes) {
+    if (op != CommandOp::Text && uri.size() > kMaxUriBytes) {
         error = "source uri too long";
         SILO_EVENT(EventCode::CommandRejected,
                    {.level = Level::Warn,
                     .a = static_cast<std::int64_t>(op),
                     .b = static_cast<std::int64_t>(RejectReason::UriTooLong)});
+        return 0;
+    }
+    if (op == CommandOp::Text && text.size() > 2048) {
+        error = "text too long";
+        SILO_EVENT(EventCode::CommandRejected,
+                   {.level = Level::Warn,
+                    .a = static_cast<std::int64_t>(op),
+                    .b = static_cast<std::int64_t>(RejectReason::TextTooLong)});
         return 0;
     }
     std::lock_guard<std::mutex> lock(commandMutex_);
@@ -2930,6 +2962,8 @@ std::uint64_t ShellRuntime::submit(CommandOp op, ui::RemoteKey key, const std::s
     cmd.op = op;
     cmd.key = key;
     cmd.uri = uri;
+    cmd.text = std::move(text);
+    cmd.textDone = textDone;
     cmd.routeGeneration = routeGeneration_;
     cmd.interactionRevision = presentedInteraction_.revision;
     cmd.interactionOwner = presentedInteraction_.owner;
@@ -3064,6 +3098,36 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
         return;
     }
     switch (cmd.op) {
+        case CommandOp::Text: {
+            if (exitConfirm_ || playerInput_) {
+                finishCommand(cmd.id, CommandResult::State::Rejected, "no active text input",
+                              routeGeneration_);
+                return;
+            }
+            std::string error;
+            bool applied = false;
+            if (route_ == "ether-settings" && etherSettingsScreen_) {
+                applied = etherSettingsScreen_->commitText(cmd.text, cmd.textDone, error);
+            } else if (addScreen_) {
+                if (activeAddCommandId_ != 0) {
+                    error = "source save is pending";
+                } else {
+                    applied = addScreen_->commitText(cmd.text, cmd.textDone, error);
+                }
+            } else if (route_ == "search" && searchScreen_) {
+                applied = searchScreen_->commitText(cmd.text, error);
+            } else {
+                error = "no active text input";
+            }
+            if (applied) {
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+            } else {
+                finishCommand(cmd.id, CommandResult::State::Rejected,
+                              error.empty() ? std::string("text not applied") : error,
+                              routeGeneration_);
+            }
+            return;
+        }
         case CommandOp::Key: {
             const bool activation = cmd.key == ui::RemoteKey::Enter ||
                                     cmd.key == ui::RemoteKey::Back ||

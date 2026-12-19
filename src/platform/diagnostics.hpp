@@ -135,7 +135,7 @@ Subsystem eventSubsystem(EventCode code) noexcept;
 
 // Refusal categories a command is rejected with (CommandRejected::b). A
 // category, never a message: a code plus a number is the whole record.
-enum class RejectReason : std::uint8_t { None, QueueFull, UriTooLong, InvalidKey };
+enum class RejectReason : std::uint8_t { None, QueueFull, UriTooLong, InvalidKey, TextTooLong };
 // Where an attempt's source came from, not which source (privacy): a signed
 // link, a path or a host name never enters the recorder. Mirrors
 // media::SourceType, which is the vocabulary the resolver already uses.

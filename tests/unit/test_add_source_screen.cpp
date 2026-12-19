@@ -144,6 +144,20 @@ TEST_CASE("m3 add source rejects invalid sources inline and keeps the text") {
     }
 }
 
+TEST_CASE("m3 add source accepts committed text and done moves to the actions") {
+    AddSourceScreen screen;
+    std::string error;
+    CHECK(screen.commitText("/media/usb/movie.mkv", false, error));
+    CHECK(error.empty());
+    CHECK(screen.status().empty());
+    CHECK(screen.draft() == "/media/usb/movie.mkv");
+    CHECK(screen.focusedId().rfind("text-entry-key-", 0) == 0);
+    CHECK(screen.commitText("", true, error));
+    CHECK(screen.focusedId() == "add-source-save");
+    CHECK_FALSE(screen.commitText("x", false, error));
+    CHECK(error == "no text field is active");
+}
+
 TEST_CASE("m3 add source cancel never submits") {
     AddSourceScreen screen("https://host/movie.mkv");
     focusSave(screen);

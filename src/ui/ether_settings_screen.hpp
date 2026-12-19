@@ -49,6 +49,9 @@ public:
     const theme::DisplaySettings& display() const { return display_; }
 
     Result handleKey(RemoteKey key, FrameTime now);
+    // Committed text from a platform keyboard or debug API. Only while a field
+    // editor is open; done ends editing like the grid's Done key.
+    bool commitText(std::string_view text, bool done, std::string& error);
 
 private:
     enum class Area { Fields, Actions, Editing };

@@ -39,6 +39,7 @@ constexpr int kDiagnosticsSchemaVersion = 1;
 // Nothing on the debug API takes a body bigger than a source URI, so a large
 // body is rejected before it is parsed (bounded work per request).
 constexpr std::size_t kMaxRequestBytes = 4096;
+constexpr std::size_t kMaxTextBytes = 2048; // matches ui::TextEntry::kMaxLength
 
 std::string trim(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
@@ -577,6 +578,55 @@ bool Server::start(const Config& cfg) {
         recordAdmission(ack.id);
         logLine("input: " + key); // key names only, never a payload
         res.set_content(nlohmann::json{{"queued", true}, {"id", ack.id}, {"key", key}}.dump(),
+                        "application/json");
+    });
+
+    svr.Post("/text", [this](const httplib::Request& req, httplib::Response& res) {
+        InflightGuard guard(this);
+        auto reject = [&res](const char* why) {
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", why}}.dump(), "application/json");
+        };
+        if (req.body.size() > kMaxRequestBytes) return reject("body too large");
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception&) {
+            return reject("bad body");
+        }
+        if (!body.is_object()) return reject("bad body");
+        for (auto it = body.begin(); it != body.end(); ++it)
+            if (it.key() != "text" && it.key() != "done") return reject("unknown field");
+        if (!body.contains("text") || !body["text"].is_string()) return reject("text required");
+        bool done = false;
+        if (body.contains("done")) {
+            if (!body["done"].is_boolean()) return reject("done must be boolean");
+            done = body["done"].get<bool>();
+        }
+        const std::string text = body["text"].get<std::string>();
+        if (text.size() > kMaxTextBytes) return reject("text too long");
+        if (!textHandler_) {
+            res.status = 503;
+            res.set_content("{\"error\":\"text input not admitted\"}", "application/json");
+            return;
+        }
+        const CommandAck ack = textHandler_(text, done);
+        if (!ack.accepted || ack.id == 0) {
+            res.status = 503;
+            res.set_content(nlohmann::json{{"error", safeError(ack.error, "text not accepted")}}
+                                .dump(),
+                            "application/json");
+            return;
+        }
+        recordAdmission(ack.id);
+        logLine("text: queued (" + std::to_string(text.size()) + " bytes" +
+                (done ? ", done" : "") + ")");
+        res.status = 202;
+        res.set_content(nlohmann::json{{"queued", true},
+                                       {"id", ack.id},
+                                       {"textLength", text.size()},
+                                       {"done", done}}
+                            .dump(),
                         "application/json");
     });
 

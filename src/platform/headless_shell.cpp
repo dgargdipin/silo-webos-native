@@ -95,6 +95,14 @@ int runHeadlessShell(const debugapi::Config& config) {
         ack.error = error;
         return ack;
     });
+    server.setTextHandler([&runtime](const std::string& text, bool done) {
+        debugapi::Server::CommandAck ack;
+        std::string error;
+        ack.id = runtime.submitText(text, done, error);
+        ack.accepted = ack.id != 0;
+        ack.error = error;
+        return ack;
+    });
     // Same admission path as the device: /sources queues a frame-owned command
     // and answers 202 + id, never "saved".
     server.setSourceHandler([&runtime](const std::string& uri, bool add) {

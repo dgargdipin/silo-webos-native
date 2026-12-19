@@ -29,6 +29,9 @@ public:
     const std::string& focusedId() const;
 
     Result handleKey(RemoteKey key, FrameTime now);
+    // Committed text from a platform keyboard or debug API. Only while the
+    // text grid is the active area; done moves focus to the action row.
+    bool commitText(std::string_view text, bool done, std::string& error);
     // Result of an asynchronous submit owned by the caller (saving, refused,
     // session-only). Shown inline without clearing the typed value.
     void setStatus(const std::string& text);

@@ -74,6 +74,26 @@ AddSourceScreen::Result AddSourceScreen::submit() {
     return Result{Result::Kind::Submit, entry_.value()};
 }
 
+bool AddSourceScreen::commitText(std::string_view text, bool done, std::string& error) {
+    if (area_ != Area::Grid) {
+        error = "no text field is active";
+        return false;
+    }
+    if (!entry_.commitUtf8(text, error)) {
+        rebuild();
+        return false;
+    }
+    error.clear();
+    if (done) {
+        area_ = Area::Actions;
+        rebuild();
+        actionsFocus_.restore(root_, actionsGraph_, std::string(kSaveId));
+    } else {
+        rebuild();
+    }
+    return true;
+}
+
 AddSourceScreen::Result AddSourceScreen::handleKey(RemoteKey key, FrameTime now) {
     // Back leaves the screen from either area and never submits.
     if (key == RemoteKey::Back) return Result{Result::Kind::Cancel, {}};
