@@ -27,6 +27,16 @@ using namespace std::chrono_literals;
 
 namespace {
 
+// ffprobe reports a shared container origin of -23 ms (AAC preroll) in both
+// spike-subs.mkv and subs-dense.mkv. Authored timestamps are container times;
+// the clock, presented frames and diagnostics use elapsed time.
+constexpr int64_t kFixtureOriginMs = -23;
+constexpr int64_t kNsPerMs = 1'000'000;
+constexpr int64_t kSpikeBottomStartMs = 500 - kFixtureOriginMs;
+constexpr int64_t kSpikeBottomEndMs = 2500 - kFixtureOriginMs;
+constexpr int64_t kDenseSecondStartMs = 6500 - kFixtureOriginMs;
+constexpr int64_t kDenseSecondEndMs = 11000 - kFixtureOriginMs;
+
 std::string fixture(const std::string& name) {
     for (const std::string& base : {std::string(SILO_FIXTURE_DIR), std::string("tests/fixtures"),
                                     std::string("/src/tests/fixtures")}) {
@@ -254,7 +264,7 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     // worker has installed it (decoder, face and renderer ready).
     REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
 
-    // Presentation inside the bottom cue (spike-subs.mkv: 0.5-2.5 s).
+    // Presentation inside the bottom cue (0.523–2.523 s elapsed).
     service.setClock(clockAt(1000000000));
     player::SubtitleFrame frame;
     const bool composed = harness.pump([&] { return takePresented(service, frame) && frame.visible; });
@@ -265,8 +275,8 @@ TEST_CASE("subtitle service composes the selected track and reports its state") 
     CHECK(frame.width > 0);
     CHECK(frame.height > 0);
     CHECK_FALSE(frame.rgba.empty());
-    CHECK(frame.cueStartMs == 500);
-    CHECK(frame.cueEndMs == 2500);
+    CHECK(frame.cueStartMs == kSpikeBottomStartMs);
+    CHECK(frame.cueEndMs == kSpikeBottomEndMs);
 
     const player::SubtitleService::State state = service.state();
     CHECK(state.selected == harness.subtitle);
@@ -322,7 +332,7 @@ TEST_CASE("a subtitle selected mid-playback still receives the next cue") {
     CHECK(result.error.empty());
     REQUIRE(waitUntil([&] { return service.state().selected == harness.subtitle; }, 5000ms));
 
-    // The next cue due after the selection begins at 6.5 s. It is already behind
+    // The next cue begins at 6.523 s elapsed. It is already behind
     // the read position, which must not matter: the selection is served the cues
     // the producer retained instead of being silent until the next read. A frame
     // composed for the clock the selection was installed at (3 s) is skipped: the
@@ -333,7 +343,7 @@ TEST_CASE("a subtitle selected mid-playback still receives the next cue") {
         [&] {
             player::SubtitleFrame seen;
             while (takePresented(service, seen))
-                if (seen.visible && seen.cueStartMs == 6500) {
+                if (seen.visible && seen.cueStartMs == kDenseSecondStartMs) {
                     frame = seen;
                     return true;
                 }
@@ -341,8 +351,8 @@ TEST_CASE("a subtitle selected mid-playback still receives the next cue") {
         },
         5000ms);
     REQUIRE_MESSAGE(composed, "no cue was composed after a mid-playback selection");
-    CHECK(frame.cueStartMs == 6500);
-    CHECK(frame.cueEndMs == 11000);
+    CHECK(frame.cueStartMs == kDenseSecondStartMs);
+    CHECK(frame.cueEndMs == kDenseSecondEndMs);
     CHECK(frame.width > 0);
     CHECK(frame.height > 0);
     CHECK_FALSE(frame.rgba.empty());
@@ -387,7 +397,9 @@ TEST_CASE("the diagnostics count packets, decodes and compositions separately") 
     // that moved, not a frame the worker composed for the clock it was installed
     // at.
     REQUIRE(harness.pump(
-        [&] { return service.state().diagnostics.lastCueEndNs == 11000000000LL; }, 5000ms));
+        [&] {
+            return service.state().diagnostics.lastCueEndNs == kDenseSecondEndMs * kNsPerMs;
+        }, 5000ms));
     player::SubtitleFrame frame;
     REQUIRE(harness.pump([&] { return takePresented(service, frame) && frame.visible; }, 5000ms));
 
@@ -403,8 +415,8 @@ TEST_CASE("the diagnostics count packets, decodes and compositions separately") 
     CHECK(d.cuesActive == 1);
     CHECK(d.fontLoaded);
     CHECK(d.hasCueSpan);
-    CHECK(d.lastCueStartNs == 6500000000);
-    CHECK(d.lastCueEndNs == 11000000000);
+    CHECK(d.lastCueStartNs == kDenseSecondStartMs * kNsPerMs);
+    CHECK(d.lastCueEndNs == kDenseSecondEndMs * kNsPerMs);
     CHECK(d.packetsDroppedStale == 0);
 
     // /state carries them as integers (and null spans until one is composed).
@@ -417,7 +429,7 @@ TEST_CASE("the diagnostics count packets, decodes and compositions separately") 
     CHECK(published["diagnostics"]["composeAttempts"] == d.composeAttempts);
     CHECK(published["diagnostics"]["cuesActive"] == 1);
     CHECK(published["diagnostics"]["fontLoaded"] == true);
-    CHECK(published["diagnostics"]["lastCueStartNs"] == 6500000000LL);
+    CHECK(published["diagnostics"]["lastCueStartNs"] == kDenseSecondStartMs * kNsPerMs);
 
     service.stop();
     harness.worker.close(harness.key);
@@ -1072,7 +1084,7 @@ TEST_CASE("subtitle service: a selection that fails to install keeps the previou
     // this clock composes again instead of the track going silent.
     player::SubtitleFrame again;
     REQUIRE(harness.pump([&] { return takePresented(service, again) && again.visible; }, 5000ms));
-    CHECK(again.cueStartMs == 500);
+    CHECK(again.cueStartMs == kSpikeBottomStartMs);
     CHECK(service.state().selected == harness.subtitle);
     // ... and the reason it failed is still published, not overwritten by the
     // restore that followed it.
@@ -1202,7 +1214,7 @@ TEST_CASE("subtitle service: visibility requires a display that took the frame")
     CHECK(shown.visible);
     CHECK(shown.presentedSerial == frame.renderSerial);
     CHECK(shown.width == frame.width);
-    CHECK(shown.cueStartNs == 500000000);
+    CHECK(shown.cueStartNs == kSpikeBottomStartMs * kNsPerMs);
     const nlohmann::json after = nlohmann::json::parse(player::subtitleStateJson(shown));
     CHECK(after["visible"] == true);
     CHECK(after["presentedSerial"] == frame.renderSerial);

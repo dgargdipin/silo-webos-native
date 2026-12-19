@@ -1205,6 +1205,11 @@ TEST_CASE("m4 media worker subtitle cues cannot satisfy the A/V eof watermark") 
 }
 
 TEST_CASE("m4 media worker replays the cues it read before a subtitle was selected") {
+    // subs-dense.mkv declares a -23 ms common origin (AAC preroll).
+    // The authored first SubRip PTS is 500 ms, so its elapsed PTS is 523 ms.
+    constexpr int64_t kDenseOriginNs = -23'000'000;
+    constexpr int64_t kDenseFirstRawPtsNs = 500'000'000;
+    constexpr int64_t kDenseFirstElapsedPtsNs = kDenseFirstRawPtsNs - kDenseOriginNs;
     const std::string path = fixture("subs-dense.mkv");
     REQUIRE_FALSE(path.empty());
     player::MediaIoWorker worker;
@@ -1228,13 +1233,13 @@ TEST_CASE("m4 media worker replays the cues it read before a subtitle was select
     CHECK(before.lastSequence == 0); // none was handed to a lane
 
     // Selecting now must not lose the cues the read loop already passed: the
-    // next one due is the 6.5 s cue (the fixture's first is 0.5 s for 4.5 s).
+    // first retained cue is due at 0.523 s elapsed, for 4.5 s.
     REQUIRE(worker.selectSubtitle(key, opened->subtitle));
     SubtitleRun run;
     REQUIRE(collectSubtitles(worker, run, [&] { return worker.subtitleState().endOfInput; }));
     REQUIRE(run.cues.size() >= 5);
     CHECK(run.cues.front().packet.hasPts);
-    CHECK(run.cues.front().packet.ptsNs == 500000000);
+    CHECK(run.cues.front().packet.ptsNs == kDenseFirstElapsedPtsNs);
     for (const player::IoSubtitlePacket& cue : run.cues) {
         CHECK(cue.key == worker.subtitleState().key);
         CHECK(cue.packet.streamIndex == opened->subtitle);
@@ -1259,7 +1264,7 @@ TEST_CASE("m4 media worker replays the cues it read before a subtitle was select
                                         worker.subtitleState().endOfInput;
                              }));
     REQUIRE(again.cues.size() >= 5);
-    CHECK(again.cues.front().packet.ptsNs == 500000000);
+    CHECK(again.cues.front().packet.ptsNs == kDenseFirstElapsedPtsNs);
     CHECK(again.cues.front().key == worker.subtitleState().key);
 
     worker.close(key);
