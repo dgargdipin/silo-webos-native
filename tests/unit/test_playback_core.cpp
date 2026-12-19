@@ -492,6 +492,115 @@ TEST_CASE("m3 core lands a seek only after the producer acknowledges the new seg
     CHECK(core.snapshot().hasVerifiedPosition);
 }
 
+TEST_CASE("core: a chapter boundary may replay only the same fresh picture") {
+    constexpr int64_t target = 2'000'000'000;
+    constexpr int64_t first = target + 10'000'000;
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    io.publishSeekCompleted = false;
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    io.pushVideo(0, first);
+    runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; }, 20);
+    REQUIRE(core.snapshot().hasVerifiedPosition);
+    REQUIRE(core.snapshot().verifiedPositionNs == first);
+    const auto retiredKey = core.attemptKey();
+    const auto retiredGeneration = core.snapshot().segment;
+    const auto priorFrameCount = adapter.st.frameReady;
+
+    REQUIRE(core.seek(target, error));
+    REQUIRE(io.seeks == 1);
+    REQUIRE(io.seekTargetNs == target);
+    const auto segment = core.snapshot().segment;
+    REQUIRE(segment != retiredGeneration);
+    const auto report = [&](uint64_t generation, uint64_t count, int64_t pts) {
+        adapter.st.generation = generation;
+        adapter.st.frameReady = count;
+        adapter.st.hasPresentationPts = true;
+        adapter.st.presentationPtsNs = pts;
+        core.tick(clock.step());
+    };
+
+    // A producer acknowledgement from the retired attempt key does not open
+    // the gate, even if the decoder publishes a new-generation frame.
+    io.publish(player::IoEvent::Kind::SeekCompleted, retiredKey);
+    report(segment, priorFrameCount + 1, first);
+    CHECK_FALSE(core.snapshot().hasLanding);
+
+    // The correct ACK arrives while the adapter reports the retired pipeline.
+    // Its callbacks must neither rebind the generation nor raise this
+    // generation's frame baseline to an unrelated count.
+    io.completeSeek();
+    report(retiredGeneration, priorFrameCount + 20, first);
+    report(retiredGeneration, priorFrameCount + 21, first);
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+    report(segment, priorFrameCount + 1, first); // sticky counter, no fresh callback since setup
+    CHECK_FALSE(core.snapshot().hasLanding);
+
+    // A different nearby picture, though fresh, moves farther from the
+    // target. It is not the first picture that spans the marker.
+    report(segment, priorFrameCount + 2, target + 75'000'000);
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+
+    adapter.st.playingObserved = false;
+    report(segment, priorFrameCount + 3, first);
+    REQUIRE(core.snapshot().hasLanding);
+    CHECK(core.snapshot().landingTargetNs == target);
+    CHECK(core.snapshot().landingNs == first);
+    CHECK_FALSE(core.snapshot().seekPending);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+
+    // Later transport and motion from the accepted picture qualify time; the
+    // rejected, farther-ahead preroll sample is not a clock baseline.
+    adapter.observePlaying();
+    report(segment, priorFrameCount + 4, first + 40'000'000);
+    REQUIRE(core.snapshot().hasVerifiedPosition);
+    CHECK(core.snapshot().verifiedPositionNs == first + 40'000'000);
+
+    // An actually exact position remains an honest no-op. It must not emit a
+    // second request or rewrite the identity/target of the real landing above.
+    REQUIRE(core.seek(first + 40'000'000, error));
+    CHECK(io.seeks == 1);
+    CHECK(core.snapshot().segment == segment);
+    CHECK(core.snapshot().requestedStartNs == target);
+    CHECK(core.snapshot().landingNs == first);
+}
+
+TEST_CASE("core: a fresh replay outside the target frame is not a seek landing") {
+    constexpr int64_t target = 2'000'000'000;
+    constexpr int64_t old = target + 250'000'000;
+    ScriptedMediaIo io;
+    io.inventory = mediaInventory();
+    RecordingAdapter adapter;
+    FakeClock clock;
+    player::PlaybackCore core(io, attemptKey(), io.inventory, adapter, clock.config());
+    std::string error;
+    REQUIRE(core.start({}, error));
+    io.pushVideo(0, old);
+    runUntil(core, clock, [&] { return core.snapshot().hasVerifiedPosition; }, 20);
+    REQUIRE(core.snapshot().verifiedPositionNs == old);
+
+    REQUIRE(core.seek(target, error));
+    core.tick(clock.step()); // new producer ACK, and a new decoder generation
+    io.pushVideo(0, old);
+    core.tick(clock.step());
+    core.tick(clock.step());
+    REQUIRE(core.snapshot().hasPresentation);
+    CHECK(core.snapshot().presentationNs == old);
+    CHECK_FALSE(core.snapshot().hasLanding);
+    CHECK_FALSE(core.snapshot().hasVerifiedPosition);
+
+    io.pushVideo(0, target);
+    runUntil(core, clock, [&] { return core.snapshot().hasLanding; }, 20);
+    REQUIRE(core.snapshot().hasLanding);
+    CHECK(core.snapshot().landingNs == target);
+}
+
 TEST_CASE("m3 core fails a seek the producer never acknowledges") {
     ScriptedMediaIo io;
     io.inventory = mediaInventory();

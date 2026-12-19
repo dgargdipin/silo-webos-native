@@ -339,17 +339,18 @@ void PlaybackCore::fail(const std::string& why) {
     if (snap_.error.empty()) snap_.error = why;
 }
 
-void PlaybackCore::armLanding(int64_t targetNs) {
-    const PipelineStats st = pipe_.stats();
-    landingFrameBase_ = st.frameReady;
-    // The fence is the segment the setup produced, not the pre-flush one.
-    landingGeneration_ = st.generation;
-    // The pre-seek sample is the baseline a landing must have moved away from.
+void PlaybackCore::armLanding(int64_t targetNs, const PipelineStats& st) {
+    // The pre-seek sample is what the new segment's landing is compared to.
     // Re-arming the same target (the producer acknowledging the setup) keeps
-    // it: the flush already dropped the pipeline's published sample.
+    // it, and cannot replace the decoder generation the operation created.
+    // The producer ACK and the adapter's observation can arrive independently.
     if (!awaitingLanding_ || landingTargetNs_ != targetNs) {
         landingBaselineValid_ = havePresentation_;
         landingBaselineNs_ = lastPresentationNs_;
+        landingGeneration_ = snap_.segment;
+        landingFrameBase_ = st.generation == landingGeneration_ ? st.frameReady : lastFrameReady_;
+    } else if (st.generation == landingGeneration_) {
+        landingFrameBase_ = std::max(landingFrameBase_, st.frameReady);
     }
     landingTargetNs_ = targetNs;
     landingArmedActiveNs_ = activeNs_;
@@ -441,7 +442,7 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     // never landing evidence.
     if (spec.startNs > 0) {
         setupTargetNs_ = spec.startNs;
-        armLanding(spec.startNs);
+        armLanding(spec.startNs, afterLoad);
         sched_.onSeek();
     }
     snap_.state = CoreState::Loading;
@@ -581,7 +582,7 @@ void PlaybackCore::serviceIo() {
                 if (setupTargetNs_ >= 0) {
                     // A switch resumes at its captured position: the landing it
                     // owes is measured from there, in the new generation.
-                    armLanding(setupTargetNs_);
+                    armLanding(setupTargetNs_, pipe_.stats());
                 }
                 producerSetupAcknowledged_ = true;
                 break;
@@ -725,6 +726,10 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     // evidence: frames arriving is not media time moving, and a sample from
     // a different pipeline generation cannot supply either fact for this one.
     const bool currentGeneration = st.generation == snap_.segment;
+    // If the ACK later coincides with retired stats, still exclude frames we
+    // already saw in the current generation before the ACK opened the gate.
+    if (currentGeneration && awaitingLanding_ && !producerSetupAcknowledged_)
+        landingFrameBase_ = std::max(landingFrameBase_, st.frameReady);
     if (currentGeneration && st.frameReady != lastFrameReady_) {
         lastFrameReady_ = st.frameReady;
         lastFrameCallbackNs_ = nowNs;
@@ -768,27 +773,41 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
     // only after the producer acknowledged that setup, and only within the
     // target tolerance: a newer frame count alone (or the old segment's
     // sample) is not a landing.
-    if (awaitingLanding_ && producerSetupAcknowledged_ && st.hasPresentationPts &&
-        st.generation == landingGeneration_ && st.frameReady > landingFrameBase_ &&
-        snap_.state != CoreState::Paused) {
+    if (awaitingLanding_ && producerSetupAcknowledged_ && currentGeneration &&
+        st.hasPresentationPts && st.generation == landingGeneration_ &&
+        st.frameReady > landingFrameBase_ && snap_.state != CoreState::Paused) {
         const int64_t delta = st.presentationPtsNs - landingTargetNs_;
-        // The sample must be nearer the requested target than the pre-seek
-        // sample was: a sample that did not move is the old position, not the
-        // new segment. A seek to the position the pre-seek sample already had
-        // is refused earlier as a no-op (seek), so a repeat can never need
-        // equality here.
-        const bool moved =
+        // A chapter marker can fall just before its first picture. A real
+        // seek to that marker may decode exactly the picture we left. Only
+        // that same PTS within one known nominal frame (bounded even for very
+        // slow/VFR clips) is an exception to getting nearer the target. Neither
+        // a sticky/old callback nor a different nearby picture qualifies here.
+        const int64_t nominalFrameNs = route_.fpsRate > 0 && route_.fpsScale > 0
+            ? std::min<int64_t>(100'000'000,
+                  (1'000'000'000LL * route_.fpsScale + route_.fpsRate - 1) / route_.fpsRate)
+            : 0;
+        const bool replayedTargetPicture = landingBaselineValid_ &&
+                                           st.presentationPtsNs == landingBaselineNs_ &&
+                                           nominalFrameNs > 0 && delta >= 0 &&
+                                           delta <= nominalFrameNs;
+        const bool reachedTarget =
             !landingBaselineValid_ ||
+            replayedTargetPicture ||
             (landingBaselineNs_ < landingTargetNs_ && delta >= 0 && delta <= 100'000'000) ||
             distanceTo(st.presentationPtsNs, landingTargetNs_) <
                 distanceTo(landingBaselineNs_, landingTargetNs_);
-        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs &&
+        if (reachedTarget && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs &&
             presentationInFile(st.presentationPtsNs)) {
             awaitingLanding_ = false;
             snap_.hasLanding = true;
             snap_.landingNs = st.presentationPtsNs;
             snap_.landingTargetNs = landingTargetNs_;
             snap_.firstFrameSeen = true;
+            // Unqualified preroll pictures are diagnostic samples, not the
+            // monotonic baseline for advancement after a qualified landing.
+            havePresentation_ = true;
+            lastPresentationNs_ = st.presentationPtsNs;
+            lastPresentationAdvanceNs_ = nowNs;
             lastProgressNs_ = nowNs;
             regressing_ = false;
             // The landing is an observation; becoming a PERSISTABLE position is a
@@ -1617,8 +1636,9 @@ bool PlaybackCore::seek(int64_t targetNs, std::string& error) {
     snap_.hasVerifiedPosition = false;
     // The fence is armed AFTER the flush: only a presentation from the new
     // segment can land, and it stays closed until SeekCompleted arrives.
-    armLanding(targetNs);
-    snap_.segment = landingGeneration_;
+    const PipelineStats afterFlush = pipe_.stats();
+    snap_.segment = afterFlush.generation;
+    armLanding(targetNs, afterFlush);
     const int64_t now = nowNs();
     lastProgressNs_ = now;
     lastTickNs_ = now;

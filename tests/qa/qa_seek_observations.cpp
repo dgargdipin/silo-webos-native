@@ -121,9 +121,22 @@ TEST_CASE("QA Prev ch on the first picture of an act keeps playing") {
                                             movie.io.inventory->durationNs);
         const int index = chapters.prevIndex(position);
         REQUIRE(chapters.jumpTarget(index) == act);
-        movie.session.seekChapter(index); // a redundant jump may also be ignored
-        for (int i = 0; i < 175 &&
-             movie.session.snapshot().phase != media::SessionPhase::Terminal; ++i)
+        const auto before = movie.session.snapshot();
+        REQUIRE(movie.session.seekChapter(index));
+        REQUIRE(movie.io.seeks == 1);
+        REQUIRE(movie.io.seekTargetNs == act);
+        REQUIRE(movie.session.snapshot().segment != before.segment);
+        REQUIRE_FALSE(movie.session.snapshot().hasLanding);
+
+        movie.picture(first);
+        const auto replayed = movie.session.snapshot();
+        REQUIRE(replayed.hasLanding);
+        CHECK(replayed.landingTargetNs == act);
+        CHECK(replayed.landingNs == first);
+        CHECK_FALSE(replayed.positionVerified);
+        CHECK_FALSE(replayed.directPlay.originalFileClaim);
+
+        for (int i = 1; i <= 8; ++i)
             movie.picture(first + i * frame);
         const auto& result = movie.session.snapshot();
         CAPTURE(position);
@@ -134,5 +147,6 @@ TEST_CASE("QA Prev ch on the first picture of an act keeps playing") {
         CHECK(result.phase == media::SessionPhase::Playing);
         CHECK(result.positionVerified);
         CHECK(result.positionNs > position);
+        CHECK(result.directPlay.originalFileClaim);
     }
 }

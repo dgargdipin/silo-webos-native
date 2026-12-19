@@ -460,7 +460,7 @@ private:
     void enterDraining(int64_t nowNs);
     // Capture the post-setup evidence baselines: only a presentation from this
     // segment, within the target tolerance, can satisfy the landing.
-    void armLanding(int64_t targetNs);
+    void armLanding(int64_t targetNs, const PipelineStats& st);
     int64_t nowNs() const;
 
     MediaIo& io_;
@@ -523,9 +523,8 @@ private:
     int64_t activeNs_ = 0; // active playback only (paused time excluded)
     int64_t landingArmedActiveNs_ = 0;
     int64_t landingTargetNs_ = 0;
-    // Pre-seek presentation, when one was observed: a new segment's sample must
-    // be nearer the requested target than this, so a short seek cannot certify
-    // an unchanged position.
+    // Pre-seek presentation, when one was observed: require improvement or
+    // the same freshly decoded picture at the requested frame boundary.
     int64_t landingBaselineNs_ = 0;
     bool landingBaselineValid_ = false;
     uint64_t landingFrameBase_ = 0;
