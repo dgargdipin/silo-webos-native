@@ -247,7 +247,7 @@ TEST_CASE("m3 the display title comes from the filename parameter and never the 
     CHECK(media::displayTitle("/media/usb/Rocky.mkv") == "Rocky.mkv");
     // Query syntax and control characters never reach the label, and an
     // all-mask (already redacted) value is not a label either.
-    CHECK(media::displayTitle("https://cdn.example/x?filename=a%3Fb%26c%3Dd") == "a b c d");
+    CHECK(media::displayTitle("https://cdn.example/x?filename=a%26b%3Dc") == "a b c");
     CHECK(media::displayTitle("https://cdn.example/x?filename=bad%0Aname") == "bad name");
     CHECK(media::displayTitle("https://cdn.example/x?filename=***") == "x");
     CHECK(media::displayTitle("https://cdn.example/x?filename=") == "x");
@@ -257,4 +257,22 @@ TEST_CASE("m3 the display title comes from the filename parameter and never the 
     // A URL with no path has no basename: the redacted URI is the fallback.
     CHECK(media::displayTitle("https://cdn.example?token=s3cr3t") ==
           "https://cdn.example?token=***");
+}
+
+TEST_CASE("a title derived from a nested locator shows no query or fragment") {
+    CHECK(media::displayTitle(
+              "https://proxy.test/play?file=%2Fmovies%2FDune.mkv%3Fsig%3DMARKER&sig=OUTER") ==
+          "Dune.mkv");
+    CHECK(media::displayTitle("https://proxy.test/play?filename=Dune.mkv%23fragment") ==
+          "Dune.mkv");
+    CHECK(media::displayTitle("https://proxy.test/play?file=Dune.mkv%3Fother%3Dhidden") ==
+          "Dune.mkv");
+    CHECK(media::displayTitle(
+              "https://proxy.test/play?file=Dune.mkv%3Fnext%3Dhttps%3A%2F%2Fstorage.test") ==
+          "Dune.mkv");
+    CHECK(media::displayTitle(
+              "https://proxy.test/play?file=https%3A%2F%2Fuser%3Asecret%40storage.test") ==
+          "play");
+    CHECK(media::displayTitle("https://proxy.test/play?title=Film%20%2F%20Original") ==
+          "Film / Original");
 }

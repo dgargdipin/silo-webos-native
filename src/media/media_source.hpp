@@ -66,12 +66,23 @@ inline std::string decode(std::string_view raw) {
 
 // Unsafe bytes become one separating space, runs collapse and the result is
 // bounded. A cut never splits a UTF-8 sequence, so the label stays drawable.
-inline std::string clean(std::string_view raw) {
-    // An allowlisted filename may itself be a signed URL. Strip the
-    // nested query before sanitizing delimiter characters into spaces.
-    if (raw.find("://") != raw.npos) {
+inline std::string clean(std::string_view raw, bool queryLabel = false, bool filePath = false) {
+    // A decoded label can carry a nested locator: absolute, relative, or just
+    // a filename with a query. Strip the entire suffix before treating any of
+    // its delimiters as readable spaces. Keep the original URI for transport.
+    if (queryLabel) raw = raw.substr(0, raw.find_first_of("?#"));
+    const auto scheme = raw.find("://");
+    const bool hasAuthority = scheme != raw.npos || (queryLabel && raw.starts_with("//"));
+    if (hasAuthority) {
         raw = raw.substr(0, raw.find_first_of("?#"));
-        raw = raw.substr(raw.rfind('/') + 1);
+        const auto authority = scheme != raw.npos ? scheme + 3 : 2;
+        const auto path = raw.find('/', authority);
+        if (path == raw.npos) return {}; // never label a bare authority/userinfo
+        raw.remove_prefix(path + 1);
+    }
+    if (filePath || hasAuthority) {
+        const auto separator = raw.find_last_of("/\\");
+        if (separator != raw.npos) raw.remove_prefix(separator + 1);
     }
     constexpr std::size_t kMaxBytes = 120;
     std::string out;
@@ -140,7 +151,8 @@ inline std::string displayTitle(std::string_view uri) {
                 for (std::string_view allowed : kAllowlisted) {
                     if (name != allowed) continue;
                     std::string title = displayTitleDetail::clean(
-                        displayTitleDetail::decode(param.substr(eq + 1)));
+                        displayTitleDetail::decode(param.substr(eq + 1)), true,
+                        name == "file" || name == "filename");
                     if (usable(title)) return title;
                     break;
                 }
