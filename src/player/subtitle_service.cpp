@@ -342,6 +342,10 @@ struct SubtitleService::Impl {
     void withdraw() {
         std::lock_guard<std::mutex> lock(mutex);
         ++withdrawals;
+        // A worker that starts after the withdrawal must not reuse the old
+        // picture's clock, even if the media key has not changed yet. The
+        // frame owner supplies the next qualified clock when it has one.
+        clock = {};
         publishClearedLocked();
     }
 

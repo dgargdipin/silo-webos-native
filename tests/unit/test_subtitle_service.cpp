@@ -545,10 +545,15 @@ TEST_CASE("subtitle service: seek removes the old cue before a new image can app
     // identity, so the cue on screen belongs to a segment that is gone.
     const player::AttemptKey next = makeKey(103, 2);
     REQUIRE(harness.worker.seek(next, 3000000000));
-    CHECK(harness.pump([&] { return service.state().key.segment == next.segment; }));
+    // Like the real display owner, withdraw the old clock while the seek is
+    // pending. The worker publishes the new key and queues its clear in
+    // separate steps. Observe the first delivered frame under the new key,
+    // not whether those steps happen to fit in a single host scheduling tick.
+    service.setClock({});
+    REQUIRE(harness.pump([&] { return service.state().key.segment == next.segment; }));
 
     player::SubtitleFrame afterSeek;
-    CHECK(takePresented(service, afterSeek));
+    REQUIRE(harness.pump([&] { return takePresented(service, afterSeek); }));
     CHECK_FALSE(afterSeek.visible);         // cleared, not the old cue
     CHECK(afterSeek.key.segment == next.segment);
     CHECK(afterSeek.key != before);
@@ -1161,6 +1166,7 @@ TEST_CASE("subtitle service: a withdrawal clears the pixels on the same call") {
     // The frame thread withdraws: the cleared overlay is the very next frame, on
     // this call, without a clock change and without waiting for the worker.
     service.withdraw();
+    CHECK_FALSE(service.state().clock.hasPresentation);
     player::SubtitleFrame cleared;
     REQUIRE(service.takeFrame(cleared));
     CHECK_FALSE(cleared.visible);
