@@ -941,8 +941,12 @@ private:
 TEST_CASE("end to end: open play pause seek resume back reopen") {
     const std::string uri = fixture("spike-long-aac.mkv");
     const std::string identity = media::mediaIdentity(uri);
+    constexpr std::int64_t declaredDuration = 40'000'000'000LL;
     REQUIRE_FALSE(identity.empty());
     Rehearsal rehearsal({uri});
+    // This scenario observes a real finish in its scripted media timeline.
+    // Keep the shared 2 h default for scenarios simulating early/partial EOF.
+    rehearsal.io().inventory->durationNs = declaredDuration;
 
     // open -> play: the Sources card opens the resource through the real
     // session, which probes, waits for the start decision and starts at zero.
@@ -968,8 +972,8 @@ TEST_CASE("end to end: open play pause seek resume back reopen") {
     rehearsal.seekForward();
     rehearsal.runUntil([&] { return rehearsal.session()->snapshot().requestedPositionNs > pausedNs; },
                        "the requested seek target");
-    // The pre-seek sample is no longer checkpoint eligible: only the landing
-    // that follows the seek makes a position observed again.
+    // The pre-seek sample is no longer checkpoint eligible. A landing must be
+    // observed on the new segment, and then playback must advance past it.
     CHECK(rehearsal.session()->snapshot().requestedPositionNs >= pausedNs + 10'000'000'000LL);
     CHECK_FALSE(rehearsal.session()->snapshot().hasPosition);
 
@@ -978,8 +982,16 @@ TEST_CASE("end to end: open play pause seek resume back reopen") {
     rehearsal.focusPlay();
     rehearsal.togglePause();
     rehearsal.runUntil([&] { return rehearsal.playing(); }, "resumed playback");
+    const auto landing = rehearsal.session()->snapshot();
+    REQUIRE(landing.hasLanding);
+    CHECK(landing.landingTargetNs == landing.requestedPositionNs);
+    CHECK(landing.hasObservedPosition);
+    CHECK(landing.observedPositionNs == landing.landingNs);
+    CHECK(landing.landingNs > pausedNs);
+    CHECK_FALSE(landing.positionVerified);
+    rehearsal.playUntil(landing.landingNs + kFrameNs);
     const std::int64_t resumedNs = rehearsal.observedNs();
-    CHECK(resumedNs > pausedNs);
+    CHECK(resumedNs > landing.landingNs);
 
     // Back: the chrome first, playback second. One media teardown, not two.
     rehearsal.dismissChrome();
@@ -1029,7 +1041,9 @@ TEST_CASE("end to end: open play pause seek resume back reopen") {
     REQUIRE(rehearsal.app().snapshot().state.resume.decision.has_value());
     CHECK(*rehearsal.app().snapshot().state.resume.decision == "resume");
 
-    // natural end: the confirmed end retires the checkpoint.
+    // A settled EOF before the declared end could be a partial download. First
+    // observe actual forward playback to the final frame of this timeline.
+    rehearsal.playUntil(declaredDuration - kFrameNs);
     rehearsal.endOfMedia();
     rehearsal.runUntil([&] { return rehearsal.session() == nullptr; }, "the natural end");
     CHECK(rehearsal.teardowns() == 2);
@@ -1038,6 +1052,8 @@ TEST_CASE("end to end: open play pause seek resume back reopen") {
     CHECK(finished["session"]["attempt"] == 2);
     CHECK(finished["session"]["outcome"] == "naturalEnd");
     CHECK(finished["session"]["cleanup"] == "succeeded");
+    CHECK(finished["session"]["positionVerified"] == true);
+    CHECK(finished["session"]["positionNs"].get<std::int64_t>() >= declaredDuration - kFrameNs);
     rehearsal.settleState();
     CHECK(rehearsal.storedCheckpoint(identity) == -1);
 

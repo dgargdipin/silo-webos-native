@@ -218,6 +218,13 @@ struct SessionFixture {
     bool tickUntilTerminal(int maxTicks = 20000) {
         return tickTo(media::SessionPhase::Terminal, maxTicks);
     }
+    bool tickToVerifiedPosition(int64_t expected, int maxTicks = 200) {
+        for (int i = 0; i < maxTicks && !session->snapshot().positionVerified; ++i) {
+            session->tick(nowNs);
+            nowNs += 1000000;
+        }
+        return session->snapshot().positionVerified && session->snapshot().positionNs == expected;
+    }
     std::string error;
 };
 
@@ -511,10 +518,14 @@ TEST_CASE("m3 session admits transport only in its phase") {
     CHECK(f.session->snapshot().phase == media::SessionPhase::Seeking);
     CHECK_FALSE(f.session->snapshot().positionVerified); // not checkpoint eligible
     f.io.pushVideo(0, 1000000000);
-    f.io.pushVideo(0, 1100000000);
     REQUIRE(f.tickTo(media::SessionPhase::Playing));
-    CHECK(f.session->snapshot().hasLanding);
-    CHECK(f.session->snapshot().positionVerified);
+    REQUIRE(f.session->snapshot().hasLanding);
+    CHECK(f.session->snapshot().landingNs == 1000000000);
+    CHECK(f.session->snapshot().hasObservedPosition);
+    CHECK(f.session->snapshot().observedPositionNs == 1000000000);
+    CHECK_FALSE(f.session->snapshot().positionVerified);
+    f.io.pushVideo(0, 1100000000);
+    REQUIRE(f.tickToVerifiedPosition(1100000000));
 
     // Resume is admitted from Paused only, and it is pending transport
     // observation rather than a claimed Playing phase.
@@ -579,8 +590,11 @@ TEST_CASE("m3 session admits a resume after a paused seek and lands") {
         f.session->tick(f.nowNs);
         f.nowNs += 1000000;
     }
-    CHECK(f.session->snapshot().hasLanding);
+    REQUIRE(f.session->snapshot().hasLanding);
     CHECK(f.session->snapshot().landingTargetNs == 2000000000);
+    CHECK(f.session->snapshot().landingNs == 2100000000);
+    CHECK(f.session->snapshot().hasObservedPosition);
+    CHECK(f.session->snapshot().observedPositionNs == 2100000000);
     // Astra H10: the landing is observed, but the resumed transport is
     // unobserved, so the sample is not checkpoint eligible yet -- the rule that
     // keeps a failed resume from becoming a checkpoint or a watched state. The
@@ -589,13 +603,14 @@ TEST_CASE("m3 session admits a resume after a paused seek and lands") {
     CHECK(f.session->snapshot().phase == media::SessionPhase::Starting);
     CHECK(f.session->snapshot().state != media::SessionState::Playing);
 
-    // The PLAYING callback that follows the resume makes it eligible.
+    // PLAYING proves resumed transport, but the same frozen landing still
+    // cannot replace the checkpoint absent later current-segment motion.
     f.fake->observePlaying();
-    for (int i = 0; i < 200 && !f.session->snapshot().positionVerified; ++i) {
-        f.session->tick(f.nowNs);
-        f.nowNs += 1000000;
-    }
-    CHECK(f.session->snapshot().positionVerified);
+    REQUIRE(f.tickTo(media::SessionPhase::Playing));
+    CHECK(f.session->snapshot().observedPositionNs == 2100000000);
+    CHECK_FALSE(f.session->snapshot().positionVerified);
+    f.io.pushVideo(0, 2200000000);
+    REQUIRE(f.tickToVerifiedPosition(2200000000));
 }
 
 TEST_CASE("m3 session resumes a paused seek on the PLAYING callback that follows it [qa-f002]") {
@@ -631,19 +646,30 @@ TEST_CASE("m3 session resumes a paused seek on the PLAYING callback that follows
     REQUIRE(session.seekToNs(1000000000));
     CHECK(session.snapshot().phase == media::SessionPhase::Paused);
     io.pushVideo(io.selection->video, 1000000000);
+    const auto callbackBase = session.pipelineStats().playingCallbacks;
     REQUIRE(session.play());
     // An accepted resume is readiness, not observation: Starting until the
     // genuine callback for this transport arrives.
     CHECK(session.snapshot().phase == media::SessionPhase::Starting);
+    CHECK(session.pipelineStats().playingCallbacks > callbackBase);
     for (int i = 0; i < 50 && session.snapshot().phase != media::SessionPhase::Playing; ++i)
         session.tick(clock.advance(20000000));
     CAPTURE(session.snapshot().error);
     CHECK(session.snapshot().phase == media::SessionPhase::Playing);
     CHECK(session.snapshot().state == media::SessionState::Playing);
     CHECK(session.snapshot().error.empty());
-    CHECK(session.snapshot().hasLanding);
+    REQUIRE(session.snapshot().hasLanding);
     CHECK(session.snapshot().landingTargetNs == 1000000000);
-    CHECK(session.snapshot().positionVerified);
+    CHECK(session.snapshot().landingNs == 1000000000);
+    CHECK(session.snapshot().hasObservedPosition);
+    CHECK(session.snapshot().observedPositionNs == 1000000000);
+    CHECK_FALSE(session.snapshot().positionVerified);
+
+    io.pushVideo(io.selection->video, 1100000000);
+    for (int i = 0; i < 50 && !session.snapshot().positionVerified; ++i)
+        session.tick(clock.advance(20000000));
+    REQUIRE(session.snapshot().positionVerified);
+    CHECK(session.snapshot().positionNs == 1100000000);
 }
 
 TEST_CASE("m3 session never reports a failed cleanup as success on a repeated stop") {
