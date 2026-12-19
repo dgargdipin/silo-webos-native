@@ -81,6 +81,7 @@ struct ResponseMeta {
     bool conflictingEtag = false;
     std::string lastModified;
     std::string contentEncoding;
+    bool nonIdentityContentEncoding = false;
     std::string retryAfter;
     int64_t contentLength = -1;
 };
@@ -102,7 +103,9 @@ struct TransferControl {
     const std::atomic<bool>* abort = nullptr;
 };
 
-enum class FetchOutcome { Ok, Cancelled, Refused, Overflow, TerminalTransport, TransientTransport };
+enum class FetchOutcome {
+    Ok, Cancelled, Refused, EncodingMismatch, Overflow, TerminalTransport, TransientTransport
+};
 
 struct RangeInfo {
     int64_t start = -1;
@@ -204,14 +207,16 @@ bool strongValidator(const std::string& etag) {
 // Content-Encoding is identity only when absent or explicitly "identity".
 // Any coding (gzip, br, ...) means the wire bytes are not the media bytes the
 // Content-Range/ETag describe.
-bool identityContentEncoding(const std::string& value) {
-    std::string v;
-    v.reserve(value.size());
-    for (char ch : value) {
-        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n')
-            v.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-    }
-    return v.empty() || v == "identity";
+bool identityContentEncoding(std::string_view value) {
+    constexpr std::string_view ws = " \t\r\n";
+    const auto begin = value.find_first_not_of(ws);
+    if (begin == value.npos) return true;
+    value = value.substr(begin, value.find_last_not_of(ws) - begin + 1);
+    constexpr std::string_view identity = "identity";
+    return value.size() == identity.size() &&
+           std::equal(value.begin(), value.end(), identity.begin(), [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) == b;
+           });
 }
 
 size_t headerCb(char* p, size_t n, size_t m, void* u) {
@@ -246,7 +251,11 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
         hs->etag = tag;
     }
     else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
-    else if (low.rfind("content-encoding:", 0) == 0) hs->contentEncoding = value("content-encoding:");
+    else if (low.rfind("content-encoding:", 0) == 0) {
+        hs->contentEncoding = value("content-encoding:");
+        // Never let a later identity field erase a coding on this response.
+        hs->nonIdentityContentEncoding |= !identityContentEncoding(hs->contentEncoding);
+    }
     else if (low.rfind("retry-after:", 0) == 0) hs->retryAfter = value("retry-after:");
     else if (low.rfind("content-length:", 0) == 0) hs->contentLength = parseLength(value("content-length:"));
     return n * m;
@@ -568,6 +577,10 @@ static CURL* ensureHandle(CURL*& slot, const std::string& url, bool secure,
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
+    // Ranges model media bytes, not a transferable compression of those bytes.
+    // Request identity, and do not ask curl to decode an origin that ignores it.
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "identity");
+    curl_easy_setopt(c, CURLOPT_HTTP_CONTENT_DECODING, 0L);
     // Only plain HTTP(S), and the locator's own scheme is a floor for every hop:
     // an https locator may not be redirected to http at any point of the chain.
     // curl then refuses the hop before it issues the request.
@@ -704,6 +717,12 @@ static FetchOutcome fetch(CURL*& handle, const FetchOptions& opts,
                      ? "STRICT_GRANT_RANGE_REFUSED: repeated Content-Range in partial response"
                      : "repeated Content-Range in partial response";
         return FetchOutcome::Refused;
+    }
+    if (meta.nonIdentityContentEncoding && http == 206) {
+        detail = opts.hasGrant
+                     ? "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not identity"
+                     : "range response Content-Encoding is not identity";
+        return FetchOutcome::EncodingMismatch;
     }
     if (meta.status == 200 || http == 200) {
         detail = opts.hasGrant
@@ -1161,6 +1180,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     error = im->lastError;
                     return AVERROR_EXIT;
                 case FetchOutcome::Refused:
+                case FetchOutcome::EncodingMismatch:
                 case FetchOutcome::Overflow:
                     if (auxiliary) return auxPark((int)http, detail);
                     return failTerminal(detail);
@@ -1283,14 +1303,6 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                                                           ? std::string("ETag is missing")
                                                           : "ETag is not a quoted strong validator"));
                         }
-                        if (!identityContentEncoding(meta.contentEncoding)) {
-                            return failTerminal(
-                                im->hasGrant
-                                    ? "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not "
-                                      "identity"
-                                    : "strict range policy: Content-Encoding \"" +
-                                          shortField(meta.contentEncoding) + "\" is not identity");
-                        }
                     }
                     if (im->hasGrant) {
                         if (info.total != im->grantLength) {
@@ -1304,10 +1316,6 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             return failTerminal(
                                 "STRICT_GRANT_ETAG_MISMATCH: observed validator does not match "
                                 "the pinned grant validator");
-                        }
-                        if (!identityContentEncoding(meta.contentEncoding)) {
-                            return failTerminal(
-                                "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not identity");
                         }
                     }
                     if (info.start != start) {
@@ -1460,8 +1468,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                             im->pinned = true;
                             im->pinnedContentKey = im->contentKey;
                             im->pinnedSize = im->size;
-                            im->pinnedIdentityEncoding =
-                                identityContentEncoding(meta.contentEncoding);
+                            im->pinnedIdentityEncoding = true; // validated by fetch
                             im->pinnedStrength =
                                 im->origin.empty()
                                     ? media::IdentityStrength::Unknown
@@ -1693,6 +1700,8 @@ static ether::DirectPlayRangeValidation probeCandidate(
     }
     if (http == 412) return fail("STRICT_GRANT_HTTP_412");
     if (http == 401 || http == 403) return fail("STRICT_GRANT_MEDIA_AUTH_REFUSED");
+    if (outcome == FetchOutcome::EncodingMismatch)
+        return fail("STRICT_GRANT_ENCODING_MISMATCH");
     if (outcome == FetchOutcome::Refused || outcome == FetchOutcome::Overflow)
         return fail("STRICT_GRANT_RANGE_REFUSED");
     if (outcome == FetchOutcome::TerminalTransport) {
@@ -1710,8 +1719,6 @@ static ether::DirectPlayRangeValidation probeCandidate(
         return fail("STRICT_GRANT_LENGTH_MISMATCH");
     if (!strongValidator(meta.etag) || meta.etag != candidate.strongEtag)
         return fail("STRICT_GRANT_ETAG_MISMATCH");
-    if (!identityContentEncoding(meta.contentEncoding))
-        return fail("STRICT_GRANT_ENCODING_MISMATCH");
     const int64_t rangeLen = info.end - info.start + 1;
     if ((int64_t)got.size() != rangeLen)
         return fail("STRICT_GRANT_RANGE_REFUSED");
