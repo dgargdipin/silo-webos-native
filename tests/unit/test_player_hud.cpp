@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -1011,6 +1012,18 @@ TEST_CASE("PlayerHud: traversal and scrub preview issue no seeks until one expli
     CHECK_FALSE(hud.scrubbing());
     CHECK(hud.visible());
     CHECK(hud.focusedId() == "player-hud-track");
+}
+
+TEST_CASE("PlayerHud: a scrub step clamps before adding near the timestamp limit") {
+    constexpr auto end = std::numeric_limits<std::int64_t>::max();
+    PlayerHud hud(playing("Long stream", end - 2 * kSecond, end), kStart);
+    focusControl(hud, "player-hud-track");
+    REQUIRE(press(hud, RemoteKey::Enter).kind == Kind::None);
+    REQUIRE(hud.scrubbing());
+    CHECK(press(hud, RemoteKey::Right).kind == Kind::None);
+    CHECK(hud.scrubPreviewNs() == end);
+    CHECK(press(hud, RemoteKey::Left).kind == Kind::None);
+    CHECK(hud.scrubPreviewNs() == end - 10 * kSecond);
 }
 
 TEST_CASE("PlayerHud: paused, scrubbing and sheets never auto-hide the HUD") {

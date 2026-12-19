@@ -60,7 +60,10 @@ constexpr std::string_view kBufferingId = "player-hud-buffering";
 constexpr int kBufferingWidth = 320;
 constexpr int kBufferingHeight = 64;
 constexpr int kScrubMarkerWidth = 4;
-constexpr int kScrubLabelWidth = 260;
+// Keep the target seconds readable even with Large Text and long runtimes.
+// The preview box is independent of the thin progress rail beneath it.
+constexpr int kScrubLabelWidth = 440;
+constexpr int kScrubLabelHeight = 56;
 // Top-centre band: the panel lives at the bottom and forced subtitles are
 // normally bottom-anchored, so the notice sits clear of both. No subtitle rect
 // is consulted here; if a subtitle ever occupies this band, it is the one place
@@ -227,9 +230,10 @@ void PlayerHud::clearScrub() {
 
 void PlayerHud::updateScrubPreview(bool forward) {
     if (!scrubActive_ || !scrubPreview_ || !state_.durationNs || *state_.durationNs <= 0) return;
-    const std::int64_t raw =
-        forward ? *scrubPreview_ + kSeekStepNs : *scrubPreview_ - kSeekStepNs;
-    scrubPreview_ = std::clamp(raw, std::int64_t{0}, *state_.durationNs);
+    const std::int64_t end = *state_.durationNs;
+    const std::int64_t position = std::clamp(*scrubPreview_, std::int64_t{0}, end);
+    scrubPreview_ = forward ? position + std::min(kSeekStepNs, end - position)
+                            : position - std::min(kSeekStepNs, position);
     updateScrubElements();
 }
 
@@ -267,10 +271,12 @@ void PlayerHud::updateScrubElements() {
         const std::string text =
             "Preview " + player::chapterTimestampLabel(*scrubPreview_);
         if (label->text != text) label->text = text;
-        const int x = std::clamp(markerX + kScrubMarkerWidth / 2 - kScrubLabelWidth / 2, 8,
-                                 kCanvasWidth - kScrubLabelWidth - 8);
-        const int y = std::max(8, track->rect.y - kTimelineHeight - 8);
-        label->rect = Rect{x, y, kScrubLabelWidth, kTimelineHeight};
+        const int width = theme::typeScale(kScrubLabelWidth);
+        const int height = theme::typeScale(kScrubLabelHeight);
+        const int x = std::clamp(markerX + kScrubMarkerWidth / 2 - width / 2, 8,
+                                 kCanvasWidth - width - 8);
+        const int y = std::max(8, track->rect.y - height - 8);
+        label->rect = Rect{x, y, width, height};
         label->clip = track->clip;
         label->visible = track->visible && label->style.visible;
     }
@@ -401,11 +407,11 @@ void PlayerHud::build() {
             marker.style.background = theme::kProgress;
             marker.style.visible = false;
             track.children.push_back(std::move(marker));
-            Element preview = label(std::string(kScrubPreviewId), {}, kTimelineHeight);
+            Element preview = label(std::string(kScrubPreviewId), {}, kTimelineHeight,
+                                    TextRole::Control, false, 1, kScrubLabelHeight);
             preview.focusable = false;
-            preview.style.width = AxisSize{kScrubLabelWidth};
-            preview.style.height = AxisSize{kTimelineHeight};
-            preview.style.background = theme::kSurfaceRaised;
+            preview.style.width = AxisSize{theme::typeScale(kScrubLabelWidth)};
+            preview.style.background = theme::surfaceRaised();
             preview.style.visible = false;
             track.children.push_back(std::move(preview));
         }
@@ -526,8 +532,8 @@ void PlayerHud::updateClockLabels() {
     if (!hasTimeline() || !state_.durationNs) return;
     if (Element* elapsed = findElement(root_, kElapsedId)) {
         if (!state_.positionNs) {
-            // A seek is pending: no position is verified, so the clock shows
-            // none rather than a stale one or 0:00.
+            // No current picture has qualified for display, such as during a
+            // pending seek. Show neither the old timestamp nor a guessed 0:00.
             if (!elapsed->text.empty()) elapsed->text.clear();
             elapsedSecond_ = -1;
         } else if (*state_.positionNs / kSecondNs != elapsedSecond_) {
@@ -554,8 +560,7 @@ void PlayerHud::updateChapterLabels() {
 
 void PlayerHud::updateProgress() {
     if (!hasTimeline() || !state_.durationNs) return;
-    // No verified position (a seek is pending): the bar keeps its place but
-    // claims no progress.
+    // Without a qualified display position the bar remains but has no fill.
     const int width = state_.positionNs ? progressWidth() : 0;
     if (width == progressPx_) return;
     progressPx_ = width;
