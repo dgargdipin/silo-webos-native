@@ -329,8 +329,10 @@ bool PlaybackCore::presentationInFile(int64_t presentationNs) const {
     // attempt's own timeline even when the container's declared duration is
     // short or wrong: the caller asked for that instant, and the landing
     // tolerance is what qualifies it.
-    return landingTargetNs_ >= 0 &&
-           distanceTo(presentationNs, landingTargetNs_) <= cfg_.landingToleranceNs;
+    const int64_t tol = presentationNs <= landingTargetNs_
+                            ? cfg_.landingBackToleranceNs
+                            : cfg_.landingToleranceNs;
+    return landingTargetNs_ >= 0 && distanceTo(presentationNs, landingTargetNs_) <= tol;
 }
 
 void PlaybackCore::fail(const std::string& why) {
@@ -775,7 +777,7 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             (landingBaselineNs_ < landingTargetNs_ && delta >= 0 && delta <= 100'000'000) ||
             distanceTo(st.presentationPtsNs, landingTargetNs_) <
                 distanceTo(landingBaselineNs_, landingTargetNs_);
-        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingToleranceNs &&
+        if (moved && delta <= cfg_.landingToleranceNs && delta >= -cfg_.landingBackToleranceNs &&
             presentationInFile(st.presentationPtsNs)) {
             awaitingLanding_ = false;
             snap_.hasLanding = true;
@@ -848,10 +850,21 @@ void PlaybackCore::serviceLifecycle(int64_t nowNs) {
             // transition this layer asked for: the switch has its own budget.
             if (audioSwitch_.active) return;
             if (awaitingLanding_) {
-                if (activeNs_ - landingArmedActiveNs_ > cfg_.landingTimeoutNs)
-                    fail("seek did not land: no presentation within " +
+                if (activeNs_ - landingArmedActiveNs_ > cfg_.landingTimeoutNs) {
+                    const std::string obs =
+                        st.hasPresentationPts
+                            ? ("last=" +
+                               std::to_string((st.presentationPtsNs - landingTargetNs_) /
+                                              1000000) +
+                               "ms gen=" + std::to_string(st.generation) + "/" +
+                               std::to_string(landingGeneration_))
+                            : "last=none";
+                    fail("seek did not land: no presentation within -" +
+                         std::to_string(cfg_.landingBackToleranceNs / 1000000) + "/+" +
                          std::to_string(cfg_.landingToleranceNs / 1000000) +
-                         " ms of the target from the new segment");
+                         " ms of the target from the new segment (" + obs +
+                         " ack=" + (producerSetupAcknowledged_ ? "1" : "0") + ")");
+                }
                 return;
             }
             // A cushion hold owns its own wall-clock budget: the stall and

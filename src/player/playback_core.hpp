@@ -142,12 +142,14 @@ struct CoreConfig {
     int64_t presentationStallTimeoutNs = 15LL * 1000 * 1000 * 1000;
     // Seek landing budget, measured in active playback only (a paused seek
     // keeps its requirement without consuming it).
-    int64_t landingTimeoutNs = 10LL * 1000 * 1000 * 1000;
+    int64_t landingTimeoutNs = 20LL * 1000 * 1000 * 1000;
     // A presentation from the new segment counts as a landing only within
-    // this distance of the requested target. A keyframe seek may land before
-    // the target, but a sample that far away is evidence the seek did not
-    // move (e.g. a 15 s seek still presenting the old segment's zero).
+    // this distance of the requested target. Backward keyframe seeks
+    // (AVSEEK_FLAG_BACKWARD) on 4K HEVC/BDRemux streams legitimately snap
+    // 6-10 s before the target, so backward tolerance is wider while forward
+    // overshoot stays strict.
     int64_t landingToleranceNs = 5LL * 1000 * 1000 * 1000;
+    int64_t landingBackToleranceNs = 12LL * 1000 * 1000 * 1000;
     int64_t drainTimeoutNs = 15LL * 1000 * 1000 * 1000;
     // Audio switch budget, measured in active playback only: the time in which
     // SelectCompleted plus accepted target audio near the reprime point must
