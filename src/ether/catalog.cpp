@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <utility>
 
 #include <nlohmann/json.hpp>
@@ -186,6 +188,11 @@ void CatalogueService::applySettings(const EtherSettings& settings) {
         transport = session_.transport();
     }
     applySession(EtherSession(std::move(transport), settings));
+}
+
+void CatalogueService::setHomeCachePath(std::string path) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    homeCachePath_ = std::move(path);
 }
 
 CatalogueScope CatalogueService::scope() const {
@@ -1224,6 +1231,57 @@ void CatalogueService::run() {
 
         HttpResponse response;
         if (request.kind == CatalogueRequestKind::Home) {
+            // Stale-while-revalidate: load the last valid on-disk Home snapshot
+            // once per cold launch so Home renders in <50ms while the live
+            // refresh runs right below it.
+            {
+                std::string cachePath;
+                const auto cur = snapshotCache();
+                if (!cur || !cur->haveHome) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cachePath = homeCachePath_;
+                }
+                if (!cachePath.empty()) {
+                    std::ifstream in(cachePath, std::ios::binary);
+                    if (in) {
+                        std::ostringstream buf;
+                        buf << in.rdbuf();
+                        const nlohmann::json doc =
+                            nlohmann::json::parse(buf.str(), nullptr, false);
+                        if (!doc.is_discarded() && doc.is_object() &&
+                            doc.value("scopeKey", std::string()) == request.scopeKey &&
+                            doc.contains("body") && doc["body"].is_string()) {
+                            const Parsed<HomePage> cached =
+                                parseHomePage(doc["body"].get<std::string>());
+                            if (cached.ok()) {
+                                auto warm = std::make_shared<ScopeCache>(cur ? *cur : ScopeCache{});
+                                warm->home = cached.value;
+                                warm->haveHome = true;
+                                warm->homeCount = countHomeTitles(cached.value);
+                                if (installCache(warm)) {
+                                    CatalogueResult warmRes;
+                                    warmRes.requestId = request.id;
+                                    warmRes.generation = request.generation;
+                                    warmRes.kind = CatalogueRequestKind::Home;
+                                    warmRes.scopeKey = request.scopeKey;
+                                    warmRes.home = cached.value;
+                                    warmRes.count = warm->homeCount;
+                                    warmRes.state = CatalogueState::Loaded;
+                                    warmRes.reasonCode = "loaded_cached";
+                                    std::lock_guard<std::mutex> lock(mutex_);
+                                    if (!shuttingDown_ && request.generation == generation_ &&
+                                        request.scopeKey == scope_.key()) {
+                                        setStatusLocked(CatalogueState::Loaded, "loaded", {},
+                                                        warm->homeCount);
+                                        revision_.fetch_add(1);
+                                        results_.push_back(std::move(warmRes));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             bool capsKnown = false;
             HomeCapabilities caps;
             bool limitUnsupported = false;
@@ -1603,6 +1661,23 @@ void CatalogueService::run() {
                 next->haveHome = true;
                 next->homeCount = result.count;
                 homeLoaded = true;
+                // Persist raw listing JSON atomically for instant next launch.
+                std::string cachePath;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    cachePath = homeCachePath_;
+                }
+                if (!cachePath.empty() && !response.body.empty()) {
+                    const std::string tmpPath = cachePath + ".tmp";
+                    std::ofstream out(tmpPath, std::ios::binary | std::ios::trunc);
+                    if (out) {
+                        out << nlohmann::json{{"scopeKey", request.scopeKey},
+                                              {"body", response.body}}
+                                   .dump();
+                        out.close();
+                        if (out) std::rename(tmpPath.c_str(), cachePath.c_str());
+                    }
+                }
             } else if (request.kind == CatalogueRequestKind::Seasons) {
                 next->seasons[request.contentId] = result.children;
                 // Prefetch the first non-specials season's episodes immediately

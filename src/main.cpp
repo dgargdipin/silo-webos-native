@@ -851,6 +851,8 @@ int main(int argc, char** argv) {
                 return ether::perform(request, ether::HttpLimits{}, request.cancel);
             },
             etherSettings);
+        if (!stateDir.path.empty())
+            shellRuntime->setEtherHomeCachePath(stateDir.path + "/home_cache.json");
         shellRuntime->setEtherSession(std::move(etherSession));
     }
     // One direct-play attempt at a time. The session drives demux -> feed on

@@ -162,6 +162,9 @@ public:
     // runtime hands the session to its catalogue worker; every request runs
     // off the frame thread and a configured session starts one Home request.
     void setEtherSession(ether::EtherSession session);
+    void setEtherHomeCachePath(std::string path) {
+        if (catalogue_) catalogue_->setHomeCachePath(std::move(path));
+    }
     void setArtworkCacheDirectory(std::string dir);
     // Persists the owner's settings (and keeps profile scope current) without
     // the runtime touching the filesystem itself.

@@ -158,6 +158,9 @@ public:
     void applySession(EtherSession session);
     // Same settings change using the current transport (Ether settings route).
     void applySettings(const EtherSettings& settings);
+    // Optional durable snapshot path for stale-while-revalidate Home launch.
+    // Contains catalogue listing JSON only (never bearer tokens or play grants).
+    void setHomeCachePath(std::string path);
 
     // Non-blocking frame-thread queries.
     CatalogueScope scope() const;
@@ -306,6 +309,7 @@ private:
     std::map<std::string, std::shared_ptr<const ScopeCache>> caches_;
     EtherSession session_;
     CatalogueScope scope_ = CatalogueScope::localOnlyScope();
+    std::string homeCachePath_;
     CatalogueStatus status_;
     // Shared immutable capability snapshot for the current generation.
     std::shared_ptr<const PlaybackCapabilities> capabilities_;
