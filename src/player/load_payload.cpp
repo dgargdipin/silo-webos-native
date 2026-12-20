@@ -96,13 +96,14 @@ bool packetBelongsToAudioRoute(const AudioRoute& route, const Packet& packet) {
 
 namespace {
 
-// FFmpeg libavcodec/defs.h DTS profile values (ABI constants, repeated here
-// so load_payload.hpp never pulls FFmpeg into host/UI builds).
+// FFmpeg libavcodec/defs.h DTS and E-AC3 profile values (ABI constants,
+// repeated here so load_payload.hpp never pulls FFmpeg into host/UI builds).
 constexpr int kDtsProfileEs = 30;
 constexpr int kDtsProfileHdHra = 50;
 constexpr int kDtsProfileHdMa = 60;
 constexpr int kDtsProfileHdMaX = 61;
 constexpr int kDtsProfileHdMaXImax = 62;
+constexpr int kEac3ProfileDdpAtmos = 30;
 
 // Kodi ranks profiles, not codec names: DTS-HD MA and DTS:X are demuxed as
 // plain "dts", so the demuxed name alone would rank them as core DTS.
@@ -163,10 +164,17 @@ AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
         result.reason = "audio stream reports no channels or frequency";
         return result;
     }
+    // MediaIoWorker wraps raw AAC frames in standard 7-byte ADTS headers so
+    // LG Starfish always receives self-describing ADTS frames (MKV/MP4 raw
+    // frames without AudioSpecificConfig produce silent output otherwise).
+    const bool adtsWrapped = (wire == "AAC");
     result.route = makeAudioRoute(stream.index, stream.codecName,
                                   audioOptInfoJson(wire, stream.channels, stream.sampleRate,
-                                                   stream.profile, !stream.extradata.empty()));
+                                                   stream.profile,
+                                                   adtsWrapped ? false : !stream.extradata.empty()));
     result.route.wireCodec = wire; // makeAudioRoute knows the source, not the profile
+    result.route.immersiveAtmos =
+        (stream.codecName == "eac3" && stream.profile == kEac3ProfileDdpAtmos);
     result.reason = audioRouteError(result.route);
     result.supported = result.reason.empty();
     return result;

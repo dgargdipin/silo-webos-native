@@ -394,7 +394,7 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
         curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, xferinfoCb);
         curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &cancel);
         curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, errbuf.data());
-        if (method == "POST" || (method == "DELETE" && !body.empty())) {
+        if (method == "POST" || ((method == "PUT" || method == "DELETE") && !body.empty())) {
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body.c_str());
             curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)body.size());
         }

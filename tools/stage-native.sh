@@ -11,9 +11,13 @@ if [ -d "$stage" ] && [ -n "$(ls -A "$stage")" ]; then
     echo "Choose an empty staging directory to avoid including stale files." >&2
     exit 2
 fi
-mkdir -p "$stage/lib" "$stage/licenses"
+mkdir -p "$stage/lib" "$stage/licenses" "$stage/fonts"
 cp build/silo appinfo.json package.json icon.png largeIcon.png tests/fixtures/DejaVuSans.ttf \
     docs/fonts/DejaVuSans.LICENSE "$stage/"
+if [ -f assets/fonts/Inter-Regular.ttf ]; then
+    cp assets/fonts/Inter-*.ttf "$stage/fonts/"
+    cp assets/fonts/Inter.LICENSE "$stage/licenses/Inter.LICENSE"
+fi
 cp -L "$root/lib/libatomic.so.1" "$sys/lib/libjpeg.so.8" "$sys/lib/libpng16.so.16" "$stage/lib/"
 cp "$jpeg/LICENSE.md" "$stage/licenses/libjpeg-turbo.md"
 cp "$jpeg/README.ijg" "$stage/licenses/"

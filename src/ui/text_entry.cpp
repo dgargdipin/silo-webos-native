@@ -285,7 +285,8 @@ TextEntry::Result TextEntry::handleKey(RemoteKey key, FrameTime now) {
 
 TextEntry::Result TextEntry::activate(std::string_view keyId) {
     if (keyId.size() == kKeyPrefix.size() + 1 && keyId.substr(0, kKeyPrefix.size()) == kKeyPrefix) {
-        insertChar(keyId.back()); // a full buffer just ignores the key press
+        if (!insertChar(keyId.back()))
+            error_ = "Input limit reached (" + std::to_string(kMaxLength) + " characters)";
         return Result::None;
     }
     if (keyId == kKeyLeft) {

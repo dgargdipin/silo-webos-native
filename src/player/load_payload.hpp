@@ -107,6 +107,7 @@ struct AudioRoute {
     std::string wireCodec;       // pipeline codec name; "" = not attached yet
     std::string optInfoJson;     // Kodi codec-specific options
     bool softwareOutput = false; // true when Silo transcodes before feeding
+    bool immersiveAtmos = false; // true for observed E-AC3 Dolby Digital Plus Atmos
     bool attached() const { return streamIndex >= 0 && !wireCodec.empty(); }
 };
 

@@ -417,6 +417,44 @@ HttpResponse EtherSession::getJson(const std::string& path,
     return response;
 }
 
+HttpResponse EtherSession::sendAction(const std::string& method, const std::string& path,
+                                      std::stop_token cancel) {
+    return sendJson(method, path, {}, cancel);
+}
+
+HttpResponse EtherSession::sendJson(const std::string& method, const std::string& path,
+                                    const std::string& jsonBody, std::stop_token cancel) {
+    HttpResponse failed;
+    failed.error = HttpError::Transport;
+    if (path.empty() || path.front() != '/') {
+        failed.detail = "Ether route must be a server-relative path beginning with '/': " + redacted(path);
+        return failed;
+    }
+    if (base_.empty()) {
+        failed.detail = "no base URL configured";
+        return failed;
+    }
+    if (!transport_) {
+        failed.detail = "no transport injected";
+        return failed;
+    }
+    HttpRequest request;
+    request.method = method;
+    request.url = base_ + path;
+    request.identity = identity();
+    request.body = jsonBody;
+    if (!jsonBody.empty()) request.extraHeaders["Content-Type"] = "application/json";
+    request.cancel = cancel;
+    HttpResponse response = transport_(request);
+    if (response.status == 401) {
+        setStatus(SessionState::Expired, "HTTP 401 from " + redacted(path) + ": credential rejected");
+    }
+    if (response.error != HttpError::Ok) {
+        response.detail = redacted(response.detail);
+    }
+    return response;
+}
+
 std::string EtherSession::redacted(std::string_view text) const {
     std::string out(text);
     // Advance past each replacement so a short token cannot match inside "***".

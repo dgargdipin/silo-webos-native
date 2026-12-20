@@ -41,33 +41,83 @@ enum class ElementType { Container, Label, Button };
 // theme's current display scale, then asks the text engine for that exact size.
 enum class TextRole { Title, Heading, Body, Caption, Control };
 
+// Font weight axis mapped to static Inter TTF faces (with graceful fallback
+// to the primary face when a single-weight font is loaded in tests).
+enum class FontWeight { Regular, Medium, SemiBold, Bold, ExtraBold };
+
+// Resolution-independent SDF vector icons rendered directly in GlesShellPainter.
+enum class IconKind {
+    None,
+    Play,
+    Pause,
+    Search,
+    SkipBack,
+    SkipForward,
+    PrevChapter,
+    NextChapter,
+    Chapters,
+    Audio,
+    Subtitles,
+    Settings,
+    Check,
+    Plus,
+    Back,
+    Restart,
+    Versions,
+    Home,
+    Sources,
+    Clear,
+    Backspace,
+    Space,
+    ChevronRight,
+    Film,
+};
+
+enum class GradientDir { None, Vertical, Horizontal };
+
 // Per-element text presentation. `basePx` 0 means the role's theme default;
 // when set it is the unscaled pixel size (display text scale is applied in
 // paint). `ellipsis`/`wrap`/`maxLines` are measured within the element's own
 // clip, so one long label cannot run into its neighbours.
 struct TextStyle {
     TextRole role = TextRole::Body;
+    FontWeight weight = FontWeight::Regular;
+    bool weightExplicit = false;
     int basePx = 0;
     bool wrap = false;
     bool ellipsis = true;
     int maxLines = 1;
     bool hidden = false;
+    int letterSpacingPx = 0;
     std::optional<Rgb> color;
     bool operator==(const TextStyle&) const = default;
 };
 
-enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel };
+enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel, Glass, Scrim, Circle };
 struct Style {
     Decoration decoration = Decoration::Plain;
     std::string artwork; // private Ether image ticket, excluded from debug projections
     bool centered = false;
+    bool alignRight = false;
     Flow flow = Flow::Column;
     AxisSize width, height;
     Insets padding;
     int gap = 0;
     bool visible = true;
     bool clipChildren = false;
+    int radius = -1; // -1 = use decoration default
+    uint8_t opacity = 255;
     std::optional<Rgb> background;
+    std::optional<Rgb> background2;
+    uint8_t opacity2 = 255;
+    GradientDir gradient = GradientDir::None;
+    std::optional<Rgb> borderColor;
+    uint8_t borderAlpha = 0;
+    int borderWidth = 0;
+    IconKind icon = IconKind::None;
+    std::optional<Rgb> iconColor;
+    int iconSize = 0;
+    bool badgeTopLeft = false;
     TextStyle text;
 };
 

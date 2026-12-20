@@ -273,3 +273,72 @@ TEST_CASE("m1 status text is not a checkpoint and Detail carries explicit intent
     CHECK(startOver.intent == media::PlayIntent::StartOver);
     CHECK(startOver.checkpointNs == std::optional<std::int64_t>(0));
 }
+
+TEST_CASE("Series show page renders season pills, 16:9 episode shelf, and spotlight") {
+    DetailModel model;
+    model.itemId = "show:mentalist";
+    model.title = "The Mentalist";
+    model.overview = "A former psychic helps solve crimes.";
+    model.resumeLabel = "2008 · 7 Seasons";
+    model.isSeriesView = true;
+    model.selectedSeasonNumber = 1;
+    model.seasons = {
+        {1, "Season 1", 6},
+        {2, "Season 2", 6},
+        {3, "Season 3", 6},
+    };
+    for (int i = 1; i <= 6; ++i) {
+        ui::DetailEpisodeCard ep;
+        ep.id = "ether-episode:s1e" + std::to_string(i);
+        ep.seasonNumber = 1;
+        ep.episodeNumber = i;
+        ep.title = "Episode " + std::to_string(i);
+        ep.overview = "Synopsis for episode " + std::to_string(i);
+        ep.runtimeMinutes = 43;
+        ep.played = i == 1;
+        ep.inProgress = i == 2;
+        if (i == 2) {
+            ep.progressFraction = 0.45f;
+            ep.resumeLabel = "22m left";
+        }
+        model.episodes.push_back(std::move(ep));
+    }
+    model.primaryEpisodeId = "ether-episode:s1e2";
+    model.primaryEpisodeLabel = "Resume S1 · E2";
+
+    DetailScreen screen(model, kNow);
+    REQUIRE(element(screen, "detail-play") != nullptr);
+    CHECK(element(screen, "detail-play")->text == "Resume S1 · E2");
+    REQUIRE(element(screen, "detail-seasons-bar") != nullptr);
+    REQUIRE(element(screen, "detail-episodes-shelf") != nullptr);
+    CHECK(element(screen, "detail-ep:ether-episode:s1e2") != nullptr);
+    CHECK(element(screen, "detail-ep:ether-episode:s1e2-progress") != nullptr);
+
+    // Down from primary CTA lands on active season pill.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-season:1");
+
+    // Right on season bar switches season immediately.
+    const DetailScreen::Result sw = press(screen, RemoteKey::Right);
+    CHECK(sw.kind == DetailScreen::Result::Kind::SelectSeason);
+    CHECK(sw.seasonNumber == 2);
+    CHECK(screen.focusedId() == "detail-season:2");
+
+    // Moving back Left returns to Season 1; Enter jumps straight down to episodes.
+    CHECK(press(screen, RemoteKey::Left).seasonNumber == 1);
+    REQUIRE(press(screen, RemoteKey::Enter).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-ep:ether-episode:s1e1");
+    CHECK(element(screen, "detail-ep-spotlight-overview")->text == "Synopsis for episode 1");
+
+    // Right slides across shelf and updates spotlight text.
+    for (int i = 0; i < 5; ++i) {
+        REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    }
+    CHECK(screen.focusedId() == "detail-ep:ether-episode:s1e6");
+    CHECK(element(screen, "detail-ep-spotlight-overview")->text == "Synopsis for episode 6");
+
+    // Enter on an episode card returns its exact Play id.
+    const DetailScreen::Result open = press(screen, RemoteKey::Enter);
+    CHECK(open.kind == DetailScreen::Result::Kind::Play);
+    CHECK(open.versionId == "ether-episode:s1e6");
+}

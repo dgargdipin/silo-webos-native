@@ -80,9 +80,13 @@ Element actionButton(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
-    e.style.width = AxisSize{240};
+    e.style.centered = true;
+    e.style.decoration = Decoration::Action;
+    e.style.radius = kRowHeight / 2;
+    e.style.background = Rgb{30, 34, 46};
+    e.style.width = AxisSize{220};
     e.style.height = AxisSize{kRowHeight};
-    e.style.text = theme::roleStyle(TextRole::Control, 24);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
     return e;
 }
 
@@ -118,7 +122,9 @@ void SourcesScreen::build(int focusRow) {
         slot.style.gap = 0;
         root_.children.push_back(std::move(slot));
     }
-    root_.children.push_back(label("sources-title", "Sources", 48, TextRole::Heading));
+    Element sTitle = label("sources-title", "Sources", 48, TextRole::Title, false, 1, 48);
+    sTitle.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 48);
+    root_.children.push_back(std::move(sTitle));
 
     Element list;
     list.id = "sources-list";
@@ -131,10 +137,15 @@ void SourcesScreen::build(int focusRow) {
         Element add;
         add.type = ElementType::Button;
         add.id = std::string(kAddRowId);
-        add.text = "+ Add source";
+        add.text = "Add source";
         add.focusable = true;
+        add.style.radius = 16;
+        add.style.icon = IconKind::Plus;
+        add.style.iconSize = 22;
+        add.style.background = Rgb{30, 36, 50};
+        add.style.opacity = 230;
         add.style.height = AxisSize{kRowHeight};
-        add.style.text = theme::roleStyle(TextRole::Control, 28);
+        add.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         list.children.push_back(std::move(add));
         graph_.landingOrder.push_back(std::string(kAddRowId));
     }
@@ -145,11 +156,14 @@ void SourcesScreen::build(int focusRow) {
         row.type = ElementType::Button;
         row.id = id;
         row.text = sourceLabel(sources[i]);
-        // Unavailable rows stay focusable: the remote must be able to reach
-        // their recovery actions (Astra P1).
         row.focusable = true;
+        row.style.radius = 16;
+        row.style.icon = IconKind::Film;
+        row.style.iconSize = 20;
+        row.style.background = sources[i].available ? Rgb{24, 27, 36} : theme::kRefusedRow;
+        row.style.opacity = 225;
         row.style.height = AxisSize{kRowHeight};
-        row.style.text = theme::roleStyle(TextRole::Control, 24);
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
         list.children.push_back(std::move(row));
         graph_.landingOrder.push_back(id);
     }
@@ -175,7 +189,12 @@ void SourcesScreen::build(int focusRow) {
         graph_.landingOrder.push_back(std::string(kRemoveId));
     }
     root_.children.push_back(std::move(list));
-    Element statusLabel = label("sources-status", status_, 32, TextRole::Body);
+    Element statusLabel =
+        label("sources-status",
+              status_.empty() && !sources.empty()
+                  ? "Hold OK on any source to remove"
+                  : status_,
+              32, TextRole::Body);
     statusLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(statusLabel));
     solveLayout(root_, LayoutConstraints{1920, 1080});
@@ -303,6 +322,15 @@ SourcesScreen::Action SourcesScreen::handleKey(RemoteKey key, FrameTime now) {
             }
             model_.select(index);
             return Action::OpenSelected;
+        }
+        case RemoteKey::LongPress: {
+            if (focus_.focusedId() == kAddRowId) return Action::None;
+            const int index = focusedIndex();
+            if (index < 0 || index >= (int)sources.size()) return Action::None;
+            recoverySourceId_ = sourceKey(sources[index]);
+            build(index);
+            animator_.retarget(focus_.focusedId(), now);
+            return Action::None;
         }
         case RemoteKey::Back:
             return Action::Back;

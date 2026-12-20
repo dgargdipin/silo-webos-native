@@ -1,10 +1,10 @@
 #include "platform/gles_shell.hpp"
 
-#include <array>
 #include <algorithm>
-#include <vector>
+#include <array>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include <GLES2/gl2.h>
 
@@ -20,110 +20,298 @@ unsigned buildShader(GLenum type, const char* src) {
     GLint ok = 0;
     glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
     if (!ok) {
-        char buf[512];
+        char buf[1024];
         glGetShaderInfoLog(s, sizeof(buf), nullptr, buf);
         std::fprintf(stderr, "silo-gles-shell: shader log: %s\n", buf);
     }
     return s;
 }
 
+unsigned linkProgram(const char* vsSrc, const char* fsSrc,
+                     std::initializer_list<std::pair<int, const char*>> attribs) {
+    unsigned p = glCreateProgram();
+    const unsigned vs = buildShader(GL_VERTEX_SHADER, vsSrc);
+    const unsigned fs = buildShader(GL_FRAGMENT_SHADER, fsSrc);
+    glAttachShader(p, vs);
+    glAttachShader(p, fs);
+    for (const auto& [slot, name] : attribs) glBindAttribLocation(p, slot, name);
+    glLinkProgram(p);
+    glDeleteShader(vs);
+    glDeleteShader(fs);
+    GLint linked = 0;
+    glGetProgramiv(p, GL_LINK_STATUS, &linked);
+    if (!linked) {
+        char buf[1024];
+        glGetProgramInfoLog(p, sizeof(buf), nullptr, buf);
+        std::fprintf(stderr, "silo-gles-shell: program log: %s\n", buf);
+        glDeleteProgram(p);
+        return 0;
+    }
+    return p;
+}
+
+// Fast branch-light surface shader (mediump for embedded LG C4 / Mali GPU throughput).
 constexpr const char* kVert = R"(
-attribute vec2 pos;
-attribute vec3 color;
-attribute vec4 local;
-attribute vec4 shape;
-attribute vec2 crop;
-varying vec3 tint;
-varying vec4 box;
-varying vec4 params;
-varying vec2 tex;
-void main(){
-    gl_Position=vec4(pos,0.,1.);
-    tint=color;
-    box=local;
-    params=shape;
-    tex=(local.xy-.5)*crop+.5;
-})";
+attribute vec2 aPos;
+attribute vec4 aColor;
+attribute vec4 aColor2;
+attribute vec4 aLocal;
+attribute vec4 aShape;
+attribute vec4 aBorder;
+attribute vec3 aExtra;
+varying vec4 vColor;
+varying vec4 vColor2;
+varying vec4 vBox;
+varying vec4 vShape;
+varying vec4 vBorder;
+varying float vBorderW;
+varying vec2 vTex;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vColor = aColor;
+    vColor2 = aColor2;
+    vBox = aLocal;
+    vShape = aShape;
+    vBorder = aBorder;
+    vBorderW = aExtra.z;
+    vTex = (aLocal.xy - 0.5) * aExtra.xy + 0.5;
+}
+)";
+
 constexpr const char* kFrag = R"(
 precision mediump float;
-uniform sampler2D cover;
-varying vec3 tint;
-varying vec4 box;
-varying vec4 params;
-varying vec2 tex;
-void main(){
-    vec2 p=box.xy;
-    vec3 rgb=tint;
-    float alpha=1.;
-    if (params.y > .5) {
-        if (params.z > .5) {
-            rgb=texture2D(cover,tex).rgb;
-        } else {
-            // A quiet landscape for links without artwork. Three ridges
-            // and a glow use the same title tint on the card and backdrop.
-            vec2 d=(p-vec2(.73,.38))*vec2(1.55,1.);
-            float glow=max(0.,1.-1.55*length(d));
-            rgb=tint*(.38+.72*glow)+vec3(.39,.28,.18)*glow*glow;
-            float y=p.y+.14*p.x;
-            rgb*=1.-.28*smoothstep(.57,.575,y+.08*abs(p.x*3.-2.5));
-            rgb*=1.-.46*smoothstep(.68,.685,y-.10*abs(p.x*4.-3.));
-            rgb*=1.-.56*smoothstep(.84,.85,p.y+.25*p.x);
+uniform sampler2D uCover;
+varying vec4 vColor;
+varying vec4 vColor2;
+varying vec4 vBox;
+varying vec4 vShape;
+varying vec4 vBorder;
+varying float vBorderW;
+varying vec2 vTex;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 p = vBox.xy;
+    vec2 size = vBox.zw;
+    float mode = vShape.y;
+
+    // Mode 4: soft analytical drop shadow
+    if (mode > 3.5) {
+        float blur = max(vShape.z, 1.0);
+        float d = sdRoundBox((p - 0.5) * size, 0.5 * size - blur, vShape.x);
+        float s = 1.0 - smoothstep(-blur * 0.15, blur, d);
+        gl_FragColor = vec4(vColor.rgb, vColor.a * s * s);
+        return;
+    }
+
+    vec3 rgb = vColor.rgb;
+    float alpha = vColor.a;
+
+    if (mode < 0.5) {
+        if (vShape.z > 0.5) {
+            float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
+            vec4 g = mix(vColor, vColor2, t);
+            rgb = g.rgb;
+            alpha = g.a;
         }
-        if (params.y < 1.5) {
-            float light=smoothstep(.20,.75,p.x)*(1.-smoothstep(.48,.99,p.y));
-            light*=.30+.70*smoothstep(.04,.33,p.y);
-            rgb=mix(vec3(.071,.071,.086),rgb,light);
+    } else if (mode < 1.5) {
+        vec3 baseBg = vec3(0.0431, 0.0471, 0.0627);
+        if (vShape.z > 0.5) {
+            rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
         } else {
-            rgb*=1.-.34*smoothstep(.72,1.,p.y);
+            vec2 d = (p - vec2(0.76, 0.34)) * vec2(1.45, 1.05);
+            float glow = max(0.0, 1.0 - 1.25 * length(d));
+            float glow2 = max(0.0, 1.0 - 1.6 * length((p - vec2(0.48, 0.16)) * vec2(1.2, 1.4)));
+            rgb = baseBg + vColor.rgb * (0.28 + 0.65 * glow * glow) +
+                  vec3(0.14, 0.18, 0.28) * glow2 * 0.45;
+        }
+        // Stronger left + top scrim so bright backdrops (e.g. The Office) keep >7:1 ink contrast.
+        float sx = smoothstep(0.24, 0.72, p.x);
+        float leftKeep = mix(0.03, 1.0, sx * sx * (3.0 - 2.0 * sx));
+        float sy = 1.0 - smoothstep(0.46, 0.98, p.y);
+        float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
+        float topKeep = mix(0.30, 1.0, smoothstep(0.0, 0.26, p.y));
+        rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
+        alpha = 1.0;
+    } else {
+        if (vShape.z > 0.5) {
+            rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
+        } else {
+            vec2 d = (p - vec2(0.75, 0.25)) * vec2(1.3, 1.0);
+            float glow = max(0.0, 1.0 - 1.15 * length(d));
+            rgb = mix(vColor.rgb * 0.34, vColor.rgb * 0.95 + vec3(0.10, 0.11, 0.14), glow * glow);
+            rgb *= mix(1.08, 0.52, p.y);
+        }
+        rgb *= (1.0 - 0.52 * smoothstep(0.58, 1.0, p.y));
+        float tl = (1.0 - smoothstep(0.0, 0.48, p.x)) * (1.0 - smoothstep(0.0, 0.34, p.y));
+        rgb *= (1.0 - 0.24 * tl);
+        rgb += vec3((1.0 - smoothstep(0.0, 0.10, p.y)) * 0.08);
+        alpha = 1.0;
+    }
+
+    if (vShape.x > 0.0 || vShape.w > 0.0 || vBorder.a > 0.001) {
+        float dist = sdRoundBox((p - 0.5) * size, 0.5 * size, max(vShape.x, 0.0));
+        alpha *= clamp(0.5 - dist, 0.0, 1.0);
+        if (mode > 1.5 && vShape.w > 0.0) {
+            float ring = smoothstep(-vShape.w - 0.6, -vShape.w + 0.4, dist);
+            rgb = mix(rgb, vec3(0.97, 0.97, 0.99), ring * 0.94);
+        }
+        if (vBorder.a > 0.001 && vBorderW > 0.0) {
+            float band = smoothstep(-vBorderW - 0.6, -vBorderW + 0.4, dist);
+            rgb = mix(rgb, vBorder.rgb, band * vBorder.a);
         }
     }
-    if (params.x > 0.) {
-        vec2 q=abs((p-.5)*box.zw)-.5*box.zw+params.x;
-        float dist=length(max(q,0.))+min(max(q.x,q.y),0.)-params.x;
-        alpha=clamp(.5-dist,0.,1.);
-        if (params.w>0.) rgb=mix(rgb,vec3(1.),smoothstep(-params.w-.5,-params.w+.5,dist));
-    }
-    gl_FragColor=vec4(rgb,alpha);
-})";
+    gl_FragColor = vec4(rgb, alpha);
+}
+)";
+
+// Dedicated tiny SDF icon program (only executes on small 18–26 px icon quads!).
+constexpr const char* kIconVert = R"(
+attribute vec2 aPos;
+attribute vec2 aUv;
+attribute vec4 aColor;
+attribute vec2 aMeta;
+varying vec2 vUv;
+varying vec4 vColor;
+varying vec2 vMeta;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vUv = aUv;
+    vColor = aColor;
+    vMeta = aMeta;
+}
+)";
+
+constexpr const char* kIconFrag = R"(
+precision highp float;
+varying vec2 vUv;
+varying vec4 vColor;
+varying vec2 vMeta;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+float sdSegment(vec2 p, vec2 a, vec2 b) {
+    vec2 pa = p - a, ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-5), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+float sdTriangle(vec2 p, vec2 p0, vec2 p1, vec2 p2) {
+    vec2 e0 = p1 - p0, e1 = p2 - p1, e2 = p0 - p2;
+    vec2 v0 = p - p0, v1 = p - p1, v2 = p - p2;
+    vec2 pq0 = v0 - e0 * clamp(dot(v0, e0) / max(dot(e0, e0), 1e-5), 0.0, 1.0);
+    vec2 pq1 = v1 - e1 * clamp(dot(v1, e1) / max(dot(e1, e1), 1e-5), 0.0, 1.0);
+    vec2 pq2 = v2 - e2 * clamp(dot(v2, e2) / max(dot(e2, e2), 1e-5), 0.0, 1.0);
+    float s = sign(e0.x * e2.y - e0.y * e2.x);
+    vec2 d = min(min(vec2(dot(pq0, pq0), s * (v0.x * e0.y - v0.y * e0.x)),
+                     vec2(dot(pq1, pq1), s * (v1.x * e1.y - v1.y * e1.x))),
+                     vec2(dot(pq2, pq2), s * (v2.x * e2.y - v2.y * e2.x)));
+    return -sqrt(d.x) * sign(d.y);
+}
+
+float iconSdf(vec2 p, float id) {
+    float d = 10.0;
+    if (abs(id - 1.0) < 0.1) d = sdTriangle(p, vec2(-0.34, -0.52), vec2(-0.34, 0.52), vec2(0.56, 0.0)) - 0.06;
+    else if (abs(id - 2.0) < 0.1) d = min(sdRoundBox(p - vec2(-0.28, 0.0), vec2(0.14, 0.46), 0.06), sdRoundBox(p - vec2(0.28, 0.0), vec2(0.14, 0.46), 0.06));
+    else if (abs(id - 3.0) < 0.1) d = min(abs(length(p - vec2(-0.10, -0.10)) - 0.38) - 0.095, sdSegment(p, vec2(0.18, 0.18), vec2(0.54, 0.54)) - 0.095);
+    else if (abs(id - 4.0) < 0.1) d = min(sdTriangle(p, vec2(-0.56, 0.0), vec2(-0.02, -0.40), vec2(-0.02, 0.40)) - 0.03, sdTriangle(p, vec2(0.02, 0.0), vec2(0.56, -0.40), vec2(0.56, 0.40)) - 0.03);
+    else if (abs(id - 5.0) < 0.1) d = min(sdTriangle(p, vec2(-0.56, -0.40), vec2(-0.56, 0.40), vec2(-0.02, 0.0)) - 0.03, sdTriangle(p, vec2(0.02, -0.40), vec2(0.02, 0.40), vec2(0.56, 0.0)) - 0.03);
+    else if (abs(id - 6.0) < 0.1) d = min(sdRoundBox(p - vec2(-0.42, 0.0), vec2(0.09, 0.44), 0.04), sdTriangle(p, vec2(-0.24, 0.0), vec2(0.46, -0.44), vec2(0.46, 0.44)) - 0.04);
+    else if (abs(id - 7.0) < 0.1) d = min(sdRoundBox(p - vec2(0.42, 0.0), vec2(0.09, 0.44), 0.04), sdTriangle(p, vec2(-0.46, -0.44), vec2(-0.46, 0.44), vec2(0.24, 0.0)) - 0.04);
+    else if (abs(id - 8.0) < 0.1) {
+        float l = min(min(sdSegment(p, vec2(-0.20, -0.36), vec2(0.52, -0.36)), sdSegment(p, vec2(-0.20, 0.0), vec2(0.52, 0.0))), sdSegment(p, vec2(-0.20, 0.36), vec2(0.52, 0.36))) - 0.075;
+        float dt = min(min(length(p - vec2(-0.48, -0.36)), length(p - vec2(-0.48, 0.0))), length(p - vec2(-0.48, 0.36))) - 0.09;
+        d = min(l, dt);
+    } else if (abs(id - 9.0) < 0.1) {
+        float body = sdRoundBox(p - vec2(-0.38, 0.0), vec2(0.14, 0.22), 0.04);
+        float cone = sdTriangle(p, vec2(-0.42, 0.0), vec2(0.06, -0.46), vec2(0.06, 0.46)) - 0.03;
+        float w1 = max(abs(length(p - vec2(0.06, 0.0)) - 0.26) - 0.065, -(p.x - 0.16));
+        float w2 = max(abs(length(p - vec2(0.06, 0.0)) - 0.48) - 0.065, -(p.x - 0.26));
+        d = min(min(body, cone), min(w1, w2));
+    } else if (abs(id - 10.0) < 0.1) {
+        d = min(abs(sdRoundBox(p, vec2(0.60, 0.44), 0.14)) - 0.07,
+                min(sdSegment(p, vec2(-0.34, 0.02), vec2(0.34, 0.02)) - 0.055,
+                    sdSegment(p, vec2(-0.34, 0.20), vec2(0.12, 0.20)) - 0.055));
+    } else if (abs(id - 11.0) < 0.1) {
+        vec2 pr = mat2(0.7071, -0.7071, 0.7071, 0.7071) * p;
+        d = max(min(abs(length(p) - 0.32) - 0.12,
+                    min(min(sdRoundBox(p, vec2(0.56, 0.12), 0.04), sdRoundBox(p, vec2(0.12, 0.56), 0.04)),
+                        min(sdRoundBox(pr, vec2(0.56, 0.11), 0.04), sdRoundBox(pr, vec2(0.11, 0.56), 0.04)))),
+                0.19 - length(p));
+    } else if (abs(id - 12.0) < 0.1) d = min(sdSegment(p, vec2(-0.46, 0.04), vec2(-0.12, 0.38)), sdSegment(p, vec2(-0.12, 0.38), vec2(0.50, -0.34))) - 0.10;
+    else if (abs(id - 13.0) < 0.1) d = min(sdSegment(p, vec2(-0.46, 0.0), vec2(0.46, 0.0)), sdSegment(p, vec2(0.0, -0.46), vec2(0.0, 0.46))) - 0.095;
+    else if (abs(id - 14.0) < 0.1) d = min(sdSegment(p, vec2(0.24, -0.46), vec2(-0.26, 0.0)), sdSegment(p, vec2(-0.26, 0.0), vec2(0.24, 0.46))) - 0.10;
+    else if (abs(id - 15.0) < 0.1) {
+        float arc = abs(length(p) - 0.40) - 0.085;
+        if (p.x < -0.05 && p.y < -0.05) arc = max(arc, -(p.y + 0.05));
+        d = min(min(arc, sdTriangle(p, vec2(-0.24, -0.38), vec2(0.16, -0.60), vec2(0.16, -0.16)) - 0.02),
+                sdRoundBox(p - vec2(-0.42, 0.0), vec2(0.075, 0.30), 0.03));
+    } else if (abs(id - 16.0) < 0.1) {
+        float front = abs(sdRoundBox(p - vec2(-0.10, 0.10), vec2(0.42, 0.30), 0.08)) - 0.065;
+        float back1 = max(abs(sdRoundBox(p - vec2(0.04, -0.04), vec2(0.42, 0.30), 0.08)) - 0.055, -sdRoundBox(p - vec2(-0.10, 0.10), vec2(0.46, 0.34), 0.08));
+        d = min(front, back1);
+    } else if (abs(id - 17.0) < 0.1) {
+        float roof = min(sdSegment(p, vec2(-0.56, 0.02), vec2(0.0, -0.48)), sdSegment(p, vec2(0.0, -0.48), vec2(0.56, 0.02))) - 0.085;
+        d = min(roof, max(sdRoundBox(p - vec2(0.0, 0.22), vec2(0.38, 0.30), 0.06), -sdRoundBox(p - vec2(0.0, 0.36), vec2(0.12, 0.18), 0.04)));
+    } else if (abs(id - 18.0) < 0.1) d = min(sdRoundBox(p - vec2(0.0, 0.10), vec2(0.52, 0.34), 0.10), sdRoundBox(p - vec2(-0.24, -0.24), vec2(0.26, 0.12), 0.07));
+    else if (abs(id - 19.0) < 0.1) d = min(sdSegment(p, vec2(-0.36, -0.36), vec2(0.36, 0.36)), sdSegment(p, vec2(0.36, -0.36), vec2(-0.36, 0.36))) - 0.09;
+    else if (abs(id - 20.0) < 0.1) d = min(sdSegment(p, vec2(-0.46, 0.0), vec2(0.46, 0.0)), min(sdSegment(p, vec2(-0.46, 0.0), vec2(-0.12, -0.34)), sdSegment(p, vec2(-0.46, 0.0), vec2(-0.12, 0.34)))) - 0.08;
+    else if (abs(id - 21.0) < 0.1) d = min(sdSegment(p, vec2(-0.56, 0.22), vec2(0.56, 0.22)), min(sdSegment(p, vec2(-0.56, 0.22), vec2(-0.56, -0.02)), sdSegment(p, vec2(0.56, 0.22), vec2(0.56, -0.02)))) - 0.075;
+    else if (abs(id - 22.0) < 0.1) d = min(sdSegment(p, vec2(-0.22, -0.44), vec2(0.24, 0.0)), sdSegment(p, vec2(0.24, 0.0), vec2(-0.22, 0.44))) - 0.10;
+    else if (abs(id - 23.0) < 0.1) d = min(abs(sdRoundBox(p, vec2(0.58, 0.40), 0.14)) - 0.085, sdTriangle(p, vec2(-0.14, -0.18), vec2(-0.14, 0.18), vec2(0.20, 0.0)) - 0.03);
+    return d;
+}
+
+void main() {
+    vec2 ip = (vUv - 0.5) * 2.0;
+    float aa = 2.0 / max(vMeta.y, 1.0);
+    float d = iconSdf(ip, vMeta.x);
+    gl_FragColor = vec4(vColor.rgb, vColor.a * clamp(0.5 - d / max(aa, 0.001), 0.0, 1.0));
+}
+)";
 
 } // namespace
 
 GlesShellPainter::~GlesShellPainter() {
     for (auto& t : textures_) glDeleteTextures(1, &t.name);
     if (program_) glDeleteProgram(program_);
+    if (iconProgram_) glDeleteProgram(iconProgram_);
 }
 
 bool GlesShellPainter::init() {
-    if (program_) return true;
-    program_ = glCreateProgram();
-    glAttachShader(program_, buildShader(GL_VERTEX_SHADER, kVert));
-    glAttachShader(program_, buildShader(GL_FRAGMENT_SHADER, kFrag));
-    glBindAttribLocation(program_, 0, "pos");
-    glBindAttribLocation(program_, 1, "color");
-    glBindAttribLocation(program_, 2, "local");
-    glBindAttribLocation(program_, 3, "shape");
-    glBindAttribLocation(program_, 4, "crop");
-    glLinkProgram(program_);
-    GLint linked = 0;
-    glGetProgramiv(program_, GL_LINK_STATUS, &linked);
-    if (!linked) {
-        char buf[512];
-        glGetProgramInfoLog(program_, sizeof(buf), nullptr, buf);
-        std::fprintf(stderr, "silo-gles-shell: program log: %s\n", buf);
-        glDeleteProgram(program_);
-        program_ = 0;
-        return false;
+    if (program_ && iconProgram_) return true;
+    if (!program_) {
+        program_ = linkProgram(kVert, kFrag, {
+            {0, "aPos"}, {1, "aColor"}, {2, "aColor2"},
+            {3, "aLocal"}, {4, "aShape"}, {5, "aBorder"}, {6, "aExtra"},
+        });
+        if (!program_) return false;
+        coverUniform_ = glGetUniformLocation(program_, "uCover");
+    }
+    if (!iconProgram_) {
+        iconProgram_ = linkProgram(kIconVert, kIconFrag, {
+            {0, "aPos"}, {1, "aUv"}, {2, "aColor"}, {3, "aMeta"},
+        });
+        if (!iconProgram_) return false;
     }
     return true;
 }
 
-unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image, bool& uploaded) {
+unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image, int& uploadsLeft) {
     if (!image) return 0;
     for (const auto& t : textures_)
         if (t.owner.lock() == image) return t.name;
-    if (uploaded || image->width <= 0 || image->height <= 0 ||
-        image->rgb.size() != size_t(image->width) * image->height * 3) return 0;
-    uploaded = true; // one upload per frame, even after a burst of completions
+    if (uploadsLeft <= 0 || image->width <= 0 || image->height <= 0 ||
+        image->rgb.size() != size_t(image->width) * image->height * 3)
+        return 0;
+    --uploadsLeft;
     unsigned name = 0;
     glGenTextures(1, &name);
     if (!name) return 0;
@@ -133,13 +321,13 @@ unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, image->width, image->height, 0,
-                 GL_RGB, GL_UNSIGNED_BYTE, image->rgb.data());
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, image->width, image->height, 0, GL_RGB,
+                 GL_UNSIGNED_BYTE, image->rgb.data());
     if (glGetError() != GL_NO_ERROR) {
         glDeleteTextures(1, &name);
         return 0;
     }
-    textures_.push_back({image,name});
+    textures_.push_back({image, name});
     return name;
 }
 
@@ -155,43 +343,137 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     glDisable(GL_DITHER);
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
-    for (int i=0; i<5; ++i) glEnableVertexAttribArray(i);
-    vertices_.reserve(paint.size()*6);
+    if (coverUniform_ >= 0) glUniform1i(coverUniform_, 0);
+    for (int i = 0; i < 7; ++i) glEnableVertexAttribArray(i);
+    vertices_.clear();
+    vertices_.reserve(paint.size() * 12);
+    iconVertices_.clear();
     unsigned current = 0;
-    bool uploaded = false;
+    int uploadsLeft = 4; // allow up to 4 textures/frame so a full shelf pops in together
+
     auto flush = [&] {
         if (vertices_.empty()) return;
-        glBindTexture(GL_TEXTURE_2D,current);
-        auto attr = [&](int slot,int count,int offset) {
-            glVertexAttribPointer(slot,count,GL_FLOAT,GL_FALSE,sizeof(vertices_[0]),
-                                  vertices_.front().data()+offset);
+        glBindTexture(GL_TEXTURE_2D, current);
+        const auto attr = [&](int slot, int count, int offset) {
+            glVertexAttribPointer(slot, count, GL_FLOAT, GL_FALSE, sizeof(vertices_[0]),
+                                  vertices_.front().data() + offset);
         };
-        attr(0,2,0); attr(1,3,2); attr(2,4,5); attr(3,4,9); attr(4,2,13);
-        glDrawArrays(GL_TRIANGLES,0,vertices_.size());
+        attr(0, 2, 0);
+        attr(1, 4, 2);
+        attr(2, 4, 6);
+        attr(3, 4, 10);
+        attr(4, 4, 14);
+        attr(5, 4, 18);
+        attr(6, 3, 22);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices_.size()));
         vertices_.clear();
     };
+
+    const auto emitQuad = [&](float x, float y, float w, float h, float fullH,
+                              const std::array<float, 4>& c1, const std::array<float, 4>& c2,
+                              float radius, float mode, float sub, float stroke,
+                              const std::array<float, 4>& border, float bw,
+                              float ax, float ay) {
+        const auto push = [&](float u, float v) {
+            vertices_.push_back({
+                -1.0f + 2.0f * (x + u * w) / width,
+                1.0f - 2.0f * (y + v * h) / height,
+                c1[0], c1[1], c1[2], c1[3],
+                c2[0], c2[1], c2[2], c2[3],
+                u, v * h / fullH, w, fullH,
+                radius, mode, sub, stroke,
+                border[0], border[1], border[2], border[3],
+                ax, ay, bw,
+            });
+        };
+        push(0, 0); push(1, 0); push(0, 1);
+        push(1, 0); push(1, 1); push(0, 1);
+    };
+
+    auto flushIcons = [&] {
+        if (iconVertices_.empty()) return;
+        for (int i = 0; i < 7; ++i) glDisableVertexAttribArray(i);
+        glUseProgram(iconProgram_);
+        for (int i = 0; i < 4; ++i) glEnableVertexAttribArray(i);
+        const auto iattr = [&](int slot, int count, int offset) {
+            glVertexAttribPointer(slot, count, GL_FLOAT, GL_FALSE, sizeof(iconVertices_[0]),
+                                  iconVertices_.front().data() + offset);
+        };
+        iattr(0, 2, 0);
+        iattr(1, 2, 2);
+        iattr(2, 4, 4);
+        iattr(3, 2, 8);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(iconVertices_.size()));
+        for (int i = 0; i < 4; ++i) glDisableVertexAttribArray(i);
+        iconVertices_.clear();
+        glUseProgram(program_);
+        glActiveTexture(GL_TEXTURE0);
+        for (int i = 0; i < 7; ++i) glEnableVertexAttribArray(i);
+    };
+
     for (const auto& r : paint) {
         const auto& b = r.rect;
         if (b.w <= 0 || b.h <= 0) continue;
-        const unsigned tex = texture(r.image,uploaded);
+
+        if (r.icon != ui::IconKind::None) {
+            // Preserve exact painter's order: flush pending surfaces before
+            // switching to the dedicated icon program.
+            flush();
+            const float x = float(b.x), y = float(b.y), w = float(b.w), h = float(b.h);
+            const float id = float(static_cast<int>(r.icon));
+            const float md = float(std::min(b.w, b.h));
+            const float cr = r.iconColor.r / 255.0f, cg = r.iconColor.g / 255.0f,
+                        cb = r.iconColor.b / 255.0f, ca = r.iconAlpha / 255.0f;
+            const auto ipush = [&](float u, float v) {
+                iconVertices_.push_back({
+                    -1.0f + 2.0f * (x + u * w) / width,
+                    1.0f - 2.0f * (y + v * h) / height,
+                    u, v, cr, cg, cb, ca, id, md, 0.0f,
+                });
+            };
+            ipush(0, 0); ipush(1, 0); ipush(0, 1);
+            ipush(1, 0); ipush(1, 1); ipush(0, 1);
+            continue;
+        }
+        if (!iconVertices_.empty()) flushIcons();
+
+        if (r.shadowSize > 0.0f && r.shadowAlpha > 0) {
+            if (current != 0) { flush(); current = 0; }
+            const float pad = r.shadowSize;
+            const std::array<float, 4> sc{0.0f, 0.0f, 0.0f, r.shadowAlpha / 255.0f};
+            emitQuad(b.x - pad, b.y - pad + r.shadowOffsetY, b.w + 2.0f * pad, b.h + 2.0f * pad,
+                     b.h + 2.0f * pad, sc, sc, float(r.radius), 4.0f, pad, 0.0f,
+                     {0, 0, 0, 0}, 0.0f, 1.0f, 1.0f);
+        }
+
+        const unsigned tex = texture(r.image, uploadsLeft);
         if (tex != current) { flush(); current = tex; }
-        const float h = float(std::max(b.h,r.fullHeight));
-        const float aspect = tex ? b.w * float(r.image->height) / (h*r.image->width) : 1.f;
-        const float kind = r.decoration == ui::Decoration::Hero ? 1.f :
-                           r.decoration == ui::Decoration::Cover ? 2.f : 0.f;
-        auto push = [&](float u,float v) {
-            vertices_.push_back({-1.f+2.f*(b.x+u*b.w)/width, 1.f-2.f*(b.y+v*b.h)/height,
-                r.color.r/255.f, r.color.g/255.f, r.color.b/255.f, u, v*b.h/h, float(b.w),h,
-                float(r.radius), kind, tex ? 1.f : 0.f, float(r.stroke),
-                std::min(aspect,1.f),std::min(1.f/aspect,1.f)});
-        };
-        push(0,0); push(1,0); push(0,1);
-        push(1,0); push(1,1); push(0,1);
+        const float h = float(std::max(b.h, r.fullHeight));
+        const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
+        const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
+                           : r.decoration == ui::Decoration::Cover ? 2.0f
+                                                                   : 0.0f;
+        float sub = 0.0f;
+        if (mode > 0.5f) sub = tex ? 1.0f : 0.0f;
+        else sub = r.gradient == ui::GradientDir::Vertical     ? 1.0f
+                   : r.gradient == ui::GradientDir::Horizontal ? 2.0f
+                                                               : 0.0f;
+        const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
+                                      r.color.b / 255.0f, r.alpha / 255.0f};
+        const std::array<float, 4> c2{r.color2.r / 255.0f, r.color2.g / 255.0f,
+                                      r.color2.b / 255.0f, r.alpha2 / 255.0f};
+        const std::array<float, 4> border{r.borderColor.r / 255.0f, r.borderColor.g / 255.0f,
+                                          r.borderColor.b / 255.0f, r.borderAlpha / 255.0f};
+        emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
+                 c1, c2, float(r.radius), mode, sub, float(r.stroke),
+                 border, r.borderWidth, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
     }
     flush();
-    for (int i=0; i<5; ++i) glDisableVertexAttribArray(i);
+    if (!iconVertices_.empty()) flushIcons();
+    for (int i = 0; i < 7; ++i) glDisableVertexAttribArray(i);
 }
 
 bool readGlesFramePng(int width, int height, std::string& pngOut) {
@@ -203,7 +485,8 @@ bool readGlesFramePng(int width, int height, std::string& pngOut) {
     std::vector<uint8_t> topDown(bottomUp.size());
     const size_t stride = (size_t)width * 4;
     for (int y = 0; y < height; ++y)
-        std::memcpy(&topDown[(size_t)y * stride], &bottomUp[(size_t)(height - 1 - y) * stride], stride);
+        std::memcpy(&topDown[(size_t)y * stride], &bottomUp[(size_t)(height - 1 - y) * stride],
+                    stride);
     pngOut = encodePng(topDown, width, height);
     return !pngOut.empty();
 }

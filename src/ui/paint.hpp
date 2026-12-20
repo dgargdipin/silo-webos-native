@@ -12,7 +12,7 @@ struct Image {
     std::vector<std::uint8_t> rgb;
 };
 
-// A solid, rounded or textured surface in logical canvas coordinates.
+// A solid, rounded, gradient, shadowed, icon or textured surface in logical canvas coordinates.
 struct PaintCommand {
     Rect rect;
     Rgb color;
@@ -21,6 +21,19 @@ struct PaintCommand {
     std::shared_ptr<const Image> image{};
     int stroke = 0;
     int fullHeight = 0; // original cover height for a cropped shelf peek
+    uint8_t alpha = 255;
+    Rgb color2{};
+    uint8_t alpha2 = 255;
+    GradientDir gradient = GradientDir::None;
+    Rgb borderColor{255, 255, 255};
+    uint8_t borderAlpha = 0;
+    float borderWidth = 0.0f;
+    float shadowSize = 0.0f;
+    uint8_t shadowAlpha = 0;
+    float shadowOffsetY = 0.0f;
+    IconKind icon = IconKind::None;
+    Rgb iconColor{255, 255, 255};
+    uint8_t iconAlpha = 255;
     bool operator==(const PaintCommand&) const = default;
 };
 

@@ -46,11 +46,12 @@ struct GlyphCell {
     bool operator==(const GlyphCell&) const = default;
 };
 
-// Bounded glyph cache: one 8-bit coverage sheet cut into a fixed grid of
-// cells, one cell per glyph, plus the advance that came with the
-// rasterization. Capacity is hard (kCapacity cells): a miss on a full atlas
-// reuses the least recently used cell, so neither the sheet nor the cell table
-// grows past the grid.
+// Bounded glyph cache: one 8-bit coverage sheet split into two fixed-size
+// cell zones inside a guaranteed GLES2-safe 2048x2048 texture (4 MiB max):
+//   - Small zone: 64x64 cells for normal UI glyphs (<= 64 px bitmap)
+//   - Large zone: 128x128 cells for display/title glyphs (> 64 px bitmap)
+// This fits 700+ multi-weight glyphs simultaneously while capping GPU memory
+// and respecting GL_MAX_TEXTURE_SIZE >= 2048 everywhere.
 //
 // Cells have no padding, so a painter samples the sheet with nearest-neighbour
 // filtering at 1:1 (the cell is exactly the glyph's pixel box); linear
@@ -60,23 +61,29 @@ struct GlyphCell {
 // carries mutable glyph state anyway.
 class GlyphAtlas {
 public:
-    // A 128 px cell holds every glyph of the role-sized faces used in
-    // production, including a 105 px Large-title glyph; anything larger is
-    // refused rather than clipped (see insert).
+    static constexpr int kSheetWidth = 2048;
+    static constexpr int kSmallCellSize = 64;
+    static constexpr int kSmallColumns = kSheetWidth / kSmallCellSize; // 32
+    static constexpr int kSmallRows = 20;                              // 1280 px high
+    static constexpr int kSmallCapacity = kSmallColumns * kSmallRows;  // 640 cells
+
     static constexpr int kCellSize = 128;
-    static constexpr int kColumns = 8;
-    static constexpr int kCapacity = 768; // hard cap, cells
+    static constexpr int kColumns = kSheetWidth / kCellSize;           // 16
+    static constexpr int kLargeRows = 6;                               // 768 px high
+    static constexpr int kLargeCapacity = kColumns * kLargeRows;       // 96 cells
+    static constexpr int kLargeZoneY = kSmallRows * kSmallCellSize;    // 1280
+    static constexpr int kCapacity = kSmallCapacity + kLargeCapacity;  // 736 cells
 
     GlyphAtlas();
 
-    // Coverage sheet for a texture upload. Only its first
-    // ceil(size()/kColumns) rows are populated; the rest is not allocated.
+    // Coverage sheet for a texture upload. Only populated rows are allocated;
+    // when any large glyph is cached, rows through the large zone exist.
     const CoverageSurface& sheet() const { return sheet_; }
     // Bumps whenever the sheet's pixels or size change, so an uploader
     // re-uploads only when this differs from the revision it holds.
     unsigned revision() const { return revision_; }
-    std::size_t size() const { return cells_.size(); }
-    bool empty() const { return cells_.empty(); }
+    std::size_t size() const { return index_.size(); }
+    bool empty() const { return index_.empty(); }
 
     // While a frame is open every cell touched by that frame is pinned: the
     // LRU replacement may only reuse cells from an earlier frame, so a glyph
@@ -101,14 +108,16 @@ private:
         GlyphCell cell;
         std::uint64_t used = 0;
         std::uint64_t frame = 0;
+        bool large = false;
     };
 
-    int acquireSlot(const GlyphKey& key);
-    int leastRecentlyUsed() const;
-    void growSheet(int rows);
+    int acquireSlot(const GlyphKey& key, bool large);
+    int leastRecentlyUsed(bool large) const;
+    void growSheet(int minHeight);
 
-    std::vector<Entry> cells_;
-    std::unordered_map<GlyphKey, int, GlyphKeyHash> index_;
+    std::vector<Entry> smallCells_;
+    std::vector<Entry> largeCells_;
+    std::unordered_map<GlyphKey, int, GlyphKeyHash> index_; // >=0 small, <0 encoded -(slot+1) large
     CoverageSurface sheet_;
     std::uint64_t tick_ = 0;
     std::uint64_t frame_ = 0;

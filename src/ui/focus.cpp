@@ -8,7 +8,7 @@ namespace ui {
 namespace {
 
 constexpr FocusPose kNeutral{1.0f, 0.0f, 0.0f};
-constexpr FocusPose kFocused{1.06f, 8.0f, 8.0f};
+constexpr FocusPose kFocused{1.08f, 10.0f, 14.0f};
 
 bool usable(const Element& root, const std::string& id) {
     if (id.empty()) return false;
@@ -74,7 +74,18 @@ FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
     const Transition& tr = it->second;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.start);
     const float t = std::clamp(float(elapsed.count()) / float(kDuration.count()), 0.0f, 1.0f);
-    const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
+    // Apple TV-style silky settle: subtle spring overshoot when expanding onto
+    // a card, clean quintic ease-out when shrinking back to rest.
+    float eased = 0.0f;
+    if (tr.to.scale > tr.from.scale) {
+        constexpr float c1 = 1.15f;
+        constexpr float c3 = c1 + 1.0f;
+        const float u = t - 1.0f;
+        eased = 1.0f + c3 * u * u * u + c1 * u * u;
+    } else {
+        const float u = 1.0f - t;
+        eased = 1.0f - u * u * u * u * u;
+    }
     return lerp(tr.from, tr.to, eased);
 }
 

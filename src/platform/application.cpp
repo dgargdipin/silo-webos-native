@@ -1,3 +1,4 @@
+#include "platform/crash_handler.hpp"
 #include "platform/application.hpp"
 
 #include <algorithm>
@@ -244,6 +245,50 @@ PreferenceMatch matchSavedPreference(const ProbeFacts& probe, const media::Track
     if (matches.size() > 1) {
         out.outcome = PreferenceMatch::Outcome::Ambiguous;
         out.reason = "ambiguous-fingerprint";
+        return out;
+    }
+    out.reason = "track-missing";
+    return out;
+}
+
+// Series-scoped fallback matcher (e.g. carrying English audio/subtitles from S3E18
+// to S3E19 even when codec, channel layout, or stable track id differ).
+PreferenceMatch matchSeriesLanguagePreference(const ProbeFacts& probe,
+                                              const media::TrackPreference& saved,
+                                              player::StreamKind kind) {
+    PreferenceMatch out;
+    if (saved.explicitOff) {
+        out.outcome = PreferenceMatch::Outcome::Unique;
+        out.reason = "series-explicit-off";
+        return out;
+    }
+    const std::string targetLang = normalizedTrackToken(saved.language);
+    if (targetLang.empty()) {
+        out.reason = "track-missing";
+        return out;
+    }
+    const std::vector<CandidateTrack> candidates = candidatesFor(probe, kind);
+    const CandidateTrack* best = nullptr;
+    int bestScore = -1;
+    for (const CandidateTrack& candidate : candidates) {
+        if (normalizedTrackToken(candidate.stream->language) != targetLang) continue;
+        // Prefer normal default tracks over commentary / SDH / forced variants.
+        int score = 0;
+        if (!candidate.stream->commentary &&
+            candidate.stream->role != player::StreamRole::Commentary)
+            score += 4;
+        if (!candidate.stream->hearingImpaired) score += 2;
+        if (!candidate.stream->forced) score += 1;
+        if (candidate.stream->defaultTrack) score += 1;
+        if (score > bestScore) {
+            bestScore = score;
+            best = &candidate;
+        }
+    }
+    if (best) {
+        out.outcome = PreferenceMatch::Outcome::Unique;
+        out.stream = best->stream;
+        out.reason = "series-language";
         return out;
     }
     out.reason = "track-missing";
@@ -543,8 +588,16 @@ void Application::evaluateTrackPreferences() {
     restoredSubtitleTarget_.reset();
     subtitleRestorePending_ = false;
 
+    const std::string currentSeriesId =
+        (shell_ && pendingDirectPlay_) ? shell_->etherSeriesIdForItem(pendingDirectPlay_->itemId)
+                                       : std::string();
+    const std::string seriesMediaId =
+        currentSeriesId.empty() ? std::string() : ("ether-series:" + currentSeriesId);
+
     const auto lookup = [&](media::TrackKind kind, const char* kindName,
-                            PreferenceEvidence& evidence) -> const media::TrackPreference* {
+                            PreferenceEvidence& evidence,
+                            bool& fromSeriesFallback) -> const media::TrackPreference* {
+        fromSeriesFallback = false;
         evidence.kind = kindName;
         if (!pendingSourceId_.empty()) evidence.sourceId = pendingSourceId_;
         if (pendingSourceId_.empty()) {
@@ -573,6 +626,10 @@ void Application::evaluateTrackPreferences() {
         }
         const media::TrackPreference* saved =
             library_->findPreference(probe_.resourceIdentity, pendingSourceId_, kind, profileScope_);
+        if (!saved && !seriesMediaId.empty()) {
+            saved = library_->findPreference(seriesMediaId, "ether-series", kind, profileScope_);
+            if (saved) fromSeriesFallback = true;
+        }
         if (!saved) {
             bool profileMismatch = false;
             bool editionMismatch = false;
@@ -599,7 +656,7 @@ void Application::evaluateTrackPreferences() {
                                                 : "no-preference";
             return nullptr;
         }
-        if (saved->identityStrength != probe_.identityStrength) {
+        if (!fromSeriesFallback && saved->identityStrength != probe_.identityStrength) {
             evidence.restored = false;
             evidence.reason = "edition-mismatch";
             return nullptr;
@@ -609,11 +666,14 @@ void Application::evaluateTrackPreferences() {
         return saved;
     };
 
+    bool audioFromSeries = false;
     const media::TrackPreference* savedAudio =
-        lookup(media::TrackKind::Audio, "audio", preferenceAudio_);
+        lookup(media::TrackKind::Audio, "audio", preferenceAudio_, audioFromSeries);
     if (savedAudio) {
         const PreferenceMatch match =
-            matchSavedPreference(probe_, *savedAudio, player::StreamKind::Audio);
+            audioFromSeries
+                ? matchSeriesLanguagePreference(probe_, *savedAudio, player::StreamKind::Audio)
+                : matchSavedPreference(probe_, *savedAudio, player::StreamKind::Audio);
         if (match.outcome == PreferenceMatch::Outcome::Unique && match.stream) {
             const player::AudioRouteResult route = player::buildNativeAudioRoute(*match.stream);
             if (!route.supported) {
@@ -646,11 +706,14 @@ void Application::evaluateTrackPreferences() {
         }
     }
 
+    bool subtitleFromSeries = false;
     const media::TrackPreference* savedSubtitle =
-        lookup(media::TrackKind::Subtitle, "subtitle", preferenceSubtitle_);
+        lookup(media::TrackKind::Subtitle, "subtitle", preferenceSubtitle_, subtitleFromSeries);
     if (savedSubtitle) {
         const PreferenceMatch match =
-            matchSavedPreference(probe_, *savedSubtitle, player::StreamKind::Subtitle);
+            subtitleFromSeries
+                ? matchSeriesLanguagePreference(probe_, *savedSubtitle, player::StreamKind::Subtitle)
+                : matchSavedPreference(probe_, *savedSubtitle, player::StreamKind::Subtitle);
         if (match.outcome == PreferenceMatch::Outcome::Unique &&
             (savedSubtitle->explicitOff || match.stream)) {
             restoredSubtitleTarget_ = savedSubtitle->explicitOff ? -1 : match.stream->index;
@@ -964,6 +1027,33 @@ void Application::saveTrackPreference(media::TrackPreference preference) {
     if (preference.identityStrength != media::IdentityStrength::Verified) return;
     if (preference.profileScope.empty()) preference.profileScope = profileScope_;
     preferenceSink_(preference);
+    // Also persist a language-based series fallback locally and sync to Ether
+    // (PUT /api/v2/{audio,subtitle}-prefs/{series_id}) when playing a series episode.
+    if (shell_ && pendingDirectPlay_ && (preference.explicitOff || !preference.language.empty())) {
+        const std::string seriesId = shell_->etherSeriesIdForItem(pendingDirectPlay_->itemId);
+        if (!seriesId.empty()) {
+            media::TrackPreference seriesPref;
+            seriesPref.profileScope = preference.profileScope;
+            seriesPref.mediaId = "ether-series:" + seriesId;
+            seriesPref.sourceId = "ether-series";
+            seriesPref.identityStrength = media::IdentityStrength::Verified;
+            seriesPref.kind = preference.kind;
+            seriesPref.language = preference.language;
+            seriesPref.explicitOff = preference.explicitOff;
+            seriesPref.selectionRevision = preference.selectionRevision;
+            seriesPref.subtitleDelayMs = preference.subtitleDelayMs;
+            seriesPref.subtitleSizeIndex = preference.subtitleSizeIndex;
+            seriesPref.subtitleOffset = preference.subtitleOffset;
+            seriesPref.subtitleBackground = preference.subtitleBackground;
+            preferenceSink_(seriesPref);
+            if (preference.kind == media::TrackKind::Audio) {
+                shell_->reportEtherAudioPref(seriesId, preference.language);
+            } else {
+                shell_->reportEtherSubtitlePref(seriesId, preference.language,
+                                                preference.explicitOff);
+            }
+        }
+    }
 }
 
 void Application::syncPendingAudioPreference(ui::FrameTime now) {
@@ -1293,7 +1383,7 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
             painter_.append(menu->root(), context);
         }
     }
-    if (notice_) {
+    if (notice_ && !recoverySheet_) {
         // The notice is the frame owner's own overlay: painted even while the
         // chrome is hidden, never focused and never in the HUD's graph.
         ui::PaintContext noticeContext;
@@ -1526,6 +1616,7 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
 }
 
 void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
+    crash::breadcrumb("app:beginAttempt");
     std::string error;
     // A different attempt begins: no notice from the previous film may survive.
     ++attempt_;
@@ -1536,12 +1627,14 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     resetPreferenceTracking();
     subtitleControls_ = player::SubtitleControls{};
     subtitleControlsSavePending_ = false;
+    crash::breadcrumb(pendingDirectPlay_ ? "app:before-openGrant" : "app:before-open");
     const PlayerBinding::OpenState state = pendingDirectPlay_
         ? (player_.openGrant
                ? player_.openGrant(pendingUri_, window.windowId, *pendingDirectPlay_, error)
                : (error = "direct-play binding has no production open path",
                   PlayerBinding::OpenState::Failed))
         : player_.open(pendingUri_, window.windowId, error);
+    crash::breadcrumb("app:after-open");
     hud_.reset();
     resumePrompt_.reset();
     probe_ = ProbeFacts{};
@@ -1922,6 +2015,7 @@ bool Application::handleDecisionKey(ui::RemoteKey key, ui::FrameTime now) {
 }
 
 void Application::beginPlayback(std::int64_t startNs, int audioIndex, ui::FrameTime now) {
+    crash::breadcrumb("play:beginPlayback");
     std::string error;
     resumePrompt_.reset();
     if (refuseUnverifiedDolbyVisionProfile7(now)) return;

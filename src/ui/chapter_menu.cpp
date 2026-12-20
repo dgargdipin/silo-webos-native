@@ -117,8 +117,11 @@ void ChapterMenu::build() {
     panel.style.gap = theme::kSpaceMd;
     panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
                                  theme::kSpaceXl};
-    panel.style.background = theme::kSurface;
-    panel.children.push_back(label("chapter-menu-title", "Chapters", 48, TextRole::Heading));
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{18, 20, 28};
+    panel.style.opacity = 240;
+    panel.style.radius = 28;
+    panel.children.push_back(label("chapter-menu-title", "Chapters", 36, TextRole::Heading, false, 1, 48));
 
     Element list;
     list.id = std::string(kListId);
@@ -138,7 +141,10 @@ void ChapterMenu::build() {
         rewriteRow(row, i);
         row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
-        row.style.text = theme::roleStyle(TextRole::Control, 24);
+        row.style.radius = 14;
+        row.style.background = Rgb{28, 31, 42};
+        row.style.opacity = 225;
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
         list.children.push_back(std::move(row));
         graph_.landingOrder.push_back(rowId(i));
     }

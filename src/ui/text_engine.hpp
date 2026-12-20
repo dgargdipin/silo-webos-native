@@ -1,11 +1,13 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "ui/element.hpp"
 #include "ui/glyph_atlas.hpp"
 
 // FreeType handles stay private: only the rasterizer's own translation unit
@@ -36,125 +38,108 @@ struct RenderedText {
     std::string error;
 };
 
-// Every character the atlas is prewarmed with: ASCII printable (labels, the
-// whole timeline digit set 0-9 with ':' and '.', transport captions) plus the
-// bullet the M2 status line uses, the ellipsis clipping inserts, and U+FFFD
-// standing in for invalid UTF-8. A frame of ordinary UI text therefore
-// rasterizes nothing.
+// Every character the atlas is prewarmed with: ASCII printable plus common
+// UI punctuation (bullet, middle dot, en-dash, ellipsis, U+FFFD).
 inline constexpr std::string_view kPrewarmCharacters =
     " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`"
     "abcdefghijklmnopqrstuvwxyz{|}~"
+    "\xC2\xB7"     // U+00B7 middle dot
+    "\xE2\x80\x93" // U+2013 en dash
     "\xE2\x80\xA2" // U+2022 bullet
     "\xE2\x80\xA6" // U+2026 ellipsis
     "\xEF\xBF\xBD"; // U+FFFD replacement
 
-// FreeType-backed rasterizer for one real font face. Not thread safe: one
-// engine belongs to one painter (FreeType faces carry mutable glyph state).
-//
-// Deterministic by construction: the same font file, pixel size, DPI and text
-// produce byte-identical coverage. Load flags are pinned (native hinting, no
-// auto-hinter, no embedded bitmaps) and pens advance in whole pixels, so no
-// subpixel positioning can drift between runs.
-//
-// Rasterization is cached: every glyph lives in one bounded GlyphAtlas keyed by
-// face, pixel size and glyph index, and the cached cell carries the advance. A
-// warm run never calls into FreeType (`rasterizations()` stays put), and the
-// same sheet is what a textured painter draws from.
+// FreeType-backed rasterizer supporting up to five static font weights
+// (Regular, Medium, SemiBold, Bold, ExtraBold) plus kerning inside one bounded
+// 2-zone GlyphAtlas keyed by (face, pixelSize, glyphIndex).
 class TextEngine {
 public:
+    static constexpr std::size_t kWeightCount = 5;
+
     TextEngine();
     ~TextEngine();
     TextEngine(const TextEngine&) = delete;
     TextEngine& operator=(const TextEngine&) = delete;
 
-    // Loads exactly `path`. False, and the engine stays unusable, when the
-    // file is missing or not a usable font: another face is never substituted.
+    // Loads exactly `path` as the primary (Regular) face. False when missing
+    // or invalid: another face is never substituted.
     bool setFontFile(std::string_view path);
 
-    // First existing `fileName` under `searchPath`, so the packaged app can
-    // name a font without hard-coding its install directory. False (ready()
-    // false) when no directory holds it.
+    // First existing `fileName` under `searchPath`.
     bool setFontInSearchPath(std::string_view fileName,
                              const std::vector<std::string>& searchPath);
 
-    // Em size in pixels is pixelSize * dpi / 72, so with the default 72 DPI
-    // pixelSize is the em height in pixels. This is the default size used by
-    // the single-size calls below; the multi-size entry points take an
-    // explicit pixel size and share the same atlas keyed by (face, size,
-    // glyph), so switching roles never clears or invalidates another size.
+    // Loads the bundled Inter v4.1 static font family (Regular/Medium/SemiBold/
+    // Bold/ExtraBold) from the first matching directory in `searchPath`.
+    // Individual missing weights gracefully fall back to the loaded primary face.
+    bool setFontFamilyInSearchPath(const std::vector<std::string>& searchPath);
+
+    // Loads a single explicit companion weight face. Returns false without
+    // disturbing the primary face if `path` is missing or unusable.
+    bool setWeightFontFile(FontWeight weight, std::string_view path);
+
     void setPixelSize(int px);
     void setDpi(int dpi);
 
     bool ready() const { return face_ != nullptr; }
+    bool hasRealWeight(FontWeight weight) const;
     const std::string& fontPath() const { return fontPath_; }
     const std::string& error() const { return error_; }
-
-    // The retained glyph cache: the sheet a textured painter uploads, and the
-    // cells that place each cached glyph.
     const GlyphAtlas& atlas() const { return atlas_; }
-
-    // FreeType rasterizations performed since construction. A warm frame
-    // reports the same number before and after: the atlas answered instead.
     std::size_t rasterizations() const { return rasterizations_; }
 
-    // Whole-pixel pen advance of one code point. Invalid UTF-8 never reaches
-    // here (decodeUtf8 yields U+FFFD); an absent glyph advances as the face's
-    // .notdef box would be drawn. A cached glyph answers from the atlas; a miss
-    // loads the outline without rasterizing it. `px` 0 means the default size.
-    int glyphAdvance(char32_t codepoint, int px = 0) const;
+    int glyphAdvance(char32_t codepoint, int px = 0,
+                     FontWeight weight = FontWeight::Regular) const;
 
-    // Cached cell for one code point at an explicit size (rasterized on first
-    // use, metrics and advance included), or null when the face cannot draw it.
-    // `glyphAdvance` and `glyph` share the one size-bucketed cache.
-    const GlyphCell* glyph(char32_t codepoint, int px = 0) const;
+    // Kerning adjustment in whole pixels between `prev` and `curr`.
+    int kerning(char32_t prev, char32_t curr, int px = 0,
+                FontWeight weight = FontWeight::Regular) const;
 
-    // Line box for a size: ascent, descent, lineHeight (no text).
-    TextMetrics metrics(int px = 0) const;
+    const GlyphCell* glyph(char32_t codepoint, int px = 0,
+                           FontWeight weight = FontWeight::Regular) const;
 
-    // Geometry of `text` (lines split on '\n'), no rasterization.
-    TextMetrics measureUtf8(std::string_view text, int px = 0) const;
+    TextMetrics metrics(int px = 0, FontWeight weight = FontWeight::Regular) const;
+    TextMetrics measureUtf8(std::string_view text, int px = 0,
+                            FontWeight weight = FontWeight::Regular) const;
 
-    // Rasterize `text` from cached glyph coverage at an explicit size. Invalid
-    // UTF-8 decodes to U+FFFD, coverage is clipped to the returned surface,
-    // and `missingGlyphs` reports code points the face cannot draw (they are
-    // still drawn as .notdef, never left blank).
     RenderedText renderUtf8(std::string_view text, int maxWidth, RenderFlags flags,
-                            int px = 0) const;
+                            int px = 0, FontWeight weight = FontWeight::Regular) const;
 
-    // Pin/unpin atlas cells for one frame so glyph placements already emitted
-    // cannot be invalidated by a miss later in the same frame.
     void beginFrame() const { atlas_.beginFrame(); }
     void endFrame() const { atlas_.endFrame(); }
 
 private:
     struct GlyphLookup {
         const GlyphCell* cell = nullptr;
-        bool missing = false; // the face has no glyph: .notdef stands in
-        std::string error;    // set only when the glyph cannot be drawn at all
+        bool missing = false;
+        std::string error;
     };
 
+    static std::size_t weightIndex(FontWeight weight);
+    FT_FaceRec_* faceFor(FontWeight weight) const;
     bool initLibrary();
     bool loadFace(const std::string& path);
-    bool applySize(int px) const;
-    bool ensureSize(int px) const;
+    bool loadWeightFace(FontWeight weight, const std::string& path);
+    bool applySize(FT_FaceRec_* face, int px) const;
+    bool ensureSize(FontWeight weight, int px) const;
     int resolveSize(int px) const { return px > 0 ? px : pixelSize_; }
     void fail(std::string message);
     void unload();
     void resetCache();
     void prewarm(std::string_view text);
-    GlyphLookup lookupGlyph(char32_t codepoint, int px) const;
+    GlyphLookup lookupGlyph(char32_t codepoint, int px, FontWeight weight) const;
 
     FT_LibraryRec_* library_ = nullptr;
     FT_FaceRec_* face_ = nullptr;
+    std::array<FT_FaceRec_*, kWeightCount> weightFaces_{};
+    mutable std::array<int, kWeightCount> activeSizes_{};
+    bool hasFamily_ = false;
     int pixelSize_ = 20;
     mutable int activePixelSize_ = 0;
     int dpi_ = 72;
     std::string fontPath_;
     std::string error_;
 
-    // A cache is a physical detail of a logically const engine (glyphAdvance,
-    // measureUtf8 and renderUtf8 are const), so the atlas and its counter are
-    // mutable.
     mutable GlyphAtlas atlas_;
     mutable std::size_t rasterizations_ = 0;
 };

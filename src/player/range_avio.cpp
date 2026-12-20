@@ -74,11 +74,14 @@ constexpr size_t kRollingWindows = 8;
 struct ResponseMeta {
     int status = 0;
     std::string contentRange;
+    bool contentRangeSeen = false;
+    bool conflictingContentRange = false;
     std::string etag;
     bool etagSeen = false;
     bool conflictingEtag = false;
     std::string lastModified;
     std::string contentEncoding;
+    bool nonIdentityEncodingSeen = false;
     std::string retryAfter;
     int64_t contentLength = -1;
 };
@@ -139,15 +142,22 @@ int64_t parseLength(const std::string& v) {
     return n;
 }
 
-// Retry-After delta-seconds (RFC 9110 10.2.3). Returns milliseconds, 0 when
-// absent or not a plain non-negative integer within a bounded range. (HTTP-date
-// Retry-After is not interpreted here; callers still honor the refill deadline
-// and never extend it.)
+// Retry-After delta-seconds or HTTP-date (RFC 9110 10.2.3). Returns
+// milliseconds, 0 when absent or unparseable, capped to 300 s (callers still
+// enforce the monotonic refill deadline and never extend it).
 int64_t retryAfterMs(const std::string& value) {
     if (value.empty()) return 0;
     const int64_t seconds = parseLength(value);
-    if (seconds <= 0) return 0;
-    const int64_t capped = seconds > 300 ? 300 : seconds;
+    if (seconds > 0) {
+        const int64_t capped = seconds > 300 ? 300 : seconds;
+        return capped * 1000LL;
+    }
+    const time_t target = curl_getdate(value.c_str(), nullptr);
+    if (target == static_cast<time_t>(-1)) return 0;
+    const time_t now = std::time(nullptr);
+    if (target <= now) return 0;
+    const int64_t delta = static_cast<int64_t>(target - now);
+    const int64_t capped = delta > 300 ? 300 : delta;
     return capped * 1000LL;
 }
 
@@ -231,7 +241,12 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
         while (!v.empty() && v.front() == ' ') v.erase(v.begin());
         return v;
     };
-    if (low.rfind("content-range:", 0) == 0) hs->contentRange = value("content-range:");
+    if (low.rfind("content-range:", 0) == 0) {
+        const auto cr = value("content-range:");
+        if (hs->contentRangeSeen && hs->contentRange != cr) hs->conflictingContentRange = true;
+        hs->contentRangeSeen = true;
+        hs->contentRange = cr;
+    }
     else if (low.rfind("etag:", 0) == 0) {
         const auto tag = value("etag:");
         if (hs->etagSeen && hs->etag != tag) hs->conflictingEtag = true;
@@ -239,7 +254,11 @@ size_t headerCb(char* p, size_t n, size_t m, void* u) {
         hs->etag = tag;
     }
     else if (low.rfind("last-modified:", 0) == 0) hs->lastModified = value("last-modified:");
-    else if (low.rfind("content-encoding:", 0) == 0) hs->contentEncoding = value("content-encoding:");
+    else if (low.rfind("content-encoding:", 0) == 0) {
+        const auto enc = value("content-encoding:");
+        if (!identityContentEncoding(enc)) hs->nonIdentityEncodingSeen = true;
+        hs->contentEncoding = enc;
+    }
     else if (low.rfind("retry-after:", 0) == 0) hs->retryAfter = value("retry-after:");
     else if (low.rfind("content-length:", 0) == 0) hs->contentLength = parseLength(value("content-length:"));
     return n * m;
@@ -1240,6 +1259,26 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         return failTerminal("HTTP " + std::to_string(http) + " for range " +
                                             std::to_string(start) + "-" + std::to_string(end));
                     }
+                    // Refuse conflicting duplicate Content-Range headers (F097).
+                    if (meta.conflictingContentRange) {
+                        const std::string message = "conflicting Content-Range headers";
+                        if (auxiliary) return auxPark(206, message);
+                        return failTerminal(message);
+                    }
+                    // Any non-identity Content-Encoding header (even followed by
+                    // "identity") means the bytes are encoded, never raw media (F099).
+                    if (meta.nonIdentityEncodingSeen ||
+                        !identityContentEncoding(meta.contentEncoding)) {
+                        return failTerminal(
+                            im->hasGrant
+                                ? "STRICT_GRANT_ENCODING_MISMATCH: Content-Encoding is not "
+                                  "identity"
+                                : "unsupported Content-Encoding \"" +
+                                      shortField(meta.contentEncoding.empty()
+                                                     ? std::string("non-identity")
+                                                     : meta.contentEncoding) +
+                                      "\": is not identity");
+                    }
                     // Validate the returned range against the request: a server
                     // that lies about offsets would silently corrupt playback.
                     const RangeInfo info = parseContentRange(meta.contentRange);
@@ -1432,10 +1471,27 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         error = im->lastError;
                         return AVERROR(EIO);
                     }
-                    if (!checkValidator(meta.lastModified, im->lastModified, "Last-Modified")) {
+                    // A late validator appearing after an unvalidated read cannot
+                    // certify continuity with the earlier bytes (F004).
+                    if (im->pinned && im->etag.empty() && !meta.etag.empty()) {
+                        im->lastError =
+                            "resource changed mid-stream: ETag appeared after unvalidated read";
                         if (auxiliary) return markTerminal(im->lastError);
                         error = im->lastError;
                         return AVERROR(EIO);
+                    }
+                    // When a strong ETag is already pinned and matched this
+                    // response, an absent Last-Modified from a cache hit is safe
+                    // (F115); a *different* Last-Modified still fails.
+                    const bool strongEtagMatched =
+                        strongValidator(im->etag) && meta.etag == im->etag;
+                    if (!(strongEtagMatched && meta.lastModified.empty())) {
+                        if (!checkValidator(meta.lastModified, im->lastModified,
+                                            "Last-Modified")) {
+                            if (auxiliary) return markTerminal(im->lastError);
+                            error = im->lastError;
+                            return AVERROR(EIO);
+                        }
                     }
 
                     if (!auxiliary) {

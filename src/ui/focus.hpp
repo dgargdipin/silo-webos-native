@@ -40,11 +40,11 @@ struct FocusPose {
     float shadowOffsetPx = 0.0f;
 };
 
-// Eased focus transform, 120 ms cubic-out. Poses are sampled per frame;
-// layout rects are never modified.
+// Eased focus transform, 220 ms Apple TV-style spring settle. Poses are sampled
+// per frame; layout rects are never modified.
 class FocusAnimator {
 public:
-    static constexpr std::chrono::milliseconds kDuration{120};
+    static constexpr std::chrono::milliseconds kDuration{220};
     void reset(std::string_view id);
     void retarget(std::string_view id, FrameTime now);
     FocusPose pose(std::string_view id, FrameTime now) const;

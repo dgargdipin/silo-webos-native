@@ -596,18 +596,17 @@ Element HomeScreen::marqueeElement() const {
     marquee.focusable = false;
     marquee.style.flow = Flow::Column;
     marquee.style.height = AxisSize{kMarqueeHeight};
-    marquee.style.padding = Insets{0, 0, 0, theme::largeText() ? 20 : 48};
+    marquee.style.padding = Insets{0, 0, 0, theme::largeText() ? 22 : 42};
     marquee.style.gap = 0;
     marquee.style.clipChildren = true;
 
-    // Technical connection state is a quiet, muted line separate from the
-    // editorial title/meta hierarchy (never competing with the hero copy).
     if (!model_.etherStatus.empty()) {
         Element status = label("home-ether-status", model_.etherStatus, 16, TextRole::Caption,
                                false, 1, 20);
         status.style.width = AxisSize{theme::kMarqueeContentWidth};
         status.style.text.color = theme::textMuted();
         status.style.text.hidden = model_.etherStatus.starts_with("Ether: loaded") ||
+                                   model_.etherStatus.starts_with("Ether: loading") ||
                                    model_.etherStatus.starts_with("Ether: not configured");
         marquee.children.push_back(std::move(status));
     }
@@ -628,54 +627,114 @@ Element HomeScreen::marqueeElement() const {
     spacer.id = std::string(kMarqueeEmptySpacerId);
     marquee.children.push_back(std::move(spacer));
 
-    Element tick;
-    tick.id = "home-marquee-tick";
-    tick.type = ElementType::Container;
-    tick.style.width = AxisSize{theme::kMarqueeTickWidth};
-    tick.style.height = AxisSize{theme::kMarqueeTickHeight};
-    tick.style.background = Rgb{160,202,240};
-    marquee.children.push_back(std::move(tick));
-
     const HomeCard* card = previewCard();
     const std::string eyebrow = card ? upperAscii(previewRowTitle()) : std::string();
     const std::string second = card ? cardSecondLine(*card) : std::string();
     const std::string meta = card ? marqueeMeta(*card, second) : std::string();
 
+    if (card) {
+        Element eyebrowRow;
+        eyebrowRow.id = "home-marquee-eyebrow-row";
+        eyebrowRow.style.flow = Flow::Row;
+        eyebrowRow.style.height = AxisSize{theme::typeScale(28)};
+        eyebrowRow.style.gap = 12;
+
+        Element tickWrap;
+        tickWrap.id = "home-marquee-tick-wrap";
+        tickWrap.style.flow = Flow::Column;
+        tickWrap.style.width = AxisSize{theme::kMarqueeTickWidth};
+        tickWrap.style.height = AxisSize{theme::typeScale(28)};
+        tickWrap.style.padding = Insets{0, (theme::typeScale(28) - theme::kMarqueeTickHeight) / 2 + 1, 0, 0};
+        Element tick;
+        tick.id = "home-marquee-tick";
+        tick.type = ElementType::Container;
+        tick.style.width = AxisSize{theme::kMarqueeTickWidth};
+        tick.style.height = AxisSize{theme::kMarqueeTickHeight};
+        tick.style.radius = 2;
+        tick.style.background = theme::kAccent;
+        tickWrap.children.push_back(std::move(tick));
+        eyebrowRow.children.push_back(std::move(tickWrap));
+
+        Element eyebrowLabel = label("home-marquee-eyebrow", eyebrow,
+                                     17, TextRole::Caption, false, 1, 28);
+        eyebrowLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 17);
+        eyebrowLabel.style.text.letterSpacingPx = 2;
+        eyebrowLabel.style.text.color = Rgb{188, 206, 232};
+        eyebrowLabel.style.width = AxisSize{theme::kMarqueeContentWidth - 40};
+        eyebrowRow.children.push_back(std::move(eyebrowLabel));
+        marquee.children.push_back(std::move(eyebrowRow));
+    } else {
+        Element tick;
+        tick.id = "home-marquee-tick";
+        tick.type = ElementType::Container;
+        tick.style.width = AxisSize{0};
+        tick.style.height = AxisSize{0};
+        marquee.children.push_back(std::move(tick));
+        Element eyebrowLabel = label("home-marquee-eyebrow", {}, 15, TextRole::Caption, false, 1, 0);
+        marquee.children.push_back(std::move(eyebrowLabel));
+    }
+
     if (!card && rows_.empty()) {
-        auto welcome = label("home-welcome", "Your library", 72, TextRole::Title, false, 1, 94);
+        auto welcome = label("home-welcome", "Your library", 72, TextRole::Title, false, 1, 92);
+        welcome.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 72);
         marquee.children.push_back(std::move(welcome));
     }
-    Element eyebrowLabel = label("home-marquee-eyebrow", eyebrow,
-                                 theme::kMarqueeEyebrowSize, TextRole::Caption);
-    eyebrowLabel.style.text.color = Rgb{192,206,222};
-    eyebrowLabel.style.height = AxisSize{card ? theme::typeScale(38) : 0};
-    eyebrowLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
-    marquee.children.push_back(std::move(eyebrowLabel));
 
-    const bool longTitle = card && card->title.size() > (theme::largeText() ? 14 : 18);
+    const bool longTitle = card && card->title.size() > (theme::largeText() ? 14 : 20);
     Element title = label("home-marquee-title", card ? card->title : std::string(),
-                          longTitle ? 58 : theme::kMarqueeTitleSize, TextRole::Title,
+                          longTitle ? 54 : 76, TextRole::Title,
                           longTitle, longTitle ? 2 : 1);
-    title.style.height = AxisSize{card ? theme::typeScale(longTitle ? 140 : 108) : 0};
+    title.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold,
+                                            longTitle ? 54 : 76, longTitle, longTitle ? 2 : 1);
+    title.style.text.color = theme::kTextPrimary;
+    title.style.height = AxisSize{card ? theme::typeScale(longTitle ? 132 : 98) : 0};
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 
-    Element metaLabel =
-        label("home-marquee-meta", meta, theme::kMarqueeMetaSize, TextRole::Caption);
-    metaLabel.style.height = AxisSize{meta.empty() ? 0 : theme::typeScale(46)};
-    metaLabel.style.text.color = Rgb{210,212,219};
-    metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth};
-    marquee.children.push_back(std::move(metaLabel));
+    // Apple TV metadata row: subtle glass badge chips + crisp year/runtime/resume line
+    Element metaRow;
+    metaRow.id = "home-marquee-meta-row";
+    metaRow.style.flow = Flow::Row;
+    metaRow.style.gap = 10;
+    metaRow.style.height = AxisSize{meta.empty() ? 0 : theme::typeScale(40)};
+    metaRow.style.padding = Insets{0, 6, 0, 4};
+
+    if (card && !card->badge.empty()) {
+        Element chip;
+        chip.id = "home-marquee-badge-chip";
+        chip.type = ElementType::Label;
+        chip.text = upperAscii(card->badge);
+        chip.style.centered = true;
+        chip.style.width = AxisSize{std::max(54, int(card->badge.size()) * 11 + 22)};
+        chip.style.height = AxisSize{theme::typeScale(28)};
+        chip.style.radius = 6;
+        chip.style.background = Rgb{32, 35, 46};
+        chip.style.opacity = 210;
+        chip.style.borderColor = Rgb{255, 255, 255};
+        chip.style.borderAlpha = 52;
+        chip.style.borderWidth = 1;
+        chip.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 13);
+        chip.style.text.letterSpacingPx = 1;
+        chip.style.text.color = Rgb{236, 240, 248};
+        metaRow.children.push_back(std::move(chip));
+    }
+
+    Element metaLabel = label("home-marquee-meta", meta, 19, TextRole::Caption, false, 1, 30);
+    metaLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 19);
+    metaLabel.style.text.color = Rgb{210, 214, 224};
+    metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth - (card && !card->badge.empty() ? 100 : 0)};
+    metaRow.children.push_back(std::move(metaLabel));
+    marquee.children.push_back(std::move(metaRow));
 
     const std::string synopsis =
         card ? card->overview
              : (rows_.empty() ? std::string(strings::kHomeEmpty) : std::string());
     Element synopsisLabel = label("home-marquee-synopsis", synopsis,
-                                  theme::kMarqueeSynopsisSize, TextRole::Body, true, 2,
-                                  theme::kMarqueeSynopsisSize * 2 + 8);
-    synopsisLabel.style.text.color = Rgb{192,194,204};
-    synopsisLabel.style.height = AxisSize{synopsis.empty() ? 0 : theme::typeScale(64)};
-    synopsisLabel.style.width = AxisSize{theme::kMarqueeSynopsisMaxWidth};
+                                  21, TextRole::Body, true, 2, 58);
+    synopsisLabel.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 21, true, 2);
+    synopsisLabel.style.text.color = Rgb{188, 193, 206};
+    synopsisLabel.style.height = AxisSize{synopsis.empty() ? 0 : theme::typeScale(60)};
+    synopsisLabel.style.width = AxisSize{740};
     marquee.children.push_back(std::move(synopsisLabel));
     return marquee;
 }
@@ -698,16 +757,34 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     slot.style.gap = 0;
     slot.style.background = theme::surfaceRaised();
     slot.style.decoration = Decoration::Cover;
-    slot.style.artwork = row.thumbnail ? (card.stillUrl.empty() ? card.backdropUrl : card.stillUrl)
-                                       : card.posterUrl;
+    slot.style.artwork = row.thumbnail
+                             ? (!card.stillUrl.empty()
+                                    ? card.stillUrl
+                                    : (!card.backdropUrl.empty() ? card.backdropUrl : card.posterUrl))
+                             : card.posterUrl;
     // The title is already drawn once in the caption below; a no-art card must
     // not repeat it over the empty poster-surface placeholder.
     slot.style.text = theme::roleStyle(TextRole::Caption, theme::kTextCaption);
     slot.style.text.hidden = true;
 
     if (!card.badge.empty()) {
-        Element badge = label(id + "-badge", card.badge, 18, TextRole::Caption);
-        slot.children.push_back(std::move(badge));
+        Element badgeRow;
+        badgeRow.id = id + "-badge-wrap";
+        badgeRow.style.padding = Insets{0, 10, 0, 0};
+        badgeRow.style.height = AxisSize{34};
+        Element badge = label(id + "-badge", upperAscii(card.badge), 13, TextRole::Caption, false, 1, 24);
+        badge.style.centered = true;
+        badge.style.width = AxisSize{std::min(width - 20, std::max(48, int(card.badge.size()) * 9 + 18))};
+        badge.style.radius = 6;
+        badge.style.background = Rgb{14, 16, 22};
+        badge.style.opacity = 210;
+        badge.style.borderColor = Rgb{255, 255, 255};
+        badge.style.borderAlpha = 44;
+        badge.style.borderWidth = 1;
+        badge.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 13);
+        badge.style.text.color = Rgb{240, 243, 250};
+        badgeRow.children.push_back(std::move(badge));
+        slot.children.push_back(std::move(badgeRow));
     }
     if (card.progressFraction) {
         Element spacer;
@@ -715,12 +792,24 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
         slot.children.push_back(std::move(spacer));
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
         const int usable = std::max(0, width - 2 * kProgressInsetX);
+        // Subtle dark capsule track + crisp warm-white filled progress pill
+        Element track;
+        track.id = id + "-progress-track";
+        track.style.width = AxisSize{usable};
+        track.style.height = AxisSize{theme::kHomeProgressHeight};
+        track.style.radius = theme::kHomeProgressHeight / 2;
+        track.style.background = Rgb{255, 255, 255};
+        track.style.opacity = 72;
+        track.style.flow = Flow::Row;
         Element bar;
         bar.id = id + "-progress";
-        bar.style.width = AxisSize{static_cast<int>(std::lround(fraction * usable))};
+        const int barWidth = static_cast<int>(std::lround(fraction * usable));
+        bar.style.width = AxisSize{fraction > 0.0f ? std::max(4, barWidth) : 0};
         bar.style.height = AxisSize{theme::kHomeProgressHeight};
+        bar.style.radius = theme::kHomeProgressHeight / 2;
         bar.style.background = theme::progress();
-        slot.children.push_back(std::move(bar));
+        track.children.push_back(std::move(bar));
+        slot.children.push_back(std::move(track));
     }
 
     Element column;
@@ -737,12 +826,16 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     caption.style.height = AxisSize{captionHeight()};
     caption.style.padding = Insets{0, theme::kHomeCaptionGap, 0, 0};
     caption.style.gap = theme::kHomeCaptionLineGap;
-    caption.children.push_back(
-        label(id + "-title", card.title, theme::kHomeCaptionTitleSize, TextRole::Caption));
+    Element capTitle = label(id + "-title", card.title, 21, TextRole::Caption, false, 1,
+                             theme::kHomeCaptionTitleSize);
+    capTitle.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
+    capTitle.style.text.color = theme::kTextPrimary;
+    caption.children.push_back(std::move(capTitle));
     const std::string second = cardSecondLine(card);
     if (!second.empty()) {
-        Element sub =
-            label(id + "-subtitle", second, theme::kHomeCaptionSubtitleSize, TextRole::Caption);
+        Element sub = label(id + "-subtitle", second, 17, TextRole::Caption, false, 1,
+                            theme::kHomeCaptionSubtitleSize);
+        sub.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Regular, 17);
         sub.style.text.color = theme::textMuted();
         caption.children.push_back(std::move(sub));
     }
@@ -790,9 +883,11 @@ void HomeScreen::build() {
         add.style.width = AxisSize{theme::largeText() ? 304 : 260};
         add.style.centered = true;
         add.style.decoration = Decoration::Action;
+        add.style.icon = IconKind::Plus;
+        add.style.iconSize = 22;
         add.style.height = AxisSize{64};
         add.style.background = theme::surfaceRaised();
-        add.style.text = theme::roleStyle(TextRole::Control, 26);
+        add.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         rows.children.push_back(std::move(add));
         graph_.landingOrder.push_back(std::string(kAddCardId));
     } else {
@@ -813,8 +908,19 @@ void HomeScreen::build() {
         rowBox.style.gap = theme::kHomeHeaderGap;
         rowBox.style.height = AxisSize{rowHeightFor(row)};
 
-        Element title = label(titleId(focusedRow), row.title, theme::kHomeHeaderHeight,
-                              TextRole::Heading);
+        Element title = label(titleId(focusedRow), row.title, 28,
+                              TextRole::Heading, false, 1, theme::kHomeHeaderHeight);
+        title.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 28);
+        title.style.text.color = theme::kTextPrimary;
+        if (row.kind == HomeRowKind::ContinueWatching) {
+            title.style.icon = IconKind::Play;
+            title.style.iconSize = 20;
+            title.style.iconColor = Rgb{240, 242, 248};
+        } else if (row.kind == HomeRowKind::Ether || row.kind == HomeRowKind::RecentlyAdded) {
+            title.style.icon = IconKind::Film;
+            title.style.iconSize = 20;
+            title.style.iconColor = Rgb{188, 196, 212};
+        }
         rowBox.children.push_back(std::move(title));
 
         Element strip;
@@ -845,8 +951,11 @@ void HomeScreen::build() {
             peek.style.flow = Flow::Column;
             peek.style.height = AxisSize{rowHeightFor(rows_[r])};
             peek.style.gap = theme::kHomeHeaderGap;
-            peek.children.push_back(
-                label(titleId(r), rows_[r].title, theme::kHomeHeaderHeight, TextRole::Heading));
+            Element peekTitle = label(titleId(r), rows_[r].title, 26,
+                                        TextRole::Heading, false, 1, theme::kHomeHeaderHeight);
+            peekTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 26);
+            peekTitle.style.text.color = Rgb{225, 228, 236};
+            peek.children.push_back(std::move(peekTitle));
             Element preview;
             preview.id = cardsId(r) + "-peek";
             preview.style.flow = Flow::Row;
@@ -905,7 +1014,25 @@ HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
             if (focusAdd_) return {Result::Kind::AddSource, {}};
             const HomeCard* card = focusedCard();
             if (!card || card->id.empty()) return {};
-            return {Result::Kind::Open, card->id};
+            const bool isCw = focusedRowIndex_ >= 0 &&
+                              focusedRowIndex_ < static_cast<int>(rows_.size()) &&
+                              (rows_[focusedRowIndex_].kind == HomeRowKind::ContinueWatching ||
+                               rows_[focusedRowIndex_].sectionId == "home.continue" ||
+                               rows_[focusedRowIndex_].sectionId == "continue_watching" ||
+                               rows_[focusedRowIndex_].title == "Continue Watching");
+            return {Result::Kind::Open, card->id, card->title, isCw};
+        }
+        case RemoteKey::LongPress: {
+            if (focusAdd_) return {};
+            const HomeCard* card = focusedCard();
+            if (!card || card->id.empty()) return {};
+            const bool isCw = focusedRowIndex_ >= 0 &&
+                              focusedRowIndex_ < static_cast<int>(rows_.size()) &&
+                              (rows_[focusedRowIndex_].kind == HomeRowKind::ContinueWatching ||
+                               rows_[focusedRowIndex_].sectionId == "home.continue" ||
+                               rows_[focusedRowIndex_].sectionId == "continue_watching" ||
+                               rows_[focusedRowIndex_].title == "Continue Watching");
+            return {Result::Kind::ContextMenu, card->id, card->title, isCw};
         }
         case RemoteKey::Back:
             return {Result::Kind::Back, {}};

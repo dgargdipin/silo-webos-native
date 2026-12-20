@@ -54,6 +54,11 @@ PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& 
     return box;
 }
 
+FontWeight resolvedTextWeight(const Element& e) {
+    const TextStyle& ts = e.style.text;
+    return ts.weightExplicit ? ts.weight : theme::roleDefaultWeight(ts.role);
+}
+
 int resolvedTextPx(const Element& e) {
     const TextStyle& ts = e.style.text;
     int base = ts.basePx;
@@ -269,21 +274,44 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                       Rect box, Rect clip, Rgb color) {
     if (e.text.empty() || e.style.text.hidden) return true;
     const int px = resolvedTextPx(e);
+    const FontWeight weight = resolvedTextWeight(e);
     const TextStyle& ts = e.style.text;
-    const int pad = e.focusable && box.w > 220 && !e.style.centered ? 22 : kTextInset;
-    const int maxWidth = std::max(0, box.w - 2*pad);
-    int x = box.x + pad;
+    const int spacing = ts.letterSpacingPx;
+    const bool hasIcon = e.style.icon != IconKind::None;
+    const int iconSize = hasIcon ? (e.style.iconSize > 0 ? e.style.iconSize : std::min(26, box.h - 18)) : 0;
+    const int iconGap = (hasIcon && !e.focusable) ? 14 : 10;
+    const int iconReserve = hasIcon ? iconSize + iconGap : 0;
+    const int pad = e.focusable && box.w > 220 && !e.style.centered ? 24 : kTextInset;
+    const int maxWidth = std::max(0, box.w - 2 * pad - iconReserve);
+    const auto measureLine = [&](std::string_view line) {
+        int w = 0;
+        std::size_t at = 0;
+        char32_t prev = 0;
+        while (at < line.size()) {
+            const char32_t cp = nextUtf8(line, at);
+            if (prev != 0) w += engine.kerning(prev, cp, px, weight) + spacing;
+            w += engine.glyphAdvance(cp, px, weight);
+            prev = cp;
+        }
+        return w;
+    };
+    int x = box.x + pad + (hasIcon && !e.style.centered ? iconReserve : 0);
     if (e.style.centered) {
-        const int length = measureTextWidth(engine, e.text, px);
-        x += std::max(0, (maxWidth-length)/2);
+        const int length = measureLine(e.text) + iconReserve;
+        x = box.x + std::max(kTextInset, (box.w - length) / 2) + iconReserve;
+    } else if (e.style.alignRight) {
+        const int length = measureLine(e.text);
+        x = box.x + std::max(pad, box.w - pad - length);
     }
-    const TextMetrics m = engine.metrics(px);
+    const TextMetrics m = engine.metrics(px, weight);
     const auto pushLine = [&](std::string_view line, int baseline) {
         int penX = x;
         std::size_t at = 0;
+        char32_t prev = 0;
         while (at < line.size()) {
             const char32_t cp = nextUtf8(line, at);
-            const GlyphCell* cell = engine.glyph(cp, px);
+            if (prev != 0) penX += engine.kerning(prev, cp, px, weight) + spacing;
+            const GlyphCell* cell = engine.glyph(cp, px, weight);
             if (cell == nullptr) return false;
             if (cell->w > 0 && cell->h > 0) {
                 const Rect dest{penX + cell->bearingX, baseline - cell->bearingY, cell->w,
@@ -294,6 +322,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                                               color});
             }
             penX += cell->advance;
+            prev = cp;
         }
         return true;
     };
@@ -308,23 +337,18 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
         }
         return true;
     }
-    // Non-wrapped labels (the common case) are laid out directly from the
-    // source bytes without building temporary strings or per-frame vectors, so
-    // a warm frame performs no heap allocation for text layout.
     std::string_view content = e.text;
-    // Scroll a long editable line with its caret. Keep the underlying value
-    // intact for edits and leave room for a couple of following characters.
     if (e.id == "text-entry-value") {
         const auto caret = content.rfind('|');
         if (caret != content.npos) {
             auto start = caret;
-            int available = maxWidth - engine.glyphAdvance('|', px);
+            int available = maxWidth - engine.glyphAdvance('|', px, weight);
             if (caret + 1 < content.size()) available -= 2 * px;
             while (start > 0) {
                 auto previous = start - 1;
                 while (previous && (content[previous] & 0xc0) == 0x80) --previous;
                 auto offset = previous;
-                available -= engine.glyphAdvance(nextUtf8(content, offset), px);
+                available -= engine.glyphAdvance(nextUtf8(content, offset), px, weight);
                 if (available < 0) break;
                 start = previous;
             }
@@ -337,7 +361,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     if (ts.maxLines > 0 && lineCount > ts.maxLines) lineCount = ts.maxLines;
     const int y = textOriginY(box.y, box.h, m.lineHeight, lineCount);
     const int ellipsisWidth =
-        ts.ellipsis && maxWidth > 0 ? engine.glyphAdvance(0x2026, px) : 0;
+        ts.ellipsis && maxWidth > 0 ? engine.glyphAdvance(0x2026, px, weight) : 0;
     std::size_t lineStart = 0;
     int lineIndex = 0;
     while (lineStart <= content.size() && lineIndex < lineCount) {
@@ -347,23 +371,24 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
         const bool moreAfterLine = lineEnd < content.size();
         const bool forcedTruncated =
             ts.ellipsis && maxWidth > 0 && lineIndex + 1 == ts.maxLines && moreAfterLine;
-        // Find the displayed prefix. If measurement overflows (or the label
-        // truncates remaining lines), reserve room for U+2026.
         std::size_t prefixEnd = lineStart;
         int width = 0;
         bool overflow = false;
         {
             std::size_t at = lineStart;
+            char32_t prev = 0;
             while (at < lineEnd) {
                 const std::size_t before = at;
                 const char32_t cp = nextUtf8(content.substr(0, lineEnd), at);
-                const int advance = engine.glyphAdvance(cp, px);
+                const int advance = engine.glyphAdvance(cp, px, weight) +
+                                    (prev != 0 ? engine.kerning(prev, cp, px, weight) + spacing : 0);
                 if (maxWidth > 0 && width + advance > maxWidth) {
                     overflow = true;
                     break;
                 }
                 width += advance;
                 prefixEnd = at;
+                prev = cp;
                 (void)before;
             }
         }
@@ -375,35 +400,29 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
             int budget = maxWidth - ellipsisWidth;
             int used = 0;
             std::size_t at = lineStart;
+            char32_t prev = 0;
             while (at < lineEnd) {
                 const std::size_t before = at;
                 const char32_t cp = nextUtf8(content.substr(0, lineEnd), at);
-                const int advance = engine.glyphAdvance(cp, px);
+                const int advance = engine.glyphAdvance(cp, px, weight) +
+                                    (prev != 0 ? engine.kerning(prev, cp, px, weight) + spacing : 0);
                 if (used + advance > budget) {
                     at = before;
                     break;
                 }
                 used += advance;
                 prefixEnd = at;
+                prev = cp;
             }
         } else if (overflow) {
-            // No room even for the ellipsis: draw nothing on this line.
             prefixEnd = lineStart;
         }
         const int baseline = y + lineIndex * m.lineHeight + m.ascent;
         if (!pushLine(content.substr(lineStart, prefixEnd - lineStart), baseline)) return false;
         if (addEllipsis) {
-            const GlyphCell* ellipsis = engine.glyph(0x2026, px);
+            const GlyphCell* ellipsis = engine.glyph(0x2026, px, weight);
             if (ellipsis == nullptr) return false;
-            const int penX = x + std::min(width, maxWidth - ellipsisWidth);
-            // Recompute pen position of the fitted prefix to place the ellipsis.
-            int pen = x;
-            std::size_t at = lineStart;
-            while (at < prefixEnd) {
-                const char32_t cp = nextUtf8(content.substr(0, prefixEnd), at);
-                pen += engine.glyphAdvance(cp, px);
-            }
-            (void)penX;
+            int pen = x + measureLine(content.substr(lineStart, prefixEnd - lineStart));
             if (ellipsis->w > 0 && ellipsis->h > 0) {
                 const Rect dest{pen + ellipsis->bearingX, baseline - ellipsis->bearingY,
                                 ellipsis->w, ellipsis->h};
@@ -528,39 +547,164 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             ? context.artwork(e.style.artwork, hero) : nullptr;
     };
     const auto tint = [&] {
-        constexpr Rgb palette[] = {{62,101,127},{126,81,75},{62,105,98},{112,89,133},
-                                   {78,87,135},{138,110,82},{64,96,116}};
+        constexpr Rgb palette[] = {{44, 78, 108}, {104, 58, 56}, {42, 86, 82}, {88, 66, 114},
+                                   {56, 68, 116}, {116, 86, 60}, {48, 76, 98}};
         uint32_t hash = 2166136261u;
-        for (unsigned char c : e.text) hash = (hash ^ c)*16777619u;
+        for (unsigned char c : e.text) hash = (hash ^ c) * 16777619u;
         return palette[hash % std::size(palette)];
     };
+    bool isFocused = false;
     if (kind == Decoration::Hero && !theme::highContrast()) {
-        rectangles_.push_back({{0,0,theme::kCanvasWidth,790},tint(),0,kind,art(true)});
+        PaintRect hero;
+        hero.rect = {0, 0, theme::kCanvasWidth, 820};
+        hero.color = tint();
+        hero.decoration = Decoration::Hero;
+        hero.image = art(true);
+        rectangles_.push_back(std::move(hero));
+    } else if (kind == Decoration::Scrim) {
+        const Rect fill = intersect(box, clip);
+        if (fill.w <= 0 || fill.h <= 0) return;
+        PaintRect cmd;
+        cmd.rect = fill;
+        cmd.color = e.style.background.value_or(Rgb{0, 0, 0});
+        cmd.alpha = e.style.opacity;
+        cmd.color2 = e.style.background2.value_or(Rgb{11, 12, 16});
+        cmd.alpha2 = e.style.opacity2;
+        cmd.gradient = e.style.gradient == GradientDir::None ? GradientDir::Vertical : e.style.gradient;
+        cmd.radius = e.style.radius >= 0 ? e.style.radius : 0;
+        rectangles_.push_back(std::move(cmd));
     } else if (kind == Decoration::Cover) {
-        const auto posed = poseOf(e,context.focusedId,poseFor);
-        box = intersect(posed.box,clip);
+        const auto posed = poseOf(e, context.focusedId, poseFor);
+        isFocused = posed.focused;
+        box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
-        const int radius = box.w > 240 ? 23 : 16;
-        if (posed.focused && theme::highContrast())
-            rectangles_.push_back({{box.x-6,box.y-6,box.w+12,box.h+12},theme::buttonFocused(),radius+6});
-        rectangles_.push_back({box,tint(),radius,kind,art(false),posed.focused ? 4 : 0,posed.box.h});
+        const int radius = e.style.radius >= 0 ? e.style.radius : (box.w > 240 ? 18 : 14);
+        PaintRect cmd;
+        cmd.rect = box;
+        cmd.color = tint();
+        cmd.radius = radius;
+        cmd.decoration = Decoration::Cover;
+        cmd.image = art(false);
+        cmd.stroke = posed.focused ? 3 : 0;
+        cmd.fullHeight = posed.box.h;
+        // Subtle inner glass hairline at rest; elevated ambient shadow on focus.
+        if (posed.focused && theme::highContrast()) {
+            PaintRect ring;
+            ring.rect = {box.x - 6, box.y - 6, box.w + 12, box.h + 12};
+            ring.color = theme::buttonFocused();
+            ring.radius = radius + 6;
+            rectangles_.push_back(std::move(ring));
+        } else if (posed.focused) {
+            cmd.shadowSize = 26.0f;
+            cmd.shadowAlpha = 185;
+            cmd.shadowOffsetY = 14.0f;
+        } else {
+            // Skip per-card shadow overdraw on unfocused cards for locked 60fps on LG TV.
+            cmd.borderColor = Rgb{255, 255, 255};
+            cmd.borderAlpha = 26;
+            cmd.borderWidth = 1.0f;
+        }
+        rectangles_.push_back(std::move(cmd));
     } else if (e.focusable) {
         const PosedBox posed = poseOf(e, context.focusedId, poseFor);
+        isFocused = posed.focused;
         box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
         const bool tab = kind == Decoration::Tab;
-        const bool capsule = tab || kind == Decoration::Action;
-        const int radius = capsule ? box.h/2 : std::min(16,box.h/3);
-        background = posed.focused ? theme::topBarFocused() :
-                     e.style.background.value_or(theme::surfaceRaised());
+        const bool circle = kind == Decoration::Circle;
+        const bool capsule = tab || kind == Decoration::Action || circle;
+        const int radius = e.style.radius >= 0
+                               ? e.style.radius
+                               : (capsule ? box.h / 2 : std::min(14, box.h / 3));
+        background = posed.focused ? theme::topBarFocused()
+                                   : e.style.background.value_or(theme::surfaceRaised());
         if (posed.focused) textColor = theme::kTextOnLight;
-        if (!tab || posed.focused || background != theme::topBarRest())
-            rectangles_.push_back({box,background,radius});
+        const bool drawFill = !tab || posed.focused || background != theme::topBarRest();
+        if (drawFill) {
+            PaintRect cmd;
+            cmd.rect = box;
+            cmd.color = background;
+            cmd.alpha = posed.focused ? 255 : e.style.opacity;
+            cmd.radius = radius;
+            if (e.style.gradient != GradientDir::None && e.style.background2 && !posed.focused) {
+                cmd.color2 = *e.style.background2;
+                cmd.alpha2 = e.style.opacity2;
+                cmd.gradient = e.style.gradient;
+            }
+            if (posed.focused) {
+                cmd.shadowSize = 18.0f;
+                cmd.shadowAlpha = 140;
+                cmd.shadowOffsetY = 8.0f;
+                cmd.borderColor = Rgb{255, 255, 255};
+                cmd.borderAlpha = theme::highContrast() ? 255 : 0;
+                cmd.borderWidth = theme::highContrast() ? 3.0f : 0.0f;
+            } else if (e.style.borderAlpha > 0) {
+                cmd.borderColor = e.style.borderColor.value_or(Rgb{255, 255, 255});
+                cmd.borderAlpha = e.style.borderAlpha;
+                cmd.borderWidth = float(std::max(1, e.style.borderWidth));
+            } else {
+                cmd.borderColor = Rgb{255, 255, 255};
+                cmd.borderAlpha = 22;
+                cmd.borderWidth = 1.0f;
+            }
+            rectangles_.push_back(std::move(cmd));
+        }
     } else if (e.style.background && kind != Decoration::Navigation) {
         const Rect fill = intersect(box, clip);
         if (fill.w <= 0 || fill.h <= 0) return;
-        rectangles_.push_back({fill,*e.style.background,kind == Decoration::Panel ? 28 : 0});
+        const bool isPanel = kind == Decoration::Panel || kind == Decoration::Glass;
+        PaintRect cmd;
+        cmd.rect = fill;
+        cmd.color = *e.style.background;
+        cmd.alpha = e.style.opacity;
+        cmd.radius = e.style.radius >= 0 ? e.style.radius
+                     : (kind == Decoration::Panel ? 26 : (kind == Decoration::Glass ? 20 : 0));
+        if (e.style.gradient != GradientDir::None && e.style.background2) {
+            cmd.color2 = *e.style.background2;
+            cmd.alpha2 = e.style.opacity2;
+            cmd.gradient = e.style.gradient;
+        }
+        if (isPanel) {
+            cmd.shadowSize = 30.0f;
+            cmd.shadowAlpha = 165;
+            cmd.shadowOffsetY = 14.0f;
+            cmd.borderColor = e.style.borderColor.value_or(Rgb{255, 255, 255});
+            cmd.borderAlpha = e.style.borderAlpha > 0 ? e.style.borderAlpha : 30;
+            cmd.borderWidth = e.style.borderWidth > 0 ? float(e.style.borderWidth) : 1.0f;
+        } else if (e.style.borderAlpha > 0) {
+            cmd.borderColor = e.style.borderColor.value_or(Rgb{255, 255, 255});
+            cmd.borderAlpha = e.style.borderAlpha;
+            cmd.borderWidth = float(std::max(1, e.style.borderWidth));
+        }
+        rectangles_.push_back(std::move(cmd));
         background = *e.style.background;
+    }
+
+    // Optional resolution-independent SDF vector icon
+    if (e.style.icon != IconKind::None) {
+        const int sz = e.style.iconSize > 0
+                           ? e.style.iconSize
+                           : std::max(14, std::min(28, std::min(box.w, box.h) - 16));
+        const bool hasText = !e.text.empty() && !e.style.text.hidden;
+        int ix = box.x + (box.w - sz) / 2;
+        int iy = box.y + (box.h - sz) / 2;
+        if (hasText && context.engine != nullptr && context.engine->ready()) {
+            const int px = resolvedTextPx(e);
+            const FontWeight w = resolvedTextWeight(e);
+            const int textW = context.engine->measureUtf8(e.text, px, w).width;
+            if (e.style.centered) {
+                ix = box.x + std::max(kTextInset, (box.w - (sz + 10 + textW)) / 2);
+            } else {
+                ix = box.x + (e.focusable && box.w > 220 ? 24 : (e.focusable ? 12 : kTextInset));
+            }
+        }
+        PaintRect ic;
+        ic.rect = {ix, iy, sz, sz};
+        ic.icon = e.style.icon;
+        ic.iconColor = isFocused ? theme::kTextOnLight
+                                 : e.style.iconColor.value_or(resolvedTextColor(e, textColor, background));
+        ic.iconAlpha = 255;
+        rectangles_.push_back(std::move(ic));
     }
 
     if (!e.text.empty() && !e.style.text.hidden) {

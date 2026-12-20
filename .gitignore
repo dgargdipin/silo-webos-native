@@ -16,3 +16,5 @@ tests/fixtures/dv-p81.mp4
 tests/fixtures/vp9-real.webm
 .pi/subagents/
 build-qa/
+
+/build-preview/

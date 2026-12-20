@@ -42,7 +42,8 @@ AudioTranscoder::~AudioTranscoder() {
 
 bool AudioTranscoder::active() const { return impl_ && impl_->ready; }
 
-bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, int channels) {
+bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, int channels,
+                           const std::vector<uint8_t>& extradata) {
     const AVCodec* decoder = avcodec_find_decoder_by_name(sourceCodecName.c_str());
     if (!decoder) { // e.g. FFmpeg 8 registers DTS decoder as "dca", codec name is "dts"
         if (const AVCodecDescriptor* d = avcodec_descriptor_get_by_name(sourceCodecName.c_str()))
@@ -53,17 +54,37 @@ bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, i
     impl_->dec = avcodec_alloc_context3(decoder);
     impl_->enc = avcodec_alloc_context3(encoder);
     if (!impl_->dec || !impl_->enc) return false;
-    if (avcodec_open2(impl_->dec, decoder, nullptr) < 0) { std::fprintf(stderr, "tc: decoder open failed\n"); return false; }
+    if (!extradata.empty()) {
+        impl_->dec->extradata =
+            static_cast<uint8_t*>(av_mallocz(extradata.size() + AV_INPUT_BUFFER_PADDING_SIZE));
+        if (!impl_->dec->extradata) return false;
+        std::memcpy(impl_->dec->extradata, extradata.data(), extradata.size());
+        impl_->dec->extradata_size = static_cast<int>(extradata.size());
+    }
+    if (sampleRate > 0) impl_->dec->sample_rate = sampleRate;
+    if (channels > 0) av_channel_layout_default(&impl_->dec->ch_layout, channels);
+    if (avcodec_open2(impl_->dec, decoder, nullptr) < 0) {
+        std::fprintf(stderr, "tc: decoder open failed for %s\n", sourceCodecName.c_str());
+        return false;
+    }
 
-    impl_->outRate = sampleRate > 0 ? sampleRate : 48000;
+    // AC3 only supports 32000, 44100, and 48000 Hz (same rule as Kodi).
+    impl_->outRate = (sampleRate == 32000 || sampleRate == 44100 || sampleRate == 48000)
+                         ? sampleRate
+                         : 48000;
+    const int outChannels = channels >= 6 ? 6 : (channels > 0 ? channels : 2);
     AVChannelLayout layout;
-    av_channel_layout_default(&layout, channels > 0 ? channels : 2);
+    av_channel_layout_default(&layout, outChannels);
     impl_->enc->sample_rate = impl_->outRate;
     impl_->enc->ch_layout = layout;
-    impl_->enc->bit_rate = 192000;
+    impl_->enc->bit_rate = outChannels > 2 ? 384000 : 192000;
     impl_->enc->time_base = AVRational{1, impl_->outRate};
     impl_->enc->sample_fmt = AV_SAMPLE_FMT_FLTP; // native ac3 is float-only
-    std::fprintf(stderr, "tc: enc pre-open nb=%d order=%d mask=%lu fmt=%d rate=%d br=%d\n", impl_->enc->ch_layout.nb_channels, (int)impl_->enc->ch_layout.order, (unsigned long)impl_->enc->ch_layout.u.mask, (int)impl_->enc->sample_fmt, impl_->outRate, impl_->enc->bit_rate);
+    std::fprintf(stderr, "tc: enc pre-open src=%s nb=%d order=%d mask=%lu fmt=%d rate=%d br=%lld\n",
+                 sourceCodecName.c_str(), impl_->enc->ch_layout.nb_channels,
+                 (int)impl_->enc->ch_layout.order, (unsigned long)impl_->enc->ch_layout.u.mask,
+                 (int)impl_->enc->sample_fmt, impl_->outRate,
+                 static_cast<long long>(impl_->enc->bit_rate));
     { int rc = avcodec_open2(impl_->enc, encoder, nullptr);
       if (rc < 0) { char b[128]; av_strerror(rc, b, sizeof(b));
         std::fprintf(stderr, "tc: encoder open failed rate=%d ch=%d fmt=%d: %s\n", impl_->outRate, impl_->enc->ch_layout.nb_channels, (int)impl_->enc->sample_fmt, b);
@@ -74,13 +95,27 @@ bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, i
     return true;
 }
 
+void AudioTranscoder::reset() {
+    if (!impl_) return;
+    if (impl_->dec) avcodec_flush_buffers(impl_->dec);
+    if (impl_->enc) avcodec_flush_buffers(impl_->enc);
+    if (impl_->swr) {
+        swr_free(&impl_->swr);
+        impl_->swr = nullptr;
+    }
+    impl_->acc.clear();
+    impl_->accPts = 0;
+    impl_->nextPts = 0;
+}
+
 bool AudioTranscoder::transcode(const Packet& in, std::vector<Packet>& out) {
     if (!active() || !in.data) return false;
     AVPacket* pkt = av_packet_alloc();
     if (!pkt) return false;
     pkt->data = (uint8_t*)in.data->data();
     pkt->size = (int)in.size();
-    pkt->pts = in.hasPts ? in.ptsNs * impl_->outRate / 1000000000LL : AV_NOPTS_VALUE;
+    const int64_t inPtsNs = in.hasPts ? in.ptsNs : (in.hasDts ? in.dtsNs : -1);
+    pkt->pts = inPtsNs >= 0 ? inPtsNs * impl_->outRate / 1000000000LL : AV_NOPTS_VALUE;
     pkt->dts = pkt->pts;
     if (avcodec_send_packet(impl_->dec, pkt) < 0) { av_packet_free(&pkt); return false; }
     av_packet_free(&pkt);

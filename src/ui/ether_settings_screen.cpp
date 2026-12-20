@@ -48,10 +48,21 @@ Element field(const std::string& id, std::string_view name, std::string value) {
     e.id = id;
     e.style.flow = Flow::Column;
     e.style.gap = 4;
+    e.style.height = AxisSize{88};
+    e.style.padding = Insets{20, 12, 20, 12};
+    e.style.radius = 16;
+    e.style.background = Rgb{24, 27, 36};
+    e.style.opacity = 225;
+    e.style.borderColor = Rgb{255, 255, 255};
+    e.style.borderAlpha = 28;
+    e.style.borderWidth = 1;
     e.focusable = true;
-    e.style.text = theme::roleStyle(TextRole::Control, 26);
-    e.children.push_back(label(id + "-label", std::string(name), 28, TextRole::Caption));
-    e.children.push_back(label(id + "-value", std::move(value), 36, TextRole::Body));
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 24);
+    Element lbl = label(id + "-label", std::string(name), 16, TextRole::Caption, false, 1, 22);
+    lbl.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 16);
+    lbl.style.text.color = theme::textMuted();
+    e.children.push_back(std::move(lbl));
+    e.children.push_back(label(id + "-value", std::move(value), 26, TextRole::Body, false, 1, 34));
     return e;
 }
 
@@ -61,9 +72,13 @@ Element actionButton(std::string_view id, std::string_view text) {
     e.id = std::string(id);
     e.text = std::string(text);
     e.focusable = true;
-    e.style.width = AxisSize{160};
+    e.style.centered = true;
+    e.style.decoration = Decoration::Action;
+    e.style.radius = 28;
+    e.style.background = Rgb{30, 34, 46};
+    e.style.width = AxisSize{172};
     e.style.height = AxisSize{56};
-    e.style.text = theme::roleStyle(TextRole::Control, 24);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
     return e;
 }
 
@@ -240,7 +255,8 @@ void EtherSettingsScreen::rebuild() {
     Element fields;
     fields.id = "ether-settings-fields";
     fields.style.flow = Flow::Column;
-    fields.style.gap = 12;
+    fields.style.height = AxisSize{192};
+    fields.style.gap = 16;
     const bool editing = area_ == Area::Editing;
     fields.children.push_back(
         field(kUrlId, "Server URL", shownValue(url_, editing && !editingToken_)));

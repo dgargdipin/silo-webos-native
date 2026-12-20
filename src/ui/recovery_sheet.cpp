@@ -30,8 +30,11 @@ Element button(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
+    e.style.centered = true;
+    e.style.radius = kButtonHeight / 2;
+    e.style.background = Rgb{30, 34, 46};
     e.style.height = AxisSize{kButtonHeight};
-    e.style.text = theme::roleStyle(TextRole::Control, 26);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
     return e;
 }
 
@@ -70,8 +73,10 @@ void RecoverySheet::build() {
     panel.style.gap = theme::kSpaceSm;
     panel.style.padding =
         Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
-    panel.style.background = theme::kSurfaceRaised;
-    panel.children.push_back(label(std::string(kTitleId), title_, 52, TextRole::Heading, true, 2));
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{20, 22, 30};
+    panel.style.radius = 28;
+    panel.children.push_back(label(std::string(kTitleId), title_, 40, TextRole::Heading, true, 2, 52));
     panel.children.push_back(label(std::string(kReasonId), reason_, 32, TextRole::Body, true, 3, 120));
     Element codeLabel = label(std::string(kReasonCodeId), reasonCode_, 22, TextRole::Caption);
     codeLabel.style.text.color = theme::textMuted();

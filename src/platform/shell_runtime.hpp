@@ -25,6 +25,7 @@
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
 #include "ui/exit_confirm.hpp"
+#include "ui/home_context_menu.hpp"
 #include "ui/ether_settings_screen.hpp"
 #include "ui/home_screen.hpp"
 #include "ui/search_screen.hpp"
@@ -161,6 +162,7 @@ public:
     // runtime hands the session to its catalogue worker; every request runs
     // off the frame thread and a configured session starts one Home request.
     void setEtherSession(ether::EtherSession session);
+    void setArtworkCacheDirectory(std::string dir);
     // Persists the owner's settings (and keeps profile scope current) without
     // the runtime touching the filesystem itself.
     void setEtherSettingsSink(std::function<void(const ether::EtherSettings&)> sink);
@@ -321,6 +323,14 @@ public:
     bool exitConfirmationPending() const { return exitConfirm_ != nullptr; }
     bool exitConfirmed() const { return exitConfirmed_; }
     bool exitRequested() const { return exitConfirm_ != nullptr || exitConfirmed_; }
+    // Off-frame Ether watched scrobble (POST /api/v2/watched/{id}).
+    void reportEtherWatched(const std::string& contentId);
+    // Series id resolution for per-series audio/subtitle preference sync and fallback.
+    std::string etherSeriesIdForItem(const std::string& itemId) const;
+    std::string etherDisplayTitleForItem(const std::string& itemId) const;
+    void reportEtherAudioPref(const std::string& seriesId, const std::string& language);
+    void reportEtherSubtitlePref(const std::string& seriesId, const std::string& language,
+                                 bool explicitOff);
     // Close coordinator wiring: stop accepting commands, cancel in-flight
     // network catalogue work, and report/join the catalogue worker.
     void stopAcceptingCommands();
@@ -338,6 +348,8 @@ public:
 private:
     std::string route_ = "home";
     std::unique_ptr<ui::ExitConfirm> exitConfirm_;
+    std::unique_ptr<ui::HomeContextMenu> homeContextMenu_;
+    bool etherDirectResumeFromHome_ = false;
     bool exitConfirmed_ = false;
     std::atomic<bool> closing_{false};
     std::string sourcesPath_;
@@ -393,12 +405,41 @@ private:
     std::string searchReturnBarFocusId_;
     mutable ui::Element chromeRoot_;
     mutable bool chromeValid_ = false;
+    // Fast-path cache for ShellRuntime::paintFrame: skips FreeType shaping,
+    // kerning, and word-wrap when the route tree, focus pose, artwork revision,
+    // and clear color are unchanged between frames.
+    RouteFrame cachedPaintFrame_;
+    std::uint64_t cachedPaintHash_ = 0;
+    std::uint32_t cachedPaintAge_ = 0;
+    bool hasCachedPaintFrame_ = false;
     // The catalogue Detail currently on screen and its fetch state.
     std::string etherDetailContentId_;
     ether::CatalogueState etherDetailState_ = ether::CatalogueState::Unconfigured;
     std::string etherDetailReasonCode_ = "unconfigured";
     std::string etherDetailReason_;
     std::uint64_t etherDetailRequestId_ = 0;
+    // TV series drill-down state on the Detail route:
+    //   level 0: series seasons (!etherSeriesSeason_)
+    //   level 1: season episodes (etherSeriesSeason_.has_value())
+    //   level 2: episode detail (!etherReturnSeriesId_.empty())
+    mutable std::string etherSeasonsRequestedId_;
+    std::optional<int> etherSeriesSeason_;
+    std::string etherSeriesSeasonTitle_;
+    mutable std::pair<std::string, int> etherEpisodesRequestedKey_{{}, -1};
+    std::string etherReturnSeriesId_;
+    std::string activeCollectionId_;
+    std::string activeCollectionTitle_;
+    std::string etherCollectionsError_;
+    std::string etherLibrariesError_;
+    std::optional<int> etherReturnSeriesSeason_;
+    std::string etherReturnSeriesSeasonTitle_;
+    mutable std::map<std::string, ether::SeriesChild> etherEpisodeMeta_;
+    mutable std::map<std::string, std::string> etherEpisodeSeriesId_;
+    // Live Ether catalog search state (GET /api/v2/catalog?q=...&limit=24).
+    std::string etherSearchQuery_;
+    std::uint64_t etherSearchRequestId_ = 0;
+    std::vector<ether::SeriesChild> etherSearchResults_;
+    void syncEtherSearch();
     // Ether direct-play grant resolution state (off-frame via CatalogueService).
     struct PendingEtherGrant {
         std::uint64_t requestId = 0;
@@ -469,7 +510,16 @@ private:
     void refreshCatalogueViews(ui::FrameTime now);
     std::string catalogueStatusText() const;
     bool isCatalogueItem(const std::string& itemId) const;
-    bool isRootRoute() const { return route_ == "home" || route_ == "sources"; }
+    bool isRootRoute() const {
+        return route_ == "home" || route_ == "libraries" || route_ == "collections" ||
+               route_ == "sources";
+    }
+    bool isShelfRootRoute() const {
+        return route_ == "home" || route_ == "libraries" || route_ == "collections";
+    }
+    ui::HomeModel librariesModel() const;
+    ui::HomeModel collectionsModel() const;
+    void refreshActiveShelf(ui::FrameTime now);
     std::string selectedTabId() const;
     ui::TopBarState topBarState() const;
     void ensureChrome() const;

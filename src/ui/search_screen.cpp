@@ -16,16 +16,17 @@ namespace {
 
 constexpr int kCharRowCount = 4;
 constexpr int kColumns = 10;
-constexpr int kKeyWidth = 64;
-constexpr int kKeyHeight = 56;
-constexpr int kKeyGap = 8;
-constexpr int kResultHeight = 64;
-constexpr int kRecentHeight = 56;
-constexpr int kActionSpaceWidth = 208;
-constexpr int kActionBackspaceWidth = 160;
-constexpr int kActionClearWidth = 144;
-constexpr int kActionResultsWidth = 144;
+constexpr int kKeyWidth = 66;
+constexpr int kKeyHeight = 58;
+constexpr int kKeyGap = 10;
+constexpr int kResultHeight = 66;
+constexpr int kRecentHeight = 58;
+// Exact width matching 10 keys + 9 gaps = 750 px so bottom action row aligns flush!
 constexpr int kBoardWidth = kColumns * kKeyWidth + (kColumns - 1) * kKeyGap;
+constexpr int kActionSpaceWidth = 222;
+constexpr int kActionBackspaceWidth = 178;
+constexpr int kActionClearWidth = 152;
+constexpr int kActionResultsWidth = 168; // 222+178+152+168+30 = 750 exact!
 constexpr int kListHeight =
     SearchScreen::kVisibleResults * kResultHeight + (SearchScreen::kVisibleResults - 1) * kKeyGap;
 
@@ -86,9 +87,13 @@ void appendUtf8(std::string& out, char32_t cp) {
     }
 }
 
+bool isSeparatorCp(char32_t cp) {
+    return cp == U'.' || cp == U'_' || cp == U'-' || cp == U'/';
+}
+
 bool isSpaceCp(char32_t cp) {
     return cp == U' ' || cp == U'\t' || cp == U'\n' || cp == U'\r' || cp == U'\f' ||
-           cp == U'\v' || cp == 0xA0;
+           cp == U'\v' || cp == 0xA0 || isSeparatorCp(cp);
 }
 
 // Case/diacritic folding for the Latin ranges the existing UTF-8 decoder can
@@ -310,7 +315,18 @@ SearchScreen::Result SearchScreen::handleKey(RemoteKey key, FrameTime now) {
                                         : key == RemoteKey::Down  ? Direction::Down
                                         : key == RemoteKey::Left  ? Direction::Left
                                                                   : Direction::Right;
-            focus_.move(root_, graph_, direction);
+            const std::string before = focus_.focusedId();
+            const bool moved = focus_.move(root_, graph_, direction);
+            if (!moved && (direction == Direction::Down || direction == Direction::Up) &&
+                before.rfind(kResultPrefix, 0) == 0) {
+                // Scroll the results window past the 8th item instead of clamping (F108).
+                const int slot = parseIdNumber(before, kResultPrefix);
+                const int pos = matchPositionForSlot(slot);
+                const int nextPos = pos + (direction == Direction::Down ? 1 : -1);
+                if (pos >= 0 && nextPos >= 0 && nextPos < static_cast<int>(matches_.size())) {
+                    rebuild(resultId(items_[matches_[nextPos].index].slot));
+                }
+            }
             return {};
         }
         case RemoteKey::Enter:
@@ -440,21 +456,46 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     root_.style.gap = theme::kSpaceXl;
     graph_ = FocusGraph{};
 
-    // Left: compact keyboard plus the permanent action keys.
+    // Left: sleek Apple TV frosted search bar + aligned rounded keycaps.
     Element left;
     left.id = "search-left";
     left.style.flow = Flow::Column;
-    left.style.gap = theme::kSpaceMd;
+    left.style.gap = 18;
     left.style.width = AxisSize{kBoardWidth};
-    left.children.push_back(label("search-title", std::string(strings::kTopBarSearch), 48, TextRole::Heading));
-    Element scopeLabel = label("search-scope", std::string(strings::kSearchScope), 20,
-                               TextRole::Caption, true, 2, 44);
+
+    Element heading = label("search-title", std::string(strings::kTopBarSearch), 52, TextRole::Title, false, 1, 60);
+    heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 52);
+    left.children.push_back(std::move(heading));
+
+    Element scopeLabel = label("search-scope", std::string(strings::kSearchScope), 18,
+                               TextRole::Caption, true, 2, 34);
+    scopeLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 18, true, 2);
     scopeLabel.style.text.color = theme::textMuted();
     left.children.push_back(std::move(scopeLabel));
-    left.children.push_back(label("search-query", entry_.labelText(), 44, TextRole::Heading));
+
+    Element queryBox;
+    queryBox.id = "search-query-box";
+    queryBox.style.flow = Flow::Row;
+    queryBox.style.height = AxisSize{72};
+    queryBox.style.padding = Insets{20, 0, 20, 0};
+    queryBox.style.decoration = Decoration::Glass;
+    queryBox.style.background = Rgb{24, 27, 36};
+    queryBox.style.opacity = 235;
+    queryBox.style.radius = 18;
+    queryBox.style.borderColor = Rgb{255, 255, 255};
+    queryBox.style.borderAlpha = 42;
+    queryBox.style.borderWidth = 1;
+    Element queryLabel = label("search-query", entry_.labelText(), 32, TextRole::Heading, false, 1, 72);
+    queryLabel.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 32);
+    queryLabel.style.icon = IconKind::Search;
+    queryLabel.style.iconSize = 24;
+    queryLabel.style.iconColor = Rgb{160, 170, 190};
+    queryBox.children.push_back(std::move(queryLabel));
+    left.children.push_back(std::move(queryBox));
+
     if (!error_.empty()) {
-        Element errorLabel = label("search-error", error_, 24, TextRole::Body);
-        errorLabel.style.text.color = theme::textMuted();
+        Element errorLabel = label("search-error", error_, 22, TextRole::Body);
+        errorLabel.style.text.color = theme::kDanger;
         left.children.push_back(std::move(errorLabel));
     }
 
@@ -481,9 +522,16 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
             key.id = id;
             key.text = std::string(1, c);
             key.focusable = true;
+            key.style.centered = true;
+            key.style.radius = 12;
+            key.style.background = Rgb{26, 29, 38};
+            key.style.opacity = 225;
+            key.style.borderColor = Rgb{255, 255, 255};
+            key.style.borderAlpha = 26;
+            key.style.borderWidth = 1;
             key.style.width = AxisSize{kKeyWidth};
             key.style.height = AxisSize{kKeyHeight};
-            key.style.text = theme::roleStyle(TextRole::Control, 24);
+            key.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
             row.children.push_back(std::move(key));
             graph_.landingOrder.push_back(id);
         }
@@ -492,7 +540,9 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
 
     const std::string actionIds[4] = {std::string(kSpaceKeyId), std::string(kBackspaceKeyId),
                                       std::string(kClearKeyId), std::string(kResultsKeyId)};
-    const std::string actionText[4] = {"Space", "Backspace", "Clear", "Results"};
+    const std::string actionText[4] = {"Space", "Delete", "Clear", "Results"};
+    const IconKind actionIcons[4] = {IconKind::Space, IconKind::Backspace, IconKind::Clear,
+                                     IconKind::ChevronRight};
     const int actionWidth[4] = {kActionSpaceWidth, kActionBackspaceWidth, kActionClearWidth,
                                 kActionResultsWidth};
     Element actionRow;
@@ -506,40 +556,67 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
         key.id = actionIds[i];
         key.text = actionText[i];
         key.focusable = true;
+        key.style.centered = true;
+        key.style.radius = 12;
+        key.style.icon = actionIcons[i];
+        key.style.iconSize = 18;
+        key.style.background = i == 3 ? Rgb{42, 48, 64} : Rgb{26, 29, 38};
+        key.style.opacity = 230;
+        key.style.borderColor = Rgb{255, 255, 255};
+        key.style.borderAlpha = i == 3 ? 44 : 26;
+        key.style.borderWidth = 1;
         key.style.width = AxisSize{actionWidth[i]};
         key.style.height = AxisSize{kKeyHeight};
-        key.style.text = theme::roleStyle(TextRole::Control, 20);
+        key.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
         actionRow.children.push_back(std::move(key));
         graph_.landingOrder.push_back(actionIds[i]);
     }
     keyboard.children.push_back(std::move(actionRow));
     left.children.push_back(std::move(keyboard));
-    Element statusLabel = label("search-status", status_, 24, TextRole::Body);
+    Element statusLabel = label("search-status", status_, 20, TextRole::Caption);
     statusLabel.style.text.color = theme::textMuted();
     left.children.push_back(std::move(statusLabel));
     root_.children.push_back(std::move(left));
 
-    // Right: up to a screenful of matches, or recent searches when empty.
+    // Right: sleek frosted results panel
     std::vector<std::string> rightFocusIds;
     Element right;
     right.id = "search-right";
     right.style.flow = Flow::Column;
-    right.style.gap = theme::kSpaceMd;
-    right.children.push_back(label("search-results-title",
-                                   std::string(empty && !recent_.empty() ? strings::kSearchRecent
-                                                                         : strings::kSearchResults),
-                                   48, TextRole::Heading));
+    right.style.gap = 18;
+    Element rTitle = label("search-results-title",
+                           std::string(empty && !recent_.empty() ? strings::kSearchRecent
+                                                                 : strings::kSearchResults),
+                           36, TextRole::Heading, false, 1, 60);
+    rTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 36);
+    right.children.push_back(std::move(rTitle));
 
     Element list;
     list.id = std::string(kResultsListId);
     list.style.flow = Flow::Column;
-    list.style.gap = kKeyGap;
+    list.style.gap = 10;
     list.style.height = AxisSize{kListHeight};
     list.style.clipChildren = true;
     if (empty) {
         if (recent_.empty()) {
-            list.children.push_back(label("search-empty", std::string(strings::kSearchEmpty), 28,
-                                          TextRole::Body, true, 4, 160));
+            Element emptyCard;
+            emptyCard.id = "search-empty-card";
+            emptyCard.style.flow = Flow::Column;
+            emptyCard.style.padding = Insets{32, 36, 32, 36};
+            emptyCard.style.height = AxisSize{180};
+            emptyCard.style.decoration = Decoration::Glass;
+            emptyCard.style.background = Rgb{20, 22, 30};
+            emptyCard.style.opacity = 195;
+            emptyCard.style.radius = 20;
+            emptyCard.style.borderColor = Rgb{255, 255, 255};
+            emptyCard.style.borderAlpha = 22;
+            emptyCard.style.borderWidth = 1;
+            Element emptyMsg = label("search-empty", std::string(strings::kSearchEmpty), 22,
+                                     TextRole::Body, true, 3, 96);
+            emptyMsg.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 22, true, 3);
+            emptyMsg.style.text.color = theme::textMuted();
+            emptyCard.children.push_back(std::move(emptyMsg));
+            list.children.push_back(std::move(emptyCard));
         } else {
             for (int i = 0; i < static_cast<int>(recent_.size()); ++i) {
                 const std::string id = recentId(i);
@@ -548,14 +625,21 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
                 row.id = id;
                 row.text = recent_[i];
                 row.focusable = true;
+                row.style.radius = 14;
+                row.style.icon = IconKind::Search;
+                row.style.iconSize = 18;
+                row.style.background = Rgb{24, 27, 36};
+                row.style.opacity = 215;
                 row.style.height = AxisSize{kRecentHeight};
-                row.style.text = theme::roleStyle(TextRole::Control, 24);
+                row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
                 list.children.push_back(std::move(row));
                 rightFocusIds.push_back(id);
             }
         }
     } else if (matches_.empty()) {
-        list.children.push_back(label("search-empty", std::string(strings::kSearchNoMatches), 28, TextRole::Body, true, 2, 80));
+        Element none = label("search-empty", std::string(strings::kSearchNoMatches), 26, TextRole::Body, true, 2, 80);
+        none.style.text.color = theme::textMuted();
+        list.children.push_back(std::move(none));
     } else {
         const int end = std::min(matchCount, windowStart_ + kVisibleResults);
         for (int i = windowStart_; i < end; ++i) {
@@ -571,8 +655,13 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
             row.id = id;
             row.text = std::move(text);
             row.focusable = true;
+            row.style.radius = 14;
+            row.style.icon = IconKind::Film;
+            row.style.iconSize = 20;
+            row.style.background = Rgb{24, 27, 36};
+            row.style.opacity = 220;
             row.style.height = AxisSize{kResultHeight};
-            row.style.text = theme::roleStyle(TextRole::Control, 24);
+            row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
             list.children.push_back(std::move(row));
             rightFocusIds.push_back(id);
         }

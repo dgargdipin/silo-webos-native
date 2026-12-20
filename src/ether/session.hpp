@@ -170,6 +170,15 @@ public:
                          const std::map<std::string, std::string>& headers = {},
                          std::stop_token cancel = {});
 
+    // One documented bodyless mutation (POST/PUT/DELETE) through the injected
+    // transport with the same base-URL, header, and 401 rules as getJson.
+    HttpResponse sendAction(const std::string& method, const std::string& path,
+                            std::stop_token cancel = {});
+
+    // One documented JSON mutation (POST/PUT/DELETE) with Content-Type: application/json.
+    HttpResponse sendJson(const std::string& method, const std::string& path,
+                          const std::string& jsonBody, std::stop_token cancel = {});
+
     // The injected transport, for a service that owns its own worker session.
     const Transport& transport() const { return transport_; }
 

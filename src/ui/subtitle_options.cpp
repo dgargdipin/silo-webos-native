@@ -106,8 +106,11 @@ void SubtitleOptions::build() {
     panel.style.gap = theme::kSpaceMd;
     panel.style.padding =
         Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
-    panel.style.background = theme::kSurface;
-    panel.children.push_back(label(std::string(kTitleId), "Subtitle options", theme::kTextTitle, TextRole::Heading));
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{18, 20, 28};
+    panel.style.opacity = 240;
+    panel.style.radius = 28;
+    panel.children.push_back(label(std::string(kTitleId), "Subtitle options", 36, TextRole::Heading, false, 1, theme::kTextTitle));
 
     graph_ = FocusGraph{};
     for (std::string_view id : kRowIds) {
@@ -119,8 +122,15 @@ void SubtitleOptions::build() {
         row.focusable = on;
         row.enabled = on;
         row.style.height = AxisSize{kRowHeight};
-        row.style.text = theme::roleStyle(TextRole::Control, 24);
-        if (!on) row.style.background = theme::refusedRow();
+        row.style.radius = 14;
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
+        if (on) {
+            row.style.background = Rgb{28, 31, 42};
+            row.style.opacity = 225;
+        } else {
+            row.style.background = theme::refusedRow();
+            row.style.opacity = 225;
+        }
         panel.children.push_back(std::move(row));
         if (on) graph_.landingOrder.push_back(std::string(id));
     }

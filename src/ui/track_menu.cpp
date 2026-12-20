@@ -219,11 +219,14 @@ void TrackMenu::build(int focusRow) {
     panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
                                  theme::kSpaceXl};
     panel.style.height = AxisSize{kPanelHeight};
-    panel.style.background = theme::kSurface;
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{18, 20, 28};
+    panel.style.opacity = 240;
+    panel.style.radius = 28;
     panel.children.push_back(
         label(std::string(kTitleId),
               model_.kind == TrackMenuModel::Kind::Audio ? "Audio tracks" : "Subtitles",
-              theme::kTextTitle, TextRole::Heading));
+              36, TextRole::Heading, false, 1, theme::kTextTitle));
 
     Element list;
     list.id = std::string(kListId);
@@ -243,10 +246,13 @@ void TrackMenu::build(int focusRow) {
         row.focusable = entry.choosable;
         row.enabled = entry.choosable;
         row.style.height = AxisSize{kRowHeight};
-        row.style.text = theme::roleStyle(TextRole::Control, 24);
-        // A row that is not a button paints its own fill, which is what makes a
-        // refused row readable next to the choosable ones.
-        if (!entry.choosable) row.style.background = theme::kRefusedRow;
+        row.style.radius = 14;
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
+        if (!entry.choosable) {
+            row.style.background = theme::kRefusedRow;
+            row.style.opacity = 225;
+            row.style.text.color = Rgb{238, 198, 204};
+        }
         list.children.push_back(std::move(row));
         if (entry.choosable) graph_.landingOrder.push_back(rowIds_[i]);
     }
@@ -266,8 +272,22 @@ TrackMenuResult TrackMenu::handleKey(RemoteKey key, FrameTime now) {
         case RemoteKey::Down: {
             const int row = focusedRow();
             if (row < 0) return {};
-            const int next = nextChoosableRow(row, key == RemoteKey::Up ? -1 : 1);
-            if (next < 0) return {}; // ends clamp instead of wrapping
+            const int step = key == RemoteKey::Up ? -1 : 1;
+            const int next = nextChoosableRow(row, step);
+            if (next < 0) {
+                // Keep refused rows below the window (e.g. an unsupported TrueHD
+                // original below 6 dubs, F100) discoverable without selecting them.
+                const int count = static_cast<int>(entries_.size());
+                const int rows = std::min(count, kVisibleRows);
+                const int maxStart = std::max(0, count - rows);
+                const int shifted = std::clamp(windowStart_ + step, 0, maxStart);
+                if (shifted != windowStart_) {
+                    windowStart_ = shifted;
+                    build(row);
+                    animator_.retarget(focusedId(), now);
+                }
+                return {};
+            }
             showRow(next);
             animator_.retarget(focusedId(), now);
             return {};

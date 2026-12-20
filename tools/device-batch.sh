@@ -32,21 +32,13 @@ say "desktop up"
 
 if [ "${1:-}" != "--no-install" ]; then
   [ -x build/silo ] || { say "no cross build (build/silo missing)"; exit 2; }
-  SDKROOT=${SDKROOT:-$HOME/webos-sdk/arm-webos-linux-gnueabi_sdk-buildroot}
-  rm -rf /tmp/silo-pkg && mkdir -p /tmp/silo-pkg/lib
-  cp build/silo appinfo.json package.json icon.png largeIcon.png /tmp/silo-pkg/
-  cp "$SDKROOT/arm-webos-linux-gnueabi/lib/libatomic.so.1" /tmp/silo-pkg/lib/
-  # Production typography travels with the app: the FreeType face the UI loads
-  # from its own directory, plus the licence notice the face requires.
-  cp tests/fixtures/DejaVuSans.ttf /tmp/silo-pkg/DejaVuSans.ttf
-  cp docs/fonts/DejaVuSans.LICENSE /tmp/silo-pkg/DejaVuSans.LICENSE
-  tools/package-ipk.sh >/tmp/silo-device-pkg.log 2>&1 || { say "packaging failed"; exit 2; }
-  # The packaged font is what the device loads; an IPK without it would fall
-  # back to the baked bitmap font, so the batch refuses it here.
-  ar p "$IPK" data.tar.gz | tar tzf - | grep -q "DejaVuSans.ttf" \
-    || { say "IPK carries no DejaVuSans.ttf"; exit 2; }
-  ar p "$IPK" data.tar.gz | tar tzf - | grep -q "DejaVuSans.LICENSE" \
-    || { say "IPK carries no font licence notice"; exit 2; }
+  rm -rf /tmp/silo-pkg
+  tools/stage-native.sh /tmp/silo-pkg || { say "staging failed"; exit 2; }
+  tools/package-ipk.sh /tmp/silo-pkg "$IPK" >/tmp/silo-device-pkg.log 2>&1 || { say "packaging failed"; exit 2; }
+  ar p "$IPK" data.tar.gz | tar tzf - | grep -q "fonts/Inter-Regular.ttf" \
+    || { say "IPK carries no Inter font bundle"; exit 2; }
+  ar p "$IPK" data.tar.gz | tar tzf - | grep -q "licenses/Inter.LICENSE" \
+    || { say "IPK carries no Inter licence notice"; exit 2; }
   say "package: $(sha256sum "$IPK" | cut -d' ' -f1)"
   scp -o ConnectTimeout=10 -o BatchMode=yes "$IPK" "$DESKTOP:C:/Users/dgarg/Downloads/silo-new.ipk" >/dev/null 2>&1 \
     || { say "copy to desktop failed"; exit 2; }

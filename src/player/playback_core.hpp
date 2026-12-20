@@ -153,7 +153,7 @@ struct CoreConfig {
     // SelectCompleted plus accepted target audio near the reprime point must
     // arrive before the previous track is restored. A switch posted while
     // paused keeps its budget until the resume feeds the target track.
-    int64_t audioSwitchTimeoutNs = 10LL * 1000 * 1000 * 1000;
+    int64_t audioSwitchTimeoutNs = 20LL * 1000 * 1000 * 1000;
     int maxReadsPerTick = 64;
     // Upper bound for one packet; clamped to the destination queue's byte
     // capacity (a packet above it can never be queued).

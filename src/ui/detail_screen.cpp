@@ -1,6 +1,7 @@
 #include "ui/detail_screen.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -88,8 +89,16 @@ DetailScreen::DetailScreen(DetailModel model, FrameTime now)
 
 void DetailScreen::refresh(DetailModel model, FrameTime now) {
     (void)now;
-    const std::string keep = focus_.focusedId();
+    std::string keep = focus_.focusedId();
     model_ = std::move(model);
+    if (model_.isSeriesView && !initialSeriesFocusDone_ && !model_.primaryEpisodeId.empty()) {
+        initialSeriesFocusDone_ = true;
+        if (keep.empty() || keep.rfind("detail-season:", 0) == 0) {
+            // When auto-prefetched episodes finish loading for the first time,
+            // land focus on the primary Play/Resume CTA.
+            keep = std::string(kPlayId);
+        }
+    }
     build(keep);
     animator_.reset(focus_.focusedId());
 }
@@ -119,6 +128,10 @@ std::string DetailScreen::resumeButtonText() const {
 }
 
 void DetailScreen::build(std::string_view focusId) {
+    if (model_.isSeriesView) {
+        buildSeriesView(focusId);
+        return;
+    }
     std::vector<VersionRow> rows;
     rows.reserve(model_.versions.size());
     for (const DetailVersion& version : model_.versions) rows.push_back(version.row);
@@ -134,24 +147,23 @@ void DetailScreen::build(std::string_view focusId) {
     root_.text = model_.title;
     root_.style.text.hidden = true;
 
-    Element heading = label("detail-title", model_.title, kTitleHeight, TextRole::Title, true, 2, 154);
-    heading.style.width = AxisSize{1060};
+    Element heading = label("detail-title", model_.title, 68, TextRole::Title, true, 2, 152);
+    heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 68, true, 2);
+    heading.style.text.color = theme::kTextPrimary;
+    heading.style.width = AxisSize{1040};
     root_.children.push_back(std::move(heading));
     if (!model_.overview.empty() && !model_.probe) {
-        auto summary = label("detail-overview", model_.overview, 24, TextRole::Body, true, 2, 64);
-        summary.style.width = AxisSize{880};
-        summary.style.text.color = Rgb{205,208,216};
+        auto summary = label("detail-overview", model_.overview, 22, TextRole::Body, true, 2, 62);
+        summary.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 22, true, 2);
+        summary.style.width = AxisSize{800};
+        summary.style.text.color = Rgb{198, 204, 218};
         root_.children.push_back(std::move(summary));
     }
 
-    // Resume state: the stored point when there is one, otherwise the fact
-    // that nothing is stored. Neither is presented as "not started".
     Element progress;
     progress.id = "detail-progress-line";
     progress.style.flow = Flow::Column;
     progress.style.gap = 8;
-    // A named obstruction replaces the resume line: a position that cannot be
-    // carried to this release is not offered, and the reason is on screen.
     const std::string resumeText =
         !model_.linkProblem.empty()
             ? model_.linkProblem
@@ -160,25 +172,37 @@ void DetailScreen::build(std::string_view focusId) {
                                                 hmsLabel(*checkpointPosition())
                                           : std::string(strings::kNoResumePoint))
                   : model_.resumeLabel;
-    progress.children.push_back(
-        label("detail-resume", resumeText, kLineHeight, TextRole::Body));
-    if (model_.progressFraction) {
+    Element resLabel = label("detail-resume", resumeText, 20, TextRole::Caption, false, 1, 28);
+    resLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
+    resLabel.style.text.color = !model_.linkProblem.empty() ? theme::kDanger : Rgb{192, 206, 228};
+    progress.children.push_back(std::move(resLabel));
+    if (model_.progressFraction && *model_.progressFraction > 0.0f) {
         const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
+        Element track;
+        track.id = "detail-progress-track";
+        track.style.width = AxisSize{360};
+        track.style.height = AxisSize{5};
+        track.style.radius = 3;
+        track.style.background = Rgb{255, 255, 255};
+        track.style.opacity = 64;
+        track.style.flow = Flow::Row;
         Element bar;
         bar.id = "detail-progress";
-        bar.style.width = AxisSize{static_cast<int>(fraction * 1200.0f)};
-        bar.style.height = AxisSize{kProgressHeight};
+        bar.style.width = AxisSize{std::max(6, static_cast<int>(fraction * 360.0f))};
+        bar.style.height = AxisSize{5};
+        bar.style.radius = 3;
         bar.style.background = theme::progress();
-        progress.children.push_back(std::move(bar));
+        track.children.push_back(std::move(bar));
+        progress.children.push_back(std::move(track));
     }
-    progress.style.height = AxisSize{theme::typeScale(kLineHeight)+16};
+    progress.style.height = AxisSize{theme::typeScale(28) + 18};
     root_.children.push_back(std::move(progress));
 
     graph_ = FocusGraph{};
     Element actions;
     actions.id = "detail-actions";
     actions.style.flow = Flow::Row;
-    actions.style.gap = 24;
+    actions.style.gap = 18;
     actions.style.height = AxisSize{kActionHeight};
     const bool canPlay = !model_.preferredVersionId.empty();
     const bool offerResume = resumeOfferable();
@@ -190,9 +214,14 @@ void DetailScreen::build(std::string_view focusId) {
         play.focusable = true;
         play.style.centered = true;
         play.style.decoration = Decoration::Action;
-        play.style.width = AxisSize{offerResume ? theme::typeScale(318) : 216};
+        play.style.icon = IconKind::Play;
+        play.style.iconSize = 22;
+        play.style.radius = kActionHeight / 2;
+        play.style.background = Rgb{42, 46, 58};
+        play.style.opacity = 225;
+        play.style.width = AxisSize{offerResume ? theme::typeScale(324) : 210};
         play.style.height = AxisSize{kActionHeight};
-        play.style.text = theme::roleStyle(TextRole::Control, 28);
+        play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         actions.children.push_back(std::move(play));
         graph_.landingOrder.push_back(std::string(kPlayId));
     }
@@ -204,9 +233,14 @@ void DetailScreen::build(std::string_view focusId) {
         startOver.focusable = true;
         startOver.style.centered = true;
         startOver.style.decoration = Decoration::Action;
-        startOver.style.width = AxisSize{theme::typeScale(220)};
+        startOver.style.icon = IconKind::Restart;
+        startOver.style.iconSize = 21;
+        startOver.style.radius = kActionHeight / 2;
+        startOver.style.background = Rgb{30, 33, 44};
+        startOver.style.opacity = 210;
+        startOver.style.width = AxisSize{theme::typeScale(226)};
         startOver.style.height = AxisSize{kActionHeight};
-        startOver.style.text = theme::roleStyle(TextRole::Control, 28);
+        startOver.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
         actions.children.push_back(std::move(startOver));
         graph_.landingOrder.push_back(std::string(kStartOverId));
     }
@@ -245,33 +279,37 @@ void DetailScreen::build(std::string_view focusId) {
     Element versions;
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
-    versions.style.gap = 8;
-    versions.style.width = AxisSize{1240};
+    versions.style.gap = 10;
+    versions.style.width = AxisSize{1160};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
     } else {
-        versions.children.push_back(
-            label(std::string(kVersionTitleId), "Versions", 28, TextRole::Heading));
+        Element vhead = label(std::string(kVersionTitleId),
+                              model_.sectionTitle.empty() ? "Versions" : model_.sectionTitle,
+                              26, TextRole::Heading, false, 1, 36);
+        vhead.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 26);
+        versions.children.push_back(std::move(vhead));
         const auto stableRowId = [this](int index) {
             return VersionPicker::rowIdFor(picker_.rows()[index].id);
         };
-        // Fit complete rows between the action area and the persistent
-        // status line. Scroll by identity before attempting focus restore.
-        int room = 1080 - kTopPadding - theme::typeScale(28+kLineHeight) - 72;
+        // Exact budget: header (36+10) + bottom status margin (76).
+        // Each version row is 56 px + 10 px gap = 66 px.
+        int room = 1080 - kTopPadding - 46 - 76;
         for (const auto& child : root_.children)
             room -= child.style.height.px.value_or(0) + kSectionGap;
         const int count = int(picker_.rows().size());
-        const int visible = std::max(1,room / 64);
-        int target = canPlay ? 0 : picker_.nextSelectable(-1,1).value_or(0);
-        for (int i=0; i<count; ++i)
+        const int visible = std::max(1, std::min(6, room / 66));
+        int target = canPlay ? 0 : picker_.nextSelectable(-1, 1).value_or(0);
+        for (int i = 0; i < count; ++i)
             if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
-        versionStart_ = std::clamp(versionStart_, std::max(0,target-visible+1),target);
-        versionStart_ = std::min(versionStart_, std::max(0,count-visible));
+        versionStart_ = std::clamp(versionStart_, std::max(0, target - visible + 1), target);
+        versionStart_ = std::min(versionStart_, std::max(0, count - visible));
         if (count > visible)
-            versions.children.front().text += "   " + std::to_string(versionStart_+1) +
-                "–" + std::to_string(std::min(count,versionStart_+visible)) + " of " + std::to_string(count);
-        for (int i = versionStart_; i < std::min(count,versionStart_+visible); ++i) {
+            versions.children.front().text += "   " + std::to_string(versionStart_ + 1) +
+                "\xE2\x80\x93" + std::to_string(std::min(count, versionStart_ + visible)) +
+                " of " + std::to_string(count);
+        for (int i = versionStart_; i < std::min(count, versionStart_ + visible); ++i) {
             const std::string id = stableRowId(i);
             if (picker_.rows()[i].available) {
                 graph_.landingOrder.push_back(id);
@@ -287,7 +325,7 @@ void DetailScreen::build(std::string_view focusId) {
         }
     }
     root_.children.push_back(std::move(versions));
-    Element statusLabel = label("detail-status", status_, kLineHeight, TextRole::Body);
+    Element statusLabel = label("detail-status", status_, 20, TextRole::Caption);
     statusLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(statusLabel));
 
@@ -314,6 +352,516 @@ void DetailScreen::build(std::string_view focusId) {
     focus_.restore(root_, graph_, focusId);
 }
 
+namespace {
+
+constexpr int kSeriesTopPadding = 136;
+constexpr int kEpisodeCardWidth = 384;
+constexpr int kEpisodeCardHeight = 216;
+constexpr int kEpisodeCardGap = 28;
+constexpr int kEpisodeVisibleSlots = 5; // 4 full cards + 5th peek at right edge
+constexpr int kEpisodePadX = 12;
+constexpr int kSeasonPillHeight = 46;
+constexpr int kSeasonPillGap = 12;
+constexpr int kMaxVisibleSeasons = 8;
+
+std::string seasonTabId(int seasonNumber) {
+    return "detail-season:" + std::to_string(seasonNumber);
+}
+
+std::string episodeCardId(std::string_view epId) {
+    return "detail-ep:" + std::string(epId);
+}
+
+std::string episodeMetaLine(const DetailEpisodeCard& ep, bool includeNumbers) {
+    std::string meta;
+    if (includeNumbers) {
+        if (ep.seasonNumber > 0) meta += "S" + std::to_string(ep.seasonNumber) + " \xC2\xB7 ";
+        if (ep.episodeNumber > 0) meta += "E" + std::to_string(ep.episodeNumber);
+    }
+    if (ep.runtimeMinutes > 0) {
+        if (!meta.empty()) meta += " \xC2\xB7 ";
+        meta += std::to_string(ep.runtimeMinutes) + "m";
+    }
+    if (ep.played) {
+        if (!meta.empty()) meta += " \xC2\xB7 ";
+        meta += "Watched";
+    } else if (ep.inProgress && !ep.resumeLabel.empty()) {
+        if (!meta.empty()) meta += " \xC2\xB7 ";
+        meta += ep.resumeLabel;
+    }
+    return meta;
+}
+
+std::string episodeSpotlightTitle(const DetailEpisodeCard& ep) {
+    std::string head;
+    if (ep.seasonNumber > 0) head += "S" + std::to_string(ep.seasonNumber) + " \xC2\xB7 ";
+    if (ep.episodeNumber > 0) head += "E" + std::to_string(ep.episodeNumber);
+    if (!ep.title.empty()) {
+        if (!head.empty()) head += "   \xE2\x80\x94   ";
+        head += ep.title;
+    }
+    const std::string meta = episodeMetaLine(ep, false);
+    if (!meta.empty()) {
+        if (!head.empty()) head += "   \xC2\xB7   ";
+        head += meta;
+    }
+    return head;
+}
+
+int estimatePillWidth(std::string_view text) {
+    const int chars = static_cast<int>(text.size());
+    return std::clamp(chars * 12 + 44, 118, 220);
+}
+
+} // namespace
+
+void DetailScreen::buildSeriesView(std::string_view focusId) {
+    picker_ = VersionPicker(std::vector<VersionRow>{});
+    graph_ = FocusGraph{};
+
+    root_ = Element{};
+    root_.id = "detail-root";
+    root_.style.flow = Flow::Column;
+    root_.style.padding = Insets{kSafeX, kSeriesTopPadding, 0, 0};
+    root_.style.gap = 0;
+    root_.style.decoration = Decoration::Hero;
+    root_.style.artwork = model_.backdropUrl;
+    root_.text = model_.title;
+    root_.style.text.hidden = true;
+
+    auto addSpacer = [](Element& parent, std::string id, int height) {
+        Element s;
+        s.id = std::move(id);
+        s.style.height = AxisSize{height};
+        parent.children.push_back(std::move(s));
+    };
+
+    // --- Hero header (title, meta line, concise series overview) ---
+    Element heading = label("detail-title", model_.title, 62, TextRole::Title, true, 1, 76);
+    heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 62, false, 1);
+    heading.style.text.color = theme::kTextPrimary;
+    heading.style.width = AxisSize{1100};
+    root_.children.push_back(std::move(heading));
+    addSpacer(root_, "detail-gap-meta", 6);
+
+    Element resLabel = label("detail-resume",
+                             model_.resumeLabel.empty() ? std::string("TV Series")
+                                                        : model_.resumeLabel,
+                             20, TextRole::Caption, false, 1, 28);
+    resLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
+    resLabel.style.text.color = Rgb{196, 206, 226};
+    resLabel.style.width = AxisSize{1100};
+    root_.children.push_back(std::move(resLabel));
+
+    if (!model_.overview.empty()) {
+        addSpacer(root_, "detail-gap-ov", 10);
+        auto summary = label("detail-overview", model_.overview, 20, TextRole::Body, true, 2, 54);
+        summary.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 20, true, 2);
+        summary.style.width = AxisSize{880};
+        summary.style.text.color = Rgb{198, 204, 218};
+        root_.children.push_back(std::move(summary));
+    }
+
+    // --- Primary CTA pill ("Resume S1 · E4" / "Play S1 · E1") ---
+    const bool hasPrimary = !model_.primaryEpisodeId.empty();
+    if (hasPrimary) {
+        addSpacer(root_, "detail-gap-cta", 20);
+        Element actions;
+        actions.id = "detail-actions";
+        actions.style.flow = Flow::Row;
+        actions.style.gap = 16;
+        actions.style.height = AxisSize{58};
+
+        Element play;
+        play.type = ElementType::Button;
+        play.id = std::string(kPlayId);
+        play.text = model_.primaryEpisodeLabel.empty() ? std::string(strings::kPlay)
+                                                       : model_.primaryEpisodeLabel;
+        play.focusable = true;
+        play.style.centered = true;
+        play.style.decoration = Decoration::Action;
+        play.style.icon = IconKind::Play;
+        play.style.iconSize = 20;
+        play.style.radius = 29;
+        play.style.background = Rgb{46, 52, 66};
+        play.style.opacity = 235;
+        play.style.borderColor = Rgb{255, 255, 255};
+        play.style.borderAlpha = 48;
+        play.style.borderWidth = 1;
+        play.style.width = AxisSize{std::clamp(static_cast<int>(play.text.size()) * 13 + 96, 200, 360)};
+        play.style.height = AxisSize{58};
+        play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
+        actions.children.push_back(std::move(play));
+        root_.children.push_back(std::move(actions));
+        graph_.landingOrder.push_back(std::string(kPlayId));
+    }
+
+    // --- Horizontal Season Selector Pill Bar ---
+    addSpacer(root_, "detail-gap-seasons", 28);
+    std::string activeSeasonPillId;
+    int selectedSeasonIdx = 0;
+    const int seasonCount = static_cast<int>(model_.seasons.size());
+    if (seasonCount > 0) {
+        for (int i = 0; i < seasonCount; ++i) {
+            if (model_.seasons[i].seasonNumber == model_.selectedSeasonNumber) {
+                selectedSeasonIdx = i;
+                break;
+            }
+        }
+        int seasonFocusIdx = selectedSeasonIdx;
+        for (int i = 0; i < seasonCount; ++i) {
+            if (seasonTabId(model_.seasons[i].seasonNumber) == focusId) {
+                seasonFocusIdx = i;
+                break;
+            }
+        }
+        seasonOffset_ = std::clamp(seasonOffset_,
+                                   std::max(0, seasonFocusIdx - kMaxVisibleSeasons + 1),
+                                   seasonFocusIdx);
+        seasonOffset_ = std::min(seasonOffset_, std::max(0, seasonCount - kMaxVisibleSeasons));
+        const int seasonEnd = std::min(seasonCount, seasonOffset_ + kMaxVisibleSeasons);
+
+        Element seasonBar;
+        seasonBar.id = "detail-seasons-bar";
+        seasonBar.style.flow = Flow::Row;
+        seasonBar.style.gap = kSeasonPillGap;
+        seasonBar.style.height = AxisSize{kSeasonPillHeight};
+        seasonBar.style.width = AxisSize{1920 - kSafeX * 2};
+
+        for (int i = seasonOffset_; i < seasonEnd; ++i) {
+            const DetailSeasonTab& tab = model_.seasons[i];
+            const std::string id = seasonTabId(tab.seasonNumber);
+            const bool active = tab.seasonNumber == model_.selectedSeasonNumber;
+            if (active) activeSeasonPillId = id;
+
+            Element pill;
+            pill.type = ElementType::Button;
+            pill.id = id;
+            pill.text = tab.label;
+            pill.focusable = true;
+            pill.style.centered = true;
+            pill.style.decoration = Decoration::Tab;
+            pill.style.radius = kSeasonPillHeight / 2;
+            pill.style.height = AxisSize{kSeasonPillHeight};
+            pill.style.width = AxisSize{estimatePillWidth(tab.label)};
+            pill.style.text = theme::weightedStyle(TextRole::Control,
+                                                   active ? FontWeight::Bold : FontWeight::Medium,
+                                                   20);
+            if (active) {
+                pill.style.background = Rgb{86, 94, 114};
+                pill.style.opacity = 225;
+                pill.style.borderColor = Rgb{255, 255, 255};
+                pill.style.borderAlpha = 110;
+                pill.style.borderWidth = 1;
+                pill.style.text.color = theme::kTextPrimary;
+            } else {
+                pill.style.background = Rgb{24, 28, 38};
+                pill.style.opacity = 180;
+                pill.style.borderColor = Rgb{255, 255, 255};
+                pill.style.borderAlpha = 28;
+                pill.style.borderWidth = 1;
+                pill.style.text.color = Rgb{188, 196, 214};
+            }
+            seasonBar.children.push_back(std::move(pill));
+        }
+        root_.children.push_back(std::move(seasonBar));
+
+        // Neighbor links across ALL seasons so Left/Right can scroll the window.
+        for (int i = 0; i < seasonCount; ++i) {
+            const std::string id = seasonTabId(model_.seasons[i].seasonNumber);
+            graph_.landingOrder.push_back(id);
+            Neighbors n;
+            n.up = hasPrimary ? std::string(kPlayId) : std::string();
+            if (i > 0) n.left = seasonTabId(model_.seasons[i - 1].seasonNumber);
+            if (i + 1 < seasonCount) n.right = seasonTabId(model_.seasons[i + 1].seasonNumber);
+            graph_.neighbors[id] = std::move(n);
+        }
+    } else if (model_.seasonsLoading) {
+        Element loading = label("detail-seasons-loading", "Loading seasons\xE2\x80\xA6", 20,
+                                TextRole::Caption, false, 1, kSeasonPillHeight);
+        loading.style.text.color = Rgb{180, 188, 206};
+        root_.children.push_back(std::move(loading));
+    } else {
+        Element empty = label("detail-seasons-empty", "No seasons available yet", 20,
+                              TextRole::Caption, false, 1, kSeasonPillHeight);
+        empty.style.text.color = Rgb{166, 174, 190};
+        root_.children.push_back(std::move(empty));
+    }
+
+    // --- Section header ("Season 1 · 23 episodes" + right-aligned window range) ---
+    addSpacer(root_, "detail-gap-ep-head", 24);
+    const int epCount = static_cast<int>(model_.episodes.size());
+    std::string headerText = model_.sectionTitle.empty() ? "Episodes" : model_.sectionTitle;
+    if (seasonCount > 0 && selectedSeasonIdx >= 0 && selectedSeasonIdx < seasonCount) {
+        const DetailSeasonTab& sel = model_.seasons[selectedSeasonIdx];
+        headerText = sel.label;
+        const int shownCount = epCount > 0 ? epCount : sel.episodeCount;
+        if (shownCount > 0) {
+            headerText += "  \xC2\xB7  " + std::to_string(shownCount) +
+                          (shownCount == 1 ? " episode" : " episodes");
+        }
+    }
+
+    int epFocusIdx = -1;
+    for (int i = 0; i < epCount; ++i) {
+        if (episodeCardId(model_.episodes[i].id) == focusId) {
+            epFocusIdx = i;
+            break;
+        }
+    }
+    if (epFocusIdx < 0) {
+        // Default window to start on the primary episode if it lives in this season.
+        episodeOffset_ = 0;
+        if (!model_.primaryEpisodeId.empty()) {
+            for (int i = 0; i < epCount; ++i) {
+                if (model_.episodes[i].id == model_.primaryEpisodeId) {
+                    episodeOffset_ = std::max(0, std::min(i, epCount - kEpisodeVisibleSlots));
+                    break;
+                }
+            }
+        }
+    } else {
+        const int visibleSpan = 4; // keep focused card completely on screen (not peeking)
+        episodeOffset_ = std::clamp(episodeOffset_,
+                                    std::max(0, epFocusIdx - visibleSpan + 1),
+                                    epFocusIdx);
+        episodeOffset_ = std::min(episodeOffset_, std::max(0, epCount - kEpisodeVisibleSlots));
+    }
+    const int epEnd = std::min(epCount, episodeOffset_ + kEpisodeVisibleSlots);
+
+    Element epHeaderRow;
+    epHeaderRow.id = "detail-episodes-header";
+    epHeaderRow.style.flow = Flow::Row;
+    epHeaderRow.style.height = AxisSize{34};
+    epHeaderRow.style.width = AxisSize{4 * kEpisodeCardWidth + 3 * kEpisodeCardGap};
+
+    Element epTitle = label("detail-versions-title", headerText, 24, TextRole::Heading, false, 1, 34);
+    epTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 24);
+    epTitle.style.text.color = theme::kTextPrimary;
+    epTitle.style.width = AxisSize{1200};
+    epHeaderRow.children.push_back(std::move(epTitle));
+
+    if (epCount > 4) {
+        const int rangeEnd = std::min(epCount, episodeOffset_ + 4);
+        std::string rangeText = std::to_string(episodeOffset_ + 1) + "\xE2\x80\x93" +
+                                std::to_string(rangeEnd) + " of " + std::to_string(epCount);
+        Element counter = label("detail-episodes-counter", std::move(rangeText), 18,
+                                TextRole::Caption, false, 1, 34);
+        counter.style.alignRight = true;
+        counter.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 18);
+        counter.style.text.color = Rgb{214, 222, 236};
+        epHeaderRow.children.push_back(std::move(counter));
+    }
+    root_.children.push_back(std::move(epHeaderRow));
+    addSpacer(root_, "detail-gap-shelf", 16);
+
+    // --- Horizontal 16:9 Episode Card Shelf ---
+    const int shelfHeight = kEpisodeCardHeight + 10 + 28 + 4 + 24; // 282 px
+    if (epCount > 0) {
+        Element shelf;
+        shelf.id = "detail-episodes-shelf";
+        shelf.style.flow = Flow::Row;
+        shelf.style.gap = kEpisodeCardGap;
+        shelf.style.height = AxisSize{shelfHeight};
+        const int visibleCards = epEnd - episodeOffset_;
+        shelf.style.width = AxisSize{visibleCards * kEpisodeCardWidth +
+                                     std::max(0, visibleCards - 1) * kEpisodeCardGap};
+
+        for (int i = episodeOffset_; i < epEnd; ++i) {
+            const DetailEpisodeCard& ep = model_.episodes[i];
+            const std::string cid = episodeCardId(ep.id);
+
+            Element card;
+            card.type = ElementType::Button;
+            card.id = cid;
+            card.text = ep.title;
+            card.focusable = true;
+            card.style.width = AxisSize{kEpisodeCardWidth};
+            card.style.height = AxisSize{kEpisodeCardHeight};
+            card.style.flow = Flow::Column;
+            card.style.padding = Insets{kEpisodePadX, 0, kEpisodePadX, 12};
+            card.style.gap = 0;
+            card.style.radius = 14;
+            card.style.background = theme::surfaceRaised();
+            card.style.decoration = Decoration::Cover;
+            card.style.artwork = ep.artworkUrl;
+            card.style.text = theme::roleStyle(TextRole::Caption, 18);
+            card.style.text.hidden = true;
+
+            // Top-left episode pill badge (or WATCHED badge).
+            const std::string badgeText =
+                ep.played ? std::string("WATCHED")
+                          : (ep.episodeNumber > 0 ? ("E" + std::to_string(ep.episodeNumber))
+                                                  : std::string());
+            if (!badgeText.empty()) {
+                Element badgeWrap;
+                badgeWrap.id = cid + "-badge-wrap";
+                badgeWrap.style.padding = Insets{0, 12, 0, 0};
+                badgeWrap.style.height = AxisSize{34};
+                Element badge = label(cid + "-badge", badgeText, 13, TextRole::Caption, false, 1, 24);
+                badge.style.centered = true;
+                badge.style.width = AxisSize{ep.played ? 92 : std::max(44, int(badgeText.size()) * 10 + 18)};
+                badge.style.radius = 6;
+                badge.style.background = ep.played ? Rgb{28, 74, 48} : Rgb{14, 16, 22};
+                badge.style.opacity = 220;
+                badge.style.borderColor = Rgb{255, 255, 255};
+                badge.style.borderAlpha = ep.played ? 72 : 46;
+                badge.style.borderWidth = 1;
+                badge.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 13);
+                badge.style.text.color = ep.played ? Rgb{202, 246, 218} : Rgb{242, 245, 252};
+                badgeWrap.children.push_back(std::move(badge));
+                card.children.push_back(std::move(badgeWrap));
+            }
+
+            if (ep.inProgress && ep.progressFraction && *ep.progressFraction > 0.0f) {
+                Element spacer;
+                spacer.id = cid + "-spacer";
+                card.children.push_back(std::move(spacer));
+                const float fraction = std::clamp(*ep.progressFraction, 0.0f, 1.0f);
+                const int usable = std::max(0, kEpisodeCardWidth - 2 * kEpisodePadX);
+                Element track;
+                track.id = cid + "-progress-track";
+                track.style.width = AxisSize{usable};
+                track.style.height = AxisSize{theme::kHomeProgressHeight};
+                track.style.radius = theme::kHomeProgressHeight / 2;
+                track.style.background = Rgb{255, 255, 255};
+                track.style.opacity = 78;
+                track.style.flow = Flow::Row;
+                Element bar;
+                bar.id = cid + "-progress";
+                bar.style.width = AxisSize{std::max(6, static_cast<int>(std::lround(fraction * usable)))};
+                bar.style.height = AxisSize{theme::kHomeProgressHeight};
+                bar.style.radius = theme::kHomeProgressHeight / 2;
+                bar.style.background = theme::progress();
+                track.children.push_back(std::move(bar));
+                card.children.push_back(std::move(track));
+            }
+
+            Element col;
+            col.id = cid + "-col";
+            col.style.flow = Flow::Column;
+            col.style.width = AxisSize{kEpisodeCardWidth};
+            col.style.height = AxisSize{shelfHeight};
+            col.style.gap = 0;
+            col.children.push_back(std::move(card));
+            addSpacer(col, cid + "-tgap", 10);
+
+            std::string cardTitle = ep.title.empty()
+                                        ? ("Episode " + std::to_string(ep.episodeNumber))
+                                        : ep.title;
+            Element titleLabel = label(cid + "-title", std::move(cardTitle), 21,
+                                       TextRole::Body, false, 1, 28);
+            titleLabel.style.text = theme::weightedStyle(TextRole::Body, FontWeight::SemiBold, 21);
+            titleLabel.style.text.color = theme::kTextPrimary;
+            col.children.push_back(std::move(titleLabel));
+            addSpacer(col, cid + "-mgap", 4);
+
+            std::string meta = episodeMetaLine(ep, true);
+            Element metaLabel = label(cid + "-meta", std::move(meta), 17,
+                                      TextRole::Caption, false, 1, 24);
+            metaLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 17);
+            metaLabel.style.text.color = Rgb{166, 174, 190};
+            col.children.push_back(std::move(metaLabel));
+
+            shelf.children.push_back(std::move(col));
+        }
+        root_.children.push_back(std::move(shelf));
+
+        // Neighbor links across ALL episodes so Left/Right slides smoothly.
+        const std::string upTarget = !activeSeasonPillId.empty()
+                                         ? activeSeasonPillId
+                                         : (hasPrimary ? std::string(kPlayId) : std::string());
+        for (int i = 0; i < epCount; ++i) {
+            const std::string cid = episodeCardId(model_.episodes[i].id);
+            graph_.landingOrder.push_back(cid);
+            Neighbors n;
+            n.up = upTarget;
+            if (i > 0) n.left = episodeCardId(model_.episodes[i - 1].id);
+            if (i + 1 < epCount) n.right = episodeCardId(model_.episodes[i + 1].id);
+            graph_.neighbors[cid] = std::move(n);
+        }
+    } else {
+        Element placeholder;
+        placeholder.id = "detail-episodes-empty-box";
+        placeholder.style.width = AxisSize{kEpisodeCardWidth * 2};
+        placeholder.style.height = AxisSize{110};
+        placeholder.style.padding = Insets{28, 28, 28, 28};
+        placeholder.style.radius = 16;
+        placeholder.style.background = Rgb{22, 26, 36};
+        placeholder.style.opacity = 195;
+        placeholder.style.borderColor = Rgb{255, 255, 255};
+        placeholder.style.borderAlpha = 26;
+        placeholder.style.borderWidth = 1;
+        Element msg = label("detail-episodes-empty",
+                            model_.episodesLoading ? "Loading episodes\xE2\x80\xA6"
+                                                   : "No episodes available for this season",
+                            21, TextRole::Body, false, 1, 52);
+        msg.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Medium, 21);
+        msg.style.text.color = Rgb{182, 190, 208};
+        placeholder.children.push_back(std::move(msg));
+        root_.children.push_back(std::move(placeholder));
+        addSpacer(root_, "detail-gap-empty-fill", shelfHeight - 110);
+    }
+
+    // Wire vertical links from primary action and season pills into the episode shelf.
+    const std::string firstVisibleEpId =
+        epCount > 0 ? episodeCardId(model_.episodes[std::clamp(epFocusIdx >= 0 ? epFocusIdx : episodeOffset_, 0, epCount - 1)].id)
+                    : std::string();
+    if (hasPrimary) {
+        graph_.neighbors[std::string(kPlayId)] = Neighbors{
+            {}, !activeSeasonPillId.empty() ? activeSeasonPillId : firstVisibleEpId, {}, {}};
+    }
+    for (int i = 0; i < seasonCount; ++i) {
+        const std::string sid = seasonTabId(model_.seasons[i].seasonNumber);
+        graph_.neighbors[sid].down = firstVisibleEpId;
+    }
+
+    // --- Focused Episode Spotlight Strip ---
+    addSpacer(root_, "detail-gap-spotlight", 22);
+    Element spotTitle = label("detail-ep-spotlight-title", {}, 21, TextRole::Heading, false, 1, 28);
+    spotTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::SemiBold, 21);
+    spotTitle.style.text.color = Rgb{236, 240, 248};
+    spotTitle.style.width = AxisSize{1100};
+    root_.children.push_back(std::move(spotTitle));
+    addSpacer(root_, "detail-gap-spot-ov", 4);
+    Element spotOv = label("detail-ep-spotlight-overview", {}, 19, TextRole::Body, true, 2, 50);
+    spotOv.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 19, true, 2);
+    spotOv.style.text.color = Rgb{188, 196, 214};
+    spotOv.style.width = AxisSize{980};
+    root_.children.push_back(std::move(spotOv));
+
+    addSpacer(root_, "detail-gap-status", 12);
+    Element statusLabel = label("detail-status", status_, 18, TextRole::Caption, false, 1, 24);
+    statusLabel.style.text.color = theme::textMuted();
+    root_.children.push_back(std::move(statusLabel));
+
+    solveLayout(root_, LayoutConstraints{1920, 1080});
+    focus_.restore(root_, graph_, focusId);
+    updateEpisodeSpotlight();
+}
+
+void DetailScreen::updateEpisodeSpotlight() {
+    if (!model_.isSeriesView) return;
+    const DetailEpisodeCard* ep = episodeForRow(focus_.focusedId());
+    if (!ep && !model_.primaryEpisodeId.empty()) ep = episodeForRow(episodeCardId(model_.primaryEpisodeId));
+    if (!ep && !model_.episodes.empty()) ep = &model_.episodes.front();
+    if (Element* titleEl = findElement(root_, "detail-ep-spotlight-title")) {
+        titleEl->text = ep ? episodeSpotlightTitle(*ep) : std::string();
+    }
+    if (Element* ovEl = findElement(root_, "detail-ep-spotlight-overview")) {
+        ovEl->text = ep ? ep->overview : std::string();
+    }
+}
+
+const DetailEpisodeCard* DetailScreen::episodeForRow(std::string_view rowId) const {
+    constexpr std::string_view kPrefix = "detail-ep:";
+    if (rowId.rfind(kPrefix, 0) != 0) return nullptr;
+    const std::string_view epId = rowId.substr(kPrefix.size());
+    for (const DetailEpisodeCard& ep : model_.episodes)
+        if (ep.id == epId) return &ep;
+    return nullptr;
+}
+
 const DetailVersion* DetailScreen::versionFor(std::string_view versionId) const {
     for (const DetailVersion& version : model_.versions)
         if (version.row.id == versionId) return &version;
@@ -329,6 +877,31 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
     switch (key) {
         case RemoteKey::Enter: {
             const std::string& id = focus_.focusedId();
+            if (model_.isSeriesView) {
+                if (id == kPlayId && !model_.primaryEpisodeId.empty()) {
+                    return {Result::Kind::Play, model_.primaryEpisodeId};
+                }
+                if (id.rfind("detail-season:", 0) == 0) {
+                    const int seasonNum = std::atoi(id.substr(14).c_str());
+                    if (seasonNum != model_.selectedSeasonNumber) {
+                        Result res;
+                        res.kind = Result::Kind::SelectSeason;
+                        res.seasonNumber = seasonNum;
+                        return res;
+                    }
+                    // Already selected: Enter jumps straight down to the first episode.
+                    if (!model_.episodes.empty()) {
+                        const std::string firstEp = episodeCardId(model_.episodes.front().id);
+                        buildSeriesView(firstEp);
+                        animator_.retarget(focus_.focusedId(), now);
+                    }
+                    return {};
+                }
+                if (const DetailEpisodeCard* ep = episodeForRow(id)) {
+                    return {Result::Kind::Play, ep->id};
+                }
+                return {};
+            }
             const std::optional<std::int64_t> checkpoint = checkpointPosition();
             if (id == kPlayId) {
                 Result result{Result::Kind::Play, model_.preferredVersionId};
@@ -366,17 +939,43 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                                         : key == RemoteKey::Left  ? Direction::Left
                                                                   : Direction::Right;
             const auto link = graph_.neighbors.find(focus_.focusedId());
-            if (link != graph_.neighbors.end() &&
-                (direction == Direction::Up || direction == Direction::Down)) {
-                const auto target = direction == Direction::Up ? link->second.up : link->second.down;
-                if (!target.empty() && !findElement(root_,target)) {
+            if (link != graph_.neighbors.end()) {
+                const auto target = direction == Direction::Up      ? link->second.up
+                                    : direction == Direction::Down  ? link->second.down
+                                    : direction == Direction::Left  ? link->second.left
+                                                                    : link->second.right;
+                if (!target.empty() && !findElement(root_, target)) {
                     build(target);
-                    animator_.retarget(focus_.focusedId(),now);
+                    animator_.retarget(focus_.focusedId(), now);
+                    if (model_.isSeriesView &&
+                        focus_.focusedId().rfind("detail-season:", 0) == 0) {
+                        const int seasonNum =
+                            std::atoi(focus_.focusedId().substr(14).c_str());
+                        if (seasonNum != model_.selectedSeasonNumber) {
+                            Result res;
+                            res.kind = Result::Kind::SelectSeason;
+                            res.seasonNumber = seasonNum;
+                            return res;
+                        }
+                    }
                     return {};
                 }
             }
             if (!focus_.move(root_, graph_, direction)) return {};
             animator_.retarget(focus_.focusedId(), now);
+            if (model_.isSeriesView) {
+                updateEpisodeSpotlight();
+                if (focus_.focusedId().rfind("detail-season:", 0) == 0) {
+                    const int seasonNum =
+                        std::atoi(focus_.focusedId().substr(14).c_str());
+                    if (seasonNum != model_.selectedSeasonNumber) {
+                        Result res;
+                        res.kind = Result::Kind::SelectSeason;
+                        res.seasonNumber = seasonNum;
+                        return res;
+                    }
+                }
+            }
             return {};
         }
         default:

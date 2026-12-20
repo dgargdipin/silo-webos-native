@@ -110,7 +110,9 @@ void GlesTextPainter::draw(int width, int height, std::span<const ui::GlyphQuad>
     glDisable(GL_DEPTH_TEST);
     glDisable(GL_DITHER);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    // Keep destination framebuffer alpha intact on opaque UI surfaces and
+    // composite cleanly over transparent video overlays on webOS Wayland.
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture_);
     glUseProgram(program_);

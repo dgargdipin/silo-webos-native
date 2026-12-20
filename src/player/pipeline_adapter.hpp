@@ -203,6 +203,12 @@ struct PipelineStats {
     bool hasLastFedVideoPts = false; // explicit validity: -1 is a legal media PTS
     int64_t lastFedAudioPtsNs = -1;
     bool hasLastFedAudioPts = false;
+    // Starfish getAudioBufferSize(total, used) telemetry (-1 = unknown).
+    int audioBufferTotalBytes = -1;
+    int audioBufferUsedBytes = -1;
+    // Preserved non-FRAMEREADY firmware events (AUDIO_INFO, errors, state
+    // updates) so high-rate FRAMEREADY ticks cannot evict startup audio facts.
+    std::vector<PipelineEvent> startupEvents;
     // Largest gap between FRAMEREADY callbacks, timed when they arrive.
     int64_t maxCallbackGapMs = 0;
     std::string lastEvent;

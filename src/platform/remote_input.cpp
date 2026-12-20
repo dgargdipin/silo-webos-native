@@ -32,7 +32,11 @@ std::optional<ui::RemoteKey> RemoteInput::onKey(std::uint32_t evdevCode, bool pr
         const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(now - okDownAt_);
         return held.count() >= kLongPressMs ? ui::RemoteKey::LongPress : ui::RemoteKey::Enter;
     }
-    const bool backCode = evdevCode == KEY_BACK || evdevCode == KEY_ESC || evdevCode == KEY_EXIT;
+    // LG webOS Magic Remotes send Back as KEY_PREVIOUS (412 / 0x19c) over
+    // Wayland, while desktop/IR remotes may send KEY_BACK (158), KEY_ESC (1),
+    // or KEY_EXIT (174).
+    const bool backCode = evdevCode == KEY_BACK || evdevCode == KEY_PREVIOUS ||
+                          evdevCode == KEY_ESC || evdevCode == KEY_EXIT;
     if (backCode) {
         if (!pressed) {
             backDown_ = false;

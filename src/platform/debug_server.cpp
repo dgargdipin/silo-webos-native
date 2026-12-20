@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "media/redact.hpp"
+#include "platform/crash_handler.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/frame_metrics.hpp"
 #include "platform/remote_input.hpp"
@@ -449,6 +450,24 @@ bool Server::start(const Config& cfg) {
     svr.Get("/state", [this](const httplib::Request&, httplib::Response& res) {
         InflightGuard guard(this);
         res.set_content(stateJson(), "application/json");
+    });
+
+    svr.Get("/crash", [this](const httplib::Request&, httplib::Response& res) {
+        InflightGuard guard(this);
+        res.set_header("Cache-Control", "no-store");
+        const std::string report = platform::crash::readLastReport();
+        res.set_content(nlohmann::json{{"present", !report.empty()},
+                                       {"path", platform::crash::logPath()},
+                                       {"report", report}}
+                            .dump(),
+                        "application/json");
+    });
+
+    svr.Delete("/crash", [this](const httplib::Request&, httplib::Response& res) {
+        InflightGuard guard(this);
+        platform::crash::clearLastReport();
+        res.set_header("Cache-Control", "no-store");
+        res.set_content("{\"cleared\":true}", "application/json");
     });
 
     svr.Get("/diagnostics", [this](const httplib::Request& req, httplib::Response& res) {

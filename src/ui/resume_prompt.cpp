@@ -9,11 +9,11 @@
 namespace ui {
 namespace {
 
-constexpr int kPanelWidth = 720;
-constexpr int kPanelHeight = 360;
+constexpr int kPanelWidth = 860;
+constexpr int kPanelHeight = 420;
 // The audio answer is one more row: the panel grows instead of squeezing it.
-constexpr int kPanelHeightWithAudio = 432;
-constexpr int kButtonHeight = 72;
+constexpr int kPanelHeightWithAudio = 496;
+constexpr int kButtonHeight = 80;
 
 Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
               bool wrap = false, int maxLines = 1, int boxBase = 0) {
@@ -33,8 +33,11 @@ Element answer(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
+    e.style.radius = 14;
+    e.style.background = Rgb{30, 34, 46};
     e.style.height = AxisSize{kButtonHeight};
-    e.style.text = theme::roleStyle(TextRole::Control, 26);
+    // Wrap so unverified-link warnings stay fully readable in Large text (F043).
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 23, true, 2);
     return e;
 }
 
@@ -84,9 +87,11 @@ void ResumePrompt::build() {
     panel.style.width = AxisSize{kPanelWidth};
     panel.style.height = AxisSize{panelHeight};
     panel.style.gap = theme::kSpaceSm;
-    panel.style.background = theme::kSurfaceRaised;
-    panel.style.padding = Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
-    panel.children.push_back(label(std::string(kTitleId), "Continue watching", 48, TextRole::Heading));
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{20, 22, 30};
+    panel.style.radius = 28;
+    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
+    panel.children.push_back(label(std::string(kTitleId), "Continue watching", 38, TextRole::Heading, false, 1, 48));
     // The answer says what the offer is worth: a weak identity names the
     // position it remembers and admits the link was not verified.
     std::string resume = "Resume from " + resumeTimestampLabel(positionNs_);

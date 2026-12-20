@@ -1,8 +1,11 @@
+#include "platform/crash_handler.hpp"
 #include "platform/shell_runtime.hpp"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <iostream>
 #include <optional>
@@ -206,8 +209,9 @@ std::string lowerAscii(std::string text) {
 }
 
 bool droppedEtherSection(const ether::HomeSection& section) {
-    const std::string type = lowerAscii(section.sectionType);
-    return type == "continue_watching" || type == "returning_shows";
+    // Show Ether's Continue Watching and Returning Shows on Home.
+    (void)section;
+    return false;
 }
 
 std::string etherSectionTitle(const ether::HomeSection& section) {
@@ -220,11 +224,15 @@ std::string etherSectionTitle(const ether::HomeSection& section) {
             return std::string(ui::strings::kEtherCatalogueFallback);
         return type;
     };
+    const bool isContinueWatching =
+        lowerAscii(section.sectionType) == "continue_watching" ||
+        lowerAscii(section.title) == "continue watching" ||
+        lowerAscii(section.title) == "continue_watching";
+    if (isContinueWatching) return "Continue Watching";
     if (section.title.empty()) return fallback();
     const std::string lower = lowerAscii(section.title);
-    if (lower == "continue watching" || lower == "continue_watching" ||
-        lower == "returning shows" || lower == "returning_shows")
-        return fallback();
+    if (lower == "returning shows" || lower == "returning_shows")
+        return "Returning Shows";
     return section.title;
 }
 
@@ -287,6 +295,17 @@ std::uint64_t detailInteractionSignature(const ui::DetailModel& model) {
     for (const ui::DetailVersion& version : model.versions) {
         h = mixHash(h, hashText("v:" + version.row.id));
         h = mixHash(h, version.row.available ? 1 : 0);
+    }
+    if (model.isSeriesView) {
+        h = mixHash(h, 0x534552ULL);
+        h = mixHash(h, static_cast<std::uint64_t>(model.selectedSeasonNumber + 10));
+        h = mixHash(h, hashText("p:" + model.primaryEpisodeId));
+        h = mixHash(h, model.seasons.size());
+        for (const ui::DetailSeasonTab& s : model.seasons)
+            h = mixHash(h, static_cast<std::uint64_t>(s.seasonNumber + 10));
+        h = mixHash(h, model.episodes.size());
+        for (const ui::DetailEpisodeCard& ep : model.episodes)
+            h = mixHash(h, hashText("e:" + ep.id));
     }
     return h;
 }
@@ -360,6 +379,7 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
 
 std::string ShellRuntime::presentedTargetId() const {
     if (exitConfirm_) return exitConfirm_->focusedId();
+    if (homeContextMenu_) return homeContextMenu_->focusedId();
     if (addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
@@ -377,7 +397,7 @@ std::string ShellRuntime::presentedTargetId() const {
         }
         return focused;
     }
-    if (route_ == "home") {
+    if (isShelfRootRoute()) {
         if (topBarFocused_) return topBarFocusId_;
         // The retained row already knows the identity. Never rebuild a
         // catalogue or parse ordinal element IDs to dispatch a remote key.
@@ -390,12 +410,13 @@ std::string ShellRuntime::presentedTargetId() const {
 ShellRuntime::PresentedInteraction ShellRuntime::currentPresentedInteraction() const {
     PresentedInteraction out;
     if (exitConfirm_) out.owner = "exit-confirm";
+    else if (homeContextMenu_) out.owner = "cw-menu";
     else if (addScreen_) out.owner = "add-source";
     else if (route_ == "detail" && detailScreen_) out.owner = "detail";
     else if (route_ == "search" && searchScreen_) out.owner = "search";
     else if (route_ == "ether-settings" && etherSettingsScreen_) out.owner = "ether-settings";
     else if (route_ == "sources") out.owner = topBarFocused_ ? "topbar" : "sources";
-    else if (route_ == "home") out.owner = topBarFocused_ ? "topbar" : "home";
+    else if (isShelfRootRoute()) out.owner = topBarFocused_ ? "topbar" : route_;
     else out.owner = route_;
     out.target = presentedTargetId();
     const ui::Element* element =
@@ -424,6 +445,10 @@ bool ShellRuntime::interactionStillPresented(const Command& cmd) const {
     if (cmd.interactionUsable != presentedInteraction_.usable) return false;
     if (cmd.key == ui::RemoteKey::Enter && !presentedInteraction_.usable) return false;
     return true;
+}
+
+void ShellRuntime::setArtworkCacheDirectory(std::string dir) {
+    artwork_.setCacheDirectory(std::move(dir));
 }
 
 void ShellRuntime::setEtherSession(ether::EtherSession session) {
@@ -519,6 +544,7 @@ std::string ShellRuntime::etherProfileScope() const {
 
 const ui::Element& ShellRuntime::activeRoot() const {
     if (exitConfirm_) return exitConfirm_->root();
+    if (homeContextMenu_) return homeContextMenu_->root();
     if (route_ == "add-source" && addScreen_) return addScreen_->root();
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
     if (route_ == "search" && searchScreen_) return searchScreen_->root();
@@ -532,6 +558,7 @@ const ui::Element& ShellRuntime::activeRoot() const {
 
 const std::string& ShellRuntime::activeFocusedId() const {
     if (exitConfirm_) return exitConfirm_->focusedId();
+    if (homeContextMenu_) return homeContextMenu_->focusedId();
     if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
@@ -540,7 +567,7 @@ const std::string& ShellRuntime::activeFocusedId() const {
         if (topBarFocused_) return topBarFocusId_;
         return sourcesScreen_->focusedId();
     }
-    if (route_ == "home") {
+    if (isShelfRootRoute()) {
         if (topBarFocused_) return topBarFocusId_;
         return homeScreen_->focusedId();
     }
@@ -657,12 +684,18 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // Continue Watching: unfinished entries with an observed position, most
     // recent first (the library already orders by its last update). A watched
     // entry is retired from the rail, not merely drawn at 100%.
+    // When Ether is connected with a loaded Home page, keep custom HTTP test
+    // sources out of Continue Watching so Ether's real Continue Watching owns
+    // the top of Home. Custom HTTP sources stay cleanly under Sources.
+    const bool etherConnected = catalogue_ && page.has_value();
     if (library_) {
         for (const media::LibraryEntry& entry : library_->recent(library_->entries().size())) {
             if (entry.watched || entry.positionNs <= 0) continue;
+            const auto selector = etherSelectorForItem(entry.id);
+            if (etherConnected && !selector) continue;
             ui::HomeCard card;
             card.id = entry.id;
-            if (const auto selector = etherSelectorForItem(entry.id)) {
+            if (selector) {
                 if (selector->scopeKey != scope) continue;
                 card.title = etherEntryTitle(entry);
                 if (page) {
@@ -699,14 +732,19 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // Recently Added: the saved sources, newest first. The store keeps insertion
     // order, so the last saved link is the newest one. Availability is the saved
     // model's own fact and is never upgraded here.
-    for (auto it = sourcesModel_.sources().rbegin(); it != sourcesModel_.sources().rend(); ++it) {
-        ui::HomeCard card;
-        card.id = it->uri;
-        // The viewer's label, not the transport value: a signed link's name
-        // parameter (or its basename) is what the card says.
-        card.title = media::displayTitle(it->uri);
-        if (!it->available) card.subtitle = "unavailable";
-        model.recentlyAdded.push_back(std::move(card));
+    // Recently Added: saved local sources when Ether is not loaded; when Ether
+    // is connected, custom HTTP sources stay under Sources instead of burying
+    // Ether's Continue Watching and shelves.
+    if (!etherConnected) {
+        for (auto it = sourcesModel_.sources().rbegin(); it != sourcesModel_.sources().rend(); ++it) {
+            ui::HomeCard card;
+            card.id = it->uri;
+            // The viewer's label, not the transport value: a signed link's name
+            // parameter (or its basename) is what the card says.
+            card.title = media::displayTitle(it->uri);
+            if (!it->available) card.subtitle = "unavailable";
+            model.recentlyAdded.push_back(std::move(card));
+        }
     }
     // Read-only Ether Home rows: preserve server section identity, label and
     // order; drop server watch-state rows (ruling 12) and never label a server
@@ -716,8 +754,86 @@ ui::HomeModel ShellRuntime::homeModel() const {
     model.homeStatus = homeStatus_;
     if (catalogue_) {
         if (page) {
+            const auto isContinueSection = [](const ether::HomeSection& section) {
+                const std::string t = lowerAscii(section.sectionType);
+                const std::string id = lowerAscii(section.id);
+                const std::string title = lowerAscii(section.title);
+                return t == "continue_watching" || id == "home.continue" ||
+                       title == "continue watching" || title == "continue_watching";
+            };
+            const auto isUpNextSection = [](const ether::HomeSection& section) {
+                const std::string t = lowerAscii(section.sectionType);
+                const std::string id = lowerAscii(section.id);
+                const std::string title = lowerAscii(section.title);
+                return t == "returning_shows" || id == "home.ondeck" || id == "home.up_next" ||
+                       title == "up next" || title == "returning shows" ||
+                       title == "returning_shows";
+            };
+            const auto buildHomeCard = [](const ether::TitleCard& item, bool upNextBadge) {
+                ui::HomeCard card;
+                card.id = item.contentId;
+                card.title = item.title.empty() ? item.contentId : item.title;
+                card.overview = item.overview;
+                card.year = item.year;
+                card.runtimeMinutes = item.runtimeMinutes;
+                card.contentType = item.type;
+                card.posterUrl = item.posterUrl;
+                card.backdropUrl = item.backdropUrl;
+                card.logoUrl = item.logoUrl;
+                card.stillUrl = item.stillUrl;
+                if (!item.seriesTitle.empty()) card.seriesLabel = item.seriesTitle;
+                if (item.seasonNumber > 0 && item.episodeNumber > 0) {
+                    if (!card.seriesLabel.empty()) card.seriesLabel += " ";
+                    card.seriesLabel += "S" + std::to_string(item.seasonNumber) + " E" +
+                                        std::to_string(item.episodeNumber);
+                }
+                card.positionSeconds = static_cast<int>(item.positionSeconds);
+                card.durationSeconds = static_cast<int>(item.durationSeconds);
+                if (item.durationSeconds > 0 && item.positionSeconds > 0)
+                    card.progressFraction = static_cast<float>(
+                        item.positionSeconds / item.durationSeconds);
+                else if (upNextBadge || lowerAscii(item.itemSource) == "next_up")
+                    card.badge = "UP NEXT";
+                if (item.year > 0)
+                    card.subtitle = std::to_string(item.year);
+                else if (!item.type.empty())
+                    card.subtitle = item.type;
+                return card;
+            };
+
+            // Unified Apple TV Continue Watching rail: in-progress items first,
+            // followed immediately by deduplicated Up Next (home.ondeck) episodes
+            // so marking an episode watched brings the next episode straight in.
+            ui::HomeRow cwRow;
+            cwRow.kind = ui::HomeRowKind::Ether;
+            cwRow.sectionId = "home.continue";
+            cwRow.title = "Continue Watching";
+            cwRow.thumbnail = true;
+            std::set<std::string> cwSeen;
             for (const ether::HomeSection& section : page->sections) {
-                if (droppedEtherSection(section)) continue;
+                if (droppedEtherSection(section) || !isContinueSection(section)) continue;
+                for (const ether::TitleCard& item : section.items) {
+                    if (item.contentId.empty() || !cwSeen.insert(item.contentId).second) continue;
+                    cwRow.cards.push_back(buildHomeCard(item, false));
+                    if (cwRow.cards.size() >= 20) break;
+                }
+                if (cwRow.cards.size() >= 20) break;
+            }
+            for (const ether::HomeSection& section : page->sections) {
+                if (droppedEtherSection(section) || !isUpNextSection(section)) continue;
+                for (const ether::TitleCard& item : section.items) {
+                    if (cwRow.cards.size() >= 20) break;
+                    if (item.contentId.empty() || !cwSeen.insert(item.contentId).second) continue;
+                    cwRow.cards.push_back(buildHomeCard(item, true));
+                }
+            }
+            if (!cwRow.cards.empty()) model.etherSections.push_back(std::move(cwRow));
+
+            for (const ether::HomeSection& section : page->sections) {
+                if (droppedEtherSection(section) || isContinueSection(section) ||
+                    isUpNextSection(section)) {
+                    continue;
+                }
                 ui::HomeRow row;
                 row.kind = ui::HomeRowKind::Ether;
                 row.sectionId = section.id.empty() ? section.sectionType : section.id;
@@ -727,33 +843,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
                 std::set<std::string> seen;
                 for (const ether::TitleCard& item : section.items) {
                     if (item.contentId.empty() || !seen.insert(item.contentId).second) continue;
-                    ui::HomeCard card;
-                    card.id = item.contentId;
-                    card.title = item.title.empty() ? item.contentId : item.title;
-                    card.overview = item.overview;
-                    card.year = item.year;
-                    card.runtimeMinutes = item.runtimeMinutes;
-                    card.contentType = item.type;
-                    card.posterUrl = item.posterUrl;
-                    card.backdropUrl = item.backdropUrl;
-                    card.logoUrl = item.logoUrl;
-                    card.stillUrl = item.stillUrl;
-                    if (!item.seriesTitle.empty()) card.seriesLabel = item.seriesTitle;
-                    if (item.seasonNumber > 0 && item.episodeNumber > 0) {
-                        if (!card.seriesLabel.empty()) card.seriesLabel += " ";
-                        card.seriesLabel += "S" + std::to_string(item.seasonNumber) + " E" +
-                                            std::to_string(item.episodeNumber);
-                    }
-                    card.positionSeconds = static_cast<int>(item.positionSeconds);
-                    card.durationSeconds = static_cast<int>(item.durationSeconds);
-                    if (item.durationSeconds > 0 && item.positionSeconds > 0)
-                        card.progressFraction = static_cast<float>(
-                            item.positionSeconds / item.durationSeconds);
-                    if (item.year > 0)
-                        card.subtitle = std::to_string(item.year);
-                    else if (!item.type.empty())
-                        card.subtitle = item.type;
-                    row.cards.push_back(std::move(card));
+                    row.cards.push_back(buildHomeCard(item, false));
                     if (row.cards.size() >= 20) break;
                 }
                 if (!row.cards.empty()) model.etherSections.push_back(std::move(row));
@@ -767,7 +857,165 @@ ui::HomeModel ShellRuntime::homeModel() const {
 
 void ShellRuntime::refreshHome(ui::FrameTime now) {
     if (!homeScreen_) return;
+    if (route_ == "libraries" || route_ == "collections") {
+        refreshActiveShelf(now);
+        return;
+    }
     const ui::HomeModel model = homeModel();
+    const std::uint64_t signature = homeInteractionSignature(model);
+    const bool topologyChanged = signature != homeInteractionSignature_;
+    homeInteractionSignature_ = signature;
+    homeScreen_->refresh(model, now);
+    invalidateChrome();
+    publishPresentedInteraction(topologyChanged);
+}
+
+ui::HomeModel ShellRuntime::librariesModel() const {
+    ui::HomeModel model;
+    model.etherStatus = catalogueStatusText();
+    model.etherSaveStatus = etherSettingsSaveText();
+    if (!catalogue_) {
+        model.homeStatus = "Connect Ether to browse libraries";
+        return model;
+    }
+    const auto libs = catalogue_->cachedLibraries();
+    if (!libs) {
+        model.homeStatus = etherLibrariesError_.empty()
+                               ? "Loading libraries\xE2\x80\xA6"
+                               : etherLibrariesError_;
+        return model;
+    }
+    if (libs->empty()) {
+        model.homeStatus = "No libraries available";
+        return model;
+    }
+    for (const ether::UserLibrary& lib : *libs) {
+        const auto page = catalogue_->cachedLibrarySections(lib.id);
+        if (!page) continue;
+        for (const ether::HomeSection& section : page->sections) {
+            if (section.items.empty()) continue;
+            ui::HomeRow row;
+            row.kind = ui::HomeRowKind::Ether;
+            row.sectionId = "lib:" + lib.id + ":" + section.id;
+            const std::string secTitle = etherSectionTitle(section);
+            row.title = secTitle.empty() ? lib.name : (lib.name + " \xC2\xB7 " + secTitle);
+            row.thumbnail = false;
+            std::set<std::string> seen;
+            for (const ether::TitleCard& item : section.items) {
+                if (item.contentId.empty() || !seen.insert(item.contentId).second) continue;
+                ui::HomeCard card;
+                card.id = item.contentId;
+                card.title = item.title.empty() ? item.contentId : item.title;
+                card.overview = item.overview;
+                card.year = item.year;
+                card.runtimeMinutes = item.runtimeMinutes;
+                card.contentType = item.type;
+                card.posterUrl = item.posterUrl;
+                card.backdropUrl = item.backdropUrl;
+                card.logoUrl = item.logoUrl;
+                card.stillUrl = item.stillUrl;
+                if (item.year > 0) card.subtitle = std::to_string(item.year);
+                else if (!item.type.empty()) card.subtitle = item.type;
+                row.cards.push_back(std::move(card));
+                if (row.cards.size() >= 20) break;
+            }
+            if (!row.cards.empty()) model.etherSections.push_back(std::move(row));
+        }
+    }
+    if (model.etherSections.empty()) {
+        model.homeStatus = "Loading library shelves\xE2\x80\xA6";
+    }
+    return model;
+}
+
+ui::HomeModel ShellRuntime::collectionsModel() const {
+    ui::HomeModel model;
+    model.etherStatus = catalogueStatusText();
+    model.etherSaveStatus = etherSettingsSaveText();
+    if (!catalogue_) {
+        model.homeStatus = "Connect Ether to browse collections";
+        return model;
+    }
+    if (!activeCollectionId_.empty()) {
+        const auto items = catalogue_->cachedCollectionItems(activeCollectionId_);
+        if (!items) {
+            model.homeStatus = "Loading collection\xE2\x80\xA6";
+            return model;
+        }
+        ui::HomeRow row;
+        row.kind = ui::HomeRowKind::Ether;
+        row.sectionId = "collection-items:" + activeCollectionId_;
+        row.title = activeCollectionTitle_.empty() ? "Collection" : activeCollectionTitle_;
+        row.thumbnail = false;
+        for (const ether::TitleCard& item : *items) {
+            ui::HomeCard card;
+            card.id = item.contentId;
+            card.title = item.title.empty() ? item.contentId : item.title;
+            card.overview = item.overview;
+            card.year = item.year;
+            card.runtimeMinutes = item.runtimeMinutes;
+            card.contentType = item.type;
+            card.posterUrl = item.posterUrl;
+            card.backdropUrl = item.backdropUrl;
+            card.logoUrl = item.logoUrl;
+            card.stillUrl = item.stillUrl;
+            if (item.year > 0) card.subtitle = std::to_string(item.year);
+            else if (!item.type.empty()) card.subtitle = item.type;
+            row.cards.push_back(std::move(card));
+        }
+        if (!row.cards.empty()) model.etherSections.push_back(std::move(row));
+        else model.homeStatus = "This collection is empty";
+        return model;
+    }
+    const auto server = catalogue_->cachedServerCollections();
+    const auto personal = catalogue_->cachedPersonalCollections();
+    if (!server && !personal) {
+        model.homeStatus = etherCollectionsError_.empty()
+                               ? "Loading collections\xE2\x80\xA6"
+                               : etherCollectionsError_;
+        return model;
+    }
+    std::map<std::string, ui::HomeRow> byLibrary;
+    const auto addCol = [&](const ether::CollectionSummary& col) {
+        const std::string group =
+            col.libraryName.empty() ? (col.personal ? "My Collections" : "Collections")
+                                    : col.libraryName;
+        ui::HomeRow& row = byLibrary[group];
+        if (row.sectionId.empty()) {
+            row.kind = ui::HomeRowKind::Ether;
+            row.sectionId = "collections:" + group;
+            row.title = group;
+            row.thumbnail = false;
+        }
+        ui::HomeCard card;
+        card.id = (col.personal ? "col-user:" : "col-srv:") + col.libraryId + ":" + col.id;
+        card.title = col.title.empty() ? "Collection" : col.title;
+        card.overview = col.overview;
+        card.posterUrl = col.posterUrl;
+        card.backdropUrl = col.backdropUrl;
+        if (col.itemCount > 0)
+            card.badge = std::to_string(col.itemCount) +
+                         (col.itemCount == 1 ? " title" : " titles");
+        row.cards.push_back(std::move(card));
+    };
+    if (personal)
+        for (const auto& c : *personal) addCol(c);
+    if (server)
+        for (const auto& c : *server) addCol(c);
+    for (auto& [_, row] : byLibrary) {
+        if (!row.cards.empty()) model.etherSections.push_back(std::move(row));
+    }
+    if (model.etherSections.empty()) {
+        model.homeStatus = "No collections yet";
+    }
+    return model;
+}
+
+void ShellRuntime::refreshActiveShelf(ui::FrameTime now) {
+    if (!homeScreen_) return;
+    ui::HomeModel model = route_ == "libraries"     ? librariesModel()
+                          : route_ == "collections" ? collectionsModel()
+                                                    : homeModel();
     const std::uint64_t signature = homeInteractionSignature(model);
     const bool topologyChanged = signature != homeInteractionSignature_;
     homeInteractionSignature_ = signature;
@@ -796,13 +1044,17 @@ std::string ShellRuntime::catalogueStatusText() const {
 }
 
 std::string ShellRuntime::selectedTabId() const {
-    return route_ == "sources" ? std::string(ui::kTopBarSourcesId)
-                               : std::string(ui::kTopBarHomeId);
+    if (route_ == "sources") return std::string(ui::kTopBarSourcesId);
+    if (route_ == "libraries") return std::string(ui::kTopBarLibrariesId);
+    if (route_ == "collections") return std::string(ui::kTopBarCollectionsId);
+    return std::string(ui::kTopBarHomeId);
 }
 
 ui::TopBarState ShellRuntime::topBarState() const {
     ui::TopBarState state;
-    state.selectedTab = route_ == "sources" ? "sources" : "home";
+    state.selectedTab = (route_ == "sources" || route_ == "libraries" || route_ == "collections")
+                            ? route_
+                            : "home";
     state.focusedId = topBarFocused_ ? topBarFocusId_ : std::string();
     state.dimmed = !topBarFocused_;
     ether::CatalogueState status = ether::CatalogueState::Unconfigured;
@@ -954,6 +1206,13 @@ void ShellRuntime::clearEtherDetailTracking() {
     etherDetailReasonCode_ = "unconfigured";
     etherDetailReason_.clear();
     detailEtherFileIds_.clear();
+    etherSeasonsRequestedId_.clear();
+    etherSeriesSeason_.reset();
+    etherSeriesSeasonTitle_.clear();
+    etherEpisodesRequestedKey_ = {{}, -1};
+    etherReturnSeriesId_.clear();
+    etherReturnSeriesSeason_.reset();
+    etherReturnSeriesSeasonTitle_.clear();
 }
 
 void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
@@ -1034,17 +1293,19 @@ bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
     }
     const std::string barIds[] = {std::string(ui::kTopBarSearchId),
                                   std::string(ui::kTopBarHomeId),
+                                  std::string(ui::kTopBarLibrariesId),
+                                  std::string(ui::kTopBarCollectionsId),
                                   std::string(ui::kTopBarSourcesId),
                                   std::string(ui::kTopBarEtherId)};
-    int current = 0;
-    for (int i = 0; i < 4; ++i)
+    constexpr int kBarCount = 6;
+    int current = 1;
+    for (int i = 0; i < kBarCount; ++i)
         if (barIds[i] == topBarFocusId_) current = i;
     if (topBarFocusId_.rfind("topbar-", 0) != 0) {
         topBarFocusId_ = selectedTabId();
-        current = topBarFocusId_ == ui::kTopBarSearchId ? 0
-                  : topBarFocusId_ == ui::kTopBarSourcesId ? 2
-                  : topBarFocusId_ == ui::kTopBarEtherId   ? 3
-                                                           : 1;
+        current = 1;
+        for (int i = 0; i < kBarCount; ++i)
+            if (barIds[i] == topBarFocusId_) current = i;
     }
     switch (key) {
         case ui::RemoteKey::Left:
@@ -1052,7 +1313,7 @@ bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
             invalidateChrome();
             return true;
         case ui::RemoteKey::Right:
-            if (current < 3) topBarFocusId_ = barIds[current + 1];
+            if (current < kBarCount - 1) topBarFocusId_ = barIds[current + 1];
             invalidateChrome();
             return true;
         case ui::RemoteKey::Down:
@@ -1065,8 +1326,9 @@ bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
             if (route_ == "home") {
                 // Owner ruling 9 + H5: native Exit confirmation, Cancel restores.
                 if (!exitConfirmed_) exitConfirm_ = std::make_unique<ui::ExitConfirm>(now);
-            } else if (route_ == "sources") {
+            } else {
                 backToHomeBookmark();
+                refreshActiveShelf(now);
             }
             return true;
         case ui::RemoteKey::Enter: {
@@ -1078,9 +1340,34 @@ bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
                 refreshSearch();
                 enterRoute("search");
             } else if (id == ui::kTopBarHomeId) {
-                if (route_ != "home") enterRoute("home");
+                if (route_ != "home") {
+                    enterRoute("home");
+                    refreshActiveShelf(now);
+                }
                 topBarFocused_ = true;
                 topBarFocusId_ = std::string(ui::kTopBarHomeId);
+                invalidateChrome();
+            } else if (id == ui::kTopBarLibrariesId) {
+                if (route_ != "libraries") {
+                    enterRoute("libraries");
+                    if (catalogue_) catalogue_->requestLibraries();
+                    refreshActiveShelf(now);
+                    homeBookmarkTopBar_ = false;
+                }
+                topBarFocused_ = true;
+                topBarFocusId_ = std::string(ui::kTopBarLibrariesId);
+                invalidateChrome();
+            } else if (id == ui::kTopBarCollectionsId) {
+                if (route_ != "collections") {
+                    activeCollectionId_.clear();
+                    activeCollectionTitle_.clear();
+                    enterRoute("collections");
+                    if (catalogue_) catalogue_->requestCollections();
+                    refreshActiveShelf(now);
+                    homeBookmarkTopBar_ = false;
+                }
+                topBarFocused_ = true;
+                topBarFocusId_ = std::string(ui::kTopBarCollectionsId);
                 invalidateChrome();
             } else if (id == ui::kTopBarSourcesId) {
                 if (route_ != "sources") {
@@ -1139,7 +1426,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
     if (catalogue_) {
         std::set<std::string> seenEther;
         auto addEther = [&](const std::string& contentId, const std::string& title, int year,
-                            const std::string& type) {
+                            const std::string& type, int season = 0, int episode = 0) {
             if (contentId.empty() || !seenEther.insert(contentId).second) return;
             ui::SearchItem item;
             item.key = "ether:" + contentId;
@@ -1147,6 +1434,10 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             item.detail = std::string(ui::strings::kRemoteScope);
             if (year > 0) item.detail += " - " + std::to_string(year);
             if (!type.empty()) item.detail += " - " + type;
+            if (season > 0 && episode > 0)
+                item.detail += " - S" + std::to_string(season) + " E" + std::to_string(episode);
+            else if (episode > 0)
+                item.detail += " - E" + std::to_string(episode);
             items.push_back(std::move(item));
         };
         if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
@@ -1162,7 +1453,8 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                         if (detail->year > 0) year = detail->year;
                         if (!detail->type.empty()) type = detail->type;
                     }
-                    addEther(card.contentId, title, year, type);
+                    addEther(card.contentId, title, year, type, card.seasonNumber,
+                             card.episodeNumber);
                 }
             }
         }
@@ -1173,8 +1465,39 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                          detail->title, detail->year, detail->type);
             }
         }
+        // Merge live Ether server search results (GET /api/v2/catalog?q=...).
+        for (const ether::SeriesChild& item : etherSearchResults_) {
+            const std::string id =
+                !item.playContentId.empty() ? item.playContentId : item.contentId;
+            if (id.empty()) continue;
+            etherEpisodeMeta_[id] = item;
+            addEther(id, item.title, item.year, item.type, item.seasonNumber, item.episodeNumber);
+        }
     }
     return items;
+}
+
+void ShellRuntime::syncEtherSearch() {
+    if (!searchScreen_ || !catalogue_) return;
+    std::string q = searchScreen_->query();
+    while (!q.empty() && std::isspace(static_cast<unsigned char>(q.front()))) q.erase(q.begin());
+    while (!q.empty() && std::isspace(static_cast<unsigned char>(q.back()))) q.pop_back();
+    if (q == etherSearchQuery_) return;
+    if (etherSearchRequestId_ != 0) {
+        catalogue_->cancel(etherSearchRequestId_);
+        etherSearchRequestId_ = 0;
+    }
+    etherSearchQuery_ = q;
+    if (q.size() < 2) {
+        etherSearchResults_.clear();
+        searchScreen_->setStatus({});
+        refreshSearch();
+        return;
+    }
+    etherSearchRequestId_ = catalogue_->requestSearch(q);
+    if (etherSearchRequestId_ != 0) {
+        searchScreen_->setStatus("Searching Ether\xE2\x80\xA6");
+    }
 }
 
 void ShellRuntime::refreshSearch() {
@@ -1290,7 +1613,9 @@ bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
         error = std::string(ui::strings::kSearchNotOpen);
         return false;
     }
-    return searchScreen_->commitText(text, error);
+    const bool ok = searchScreen_->commitText(text, error);
+    if (ok) syncEtherSearch();
+    return ok;
 }
 
 bool ShellRuntime::openSearchResult(const std::string& key, ui::FrameTime now) {
@@ -1418,27 +1743,38 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 !detail->title.empty())
                 out.model.title = detail->title;
             int availableExplicit = 0;
+            bool hasAutoRow = false;
             for (const ether::MediaVersion& v : detail->versions) {
+                if (v.autoSlot) {
+                    if (hasAutoRow) continue;
+                    hasAutoRow = true;
+                    ui::DetailVersion version;
+                    version.row.id = "ether:auto";
+                    version.row.label = "Auto \xC2\xB7 Best available quality";
+                    version.row.available = true;
+                    version.row.reason.clear();
+                    out.model.versions.push_back(std::move(version));
+                    out.etherFileIds.push_back({});
+                    if (out.model.preferredVersionId.empty())
+                        out.model.preferredVersionId = "ether:auto";
+                    continue;
+                }
+                // Hide unresolved placeholder/non-explicit slot rows so the
+                // picker never shows ugly red internal reason codes.
+                if (v.placeholder || !ether::isExplicitFileOffer(v.fileId)) continue;
                 ui::DetailVersion version;
                 version.row.id = "ether:" + selector.itemId + ":" + v.fileId;
                 version.row.label = catalogueVersionLabel(v);
-                if (!ether::isExplicitFileOffer(v.fileId)) {
-                    version.row.available = false;
-                    version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
-                                             ? "ether_auto_placeholder_rejected"
-                                             : "ether_explicit_offer_required";
-                } else {
-                    version.row.available = true;
-                    version.row.reason.clear();
-                    ++availableExplicit;
-                }
+                version.row.available = true;
+                version.row.reason.clear();
+                ++availableExplicit;
                 out.model.versions.push_back(std::move(version));
                 out.etherFileIds.push_back(v.fileId);
-                if (out.model.versions.back().row.available &&
-                    out.model.preferredVersionId.empty())
+                if (out.model.preferredVersionId.empty())
                     out.model.preferredVersionId = out.model.versions.back().row.id;
             }
-            if (availableExplicit > 1) {
+            if (!hasAutoRow && (availableExplicit > 1 ||
+                                (availableExplicit == 0 && !detail->versions.empty()))) {
                 ui::DetailVersion autoVersion;
                 autoVersion.row.id = "ether:auto";
                 autoVersion.row.label = "Auto (Ether chooses one release)";
@@ -1629,8 +1965,22 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (!isCatalogueItem(itemId)) return std::nullopt; // neither store knows this item
             out.model.itemId = itemId;
             attachArtwork(itemId);
-            if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId))
+            if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
                 out.model.title = detail->title;
+                if (out.model.overview.empty()) out.model.overview = detail->overview;
+            }
+            if (const auto epIt = etherEpisodeMeta_.find(itemId); epIt != etherEpisodeMeta_.end()) {
+                const ether::SeriesChild& ep = epIt->second;
+                if (out.model.title.empty()) {
+                    out.model.title =
+                        (ep.episodeNumber > 0 ? ("E" + std::to_string(ep.episodeNumber) + " \xC2\xB7 ")
+                                              : std::string()) +
+                        ep.title;
+                }
+                if (out.model.overview.empty()) out.model.overview = ep.overview;
+                if (out.model.backdropUrl.empty())
+                    out.model.backdropUrl = !ep.stillUrl.empty() ? ep.stillUrl : ep.posterUrl;
+            }
             if (out.model.title.empty()) {
                 if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
                     for (const ether::HomeSection& section : home->sections) {
@@ -1717,6 +2067,164 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         // unknown capabilities stay catalogue-only (never fake Play, never
         // probe playback/start).
         if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+            const bool isSeries = detail->type == "series" || detail->type == "show";
+            if (isSeries) {
+                // Apple TV-style Series show page: horizontal season pill bar +
+                // 16:9 widescreen episode card shelf + focused-episode spotlight.
+                out.model.isSeriesView = true;
+                out.model.preferredVersionId.clear();
+
+                std::string metaLine;
+                if (detail->year > 0) metaLine = std::to_string(detail->year);
+                const auto cachedSeasons = catalogue_->cachedSeasons(itemId);
+                if (!cachedSeasons) {
+                    out.model.seasonsLoading = true;
+                    out.model.episodesLoading = true;
+                    if (etherSeasonsRequestedId_ != itemId) {
+                        catalogue_->requestSeasons(itemId);
+                        etherSeasonsRequestedId_ = itemId;
+                    }
+                    out.model.resumeLabel = metaLine.empty() ? std::string("TV Series")
+                                                             : (metaLine + " \xC2\xB7 TV Series");
+                    return out;
+                }
+
+                // Populate season selector tabs.
+                int defaultSeason = -1;
+                int nonSpecialCount = 0;
+                for (const ether::SeriesChild& s : *cachedSeasons) {
+                    const bool specials = s.isSpecials || s.seasonNumber == 0;
+                    if (!specials) {
+                        ++nonSpecialCount;
+                        if (defaultSeason < 0) defaultSeason = s.seasonNumber;
+                    }
+                    ui::DetailSeasonTab tab;
+                    tab.seasonNumber = s.seasonNumber;
+                    tab.label = specials ? std::string("Specials")
+                                         : ("Season " + std::to_string(s.seasonNumber));
+                    tab.episodeCount = s.episodeCount;
+                    out.model.seasons.push_back(std::move(tab));
+                }
+                if (defaultSeason < 0 && !cachedSeasons->empty())
+                    defaultSeason = cachedSeasons->front().seasonNumber;
+
+                if (nonSpecialCount > 0) {
+                    if (!metaLine.empty()) metaLine += " \xC2\xB7 ";
+                    metaLine += std::to_string(nonSpecialCount) +
+                                (nonSpecialCount == 1 ? " Season" : " Seasons");
+                }
+                if (!detail->genres.empty()) {
+                    if (!metaLine.empty()) metaLine += " \xC2\xB7 ";
+                    metaLine += detail->genres.front();
+                    if (detail->genres.size() > 1) metaLine += " \xC2\xB7 " + detail->genres[1];
+                }
+                out.model.resumeLabel = metaLine.empty() ? std::string("TV Series") : metaLine;
+
+                // Resolve active season: honor user selection if valid, else first non-specials season.
+                int activeSeason = defaultSeason;
+                if (etherSeriesSeason_.has_value()) {
+                    for (const ether::SeriesChild& s : *cachedSeasons) {
+                        if (s.seasonNumber == *etherSeriesSeason_) {
+                            activeSeason = *etherSeriesSeason_;
+                            break;
+                        }
+                    }
+                }
+                out.model.selectedSeasonNumber = activeSeason;
+
+                if (activeSeason < 0) return out;
+
+                const auto cachedEps = catalogue_->cachedEpisodes(itemId, activeSeason);
+                if (!cachedEps) {
+                    out.model.episodesLoading = true;
+                    if (etherEpisodesRequestedKey_.first != itemId ||
+                        etherEpisodesRequestedKey_.second != activeSeason) {
+                        catalogue_->requestEpisodes(itemId, activeSeason);
+                        etherEpisodesRequestedKey_ = {itemId, activeSeason};
+                    }
+                    return out;
+                }
+
+                // Populate 16:9 episode cards and compute Smart Next Up CTA.
+                std::string inProgressId, inProgressLabel;
+                std::string nextUnwatchedId, nextUnwatchedLabel;
+                bool sawWatched = false;
+                for (const ether::SeriesChild& ep : *cachedEps) {
+                    const std::string epId =
+                        !ep.playContentId.empty() ? ep.playContentId : ep.contentId;
+                    if (epId.empty()) continue;
+                    etherEpisodeMeta_[epId] = ep;
+                    etherEpisodeSeriesId_[epId] = itemId;
+                    if (!ep.contentId.empty()) etherEpisodeSeriesId_[ep.contentId] = itemId;
+
+                    ui::DetailEpisodeCard card;
+                    card.id = "ether-episode:" + epId;
+                    card.seasonNumber = ep.seasonNumber > 0 ? ep.seasonNumber : activeSeason;
+                    card.episodeNumber = ep.episodeNumber;
+                    card.title = ep.title.empty()
+                                     ? ("Episode " + std::to_string(ep.episodeNumber))
+                                     : ep.title;
+                    card.overview = ep.overview;
+                    card.artworkUrl = !ep.stillUrl.empty()
+                                          ? ep.stillUrl
+                                          : (!ep.backdropUrl.empty()
+                                                 ? ep.backdropUrl
+                                                 : (!ep.posterUrl.empty() ? ep.posterUrl
+                                                                          : out.model.backdropUrl));
+                    card.runtimeMinutes = ep.runtimeMinutes;
+                    card.played = ep.played;
+                    card.inProgress = ep.inProgress;
+                    if (ep.inProgress && ep.positionSeconds > 0 && ep.durationSeconds > 0) {
+                        card.progressFraction = static_cast<float>(
+                            std::clamp(ep.positionSeconds / ep.durationSeconds, 0.0, 1.0));
+                        const int leftMin = std::max(
+                            1, static_cast<int>((ep.durationSeconds - ep.positionSeconds) / 60.0));
+                        card.resumeLabel = std::to_string(leftMin) + "m left";
+                    } else if (ep.inProgress && ep.positionSeconds >= 10) {
+                        const int atMin = std::max(1, static_cast<int>(ep.positionSeconds / 60.0));
+                        card.resumeLabel = "At " + std::to_string(atMin) + "m";
+                    }
+
+                    const std::string epCode =
+                        (card.seasonNumber > 0 ? ("S" + std::to_string(card.seasonNumber) + " \xC2\xB7 ")
+                                               : std::string()) +
+                        "E" + std::to_string(card.episodeNumber);
+                    if (card.played) sawWatched = true;
+                    if (inProgressId.empty() && card.inProgress) {
+                        inProgressId = card.id;
+                        inProgressLabel = "Resume " + epCode;
+                    }
+                    if (nextUnwatchedId.empty() && sawWatched && !card.played && !card.inProgress) {
+                        nextUnwatchedId = card.id;
+                        nextUnwatchedLabel = "Play " + epCode;
+                    }
+
+                    ui::DetailVersion versionRow;
+                    versionRow.row.id = card.id;
+                    versionRow.row.label = card.title;
+                    versionRow.row.available = true;
+                    out.model.versions.push_back(std::move(versionRow));
+                    out.etherFileIds.push_back({});
+                    out.model.episodes.push_back(std::move(card));
+                }
+                if (!inProgressId.empty()) {
+                    out.model.primaryEpisodeId = std::move(inProgressId);
+                    out.model.primaryEpisodeLabel = std::move(inProgressLabel);
+                } else if (!nextUnwatchedId.empty()) {
+                    out.model.primaryEpisodeId = std::move(nextUnwatchedId);
+                    out.model.primaryEpisodeLabel = std::move(nextUnwatchedLabel);
+                } else if (!out.model.episodes.empty()) {
+                    const ui::DetailEpisodeCard& first = out.model.episodes.front();
+                    out.model.primaryEpisodeId = first.id;
+                    out.model.primaryEpisodeLabel =
+                        "Play " +
+                        (first.seasonNumber > 0
+                             ? ("S" + std::to_string(first.seasonNumber) + " \xC2\xB7 ")
+                             : std::string()) +
+                        "E" + std::to_string(first.episodeNumber);
+                }
+                return out;
+            }
             const bool grantsSupported = catalogue_->directPlaySupported();
             const std::string scopeKey = catalogue_->scope().key();
             std::optional<media::DirectPlayPin> pin;
@@ -1730,42 +2238,55 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             }
             if (grantsSupported) {
                 int availableExplicit = 0;
+                bool hasAutoRow = false;
                 for (const ether::MediaVersion& v : detail->versions) {
+                    if (v.autoSlot) {
+                        if (hasAutoRow) continue;
+                        hasAutoRow = true;
+                        ui::DetailVersion version;
+                        version.row.id = "ether:auto";
+                        version.row.label = "Auto \xC2\xB7 Best available quality";
+                        version.row.available = true;
+                        version.row.reason.clear();
+                        out.model.versions.push_back(std::move(version));
+                        out.etherFileIds.push_back({});
+                        if (out.model.preferredVersionId.empty())
+                            out.model.preferredVersionId = "ether:auto";
+                        continue;
+                    }
+                    // Skip unresolved placeholder/logical slots so the viewer
+                    // never sees red unselectable "ether_placeholder_slot" rows.
+                    if (v.placeholder || !ether::isExplicitFileOffer(v.fileId)) continue;
                     ui::DetailVersion version;
                     version.row.id = "ether:" + itemId + ":" + v.fileId;
                     version.row.label = catalogueVersionLabel(v);
-                    if (!ether::isExplicitFileOffer(v.fileId)) {
-                        version.row.available = false;
-                        version.row.reason = ether::isAutoPlaceholderFileId(v.fileId)
-                                                 ? "ether_auto_placeholder_rejected"
-                                                 : "ether_explicit_offer_required";
-                    } else {
-                        version.row.available = true;
-                        version.row.reason.clear();
-                        ++availableExplicit;
-                    }
+                    version.row.available = true;
+                    version.row.reason.clear();
+                    ++availableExplicit;
                     out.model.versions.push_back(std::move(version));
                     out.etherFileIds.push_back(v.fileId);
-                    if (out.model.versions.back().row.available &&
-                        out.model.preferredVersionId.empty())
+                    if (out.model.preferredVersionId.empty())
                         out.model.preferredVersionId = out.model.versions.back().row.id;
                 }
-                // Auto is an explicit chooser row only when more than one
-                // concrete playable version exists. Explicit rows stay exact;
-                // Auto is never used to silently substitute another release.
-                if (availableExplicit > 1) {
+                // Auto is offered when multiple explicit versions exist, when
+                // the server returned an auto_slot, or when only unresolved
+                // placeholder slots were listed.
+                if (!hasAutoRow && (availableExplicit > 1 ||
+                                    (availableExplicit == 0 && !detail->versions.empty()))) {
                     ui::DetailVersion autoVersion;
                     autoVersion.row.id = "ether:auto";
-                    autoVersion.row.label = "Auto (Ether chooses one release)";
+                    autoVersion.row.label = "Auto \xC2\xB7 Best available quality";
                     autoVersion.row.available = true;
                     autoVersion.row.reason.clear();
                     out.model.versions.push_back(std::move(autoVersion));
                     out.etherFileIds.push_back({});
+                    if (out.model.preferredVersionId.empty())
+                        out.model.preferredVersionId = "ether:auto";
                 }
                 if (out.model.versions.empty()) {
                     ui::DetailVersion version;
                     version.row.id = "ether:empty";
-                    version.row.label = "Ether catalogue has no versions";
+                    version.row.label = "No playable sources yet";
                     version.row.available = false;
                     version.row.reason = "ether_catalogue_no_versions";
                     out.model.versions.push_back(std::move(version));
@@ -1850,7 +2371,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (out.model.versions.empty()) {
                 ui::DetailVersion version;
                 version.row.id = "ether:empty";
-                version.row.label = "Ether catalogue has no versions";
+                version.row.label = "No playable sources yet";
                 version.row.available = false;
                 version.row.reason = "ether_catalogue_no_versions";
                 out.model.versions.push_back(std::move(version));
@@ -1862,10 +2383,10 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             version.row.id = "ether:pending";
             version.row.available = false;
             if (etherDetailState_ == ether::CatalogueState::Loading) {
-                version.row.label = "Ether versions loading";
+                version.row.label = "Finding playable sources\xE2\x80\xA6";
                 version.row.reason = "loading";
             } else {
-                version.row.label = "Ether versions unavailable";
+                version.row.label = "Sources unavailable";
                 version.row.reason = etherDetailReasonCode_.empty() ? "offline"
                                                                     : etherDetailReasonCode_;
             }
@@ -1905,7 +2426,22 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
             for (const ether::TitleCard& card : section.items)
                 if (card.contentId == itemId) return true;
     }
-    return itemId == etherDetailContentId_;
+    if (const auto libs = catalogue_->cachedLibraries()) {
+        for (const ether::UserLibrary& lib : *libs) {
+            if (const auto page = catalogue_->cachedLibrarySections(lib.id)) {
+                for (const ether::HomeSection& section : page->sections)
+                    for (const ether::TitleCard& card : section.items)
+                        if (card.contentId == itemId || card.playContentId == itemId) return true;
+            }
+        }
+    }
+    if (!activeCollectionId_.empty()) {
+        if (const auto items = catalogue_->cachedCollectionItems(activeCollectionId_)) {
+            for (const ether::TitleCard& card : *items)
+                if (card.contentId == itemId || card.playContentId == itemId) return true;
+        }
+    }
+    return itemId == etherDetailContentId_ || etherEpisodeMeta_.contains(itemId);
 }
 
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
@@ -1983,6 +2519,56 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
             changed = true;
         } else if (result->kind == ether::CatalogueRequestKind::DirectPlay) {
             handleEtherGrantResult(*result, now, changed);
+        } else if (result->kind == ether::CatalogueRequestKind::Seasons ||
+                   result->kind == ether::CatalogueRequestKind::Episodes) {
+            if (result->contentId == etherDetailContentId_) changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::Libraries ||
+                   result->kind == ether::CatalogueRequestKind::LibrarySections ||
+                   result->kind == ether::CatalogueRequestKind::ServerCollections ||
+                   result->kind == ether::CatalogueRequestKind::PersonalCollections ||
+                   result->kind == ether::CatalogueRequestKind::CollectionItems) {
+            if (result->kind == ether::CatalogueRequestKind::Libraries) {
+                etherLibrariesError_ =
+                    result->state == ether::CatalogueState::Loaded
+                        ? std::string()
+                        : ("Libraries unavailable (" + result->reasonCode + ")");
+            } else if (result->kind == ether::CatalogueRequestKind::ServerCollections ||
+                       result->kind == ether::CatalogueRequestKind::PersonalCollections) {
+                etherCollectionsError_ =
+                    result->state == ether::CatalogueState::Loaded
+                        ? std::string()
+                        : ("Collections unavailable (" + result->reasonCode + ")");
+            }
+            if (route_ == "libraries" || route_ == "collections") changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::Search) {
+            if (result->requestId == etherSearchRequestId_ &&
+                result->contentId == etherSearchQuery_) {
+                etherSearchRequestId_ = 0;
+                if (result->state == ether::CatalogueState::Loaded) {
+                    etherSearchResults_ = result->children;
+                    if (searchScreen_) {
+                        searchScreen_->setStatus(
+                            etherSearchResults_.empty()
+                                ? "No Ether matches"
+                                : (std::to_string(etherSearchResults_.size()) +
+                                   (etherSearchResults_.size() == 1 ? " Ether match"
+                                                                    : " Ether matches")));
+                    }
+                } else {
+                    etherSearchResults_.clear();
+                    if (searchScreen_) searchScreen_->setStatus("Ether search unavailable");
+                }
+                changed = true;
+            }
+        } else if (result->kind == ether::CatalogueRequestKind::MarkWatched ||
+                   result->kind == ether::CatalogueRequestKind::Dismiss) {
+            const bool watched = result->kind == ether::CatalogueRequestKind::MarkWatched;
+            if (result->state == ether::CatalogueState::Loaded) {
+                homeStatus_ = watched ? "Marked as watched" : "Dismissed from Continue Watching";
+            } else {
+                homeStatus_ = watched ? "Could not mark watched" : "Could not dismiss item";
+            }
+            changed = true;
         } else if (result->kind == ether::CatalogueRequestKind::Home) {
             changed = true;
         }
@@ -2067,7 +2653,9 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
     const media::DirectPlayPin* durable = lookupPin(scopeKey, itemId);
     // A title can have several cuts in Continue Watching. Resolve the one
     // selected on screen before considering any title-wide recent choice.
-    const auto selector = etherSelectorForItem(detailItemId_);
+    // Never read a stale detailItemId_ when launching directly from Home.
+    const auto selector =
+        route_ == "detail" ? etherSelectorForItem(detailItemId_) : std::nullopt;
     const auto* exact = selector && selector->itemId == itemId && selector->scopeKey == scopeKey
                             ? findPinForSelector(*selector) : nullptr;
     if (intent == media::PlayIntent::ResumeExact && selector && !exact) {
@@ -2103,10 +2691,7 @@ bool ShellRuntime::requestEtherGrant(const std::string& itemId, const std::strin
     pending.generation = playIntentGeneration_;
     pending.intent = intent;
     pending.checkpointNs = checkpointNs;
-    if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
-        detail.has_value()) {
-        pending.title = detail->title;
-    }
+    pending.title = etherDisplayTitleForItem(itemId);
     for (std::size_t i = 0; i < detailVersions_.size() && i < detailEtherFileIds_.size(); ++i) {
         if (!fileId.empty() && detailEtherFileIds_[i] == fileId) {
             pending.versionLabel = detailVersions_[i].row.label;
@@ -2194,8 +2779,20 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
         (mem != nullptr && (mem->selection == "auto" || mem->fileId.empty())) ||
         (durable != nullptr && durable->pinned() &&
          (durable->selection == "auto" || durable->fileId.empty()));
-    if (autoPinned || intent == media::PlayIntent::ResumeExact)
+    if (autoPinned)
         return requestEtherGrant(itemId, {}, versionRowId, intent, checkpointNs);
+    if (intent == media::PlayIntent::ResumeExact) {
+        const std::string pinnedFile =
+            (mem != nullptr && !mem->fileId.empty())
+                ? mem->fileId
+                : (durable != nullptr && durable->pinned() ? durable->fileId : std::string());
+        if (!pinnedFile.empty())
+            return requestEtherGrant(itemId, pinnedFile,
+                                     "ether:" + itemId + ":" + pinnedFile, intent,
+                                     checkpointNs);
+        // No pin exists on this TV yet (e.g. started on another device):
+        // proceed directly with a fresh Auto grant rather than bouncing to Detail.
+    }
     invalidatePlayIntent();
     PendingEtherGrant pending;
     pending.itemId = itemId;
@@ -2205,10 +2802,7 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
     pending.generation = playIntentGeneration_;
     pending.intent = intent;
     pending.checkpointNs = checkpointNs;
-    if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
-        detail.has_value()) {
-        pending.title = detail->title;
-    }
+    pending.title = etherDisplayTitleForItem(itemId);
     const uint64_t requestId = catalogue_->requestDirectPlayAuto(itemId);
     if (requestId == 0) {
         etherGrantReasonCode_ = "ether_direct_play_request_refused";
@@ -2313,7 +2907,9 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
         etherPins_[catalogue_->scope().key() + "|" + pending.itemId] = binding;
         publishDirectPlayPin(binding, pending.title, pending.versionLabel);
         etherGrantStatus_.clear();
+        homeStatus_.clear();
         etherGrantReasonCode_ = "ready";
+        etherDirectResumeFromHome_ = false;
         SILO_EVENT(EventCode::UiOpenPending,
                    {.routeBefore = routeIdOf(route_),
                     .a = static_cast<std::int64_t>(SourceCategory::Ether)});
@@ -2321,8 +2917,43 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
         etherGrantReasonCode_ = result.directPlayReasonCode.empty()
                                     ? std::string("DIRECT_PLAY_UNAVAILABLE")
                                     : result.directPlayReasonCode;
+        // If an Auto-selected Continue Watching pin expired or rotated on the
+        // server (EDITION_UNAVAILABLE / OFFER_EXPIRED / OFFER_NOT_FOUND /
+        // EDITION_CHANGED), retry once with a fresh Auto grant preserving the
+        // resume timestamp. Explicitly chosen cuts stay strictly pinned.
+        const bool staleAutoPin =
+            pending.exactPinned && pending.selection == "auto" &&
+            (etherGrantReasonCode_ == "EDITION_UNAVAILABLE" ||
+             etherGrantReasonCode_ == "OFFER_EXPIRED" ||
+             etherGrantReasonCode_ == "OFFER_NOT_FOUND" ||
+             etherGrantReasonCode_ == "EDITION_CHANGED");
+        if (staleAutoPin && catalogue_) {
+            const uint64_t freshId = catalogue_->requestDirectPlayAuto(pending.itemId);
+            if (freshId != 0) {
+                PendingEtherGrant retry = pending;
+                retry.requestId = freshId;
+                retry.exactPinned = false;
+                retry.fileId.clear();
+                retry.oldGrantGeneration = 0;
+                if (retry.intent == media::PlayIntent::ResumeExact && retry.checkpointNs &&
+                    *retry.checkpointNs > 0) {
+                    retry.intent = media::PlayIntent::StartAtChapter;
+                }
+                pendingEtherGrant_ = std::move(retry);
+                etherGrantStatus_ = "Refreshing stream\xE2\x80\xA6";
+                if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+                return;
+            }
+        }
         etherGrantStatus_ = "Direct play unavailable: " + etherGrantReasonCode_;
-        if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        if (etherDirectResumeFromHome_) {
+            etherDirectResumeFromHome_ = false;
+            homeStatus_.clear();
+            openDetail(pending.itemId, now);
+            if (detailScreen_) detailScreen_->setStatus(etherGrantStatus_);
+        } else if (detailScreen_) {
+            detailScreen_->setStatus(etherGrantStatus_);
+        }
     }
     (void)now;
 }
@@ -2472,6 +3103,31 @@ bool ShellRuntime::playVersion(const std::string& versionId, media::PlayIntent i
         if (!detailVersions_[i].row.available) return false;
         if (versionId == "ether:auto") {
             return requestEtherAutoGrant(itemId, versionId, intent, checkpointNs);
+        }
+        if (versionId.rfind("ether-season:", 0) == 0) {
+            const std::size_t lastColon = versionId.rfind(':');
+            if (lastColon == std::string::npos) return false;
+            const int seasonNum = std::atoi(versionId.substr(lastColon + 1).c_str());
+            etherSeriesSeason_ = seasonNum;
+            etherSeriesSeasonTitle_ =
+                seasonNum == 0 ? std::string("Specials") : ("Season " + std::to_string(seasonNum));
+            etherEpisodesRequestedKey_ = {{}, -1};
+            refreshDetail(std::chrono::steady_clock::now());
+            return true;
+        }
+        if (versionId.rfind("ether-episode:", 0) == 0) {
+            const std::string epId = versionId.substr(std::strlen("ether-episode:"));
+            if (epId.empty()) return false;
+            etherReturnSeriesId_ = etherDetailContentId_;
+            etherReturnSeriesSeason_ = etherSeriesSeason_;
+            etherReturnSeriesSeasonTitle_ = etherSeriesSeasonTitle_;
+            const std::string savedReturnRoute = detailReturnRoute_;
+            etherSeriesSeason_.reset();
+            etherSeriesSeasonTitle_.clear();
+            etherEpisodesRequestedKey_ = {{}, -1};
+            openDetail(epId, std::chrono::steady_clock::now());
+            detailReturnRoute_ = savedReturnRoute;
+            return true;
         }
         if (i < detailEtherFileIds_.size() && !detailEtherFileIds_[i].empty()) {
             // Ether catalogue row: resolve a grant off-frame; the ordinary
@@ -2759,6 +3415,9 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (exitConfirm_) {
         return [this, now](std::string_view id) { return exitConfirm_->pose(id, now); };
     }
+    if (homeContextMenu_) {
+        return [this, now](std::string_view id) { return homeContextMenu_->pose(id, now); };
+    }
     if (isRootRoute()) {
         return [this, now](std::string_view id) {
             if (id.rfind("topbar-", 0) == 0) {
@@ -2766,7 +3425,7 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
                     return ui::FocusPose{ui::theme::kFocusScale, 4.0f, 4.0f};
                 return ui::FocusPose{};
             }
-            if (route_ == "home") return homeScreen_->pose(id, now);
+            if (isShelfRootRoute()) return homeScreen_->pose(id, now);
             return sourcesScreen_->pose(id, now);
         };
     }
@@ -2799,25 +3458,118 @@ std::optional<ShellRuntime::PendingPlay> ShellRuntime::takePendingPlay() {
     return out;
 }
 
+namespace {
+
+void hashMix(std::uint64_t& h, std::uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+}
+
+void hashBytes(std::uint64_t& h, const void* data, std::size_t n) noexcept {
+    const auto* p = static_cast<const unsigned char*>(data);
+    for (std::size_t i = 0; i < n; ++i) {
+        h ^= p[i];
+        h *= 1099511628211ULL;
+    }
+}
+
+void hashStr(std::uint64_t& h, std::string_view s) noexcept {
+    hashMix(h, s.size());
+    hashBytes(h, s.data(), s.size());
+}
+
+void hashOptRgb(std::uint64_t& h, const std::optional<ui::Rgb>& c) noexcept {
+    hashMix(h, c.has_value() ? 1ULL : 0ULL);
+    if (c) {
+        hashMix(h, (std::uint64_t(c->r) << 16) | (std::uint64_t(c->g) << 8) | c->b);
+    }
+}
+
+void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSource& poseFor) noexcept {
+    hashMix(h, static_cast<std::uint64_t>(e.type));
+    hashMix(h, (e.visible ? 1ULL : 0ULL) | (e.focusable ? 2ULL : 0ULL) | (e.enabled ? 4ULL : 0ULL));
+    hashStr(h, e.id);
+    if (!e.visible) return;
+    hashStr(h, e.text);
+    hashMix(h, std::uint64_t(std::uint32_t(e.rect.x)) | (std::uint64_t(std::uint32_t(e.rect.y)) << 32));
+    hashMix(h, std::uint64_t(std::uint32_t(e.rect.w)) | (std::uint64_t(std::uint32_t(e.rect.h)) << 32));
+    hashMix(h, std::uint64_t(std::uint32_t(e.clip.x)) | (std::uint64_t(std::uint32_t(e.clip.y)) << 32));
+    hashMix(h, std::uint64_t(std::uint32_t(e.clip.w)) | (std::uint64_t(std::uint32_t(e.clip.h)) << 32));
+    const ui::Style& s = e.style;
+    hashMix(h, static_cast<std::uint64_t>(s.decoration));
+    hashMix(h, static_cast<std::uint64_t>(s.gradient));
+    hashMix(h, static_cast<std::uint64_t>(s.icon));
+    hashMix(h, (s.centered ? 1ULL : 0ULL) | (s.alignRight ? 2ULL : 0ULL) |
+                   (s.badgeTopLeft ? 4ULL : 0ULL) | (s.clipChildren ? 8ULL : 0ULL));
+    hashMix(h, std::uint64_t(s.opacity) | (std::uint64_t(s.opacity2) << 8) |
+                   (std::uint64_t(s.borderAlpha) << 16) | (std::uint64_t(s.borderWidth) << 24));
+    hashMix(h, std::uint64_t(std::uint32_t(s.radius)) | (std::uint64_t(std::uint32_t(s.iconSize)) << 32));
+    hashOptRgb(h, s.background);
+    hashOptRgb(h, s.background2);
+    hashOptRgb(h, s.borderColor);
+    hashOptRgb(h, s.iconColor);
+    hashStr(h, s.artwork);
+    hashMix(h, static_cast<std::uint64_t>(s.text.role));
+    hashMix(h, static_cast<std::uint64_t>(s.text.weight) | (s.text.weightExplicit ? 16ULL : 0ULL) |
+                   (s.text.wrap ? 32ULL : 0ULL) | (s.text.hidden ? 64ULL : 0ULL));
+    hashMix(h, std::uint64_t(std::uint32_t(s.text.basePx)) |
+                   (std::uint64_t(std::uint32_t(s.text.maxLines)) << 16) |
+                   (std::uint64_t(std::uint32_t(s.text.letterSpacingPx)) << 32));
+    hashOptRgb(h, s.text.color);
+    const ui::FocusPose pose = poseFor(e.id);
+    std::uint32_t bits[3]{};
+    std::memcpy(&bits[0], &pose.scale, sizeof(float));
+    std::memcpy(&bits[1], &pose.liftPx, sizeof(float));
+    std::memcpy(&bits[2], &pose.shadowOffsetPx, sizeof(float));
+    hashMix(h, bits[0]);
+    hashMix(h, bits[1]);
+    hashMix(h, bits[2]);
+    hashMix(h, e.children.size());
+    for (const ui::Element& child : e.children) hashElementTree(h, child, poseFor);
+}
+
+} // namespace
+
 ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb clear) {
+    crash::setContext(route_.c_str(), focusedId().c_str());
+    const ui::PoseSource pose = poseFor(now);
+    const ui::Element& tree = root();
+    const std::string focus = focusedId();
+
+    std::uint64_t hash = 14695981039346656037ULL;
+    hashStr(hash, route_);
+    hashStr(hash, focus);
+    hashMix(hash, (std::uint64_t(clear.r) << 16) | (std::uint64_t(clear.g) << 8) | clear.b);
+    hashMix(hash, reinterpret_cast<std::uintptr_t>(textEngine_));
+    hashMix(hash, textEngine_ ? std::uint64_t(textEngine_->atlas().revision()) : 0ULL);
+    hashMix(hash, artwork_.revision());
+    hashMix(hash, (ui::theme::largeText() ? 1ULL : 0ULL) |
+                      (ui::theme::highContrast() ? 2ULL : 0ULL) |
+                      (ui::theme::reducedMotion() ? 4ULL : 0ULL));
+    hashElementTree(hash, tree, pose);
+
+    if (hasCachedPaintFrame_ && hash == cachedPaintHash_ && cachedPaintAge_ < 30) {
+        ++cachedPaintAge_;
+        return cachedPaintFrame_;
+    }
+
     RouteFrame frame;
     // The clear comes first, exactly like the software paint list: a screen
     // route owns the whole canvas, a playback overlay never does.
     frame.rectangles.push_back(ui::PaintRect{{0, 0, ui::theme::kCanvasWidth,
                                               ui::theme::kCanvasHeight}, clear});
     ui::PaintContext context;
-    context.focusedId = focusedId();
+    context.focusedId = focus;
     context.engine = textEngine_;
     context.text = ui::theme::textPrimary();
     context.background = clear;
-    const ui::PoseSource pose = poseFor(now);
     context.pose = &pose;
     artwork_.beginFrame();
     context.artwork = [this](std::string_view path, bool hero) {
         return artwork_.lookup(path, hero);
     };
     painter_.beginFrame();
-    painter_.append(root(), context);
+    painter_.append(tree, context);
     const ui::UiFrame painted = painter_.finish();
     artwork_.endFrame();
     frame.rectangles.insert(frame.rectangles.end(), painted.rectangles.begin(),
@@ -2825,8 +3577,112 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
     frame.textOk = painter_.textOk();
     frame.textError = painter_.textError();
+    cachedPaintFrame_ = frame;
+    cachedPaintHash_ = hash;
+    cachedPaintAge_ = 0;
+    hasCachedPaintFrame_ = true;
     return frame;
 }
+void ShellRuntime::reportEtherWatched(const std::string& contentId) {
+    if (!catalogue_ || contentId.empty()) return;
+    catalogue_->requestMarkWatched(contentId);
+}
+
+std::string ShellRuntime::etherSeriesIdForItem(const std::string& itemId) const {
+    if (itemId.empty()) return {};
+    if (const auto it = etherEpisodeSeriesId_.find(itemId); it != etherEpisodeSeriesId_.end())
+        return it->second;
+    if (catalogue_) {
+        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+            for (const ether::HomeSection& section : home->sections) {
+                for (const ether::TitleCard& card : section.items) {
+                    if ((card.contentId == itemId || card.playContentId == itemId) &&
+                        !card.seriesId.empty()) {
+                        return card.seriesId;
+                    }
+                }
+            }
+        }
+    }
+    if (!etherReturnSeriesId_.empty() && itemId == etherDetailContentId_)
+        return etherReturnSeriesId_;
+    return {};
+}
+
+std::string ShellRuntime::etherDisplayTitleForItem(const std::string& itemId) const {
+    if (itemId.empty()) return {};
+    const auto formatEpisode = [](const std::string& series, int season, int episode,
+                                  const std::string& epTitle) {
+        std::string sub;
+        if (season > 0 && episode > 0)
+            sub = "S" + std::to_string(season) + " E" + std::to_string(episode);
+        else if (episode > 0)
+            sub = "E" + std::to_string(episode);
+        if (!epTitle.empty()) {
+            if (!sub.empty()) sub += " \xC2\xB7 ";
+            sub += epTitle;
+        }
+        if (!series.empty() && !sub.empty()) return series + " \xE2\x80\x94 " + sub;
+        return !series.empty() ? series : sub;
+    };
+    if (catalogue_) {
+        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+            for (const ether::HomeSection& section : home->sections) {
+                for (const ether::TitleCard& card : section.items) {
+                    if (card.contentId != itemId && card.playContentId != itemId) continue;
+                    if (!card.seriesTitle.empty() || card.seasonNumber > 0 ||
+                        card.episodeNumber > 0) {
+                        return formatEpisode(card.seriesTitle, card.seasonNumber,
+                                             card.episodeNumber, card.title);
+                    }
+                    if (!card.title.empty()) {
+                        return card.year > 0
+                                   ? (card.title + " (" + std::to_string(card.year) + ")")
+                                   : card.title;
+                    }
+                }
+            }
+        }
+    }
+    if (const auto epIt = etherEpisodeMeta_.find(itemId); epIt != etherEpisodeMeta_.end()) {
+        const ether::SeriesChild& ep = epIt->second;
+        std::string seriesTitle;
+        const std::string seriesId = etherSeriesIdForItem(itemId);
+        if (catalogue_ && !seriesId.empty()) {
+            if (const std::optional<ether::ItemDetail> sDetail =
+                    catalogue_->cachedDetail(seriesId)) {
+                seriesTitle = sDetail->title;
+            }
+        }
+        return formatEpisode(seriesTitle, ep.seasonNumber, ep.episodeNumber, ep.title);
+    }
+    if (catalogue_) {
+        if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+            if (!detail->title.empty()) {
+                return detail->year > 0
+                           ? (detail->title + " (" + std::to_string(detail->year) + ")")
+                           : detail->title;
+            }
+        }
+    }
+    return {};
+}
+
+void ShellRuntime::reportEtherAudioPref(const std::string& seriesId, const std::string& language) {
+    if (!catalogue_ || seriesId.empty() || language.empty()) return;
+    catalogue_->requestSaveAudioPref(seriesId, language);
+}
+
+void ShellRuntime::reportEtherSubtitlePref(const std::string& seriesId, const std::string& language,
+                                           bool explicitOff) {
+    if (!catalogue_ || seriesId.empty()) return;
+    if (explicitOff) {
+        catalogue_->requestSaveSubtitlePref(seriesId, {}, "off");
+    } else if (!language.empty()) {
+        catalogue_->requestSaveSubtitlePref(seriesId, language, "always");
+    }
+}
+
 void ShellRuntime::stopAcceptingCommands() { closing_.store(true); }
 
 void ShellRuntime::requestNetworkStop() {
@@ -2999,7 +3855,14 @@ void ShellRuntime::enterRoute(std::string route) {
             topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarHomeId);
     }
     route_ = std::move(route);
-    if (route_ != "home" && route_ != "sources") topBarFocused_ = false;
+    if (route_ == "home" &&
+        (homeStatus_.rfind("Resuming", 0) == 0 || homeStatus_.rfind("Resolving", 0) == 0)) {
+        homeStatus_.clear();
+    }
+    if (route_ != "home" && route_ != "libraries" && route_ != "collections" &&
+        route_ != "sources") {
+        topBarFocused_ = false;
+    }
     chromeValid_ = false;
     ++routeGeneration_; // queued work for the old screen must not run here
     SILO_EVENT(EventCode::UiRouteChanged,
@@ -3017,11 +3880,12 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
     }
     switch (cmd.op) {
         case CommandOp::Key: {
-            const bool activation = cmd.key == ui::RemoteKey::Enter ||
-                                    cmd.key == ui::RemoteKey::Back ||
-                                    cmd.key == ui::RemoteKey::LongPress;
-            const int activationCode = cmd.key == ui::RemoteKey::Enter ? 0 : (activation ? 1 : -1);
+            const bool activation = cmd.key == ui::RemoteKey::Enter;
+            const int activationCode = activation ? 0 : -1;
             const auto guardShellActivation = [&]() -> bool {
+                // Only guard Enter against stale/double activations; Back and
+                // LongPress must ALWAYS work immediately and never be swallowed
+                // by a background catalogue update.
                 if (!activation) return true;
                 if (!interactionStillPresented(cmd)) {
                     finishCommand(cmd.id, CommandResult::State::Cancelled,
@@ -3059,6 +3923,54 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         publishPresentedInteraction(true);
                         break;
                     case ui::ExitConfirm::Choice::None:
+                        break;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
+            if (homeContextMenu_) {
+                if (!guardShellActivation()) return;
+                const std::string itemId = homeContextMenu_->itemId();
+                const auto choice = homeContextMenu_->handleKey(cmd.key, now);
+                switch (choice) {
+                    case ui::HomeContextMenu::Choice::MarkWatched:
+                        homeContextMenu_.reset();
+                        {
+                            const auto sel = media::parseDirectPlaySelector(itemId);
+                            const std::string cid = sel ? sel->itemId : itemId;
+                            if (catalogue_ && (sel.has_value() || isCatalogueItem(cid))) {
+                                catalogue_->requestMarkWatched(cid);
+                                homeStatus_ = "Marking as watched\xE2\x80\xA6";
+                            } else {
+                                homeStatus_ = "Marked as watched";
+                            }
+                        }
+                        refreshHome(now);
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::HomeContextMenu::Choice::Dismiss:
+                        homeContextMenu_.reset();
+                        {
+                            const auto sel = media::parseDirectPlaySelector(itemId);
+                            const std::string cid = sel ? sel->itemId : itemId;
+                            if (catalogue_ && (sel.has_value() || isCatalogueItem(cid))) {
+                                catalogue_->requestDismiss(cid);
+                                homeStatus_ = "Dismissing\xE2\x80\xA6";
+                            }
+                        }
+                        refreshHome(now);
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::HomeContextMenu::Choice::Details:
+                        homeContextMenu_.reset();
+                        openDetail(itemId, now);
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::HomeContextMenu::Choice::Cancel:
+                        homeContextMenu_.reset();
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::HomeContextMenu::Choice::None:
                         break;
                 }
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
@@ -3181,10 +4093,39 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                             detailScreen_->setStatus("That version cannot play");
                         }
                         break;
+                    case ui::DetailScreen::Result::Kind::SelectSeason:
+                        if (r.seasonNumber >= 0 &&
+                            etherSeriesSeason_ != r.seasonNumber) {
+                            etherSeriesSeason_ = r.seasonNumber;
+                            etherSeriesSeasonTitle_ =
+                                r.seasonNumber == 0
+                                    ? std::string("Specials")
+                                    : ("Season " + std::to_string(r.seasonNumber));
+                            etherEpisodesRequestedKey_ = {{}, -1};
+                            refreshDetail(now);
+                        }
+                        break;
                     case ui::DetailScreen::Result::Kind::Back:
                         invalidatePlayIntent();
+                        if (!etherReturnSeriesId_.empty()) {
+                            // Unwind Episode Detail -> Series Show Page (same season).
+                            const std::string seriesId = etherReturnSeriesId_;
+                            const std::optional<int> season = etherReturnSeriesSeason_;
+                            const std::string seasonTitle = etherReturnSeriesSeasonTitle_;
+                            const std::string savedReturnRoute = detailReturnRoute_;
+                            etherReturnSeriesId_.clear();
+                            etherReturnSeriesSeason_.reset();
+                            etherReturnSeriesSeasonTitle_.clear();
+                            etherSeriesSeason_ = season;
+                            etherSeriesSeasonTitle_ = seasonTitle;
+                            etherEpisodesRequestedKey_ = {{}, -1};
+                            openDetail(seriesId, now);
+                            detailReturnRoute_ = savedReturnRoute;
+                            break;
+                        }
                         cancelEtherDetailRequest();
                         clearEtherDetailTracking();
+                        detailItemId_.clear();
                         enterRoute(detailReturnRoute_);
                         if (isRootRoute()) topBarFocused_ = false;
                         invalidateChrome();
@@ -3195,7 +4136,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
-            if (route_ == "home" && homeScreen_) {
+            if (isShelfRootRoute() && homeScreen_) {
                 if (handleRootChromeKey(cmd.key, now)) {
                     finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                     return;
@@ -3203,8 +4144,116 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 const ui::HomeScreen::Result r = homeScreen_->handleKey(cmd.key, now);
                 switch (r.kind) {
                     case ui::HomeScreen::Result::Kind::Open:
+                        // Drill into a collection card when browsing Collections.
+                        if (route_ == "collections" &&
+                            (r.id.rfind("col-srv:", 0) == 0 || r.id.rfind("col-user:", 0) == 0)) {
+                            const bool personal = r.id.rfind("col-user:", 0) == 0;
+                            const std::size_t firstColon = r.id.find(':');
+                            const std::size_t secondColon = r.id.find(':', firstColon + 1);
+                            if (secondColon != std::string::npos) {
+                                const std::string libId =
+                                    r.id.substr(firstColon + 1, secondColon - firstColon - 1);
+                                const std::string colId = r.id.substr(secondColon + 1);
+                                activeCollectionId_ = colId;
+                                activeCollectionTitle_ = r.title;
+                                if (catalogue_)
+                                    catalogue_->requestCollectionItems(colId, libId, personal);
+                                refreshActiveShelf(now);
+                                break;
+                            }
+                        }
+                        // Apple TV parity: short click on Continue Watching
+                        // resumes the exact last-chosen stream (or Auto) directly
+                        // with zero version picker; falls back to Detail on error.
+                        if (route_ == "home" && r.fromContinueWatching && catalogue_ &&
+                            catalogue_->directPlaySupported()) {
+                            const auto sel = media::parseDirectPlaySelector(r.id);
+                            const std::string cid = sel ? sel->itemId : r.id;
+                            if (sel.has_value() || isCatalogueItem(cid)) {
+                                std::optional<std::int64_t> localResumeNs;
+                                std::optional<std::int64_t> etherResumeNs;
+                                if (library_) {
+                                    if (const media::LibraryEntry* e = library_->find(r.id);
+                                        e && !e->watched && e->positionNs >= 10'000'000'000LL) {
+                                        localResumeNs = e->positionNs;
+                                    }
+                                }
+                                if (!localResumeNs && catalogue_) {
+                                    if (const auto home = catalogue_->cachedHome()) {
+                                        for (const auto& sec : home->sections) {
+                                            for (const auto& card : sec.items) {
+                                                if ((card.contentId == cid ||
+                                                     card.playContentId == cid) &&
+                                                    card.inProgress && card.positionSeconds >= 10) {
+                                                    etherResumeNs = static_cast<std::int64_t>(
+                                                        card.positionSeconds * 1'000'000'000.0);
+                                                    break;
+                                                }
+                                            }
+                                            if (etherResumeNs) break;
+                                        }
+                                    }
+                                }
+                                const std::string scopeKey = catalogue_->scope().key();
+                                const media::DirectPlayPin* durable = lookupPin(scopeKey, cid);
+                                const auto memIt = etherPins_.find(scopeKey + "|" + cid);
+                                const media::DirectPlayBinding* mem =
+                                    memIt != etherPins_.end() &&
+                                            memIt->second.scopeKey == scopeKey &&
+                                            memIt->second.pinned()
+                                        ? &memIt->second
+                                        : nullptr;
+                                const std::string pinnedFile =
+                                    (mem != nullptr && mem->selection != "auto" &&
+                                     !mem->fileId.empty())
+                                        ? mem->fileId
+                                        : (durable != nullptr && durable->pinned() &&
+                                                   durable->selection != "auto" &&
+                                                   !durable->fileId.empty()
+                                               ? durable->fileId
+                                               : std::string());
+                                etherDirectResumeFromHome_ = true;
+                                homeStatus_ = "Resuming\xE2\x80\xA6";
+                                // Use ResumeExact only for a verified local TV checkpoint.
+                                // For a cross-device Ether positionSeconds (not yet in local
+                                // library_store), use StartAtChapter so Application jumps
+                                // straight to that timestamp without a false EDITION_CHANGED.
+                                const std::optional<std::int64_t> resumeNs =
+                                    localResumeNs ? localResumeNs : etherResumeNs;
+                                const media::PlayIntent intent =
+                                    localResumeNs
+                                        ? media::PlayIntent::ResumeExact
+                                        : (etherResumeNs ? media::PlayIntent::StartAtChapter
+                                                         : media::PlayIntent::PlayDefault);
+                                const bool ok =
+                                    !pinnedFile.empty()
+                                        ? requestEtherGrant(cid, pinnedFile,
+                                                            "ether:" + cid + ":" + pinnedFile,
+                                                            intent, resumeNs)
+                                        : requestEtherAutoGrant(cid, "ether:auto", intent,
+                                                                resumeNs);
+                                if (!ok) {
+                                    const std::string reason = etherGrantStatus_;
+                                    etherGrantStatus_.clear();
+                                    etherDirectResumeFromHome_ = false;
+                                    homeStatus_.clear();
+                                    if (!openDetail(r.id, now))
+                                        sourcesScreen_->setStatus("That title is no longer saved");
+                                    else if (detailScreen_ && !reason.empty())
+                                        detailScreen_->setStatus(reason);
+                                } else {
+                                    refreshHome(now);
+                                }
+                                break;
+                            }
+                        }
                         if (!openDetail(r.id, now))
                             sourcesScreen_->setStatus("That title is no longer saved");
+                        break;
+                    case ui::HomeScreen::Result::Kind::ContextMenu:
+                        homeContextMenu_ = std::make_unique<ui::HomeContextMenu>(
+                            r.id, r.title, r.fromContinueWatching, now);
+                        publishPresentedInteraction(true);
                         break;
                     case ui::HomeScreen::Result::Kind::AddSource:
                         addReturnRoute_ = "home";
@@ -3219,9 +4268,19 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         focusTopBar();
                         break;
                     case ui::HomeScreen::Result::Kind::Back:
-                        // Home is the landing route: Back opens the native
-                        // Exit confirmation instead of trapping the viewer.
-                        if (!exitConfirmed_) {
+                        if (route_ == "collections" && !activeCollectionId_.empty()) {
+                            activeCollectionId_.clear();
+                            activeCollectionTitle_.clear();
+                            refreshActiveShelf(now);
+                        } else if (route_ != "home") {
+                            enterRoute("home");
+                            refreshActiveShelf(now);
+                            topBarFocused_ = true;
+                            topBarFocusId_ = std::string(ui::kTopBarHomeId);
+                            invalidateChrome();
+                        } else if (!exitConfirmed_) {
+                            // Home is the landing route: Back opens the native
+                            // Exit confirmation instead of trapping the viewer.
                             exitConfirm_ = std::make_unique<ui::ExitConfirm>(now);
                             publishPresentedInteraction(true);
                         }
@@ -3235,6 +4294,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
             }
             if (route_ == "search" && searchScreen_) {
                 const ui::SearchScreen::Result r = searchScreen_->handleKey(cmd.key, now);
+                if (r.kind == ui::SearchScreen::Result::Kind::None) syncEtherSearch();
                 switch (r.kind) {
                     case ui::SearchScreen::Result::Kind::Open:
                         openSearchResult(r.key, now);
@@ -3442,6 +4502,9 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     if (exitConfirm_) {
         s.ui.topLayer = "exit-confirm";
         s.ui.topLayerFocus = exitConfirm_->focusedId();
+    } else if (homeContextMenu_) {
+        s.ui.topLayer = "cw-menu";
+        s.ui.topLayerFocus = homeContextMenu_->focusedId();
     } else {
         s.ui.topLayer = "none";
         s.ui.topLayerFocus.clear();

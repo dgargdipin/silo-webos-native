@@ -517,7 +517,9 @@ struct SubtitleService::Impl {
             // not ours. A header beyond the bound is not a track this layer can
             // read at all, so it is refused; one it merely cannot parse is drawn
             // with the built-in style and the reason is published.
-            if (!taken.stream.extradata.empty()) {
+            const bool isAssHeader =
+                taken.stream.codecName == "ass" || taken.stream.codecName == "ssa";
+            if (!taken.stream.extradata.empty() && isAssHeader) {
                 if (taken.stream.extradata.size() > cfg.maxCodecPrivateBytes) {
                     failedInstall(taken, SubtitleError::Oversized,
                                   "subtitle header is " +

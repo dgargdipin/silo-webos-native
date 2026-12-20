@@ -18,6 +18,7 @@
 
 #include "version.hpp"
 #include "platform/debug_server.hpp"
+#include "platform/crash_handler.hpp"
 #include "platform/diagnostics.hpp"
 #include "platform/playback_evidence.hpp"
 #include "platform/headless_shell.hpp"
@@ -277,6 +278,7 @@ int main(int argc, char** argv) {
     ui::TextEngine textEngine;
     textEngine.setPixelSize(ui::theme::kTextBody);
     const bool fontLoaded =
+        textEngine.setFontFamilyInSearchPath({appDir + "/fonts", appDir}) ||
         textEngine.setFontInSearchPath("DejaVuSans.ttf", {appDir, appDir + "/fonts"});
     // The text backend is a fact the UI depends on; a fallback is a warning.
     if (fontLoaded)
@@ -712,6 +714,11 @@ int main(int argc, char** argv) {
     // verified directory the app runs session-only and says so, instead of
     // quietly writing into the shared QA staging dir.
     const media::StateDirectory stateDir = media::resolveStateDirectory();
+    if (stateDir.durable) {
+        platform::crash::install(stateDir.path + "/last_crash.log");
+    } else {
+        platform::crash::install({});
+    }
     // Local appearance presets live in their own small versioned sidecar. Load
     // them before the first screen is built so Large/High/Reduced Motion apply
     // from the first painted frame; a corrupt file only falls back to defaults
@@ -811,6 +818,9 @@ int main(int argc, char** argv) {
         // scope moves only after a successful application.
         shellRuntime->setEtherSettingsPersistence(etherSettingsPath);
         shellRuntime->setDisplaySettingsPersistence(displaySettingsPath);
+        if (stateDir.durable) {
+            shellRuntime->setArtworkCacheDirectory(stateDir.path + "/artwork");
+        }
         shellRuntime->setEtherRenewalResultSink(
             [&](uint64_t attempt, uint64_t oldGeneration,
                 const media::DirectPlayBinding* renewed, const std::string& reasonCode,
@@ -987,6 +997,11 @@ int main(int argc, char** argv) {
             update.revision = progressRevision;
             update.completedAtMs = nowMs;
             stateWorker.complete(std::move(update));
+            // Server-side scrobble to Ether (POST /api/v2/watched/{id}).
+            if (shellRuntime) {
+                if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value())
+                    shellRuntime->reportEtherWatched(sel->itemId);
+            }
         } else {
             media::ProgressUpdate update;
             update.id = id;
@@ -1269,6 +1284,7 @@ int main(int argc, char** argv) {
         auto beginOpen = [&](const std::string& uri, const std::string& windowId,
                              const media::DirectPlayBinding* directPlay,
                              std::string& error) -> platform::PlayerBinding::OpenState {
+            platform::crash::breadcrumb("main:beginOpen");
             media::SessionConfig sessionConfig;
             // The attempt identity is allocated here, once per open.
             sessionConfig.attemptId = nextPlaybackAttempt++;
@@ -1285,17 +1301,19 @@ int main(int argc, char** argv) {
             // is the viewer's answer (Resume/Start over), never an assumption,
             // so a remembered position is not applied here.
             sessionConfig.awaitStartDecision = true;
-            // libass gets the same packaged face the UI uses: webOS has no
-            // fontconfig, so a subtitle track without this path renders
-            // nothing and says so ("no_font") instead of showing text.
-            sessionConfig.subtitleFontPath =
-                fontLoaded ? textEngine.fontPath() : appDir + "/DejaVuSans.ttf";
+            // libass runs with ASS_FONTPROVIDER_NONE (webOS has no fontconfig),
+            // and SubtitleCompositor's built-in style names "DejaVu Sans".
+            // Always pass the packaged DejaVuSans.ttf (not the UI's Inter face)
+            // so font lookup succeeds instead of reporting "no_font" and
+            // composing empty frames.
+            sessionConfig.subtitleFontPath = appDir + "/DejaVuSans.ttf";
             // The subtitle canvas is the display surface, not the video: a cue
             // laid out for a 320x180 stream would land tiny in the corner of
             // the panel.
             sessionConfig.displayWidth = surface.width();
             sessionConfig.displayHeight = surface.height();
             sessionConfig.transportMode = configuredMode;
+            platform::crash::breadcrumb("main:makeStarfishPipeline");
             session = std::make_unique<media::PlayerSession>(
                 mediaIo, player::makeStarfishPipeline(), sessionConfig);
             // Bound once per attempt: the session hands over each newly composed
@@ -1357,7 +1375,9 @@ int main(int argc, char** argv) {
             lastTerminalReason = player::TerminalReason::None;
             lastTerminalError.clear();
             lastVerifiedPositionNs.reset();
+            platform::crash::breadcrumb("main:beforeSessionOpen");
             if (session->open(req, error)) {
+                platform::crash::breadcrumb("main:afterSessionOpen");
                 // For direct play the signed media URL stays out of stored/
                 // displayed fields: the safe stable label is used instead.
                 sessionUri = directPlay ? directPlay->displayLabel() : req.source.uri;
@@ -1402,13 +1422,13 @@ int main(int argc, char** argv) {
             beginEndSession(media::SessionOutcome::Failed, "Cannot play: " + error);
             return platform::PlayerBinding::OpenState::Failed;
         };
-        playbackBinding.open = [&](const std::string& uri, const std::string& windowId,
-                                   std::string& error) {
+        playbackBinding.open = [beginOpen](const std::string& uri, const std::string& windowId,
+                                           std::string& error) {
             return beginOpen(uri, windowId, nullptr, error);
         };
-        playbackBinding.openGrant = [&](const std::string& uri, const std::string& windowId,
-                                        const media::DirectPlayBinding& binding,
-                                        std::string& error) {
+        playbackBinding.openGrant = [beginOpen](const std::string& uri, const std::string& windowId,
+                                                const media::DirectPlayBinding& binding,
+                                                std::string& error) {
             return beginOpen(uri, windowId, &binding, error);
         };
         // The probe reports only what the session observed: the inventory is
@@ -1658,6 +1678,9 @@ int main(int argc, char** argv) {
         // a verified state directory exists, and the list silently forgets on
         // relaunch. The worker outlives the runtime (declared above).
         shellRuntime->setSourceStore(&stateWorker);
+        // Enable Dolby Vision Profile 7 playback by default on TV for live
+        // testing unless explicitly disabled with SILO_DV_P7_RAW=0.
+        setenv(platform::Application::kDolbyVisionP7RawFlag, "1", 0);
         application = std::make_unique<platform::Application>(std::move(shellRuntime),
                                                               std::move(playbackBinding));
         application->setTextEngine(fontLoaded ? &textEngine : nullptr);
@@ -2541,6 +2564,7 @@ int main(int argc, char** argv) {
                 drawRects += overlay.rectangles.size();
                 drawGlyphs += overlay.glyphs.size();
                 const auto drawStart = std::chrono::steady_clock::now();
+                platform::crash::breadcrumb("main:renderPlayback");
                 surface.renderFramePlayback(overlay.rectangles, overlay.glyphs);
                 platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Render,
                                               elapsedNs(drawStart));

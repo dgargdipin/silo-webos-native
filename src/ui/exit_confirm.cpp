@@ -30,8 +30,10 @@ Element button(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
+    e.style.radius = 14;
+    e.style.background = Rgb{30, 34, 46};
     e.style.height = AxisSize{kButtonHeight};
-    e.style.text = theme::roleStyle(TextRole::Control, 26);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
     return e;
 }
 
@@ -59,11 +61,14 @@ void ExitConfirm::build() {
     panel.style.width = AxisSize{kPanelWidth};
     panel.style.height = AxisSize{kPanelHeight};
     panel.style.gap = theme::kSpaceSm;
-    panel.style.padding =
-        Insets{theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg, theme::kSpaceLg};
-    panel.style.background = theme::kSurfaceRaised;
-    panel.children.push_back(label(std::string(kTitleId), "Exit Silo?", 52, TextRole::Heading));
-    panel.children.push_back(label(std::string(kBodyId), "Do you want to close the app?", 32, TextRole::Body));
+    panel.style.decoration = Decoration::Panel;
+    panel.style.background = Rgb{20, 22, 30};
+    panel.style.radius = 28;
+    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
+    panel.children.push_back(label(std::string(kTitleId), "Exit Silo?", 38, TextRole::Heading, false, 1, 52));
+    Element body = label(std::string(kBodyId), "Do you want to close the app?", 24, TextRole::Body, false, 1, 32);
+    body.style.text.color = theme::textMuted();
+    panel.children.push_back(std::move(body));
     panel.children.push_back(button(std::string(kCancelId), "Cancel"));
     panel.children.push_back(button(std::string(kConfirmId), "Exit"));
     root_.children.push_back(std::move(panel));

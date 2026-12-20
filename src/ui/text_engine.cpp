@@ -12,13 +12,18 @@
 namespace ui {
 namespace {
 
-// Pinned load flags: native hinting aimed at normal rendering, no auto-hinter
-// (it changes between FreeType releases), no embedded bitmaps. With integer
-// pen positions this is what makes coverage reproducible.
 constexpr int kLoadFlags = FT_LOAD_TARGET_NORMAL | FT_LOAD_NO_AUTOHINT | FT_LOAD_NO_BITMAP;
 
-int wholePixels(FT_Pos value) { return (int)((value + 32) >> 6); }          // round 26.6
-int roundUpPixels(FT_Pos value) { return (int)((value + 63) >> 6); }        // ceil 26.6
+constexpr std::array<const char*, TextEngine::kWeightCount> kInterWeightFiles = {
+    "Inter-Regular.ttf",
+    "Inter-Medium.ttf",
+    "Inter-SemiBold.ttf",
+    "Inter-Bold.ttf",
+    "Inter-ExtraBold.ttf",
+};
+
+int wholePixels(FT_Pos value) { return (int)((value + 32) >> 6); }
+int roundUpPixels(FT_Pos value) { return (int)((value + 63) >> 6); }
 
 std::vector<std::string> splitLines(std::string_view text) {
     std::vector<std::string> lines;
@@ -32,9 +37,6 @@ std::vector<std::string> splitLines(std::string_view text) {
     }
 }
 
-// Copies one cached glyph into the run at an integer pen position. Overlapping
-// outlines take the maximum, not a sum, so coverage never brightens past full
-// ink.
 void blitGlyph(CoverageSurface& dst, const CoverageSurface& sheet, const GlyphCell& cell, int x,
                int y) {
     for (int row = 0; row < cell.h; ++row) {
@@ -54,6 +56,33 @@ void blitGlyph(CoverageSurface& dst, const CoverageSurface& sheet, const GlyphCe
 
 } // namespace
 
+std::size_t TextEngine::weightIndex(FontWeight weight) {
+    switch (weight) {
+        case FontWeight::Regular: return 0;
+        case FontWeight::Medium: return 1;
+        case FontWeight::SemiBold: return 2;
+        case FontWeight::Bold: return 3;
+        case FontWeight::ExtraBold: return 4;
+    }
+    return 0;
+}
+
+FT_FaceRec_* TextEngine::faceFor(FontWeight weight) const {
+    const std::size_t idx = weightIndex(weight);
+    if (weightFaces_[idx] != nullptr) return weightFaces_[idx];
+    // Nearest heavier/lighter loaded companion before falling back to Regular.
+    for (std::size_t step = 1; step < kWeightCount; ++step) {
+        if (idx >= step && weightFaces_[idx - step] != nullptr) return weightFaces_[idx - step];
+        if (idx + step < kWeightCount && weightFaces_[idx + step] != nullptr)
+            return weightFaces_[idx + step];
+    }
+    return face_;
+}
+
+bool TextEngine::hasRealWeight(FontWeight weight) const {
+    return weightFaces_[weightIndex(weight)] != nullptr;
+}
+
 TextEngine::TextEngine() { initLibrary(); }
 
 TextEngine::~TextEngine() { unload(); }
@@ -71,10 +100,17 @@ bool TextEngine::initLibrary() {
 }
 
 void TextEngine::unload() {
+    for (FT_FaceRec_*& f : weightFaces_) {
+        if (f != nullptr && f != face_) FT_Done_Face(f);
+        f = nullptr;
+    }
+    activeSizes_.fill(0);
+    hasFamily_ = false;
     if (face_ != nullptr) FT_Done_Face(face_);
     face_ = nullptr;
     if (library_ != nullptr) FT_Done_FreeType(library_);
     library_ = nullptr;
+    activePixelSize_ = 0;
 }
 
 void TextEngine::fail(std::string message) { error_ = std::move(message); }
@@ -110,6 +146,74 @@ bool TextEngine::setFontInSearchPath(std::string_view fileName,
     return false;
 }
 
+bool TextEngine::setFontFamilyInSearchPath(const std::vector<std::string>& searchPath) {
+    if (!initLibrary()) return false;
+    std::filesystem::path matchedDir;
+    for (const std::string& dir : searchPath) {
+        const std::filesystem::path candidate =
+            std::filesystem::path(dir) / kInterWeightFiles[0];
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(candidate, ec)) {
+            matchedDir = dir;
+            break;
+        }
+    }
+    if (matchedDir.empty()) {
+        fail("Inter font family not found in " + std::to_string(searchPath.size()) +
+             " search dir(s)");
+        return false;
+    }
+    if (!loadFace((matchedDir / kInterWeightFiles[0]).string())) return false;
+    weightFaces_[0] = face_;
+    activeSizes_[0] = activePixelSize_;
+    hasFamily_ = true;
+    constexpr FontWeight kCompanionWeights[] = {
+        FontWeight::Medium,
+        FontWeight::SemiBold,
+        FontWeight::Bold,
+        FontWeight::ExtraBold,
+    };
+    for (std::size_t i = 0; i < std::size(kCompanionWeights); ++i) {
+        const std::filesystem::path path = matchedDir / kInterWeightFiles[i + 1];
+        std::error_code ec;
+        if (std::filesystem::is_regular_file(path, ec)) {
+            loadWeightFace(kCompanionWeights[i], path.string());
+        }
+    }
+    resetCache();
+    error_.clear();
+    return true;
+}
+
+bool TextEngine::setWeightFontFile(FontWeight weight, std::string_view path) {
+    if (face_ == nullptr || library_ == nullptr) {
+        fail("load primary font before companion weight");
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(std::filesystem::path(path), ec)) return false;
+    if (!loadWeightFace(weight, std::string(path))) return false;
+    hasFamily_ = true;
+    return true;
+}
+
+bool TextEngine::loadWeightFace(FontWeight weight, const std::string& path) {
+    const std::size_t idx = weightIndex(weight);
+    FT_Face face = nullptr;
+    if (FT_New_Face(library_, path.c_str(), 0, &face) != 0) return false;
+    if (FT_Select_Charmap(face, FT_ENCODING_UNICODE) != 0) {
+        FT_Done_Face(face);
+        return false;
+    }
+    if (weightFaces_[idx] != nullptr && weightFaces_[idx] != face_)
+        FT_Done_Face(weightFaces_[idx]);
+    weightFaces_[idx] = face;
+    activeSizes_[idx] = 0;
+    applySize(face, pixelSize_);
+    activeSizes_[idx] = pixelSize_;
+    return true;
+}
+
 bool TextEngine::loadFace(const std::string& path) {
     FT_Face face = nullptr;
     const FT_Error rc = FT_New_Face(library_, path.c_str(), 0, &face);
@@ -118,8 +222,6 @@ bool TextEngine::loadFace(const std::string& path) {
         return false;
     }
     face_ = face;
-    // Code points, not byte encodings: without a Unicode charmap every
-    // lookup would silently return .notdef.
     if (FT_Select_Charmap(face_, FT_ENCODING_UNICODE) != 0) {
         fail("font has no Unicode charmap: " + path);
         unload();
@@ -127,37 +229,67 @@ bool TextEngine::loadFace(const std::string& path) {
     }
     fontPath_ = path;
     activePixelSize_ = 0;
-    if (!applySize(pixelSize_)) {
+    if (!applySize(face_, pixelSize_)) {
         unload();
         return false;
     }
+    activePixelSize_ = pixelSize_;
+    weightFaces_[0] = face_;
+    activeSizes_[0] = pixelSize_;
     resetCache();
     error_.clear();
     return true;
 }
 
-bool TextEngine::applySize(int px) const {
-    if (face_ == nullptr) return false;
+bool TextEngine::applySize(FT_FaceRec_* face, int px) const {
+    if (face == nullptr) return false;
     const int target = std::max(px, 1);
-    if (activePixelSize_ == target) return true;
-    if (FT_Set_Char_Size(face_, 0, (FT_F26Dot6)target * 64, (FT_UInt)dpi_,
+    if (FT_Set_Char_Size(face, 0, (FT_F26Dot6)target * 64, (FT_UInt)dpi_,
                          (FT_UInt)dpi_) != 0) {
         const_cast<TextEngine*>(this)->fail("FT_Set_Char_Size failed at " +
                                             std::to_string(target) + "px/" +
                                             std::to_string(dpi_) + "dpi");
         return false;
     }
-    activePixelSize_ = target;
     return true;
 }
 
-bool TextEngine::ensureSize(int px) const { return applySize(resolveSize(px)); }
+bool TextEngine::ensureSize(FontWeight weight, int px) const {
+    FT_FaceRec_* face = faceFor(weight);
+    if (face == nullptr) return false;
+    const int target = resolveSize(px);
+    if (face == face_) {
+        if (activePixelSize_ == target) return true;
+        if (!applySize(face_, target)) return false;
+        activePixelSize_ = target;
+        activeSizes_[0] = target;
+        return true;
+    }
+    for (std::size_t i = 0; i < kWeightCount; ++i) {
+        if (weightFaces_[i] == face) {
+            if (activeSizes_[i] == target) return true;
+            if (!applySize(face, target)) return false;
+            activeSizes_[i] = target;
+            return true;
+        }
+    }
+    return applySize(face, target);
+}
 
 void TextEngine::setPixelSize(int px) {
     pixelSize_ = std::max(px, 1);
     if (face_ == nullptr) return;
-    if (!applySize(pixelSize_)) {
+    if (!applySize(face_, pixelSize_)) {
         unload();
+        return;
+    }
+    activePixelSize_ = pixelSize_;
+    activeSizes_[0] = pixelSize_;
+    for (std::size_t i = 1; i < kWeightCount; ++i) {
+        if (weightFaces_[i] != nullptr) {
+            applySize(weightFaces_[i], pixelSize_);
+            activeSizes_[i] = pixelSize_;
+        }
     }
 }
 
@@ -165,58 +297,64 @@ void TextEngine::setDpi(int dpi) {
     dpi_ = std::max(dpi, 1);
     if (face_ == nullptr) return;
     activePixelSize_ = 0;
-    if (!applySize(pixelSize_)) {
+    activeSizes_.fill(0);
+    if (!applySize(face_, pixelSize_)) {
         unload();
         return;
     }
-    // DPI is part of the rasterization, not the key; a rare change still drops
-    // only the cells rasterized under the old DPI.
+    activePixelSize_ = pixelSize_;
+    activeSizes_[0] = pixelSize_;
     resetCache();
 }
 
 void TextEngine::resetCache() {
-    // Cells rasterized from another face (or DPI) are unusable: drop them and
-    // put the common UI alphabet back in at the current size.
     atlas_.clear();
     activePixelSize_ = 0;
+    activeSizes_.fill(0);
     if (face_ != nullptr) {
-        applySize(pixelSize_);
-        prewarm(kPrewarmCharacters);
+        if (applySize(face_, pixelSize_)) {
+            activePixelSize_ = pixelSize_;
+            activeSizes_[0] = pixelSize_;
+            prewarm(kPrewarmCharacters);
+        }
     }
 }
 
 void TextEngine::prewarm(std::string_view text) {
-    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint, 0);
+    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint, 0, FontWeight::Regular);
 }
 
-TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px) const {
+TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px,
+                                                FontWeight weight) const {
     GlyphLookup lookup;
-    if (face_ == nullptr) return lookup;
+    FT_FaceRec_* face = faceFor(weight);
+    if (face == nullptr) return lookup;
     const int size = resolveSize(px);
-    if (!ensureSize(size)) {
+    if (!ensureSize(weight, size)) {
         lookup.error = error_.empty() ? "cannot set font size" : error_;
         return lookup;
     }
-    const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
+    const FT_UInt index = FT_Get_Char_Index(face, codepoint);
     lookup.missing = index == 0;
-    const GlyphKey key{face_, size, index};
+    const GlyphKey key{face, size, index};
     if (const GlyphCell* cached = atlas_.find(key)) {
         lookup.cell = cached;
         return lookup;
     }
-    if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) {
+    if (FT_Load_Char(face, codepoint, kLoadFlags) != 0) {
         lookup.error = "FT_Load_Char failed for U+" + std::to_string((unsigned)codepoint);
         return lookup;
     }
-    // Give display titles a heavier stroke without changing measured advances.
-    if (size >= 56 && face_->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
-        FT_Outline_Embolden(&face_->glyph->outline, size * 2);
-    if (FT_Render_Glyph(face_->glyph, FT_RENDER_MODE_NORMAL) != 0) {
+    // Only synthesize heavy stroke when no real Bold/ExtraBold companion face
+    // is loaded (e.g. legacy single-weight DejaVuSans.ttf fallback).
+    if (!hasFamily_ && size >= 56 && face->glyph->format == FT_GLYPH_FORMAT_OUTLINE)
+        FT_Outline_Embolden(&face->glyph->outline, size * 2);
+    if (FT_Render_Glyph(face->glyph, FT_RENDER_MODE_NORMAL) != 0) {
         lookup.error = "FT_Render_Glyph failed for U+" + std::to_string((unsigned)codepoint);
         return lookup;
     }
     ++rasterizations_;
-    const FT_GlyphSlot slot = face_->glyph;
+    const FT_GlyphSlot slot = face->glyph;
     const FT_Bitmap& bitmap = slot->bitmap;
     if (bitmap.pixel_mode != FT_PIXEL_MODE_GRAY) {
         lookup.error = "unsupported glyph pixel mode " + std::to_string(bitmap.pixel_mode);
@@ -231,41 +369,62 @@ TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px) cons
     return lookup;
 }
 
-const GlyphCell* TextEngine::glyph(char32_t codepoint, int px) const {
-    return lookupGlyph(codepoint, px).cell;
+const GlyphCell* TextEngine::glyph(char32_t codepoint, int px, FontWeight weight) const {
+    return lookupGlyph(codepoint, px, weight).cell;
 }
 
-int TextEngine::glyphAdvance(char32_t codepoint, int px) const {
-    if (face_ == nullptr) return 0;
+int TextEngine::glyphAdvance(char32_t codepoint, int px, FontWeight weight) const {
+    FT_FaceRec_* face = faceFor(weight);
+    if (face == nullptr) return 0;
     const int size = resolveSize(px);
-    if (!ensureSize(size)) return 0;
-    const FT_UInt index = FT_Get_Char_Index(face_, codepoint);
-    if (const GlyphCell* cached = atlas_.find(GlyphKey{face_, size, index}))
+    if (!ensureSize(weight, size)) return 0;
+    const FT_UInt index = FT_Get_Char_Index(face, codepoint);
+    if (const GlyphCell* cached = atlas_.find(GlyphKey{face, size, index}))
         return cached->advance;
-    if (FT_Load_Char(face_, codepoint, kLoadFlags) != 0) return 0;
-    return wholePixels(face_->glyph->advance.x);
+    if (FT_Load_Char(face, codepoint, kLoadFlags) != 0) return 0;
+    return wholePixels(face->glyph->advance.x);
 }
 
-TextMetrics TextEngine::metrics(int px) const {
+int TextEngine::kerning(char32_t prev, char32_t curr, int px, FontWeight weight) const {
+    if (prev == 0 || curr == 0) return 0;
+    FT_FaceRec_* face = faceFor(weight);
+    if (face == nullptr || !FT_HAS_KERNING(face)) return 0;
+    const int size = resolveSize(px);
+    if (!ensureSize(weight, size)) return 0;
+    const FT_UInt left = FT_Get_Char_Index(face, prev);
+    const FT_UInt right = FT_Get_Char_Index(face, curr);
+    if (left == 0 || right == 0) return 0;
+    FT_Vector delta{0, 0};
+    if (FT_Get_Kerning(face, left, right, FT_KERNING_DEFAULT, &delta) != 0) return 0;
+    return wholePixels(delta.x);
+}
+
+TextMetrics TextEngine::metrics(int px, FontWeight weight) const {
     TextMetrics m;
-    if (face_ == nullptr || face_->size == nullptr) return m;
-    if (!ensureSize(px)) return m;
-    const FT_Size_Metrics& size = face_->size->metrics;
+    FT_FaceRec_* face = faceFor(weight);
+    if (face == nullptr || face->size == nullptr) return m;
+    if (!ensureSize(weight, px)) return m;
+    const FT_Size_Metrics& size = face->size->metrics;
     m.ascent = roundUpPixels(size.ascender);
     m.descent = roundUpPixels(-size.descender);
     m.lineHeight = std::max(roundUpPixels(size.height), m.ascent + m.descent);
     return m;
 }
 
-TextMetrics TextEngine::measureUtf8(std::string_view text, int px) const {
-    if (face_ == nullptr) return {};
+TextMetrics TextEngine::measureUtf8(std::string_view text, int px, FontWeight weight) const {
+    if (faceFor(weight) == nullptr) return {};
     const int size = resolveSize(px);
-    if (!ensureSize(size)) return {};
+    if (!ensureSize(weight, size)) return {};
     std::vector<std::string> lines = splitLines(text);
-    TextMetrics m = metrics(size);
+    TextMetrics m = metrics(size, weight);
     for (const std::string& line : lines) {
         int width = 0;
-        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp, size);
+        char32_t prev = 0;
+        for (char32_t cp : decodeUtf8(line)) {
+            width += kerning(prev, cp, size, weight);
+            width += glyphAdvance(cp, size, weight);
+            prev = cp;
+        }
         m.width = std::max(m.width, width);
     }
     m.height = (int)lines.size() * m.lineHeight;
@@ -273,14 +432,14 @@ TextMetrics TextEngine::measureUtf8(std::string_view text, int px) const {
 }
 
 RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderFlags flags,
-                                    int px) const {
+                                    int px, FontWeight weight) const {
     RenderedText out;
-    if (face_ == nullptr) {
+    if (faceFor(weight) == nullptr) {
         out.error = error_.empty() ? "no font loaded" : error_;
         return out;
     }
     const int size = resolveSize(px);
-    if (!ensureSize(size)) {
+    if (!ensureSize(weight, size)) {
         out.error = error_.empty() ? "cannot set font size" : error_;
         return out;
     }
@@ -289,12 +448,17 @@ RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderF
     if (flags.ellipsis && maxWidth > 0)
         for (std::string& line : lines) line = ellipsizeText(*this, line, maxWidth, size);
 
-    const TextMetrics m = metrics(size);
+    const TextMetrics m = metrics(size, weight);
     std::vector<int> widths;
     widths.reserve(lines.size());
     for (const std::string& line : lines) {
         int width = 0;
-        for (char32_t cp : decodeUtf8(line)) width += glyphAdvance(cp, size);
+        char32_t prev = 0;
+        for (char32_t cp : decodeUtf8(line)) {
+            width += kerning(prev, cp, size, weight);
+            width += glyphAdvance(cp, size, weight);
+            prev = cp;
+        }
         widths.push_back(width);
     }
     int width = 0;
@@ -312,17 +476,20 @@ RenderedText TextEngine::renderUtf8(std::string_view text, int maxWidth, RenderF
     for (std::size_t line = 0; line < lines.size(); ++line) {
         const int baseline = (int)line * m.lineHeight + m.ascent;
         int penX = 0;
+        char32_t prev = 0;
         for (char32_t cp : decodeUtf8(lines[line])) {
-            const GlyphLookup lookup = lookupGlyph(cp, size);
+            const GlyphLookup lookup = lookupGlyph(cp, size, weight);
             if (lookup.cell == nullptr) {
                 out.ok = false;
                 out.error = lookup.error;
                 return out;
             }
             if (lookup.missing) ++out.missingGlyphs;
+            penX += kerning(prev, cp, size, weight);
             blitGlyph(out.coverage, atlas_.sheet(), *lookup.cell, penX + lookup.cell->bearingX,
                       baseline - lookup.cell->bearingY);
             penX += lookup.cell->advance;
+            prev = cp;
         }
     }
     return out;

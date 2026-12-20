@@ -520,6 +520,133 @@ Parsed<HomePage> parseHomePage(const std::string& body) {
     return finish(r, std::move(out));
 }
 
+Parsed<std::vector<UserLibrary>> parseUserLibraries(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<UserLibrary> out;
+    if (decode(r, body, doc)) {
+        const json* arr = optionalMember(doc, "items");
+        if (arr == nullptr) arr = optionalMember(doc, "libraries");
+        if (arr != nullptr && arr->is_array()) {
+            for (const json& entry : *arr) {
+                if (!entry.is_object()) continue;
+                UserLibrary lib;
+                lib.id = optString(r, entry, "id");
+                lib.name = optString(r, entry, "name");
+                lib.type = optString(r, entry, "type");
+                lib.sortOrder = optInt(r, entry, "sort_order");
+                if (r.failed()) break;
+                if (!lib.id.empty()) out.push_back(std::move(lib));
+            }
+        }
+    }
+    return finish(r, std::move(out));
+}
+
+Parsed<std::vector<CollectionSummary>> parseServerCollections(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<CollectionSummary> out;
+    if (decode(r, body, doc)) {
+        const json* libs = optionalMember(doc, "libraries");
+        if (libs != nullptr && libs->is_array()) {
+            for (const json& lib : *libs) {
+                if (!lib.is_object()) continue;
+                const std::string libId = optString(r, lib, "library_id");
+                const std::string libName = optString(r, lib, "library_name");
+                const json* cols = optionalMember(lib, "collections");
+                if (cols == nullptr || !cols->is_array()) continue;
+                for (const json& c : *cols) {
+                    if (!c.is_object()) continue;
+                    CollectionSummary col;
+                    col.id = optString(r, c, "id");
+                    col.title = optString(r, c, "title");
+                    if (col.title.empty()) col.title = optString(r, c, "name");
+                    col.overview = optString(r, c, "description");
+                    col.posterUrl = optString(r, c, "poster_url");
+                    col.backdropUrl = optString(r, c, "backdrop_url");
+                    col.itemCount = optInt(r, c, "item_count");
+                    col.libraryId = libId;
+                    col.libraryName = libName;
+                    col.personal = false;
+                    if (r.failed()) break;
+                    if (!col.id.empty()) out.push_back(std::move(col));
+                }
+                if (r.failed()) break;
+            }
+        }
+    }
+    return finish(r, std::move(out));
+}
+
+Parsed<std::vector<CollectionSummary>> parsePersonalCollections(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<CollectionSummary> out;
+    if (decode(r, body, doc)) {
+        const json* items = optionalMember(doc, "items");
+        if (items != nullptr && items->is_array()) {
+            for (const json& c : *items) {
+                if (!c.is_object()) continue;
+                CollectionSummary col;
+                col.id = optString(r, c, "id");
+                col.title = optString(r, c, "name");
+                if (col.title.empty()) col.title = optString(r, c, "title");
+                col.overview = optString(r, c, "description");
+                col.posterUrl = optString(r, c, "poster_url");
+                col.backdropUrl = optString(r, c, "backdrop_url");
+                col.itemCount = optInt(r, c, "item_count");
+                col.libraryName = "My Collections";
+                col.personal = true;
+                if (r.failed()) break;
+                if (!col.id.empty()) out.push_back(std::move(col));
+            }
+        }
+    }
+    return finish(r, std::move(out));
+}
+
+Parsed<std::vector<TitleCard>> parseCollectionItems(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<TitleCard> out;
+    if (decode(r, body, doc)) {
+        const json* items = optionalMember(doc, "items");
+        if (items != nullptr && items->is_array()) {
+            for (const json& card : *items) {
+                if (!card.is_object()) continue;
+                TitleCard item;
+                item.contentId = optString(r, card, "content_id");
+                if (item.contentId.empty()) item.contentId = optString(r, card, "id");
+                if (item.contentId.empty()) item.contentId = optString(r, card, "media_item_id");
+                item.title = optString(r, card, "title");
+                item.type = optString(r, card, "type");
+                if (item.type.empty()) item.type = "movie";
+                item.overview = optString(r, card, "overview");
+                item.year = optInt(r, card, "year");
+                item.runtimeMinutes = optInt(r, card, "runtime");
+                item.playContentId = optString(r, card, "play_content_id");
+                item.posterUrl = optString(r, card, "poster_url");
+                item.backdropUrl = optString(r, card, "backdrop_url");
+                item.logoUrl = optString(r, card, "logo_url");
+                item.stillUrl = optString(r, card, "still_url");
+                item.seriesId = optString(r, card, "series_id");
+                item.seriesTitle = optString(r, card, "series_title");
+                item.seasonNumber = optInt(r, card, "season_number");
+                item.episodeNumber = optInt(r, card, "episode_number");
+                if (const json* state = optObject(r, card, "user_state")) {
+                    item.played = optBool(r, *state, "played");
+                }
+                item.positionSeconds = optDouble(r, card, "position_seconds");
+                item.durationSeconds = optDouble(r, card, "duration_seconds");
+                if (r.failed()) break;
+                if (!item.contentId.empty()) out.push_back(std::move(item));
+            }
+        }
+    }
+    return finish(r, std::move(out));
+}
+
 Parsed<ItemDetail> parseItemDetail(const std::string& body) {
     Reader r;
     json doc;
@@ -561,9 +688,56 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
                     version.durationSeconds = static_cast<int64_t>(optDouble(r, entry, "duration"));
                     version.fileSize = static_cast<int64_t>(optDouble(r, entry, "file_size"));
                     version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
+                    version.placeholder = optBool(r, entry, "placeholder");
+                    version.autoSlot = optBool(r, entry, "auto_slot");
                     if (r.failed()) break;
                     out.versions.push_back(std::move(version));
                 }
+            }
+        }
+    }
+    return finish(r, std::move(out));
+}
+
+Parsed<std::vector<SeriesChild>> parseSeriesChildren(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<SeriesChild> out;
+    if (decode(r, body, doc)) {
+        const json* items = member(r, doc, "items");
+        if (items == nullptr || !items->is_array()) {
+            r.fail(ContractError::WrongType, "\"items\" is missing or not an array");
+        } else {
+            out.reserve(items->size());
+            for (const json& entry : *items) {
+                if (r.failed()) break;
+                if (!entry.is_object()) {
+                    r.fail(ContractError::WrongType, "a series child entry is not an object");
+                    break;
+                }
+                SeriesChild child;
+                child.contentId = optString(r, entry, "content_id");
+                child.playContentId = optString(r, entry, "play_content_id");
+                child.title = optString(r, entry, "title");
+                child.type = optString(r, entry, "type");
+                child.overview = optString(r, entry, "overview");
+                child.year = optInt(r, entry, "year");
+                child.seasonNumber = optInt(r, entry, "season_number");
+                child.episodeNumber = optInt(r, entry, "episode_number");
+                child.episodeCount = optInt(r, entry, "episode_count");
+                child.runtimeMinutes = optInt(r, entry, "runtime");
+                child.isSpecials = optBool(r, entry, "is_specials");
+                child.posterUrl = optString(r, entry, "poster_url");
+                child.backdropUrl = optString(r, entry, "backdrop_url");
+                child.stillUrl = optString(r, entry, "still_url");
+                if (const json* data = optObject(r, entry, "user_data")) {
+                    child.played = optBool(r, *data, "played");
+                    child.inProgress = optBool(r, *data, "is_in_progress");
+                    child.positionSeconds = optDouble(r, *data, "position_seconds");
+                    child.durationSeconds = optDouble(r, *data, "duration_seconds");
+                }
+                if (r.failed()) break;
+                out.push_back(std::move(child));
             }
         }
     }
@@ -684,11 +858,20 @@ Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body) {
             out.effectiveMediaFileId = needId(r, plan, "effective_media_file_id");
             out.sourceMediaFileId = needId(r, source, "media_file_id");
         }
-        if (auto recipe = optionalMember(plan,"effective_recipe"); recipe && recipe->is_object()) {
-            for (const char* axis : {"width", "height"}) {
-                if (source.contains(axis) && recipe->contains(axis) &&
-                    source.at(axis) != recipe->at(axis))
-                    r.fail(ContractError::NotOriginalQuality, "delivery dimensions differ from the original");
+        if (auto recipe = optionalMember(plan, "effective_recipe"); recipe && recipe->is_object()) {
+            for (const char* axis : {"width", "height", "frame_rate", "fps"}) {
+                if (!source.contains(axis) || !recipe->contains(axis)) continue;
+                const json& s = source.at(axis);
+                const json& e = recipe->at(axis);
+                const bool same =
+                    (s.is_number() && e.is_number())
+                        ? std::fabs(s.get<double>() - e.get<double>()) <= 0.05
+                        : (s == e);
+                if (!same) {
+                    r.fail(ContractError::NotOriginalQuality,
+                           std::string("delivery ") + axis + " differs from the original");
+                    break;
+                }
             }
         }
         const json& selected = needObject(r, plan, "selected_tracks");

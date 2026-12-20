@@ -46,13 +46,34 @@ inline constexpr int roleDefaultSize(TextRole role) {
     return kTextBody;
 }
 
+inline constexpr FontWeight roleDefaultWeight(TextRole role) {
+    switch (role) {
+        case TextRole::Title: return FontWeight::ExtraBold;
+        case TextRole::Heading: return FontWeight::Bold;
+        case TextRole::Body: return FontWeight::Regular;
+        case TextRole::Caption: return FontWeight::Medium;
+        case TextRole::Control: return FontWeight::SemiBold;
+    }
+    return FontWeight::Regular;
+}
+
 inline TextStyle roleStyle(TextRole role, int basePx = 0, bool wrap = false, int maxLines = 1) {
     TextStyle style;
     style.role = role;
+    style.weight = roleDefaultWeight(role);
+    style.weightExplicit = false;
     style.basePx = basePx;
     style.wrap = wrap;
     style.maxLines = maxLines;
     style.ellipsis = true;
+    return style;
+}
+
+inline TextStyle weightedStyle(TextRole role, FontWeight weight, int basePx = 0, bool wrap = false,
+                               int maxLines = 1) {
+    TextStyle style = roleStyle(role, basePx, wrap, maxLines);
+    style.weight = weight;
+    style.weightExplicit = true;
     return style;
 }
 
@@ -102,31 +123,37 @@ inline constexpr int kMarqueeTickHeight = 3;
 inline constexpr int kMarqueeBottomInset = 540;
 
 // Colours. Every surface is opaque; the video plane shows through what a
-// screen never paints.
-inline constexpr Rgb kSurface{18, 18, 22};
-inline constexpr Rgb kSurfaceRaised{36, 36, 42};
-inline constexpr Rgb kButton{0x24, 0x40, 0x5A};
+// screen never paints. Tuned to a quiet Apple TV / Silo tvOS screening room.
+inline constexpr Rgb kSurface{11, 12, 16};
+inline constexpr Rgb kSurfaceRaised{28, 30, 38};
+inline constexpr Rgb kSurfaceGlass{34, 36, 46};
+inline constexpr Rgb kButton{38, 42, 54};
+// Legacy M2 software-painter focus colour (keeps M2 goldens byte-identical).
+// FramePainter (GLES2 Apple TV UI) uses topBarFocused() warm-white + dark ink.
 inline constexpr Rgb kButtonFocused{0x31, 0x54, 0x71};
-inline constexpr Rgb kShadow{0x0A, 0x14, 0x1E};
-inline constexpr Rgb kTextPrimary{0xE6, 0xEE, 0xF5};
-inline constexpr Rgb kTextMuted{0x9A, 0xA6, 0xB2};
-inline constexpr Rgb kTrack{44, 44, 50};
-inline constexpr Rgb kProgress{0x5A, 0x9F, 0xD4};
+inline constexpr Rgb kShadow{0x04, 0x05, 0x08};
+inline constexpr Rgb kTextPrimary{0xF5, 0xF5, 0xF7};
+inline constexpr Rgb kTextSecondary{0xC8, 0xCC, 0xD6};
+inline constexpr Rgb kTextMuted{0x8E, 0x94, 0xA4};
+inline constexpr Rgb kAccent{0x6E, 0xB6, 0xFF};
+inline constexpr Rgb kTrack{56, 58, 68};
+inline constexpr Rgb kProgress{0xF5, 0xF5, 0xF7};
 // A list row the file cannot play: it carries its reason as text, and the fill
 // tells it apart from the rows that can be chosen.
-inline constexpr Rgb kRefusedRow{0x3A, 0x1F, 0x24};
+inline constexpr Rgb kRefusedRow{0x38, 0x1B, 0x22};
+inline constexpr Rgb kDanger{0xE8, 0x5D, 0x64};
+inline constexpr Rgb kSuccess{0x4C, 0xD9, 0x80};
 
-// Top bar surfaces and states (P0-1): resting 62% white, selected white 14%
-// capsule, focused inverted white capsule, dimmed behind content focus.
-inline constexpr Rgb kTopBarRest{28, 28, 34};
-inline constexpr Rgb kTopBarSelected{54, 56, 66};
-inline constexpr Rgb kTopBarFocused{236, 238, 244};
-inline constexpr Rgb kTopBarNormal{28, 28, 34};
-inline constexpr Rgb kTopBarDimmed{18, 18, 22};
-inline constexpr Rgb kStatusUnconfigured{120, 124, 132};
-inline constexpr Rgb kStatusLoaded{236, 238, 244};
-inline constexpr Rgb kStatusOffline{214, 86, 92};
-inline constexpr Rgb kStatusLoading{170, 176, 188};
+// Top bar surfaces and states (Apple TV Skyline floating glass bar):
+inline constexpr Rgb kTopBarRest{22, 24, 31};
+inline constexpr Rgb kTopBarSelected{62, 65, 78};
+inline constexpr Rgb kTopBarFocused{245, 245, 247};
+inline constexpr Rgb kTopBarNormal{22, 24, 31};
+inline constexpr Rgb kTopBarDimmed{11, 12, 16};
+inline constexpr Rgb kStatusUnconfigured{130, 134, 146};
+inline constexpr Rgb kStatusLoaded{92, 214, 141};
+inline constexpr Rgb kStatusOffline{232, 93, 100};
+inline constexpr Rgb kStatusLoading{170, 178, 194};
 
 // Display presets (P0-10, ruling 11): Normal/Large text and Normal/High
 // contrast. The preset is a simple local setting; no accessibility

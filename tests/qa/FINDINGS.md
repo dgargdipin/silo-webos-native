@@ -16,6 +16,7 @@ Format per entry:
 - Expected: Keep the lossless programme or require an explicit choice if it cannot be played.
 - Observed: `QA default LPCM cannot silently become AC3` returned a playable route with `plan.audio.streamIndex := 2` and `plan.audio.wireCodec := AC3`. The index check reported `CHECK( 2 == 1 )`.
 - The LPCM case was fixed in `b214914` and still passes. At `c24d864`, `QA a lossless MLP concert cannot default to the AC3 mix` scripts a DVD-Audio concert remux with default 96 kHz 5.1 MLP at index 1 and 48 kHz 5.1 AC3 at index 2. FFmpeg marked MLP lossless. With no viewer choice the planner logged `master.codecName := mlp`, `plan.audio.wireCodec := AC3` and `CHECK( 2 == 1 )`. This measures route selection only.
+- At `39bdcbb`, `QA a concert with WMA Lossless cannot silently start in stereo AC3` used the `spike-ac3.mkv` inventory with stereo AC3 at index 1 and a scripted default 48 kHz 5.1 WMA Lossless master at index 2. FFmpeg marked the codec lossless. Explicit stereo selection worked. With no choice, the planner logged `master.codecName := wmalossless`, `automatic.audio.wireCodec := AC3` and `CHECK( 1 == 2 )`. This checks the planned route before Feed.
 - Risk: The viewer gets the lossy compatibility mix without consent.
 - Status: open
 
@@ -38,6 +39,7 @@ Format per entry:
 - Scenario: Open a loopback `/download` link that redirects to `/cut-a.mkv` without a validator. Read A, then seek to byte 524288. The same link now redirects to `/cut-b.mkv` with ETag `"cut-b"`. Both bodies are 1 MiB.
 - Expected: Refuse the changed target. An ETag first seen on B cannot establish continuity with A.
 - Observed: `QA a late ETag cannot authorize a different redirect target on seek` logged `input.httpCode() := 206`, `returned := B` and an empty lastError. The read returned one byte, giving `CHECK( 1 <  0 )`.
+- At `39bdcbb`, `QA a late ETag on the same URL cannot splice a replacement into a seek` read A from an 8 MiB loopback download without a validator. The server replaced it at the same signed URL with 8 MiB of B and ETag `"cut-B"`. A seek to 6 MiB logged `input.httpCode() := 206`, an empty `input.lastError()`, `returned := B` and `CHECK( B != B )`. The existing late-validator unit case permits continued reads of unchanged bytes with uncertain identity. This case demonstrates a changed body reaching AVIO without a redirect.
 - Risk: Playback can consume bytes from a different cut or corrupt the stream after a seek.
 - Status: open
 
@@ -234,7 +236,9 @@ Pass 2026-12-14T05:03:13+05:30 (3dda8ce) added French audio on resume, double Ne
 - Expected: Keep the default programme or ask for an explicit choice when the title is the only commentary indication.
 - Observed: `QA commentary identified only by its title cannot replace the default programme` verified both tracks were separately playable. Automatic routing logged `commentary.title := Director's Commentary`, `plan.audio.wireCodec := AC3` and `CHECK( 2 == 1 )` for the stream index.
 - The commentary case now passes in the working tree at `c24d864`. In `QA title-only Audio Description cannot displace the default mix`, the default is English 5.1 AC3 and the other track is stereo E-AC3. Explicit selection of the described mix worked. Automatic selection kept stream 1 with the accessibility flag set. Removing only that flag logged `described.title := English Audio Description`, `route.audio.wireCodec := AC3 PLUS` and `CHECK( 2 == 1 )`. Keep the main mix or ask the viewer.
-- Risk: The viewer gets commentary or descriptive narration without choosing it.
+- At `39bdcbb`, `QA automatic audio keeps dialogue over a disc's isolated score` used the `spike-ac3.mkv` inventory with a default English 5.1 AC3 programme and a scripted stereo DTS music-only extra. Both explicit choices worked. With no viewer choice the planner logged `dialogue.title := Original English 5.1`, `music.title := Isolated Score`, `plan.audio.wireCodec := DTS` and `CHECK( 2 == 1 )`. It should keep the dialogue mix or ask. This checks the planned stream before Feed.
+- At `39bdcbb`, `QA MP4 handler names keep commentary out of automatic playback` served an in-memory two-AAC-track variant of `mp4-cover-control.mp4`. FFmpeg read `Commentary` and `Main Feature` from the sound handlers. Both explicit choices worked and copying the names into the titles selected stream 2. The actual probe left both titles empty and automatic Play gave `automatic.audio.streamIndex := 1` and `CHECK( 1 == 2 )`. The two tracks reference the same samples, so this proves which track was chosen only.
+- Risk: The viewer can get commentary, descriptive narration or music without dialogue by pressing Play.
 - Status: open
 
 Pass 2026-12-14T05:53:35+05:30 (777c9c6) added signed-link resume isolation, inline HDR10, queued audio switching, Back after failed unload, bitmap subtitle scaling and title-only commentary. New cases 0 passed, 6 failed. QA 14 passed, 17 failed, 0 skipped.
@@ -256,11 +260,14 @@ The following three failures were already in the QA suite and had no ledger entr
 - Risk: The player can report success for a language change it refused.
 - Status: open
 
-## F032 - Ether accepts a 1080p recipe as a 2160p original
+## F032 - Ether accepts reduced resolution, frame rate, dynamic range or lossy audio as original quality
 - Scenario: Choose the 3840×2160 original in `playback-start-original.json`. Set only the effective recipe dimensions to 1920×1080.
 - Expected: Reject the contradictory original-quality claim.
 - Observed: `QA Ether cannot classify a smaller delivered picture as original quality` logged `parsed.value.delivery := original_http` and `CHECK_FALSE( true )` for `parsed.ok()`.
-- Risk: A resolution reduction passes the contract parser. The resolver still blocks unverified releases, so no reduced-resolution playback was observed.
+- At `39bdcbb`, `QA Ether cannot label a half rate sports replay original quality` kept both images at 3840×2160. The v3 plan parser accepted matching 59.94 fps rates. Changing only the recipe to 29.97 fps still gave `parsed.value.delivery := original_http` and `CHECK_FALSE( true )` for `parsed.ok()`.
+- At `39bdcbb`, `QA Ether refuses an SDR recipe for the HDR10 original` accepted the intact HDR10 fixture. Changing only the recipe's dynamic range logged `source.at("dynamic_range").dump() := "hdr10"`, `recipe.at("dynamic_range").dump() := "sdr"`, `parsed.value.delivery := original_http` and `CHECK_FALSE( true )`. The v3 parser accepted an SDR recipe for an HDR10 original. This does not exercise grant playback or measure panel output.
+- At `39bdcbb`, `QA an Ether original plan cannot substitute AC3 for TrueHD` accepted a six-channel TrueHD source with matching recipe and claims. Changing the recipe and audio claim to AC3 should invalidate the original plan. The v3 parser logged `source.at("audio_codec").dump() := "truehd"`, `recipe.at("audio_codec").dump() := "ac3"`, `parsed.value.delivery := original_http` and `CHECK_FALSE( true )` for `parsed.ok()`.
+- Risk: An SDR picture or lossy replacement for the concert's lossless soundtrack passes the original-quality check. The earlier resolution and frame-rate cases passed in this working tree. These tests cover the contract parser only. No reduced-quality playback was observed.
 - Status: open
 
 ## F033 - Repasting one link can make every saved source unreadable
@@ -347,11 +354,12 @@ All three standard checks passed. The nine earlier failures were F005, F012, F01
 
 Pass 2026-12-18T01:25:09+05:30 (c24d864) added Ether edition resume, replaced HTTP links, uncertain Retry, queued scrub, filename encoding and subtitles after audio rollback. New cases 0 passed, 6 failed. QA 34 passed, 15 failed, 0 skipped.
 
-## F043 - Continue Watching skips the warning for an unverified download
+## F043 - Resume can hide the warning for an unverified download
 - Scenario: Save 15 minutes of a two-hour film at `https://cdn.test/download/movie.mkv?sig=QA_DOWNLOAD` with only a locator and length match. From Home press OK on Continue Watching and OK on Resume. The injected probe still reports Uncertain.
 - Expected: Disclose the weak match before committing the jump, either on Detail or in the usual unverified resume prompt.
 - Observed: `QA Continue Watching discloses an unverified link before resuming` logged `button := Resume 0:15:00`, `caption := Resume from 15:00`, `warned := false` and `app.snapshot().state.resume.identityStrength := uncertain`. The start binding received `startNs := 900000000000` and the empty-start check gave `CHECK( false )`.
-- Risk: The viewer has no warning that the checkpoint may belong to a different same-length file. This is the Detail shortcut on a normal reopen, independent of recovery Retry in F039.
+- At `39bdcbb`, `QA Large text keeps the unverified Resume warning readable` exercised the separate Resume prompt with an uncertain match at 1:02:03. The viewer should be able to read the warning before pressing OK. The focused row held `Resume from 1:02:03 - this link could not be verified`. Matching the host painter's glyphs against the fixture font logged `px := 32` and `painted := Resume from 1:02:03 - this link coul`. The words “not be verified” never appeared.
+- Risk: A viewer may resume a different same-length download without seeing why the match is uncertain. This affects the Detail shortcut and the Large text prompt.
 - Status: open
 
 ## F044 - Home displays the signature of a movie URL wrapped by a proxy
@@ -396,11 +404,12 @@ All three standard checks passed. The same 15 earlier failures reproduced. All s
 
 Pass 2026-12-18T02:17:24+05:30 (c24d864) added unverified Resume disclosure, proxy URL privacy, frozen Ether startup, decoder error recovery, audio preference reversal and subtitle Off. New cases 0 passed, 6 failed. QA 34 passed, 21 failed, 0 skipped.
 
-## F049 - Conflicting ETags let Ether verify bytes from a different cut
+## F049 - Conflicting HTTP validators let the reader deliver bytes from another cut
 - Scenario: Open a 3 MiB loopback resource with an Ether grant pinned to `"cut-A"`. The control serves A with that single ETag. Open a freshly signed URL for the same grant expectations. The proxy now serves B at the same length with two ETag headers, `"cut-B"` followed by stale `"cut-A"`.
 - Expected: Reject the conflicting validators before verifying the grant or releasing bytes to the demuxer.
 - Observed: `QA conflicting ETags cannot verify a different Ether cut` read A in the control. For the conflicting response it logged `reader.httpCode() := 206`, `reader.grantVerified() := true`, `returned := B` and an empty error. The byte count gave `CHECK( 1 <= 0 )`.
-- Risk: The strict reader can certify and deliver the wrong edition before playback starts. The loopback bodies use marker bytes to distinguish the cuts.
+- At `39bdcbb`, `QA conflicting Last-Modified dates cannot splice a replacement into a skip` opened a signed 8 MiB HTTP link without an ETag. The first byte was A, dated 5 May 2026. A skip to byte 6291456 correctly refused a same-size replacement dated 6 May. When the proxy appended the stale 5 May date to that response, the reader logged `edge := proxy`, `input.httpCode() := 206`, `returned := B`, an empty `input.lastError()` and `CHECK( 1 <  0 )` for the read count. Conflicting dates should stop the read before it returns any replacement bytes.
+- Risk: A skip can splice a different file into an ongoing download. The earlier Ether ETag case passed in this working tree. The loopback bodies use marker bytes to distinguish the cuts.
 - Status: open
 
 ## F050 - The Audio menu hides the only difference between two soundtracks
@@ -461,12 +470,13 @@ Pass 2026-12-18T03:10:35+05:30 (c24d864) added conflicting Ether ETags, dub labe
 - Risk: Continue Watching can lose the resume action with multiple offers or stage another cut with a single offer. Both tests stop at the shell and library boundary, before decoder playback.
 - Status: open
 
-## F057 - Probed bitmap subtitle names fail to open installed decoders
+## F057 - Probed subtitle names fail to open installed decoders
 - Scenario: Select a forced PGS subtitle track on a remux. Use the name Demuxer obtains from `avcodec_get_name(AV_CODEC_ID_HDMV_PGS_SUBTITLE)` and compare it with the installed decoder for the same codec ID.
 - Expected: Open the bundled PGS bitmap decoder for the demuxed track.
 - Observed: `QA forced PGS can use the installed Blu-ray subtitle decoder` opened the bitmap decoder under `control.codecName := pgssub`. With `track.codecName := hdmv_pgs_subtitle` it logged `error := subtitle decoder not found: hdmv_pgs_subtitle` and `CHECK( false )` for opened.
 - The PGS case passes at `c24d864`. In the pre-existing `QA DVB recording captions open using the probed codec name`, choose a hearing-impaired DVB track from a TV recording. The installed decoder opened with its decoder name and DVB page IDs 1 and 1. Using FFmpeg's probed name logged `track.codecName := dvb_subtitle`, `error := subtitle decoder not found: dvb_subtitle` and `CHECK( false )` for both opening and bitmap classification.
-- Risk: The viewer cannot enable the translation of foreign dialogue. This tests decoder admission without a PGS packet fixture or rendering.
+- At `39bdcbb`, `QA a recording can open its EIA-608 closed captions by probe name` selected a separate English hearing-impaired stream. The installed text decoder opened under `cc_dec`. Using the name returned by FFmpeg for the same codec ID logged `track.codecName := eia_608`, `error := subtitle decoder not found: eia_608` and `CHECK( false )` for opened.
+- Risk: The viewer cannot enable a translation or closed captions. These tests cover decoder admission only.
 - Status: open
 
 ## F058 - One Next press near a boundary skips the displayed chapter
@@ -494,10 +504,11 @@ Pass 2026-12-18T07:03:24+05:30 (c24d864) added in-band Dolby Vision, Retry audio
 - Risk: The viewer can lose the Continue Watching entry after seeing only 49.933 s of 120.021 s. The test checks eligibility for the watched update without writing the library.
 - Status: open
 
-## F061 - Detail exposes a CDN signature embedded in the path
+## F061 - Detail exposes download credentials in the path or a bare query
 - Scenario: Save `https://cdn.test/bcdn_token=QA_PATH_SECRET&expires=1900000000/Film.mkv` and press OK on the Recently Added card. The synthetic credential is in the path and the URL has no query.
 - Expected: Keep the full URL for playback and hide the token in the visible version label and diagnostic snapshot.
 - Observed: `QA Detail keeps a CDN path signature private` verified that Play staged the exact URI. The visible version row in the snapshot logged `label := https://cdn.test/bcdn_token=QA_PATH_SECRET&expires=1900000000/Film.mkv (http)`. The empty exposure check gave `CHECK( false )`.
+- At `39bdcbb`, `QA Detail hides a bare download ticket that grants access to the film` saved a link with one opaque query ticket and opened Detail from Recently Added. The loopback server returned 403 without the ticket and 200 for the exact link staged by Play. The visible version row logged `row.text := http://127.0.0.1:45939/Concert.mkv?QA_7nYtC5is8upQwL9mfSB2V (http)`, giving `CHECK_FALSE( true )` for exposure. The original path test passes.
 - Risk: Sharing the Detail snapshot can give another person the complete signed download link.
 - Status: open
 
@@ -515,22 +526,24 @@ Pass 2026-12-18T07:03:24+05:30 (c24d864) added in-band Dolby Vision, Retry audio
 - Risk: The viewer exits the movie while waiting for the new scene and must reopen it.
 - Status: open
 
-## F064 - Subtitle history drops the next line after 4,096 cues
+## F064 - Subtitle history drops active or upcoming lines after 4,096 cues
 - Scenario: Leave an embedded SubRip track on during a long film. Supply one second of dialogue every two seconds on one selection. Deliver line 4,097 at 2:16:30.5, before it is due at 2:16:32.
-- Expected: Reclaim expired lines while retaining the upcoming dialogue within the history limit.
+- Expected: Reclaim expired lines while retaining active and upcoming dialogue within the history limit.
 - Observed: `QA subtitle history rollover keeps the next line of dialogue` logged `before.cues := 4096`, `after.diagnostics.packetsDecoded := 4097` and `CHECK( 0 >  0 )` for retained cues, with no subtitle error. The QA target omits libass. A separate host run linked the same test with the unit target's subtitle objects and libass. It logged `renderedPrevious := true` and `CHECK( false )` for `service.frame().visible` half a second into line 4,097.
-- Risk: The viewer misses a line of dialogue during uninterrupted playback. The additional check observed the composed overlay on the host.
+- At `39bdcbb`, the next-line test passes. In `QA subtitle history rollover leaves a paused caption on screen`, pause at 2:16:31 with XSUB caption 4,096 presented until 2:16:32. Let the worker read caption 4,097. The clock and selection stayed fixed. The service logged `state.clock.presentationNs := 8191000000000`, `paused.cueEndMs := 8192000`, `state.diagnostics.packetsDecoded := 4097`, `state.diagnostics.cuesActive := 0` and `after.rgba.size() := 0`. Visibility gave `CHECK( false )`. Advancing the clock to 2:16:33 showed the next caption. The scripted bitmaps carry their own timecodes without packet PTS to isolate F087.
+- Risk: A viewer pausing to read a line can lose it while the picture is still paused. The test observes the composed overlay on the host.
 - Status: open
 
 All three standard checks passed. The same 32 earlier QA failures reproduced. All six new cases failed in three focused reruns.
 
 Pass 2026-12-18T08:03:45+05:30 (c24d864) added MLP selection (F001), partial MKV completion, path signature privacy, skip bounds, Back during seeking and subtitle history. New cases 0 passed, 6 failed. QA 35 passed, 38 failed, 0 skipped.
 
-## F065 - A full video queue still times out after the download recovers
+## F065 - A full video or audio queue can stall playback after the download recovers
 - Scenario: Start a ten-minute 1080p H.264 movie with Opus audio. Script 25 fps at 32 KiB per picture, supply one second up front, then keep both lanes supplied as soon as the player pauses to refill. Use the default PlaybackCore limits and a virtual clock.
 - Expected: Resume feeding once the full queue holds 10.24 seconds of video. At this bitrate the 256-packet limit prevents reaching the 48 MiB refill target.
 - Observed: `QA a full video queue can restart a modest bitrate download` logged `lead := 960000000` ns on entering the hold. It reached `result.bufferedVideoBytes := 8388608` with 256 pictures queued and `io.packetCount() := 32` still available. After 20 simulated seconds it reported `REFILL_TIMEOUT`, `pipe.plays() - plays := 0` and `CHECK( 25 >  25 )` for video packets fed.
-- Risk: The viewer is sent to recovery despite having enough downloaded video to continue. This reproduces the scheduling failure with a scripted producer and adapter.
+- At `39bdcbb`, the existing `QA interleaved AAC cannot block video refill after a download recovers` uses the real worker on `long-mixed.mkv` and a scripted pipeline. After 15 pictures and 47 audio packets, withhold packets until refill begins, then release the rest. A 1024-packet audio limit let video resume. The default `config.audioLimits.maxPackets := 256` gave `io.video := 181`, `io.audio := 303`, `io.lastVideo := 12000000000`, `pipe.plays() - plays := 0` and `REQUIRE( 15 >  15 )` for video fed. Refill ended in `REFILL_TIMEOUT` after 20 simulated seconds.
+- Risk: The viewer is sent to recovery despite having enough downloaded video to continue.
 - Status: open
 
 ## F066 - The remote cannot reach later Ether versions
@@ -544,6 +557,7 @@ Pass 2026-12-18T08:03:45+05:30 (c24d864) added MLP selection (F001), partial MKV
 - Scenario: Play 1080p H.264 with one 48 kHz AAC track. The control reports stereo. Repeat with the channel count unknown and pass the refused plan to the same audioRefusalText formatter used by main.cpp.
 - Expected: Explain that the audio parameters were incomplete. The probe did not test the TV's AAC support.
 - Observed: `QA missing AAC channels cannot establish a TV codec limitation` admitted the stereo control. With zero known channels it logged `plan.error := unsupported audio track: aac: audio stream reports no channels or frequency` and `reason := AAC audio is not supported by this TV and no other track exists`.
+- At `39bdcbb`, the existing `QA a TrueHD refusal cannot blame the TV for an incomplete AAC alternate` adds a 48 kHz stereo AAC track to the `spike-truehd.mkv` inventory. The planner requested a choice. Setting only the AAC channel count to zero gave `why := audio stream reports no channels or frequency` and `text := TRUEHD/AAC audio is not supported by this TV and no other track exists`. Checking for unsupported claims about the TV gave `CHECK_FALSE( true )`.
 - Risk: The viewer may give up on AAC releases that the player could otherwise open.
 - Status: open
 
@@ -612,11 +626,13 @@ Pass 2026-12-18T12:08:44+05:30 (c24d864) added between-frame chapter landing (F0
 - Risk: The viewer has to guess which episode to open and may see spoilers.
 - Status: open
 
-## F076 - Home promises Resume for a movie that only offers Play
+## F076 - Home or Detail promises Resume when playback cannot honour it
 - Scenario: Return to Home with five seconds of verified progress on a saved two-hour HTTP movie. Read the focused Continue Watching preview and press OK.
 - Expected: Only advertise Resume when Detail offers it. The player requires at least ten seconds of progress.
 - Observed: `QA Home only promises Resume when Detail can offer it` passed at ten seconds. At five seconds it logged `position := 5000000000`, `home := Resume · 120m left`, `button := Play` and `label("detail-resume") := No resume point`.
-- Risk: Home sends the viewer to a resume action that does not exist.
+- At `39bdcbb`, `QA Ether shelf cannot promise Resume from server progress alone` placed the captured Ether movie on Recently Added with 1,830.5 s of server progress and an empty local library. Pressing OK on the first card logged `home := 2019 · movie · 138m · Resume · 108m left`, `action := Play` and `film.label("detail-resume") := Ether direct play`. The Resume button check gave `CHECK( false )`. There was no saved local edition to resume.
+- At `39bdcbb`, `QA a five second Ether checkpoint cannot turn the same film into a changed edition` opened Recently Added with a local checkpoint on file 9001. Pressing OK on Resume at ten seconds started at ten seconds. At five seconds the same grant identity, length and ETag matched, but the application logged `action := Resume 0:00:05`, `tv.app->snapshot().state.resume.identityKnown := true`, `This version changed. Choose Versions or Back` and `EDITION_CHANGED`. Start count gave `REQUIRE( 0 == 1 )`. Below the threshold Detail should offer Play from zero.
+- Risk: The viewer can be sent to a missing action or told that an unchanged film was replaced.
 - Status: open
 
 ## F077 - Yellow XSUB captions decode as cyan
@@ -642,12 +658,13 @@ Pass 2026-12-18T13:01:11+05:30 (c24d864) added Ether renewal at EOF, opening cha
 - Risk: The viewer can start the wrong episode and see spoilers. The test stops at open admission.
 - Status: open
 
-## F080 - Home and Search reveal another Ether profile's viewing history
+## F080 - Home and Search reveal another Ether profile's viewing and search history
 - Scenario: Record completion of Midnight Mystery on the adult profile, search for Midnight, then go Back and switch to the kids profile on the same server and account. Reopen Search with the same query. The injected catalogue returns 503.
 - Expected: Keep the previous profile's watched status private under owner ruling 14.
 - Observed: `QA Search keeps completed Ether movies inside their viewing profile` verified the adult result first. It then logged `shell.etherProfileScope() := ether|server|family|kids` and `result := Midnight Mystery - local library - ether:movie:ed-A:rep-A - watched`. Checking for an empty result gave `CHECK( false )`.
 - At `c24d864`, `QA Continue Watching scopes the first Home preview to the Ether viewer` saved Space Camp at 15 minutes for the kids and a newer Midnight Mystery checkpoint at 45 minutes for the adult. Both films run two hours. With the catalogue returning 503, switching from adult to kids on Home logged `shell.etherProfileScope() := ether|server|family|kids`, `shell.focusedId() := home-cw-0`, `label("home-marquee-meta") := Resume · 75m left` and `CHECK( Midnight Mystery == Space Camp )`. The adult title remained visible in both the preview and the first Continue Watching tile.
-- Risk: A shared TV exposes another profile's completed films in Search and unfinished titles and progress on Home before anyone searches. Neither test attempted playback.
+- At `39bdcbb`, `QA recent searches stay with the Ether profile that submitted them` entered Midnight Mystery as the adult, pressed OK on Results, cleared the entry and confirmed the query in Recent. After Back, switching profiles and reopening Search with no input, the shell logged `shell.etherProfileScope() := ether|server|family|kids`, `field->text := |` and `CHECK( Midnight Mystery != Midnight Mystery )`. The previous profile's query should stay private. This reproduces with no local history or catalogue results.
+- Risk: A shared TV can reveal another profile's viewing history. Even with no saved movies, a second viewer can see the previous viewer's search terms.
 - Status: open
 
 ## F081 - Search loses the reason a signed link failed to open
@@ -679,6 +696,7 @@ Pass 2026-12-18T13:53:41+05:30 (c24d864) added healthy decoder lead, queued Sour
 - Scenario: From cold Home choose Resume at 15 minutes on Ether offer 9001. Have the first media probe report HTTP 403 before any picture. Press OK on Retry. The injected Ether service issues a different signed URL for the same profile, edition, representation, length and ETag.
 - Expected: Start at the chosen checkpoint once the new probe verifies the same original, or ask again before starting over.
 - Observed: `QA Ether Retry keeps Resume when the first media probe gets 403` logged `button := Resume 0:15:00`, `grants.load() := 2` and `app.snapshot().state.resume.identityKnown := true`. The only start command gave `CHECK( 0 == 900000000000 )`.
+- At `39bdcbb`, `QA a second Ether probe failure keeps the original Resume position` repeated the 15-minute Resume with two successive HTTP 403 responses and two manual Retry presses. Each grant had a distinct URL and the same pinned identity and ETag. Neither refused probe started playback. The third probe logged `tv.grants.load() := 3`, `tv.app->snapshot().state.resume.identityKnown := true` and `CHECK( 0 == 900000000000 )` for the first start command.
 - Risk: The viewer has to find the scene again after renewing access. The test measured the start command and did not observe a change to stored history.
 - Status: open
 
@@ -746,10 +764,11 @@ All three standard host checks passed. Three focused runs reproduced all six new
 
 Pass 2026-12-18T18:43:14+05:30 (c24d864) added Resume preroll, dub Feed refusal, HTTP 503 at EOF, Ether Home privacy (F080), saved subtitle font warnings and clipped bitmap visibility. New cases 0 passed, 6 failed. QA 37 passed, 72 failed, 0 skipped.
 
-## F093 - A Blu-ray translation remains on screen after its clear command
+## F093 - A Blu-ray translation outlasts its clear command or packet duration
 - Scenario: Enable a forced PGS track. Supply a 1920×1080 display set with a small opaque white bitmap at 1 s, followed by a zero-object composition at 3 s. Neither packet specifies a duration. Check the SubtitleService overlay at 2 s and 4 s.
 - Expected: Show the first bitmap, then remove it when the empty composition takes effect.
 - Observed: `QA a PGS clear display set removes the previous translation` verified the caption at 2 s and a fresh composition after both packets. At 4 s it logged `caption.cueEndMs := 4294968295`, `service.state().diagnostics.cuesActive := 1` and `after.rgba.size() := 16`. Visibility gave `CHECK_FALSE( true )`.
+- At `39bdcbb`, `QA a timed PGS translation ends at its Matroska block boundary` supplied a two-second duration on the packet at 1 s, with no separate clear command. The bitmap should expire at 3 s. The decoder and compositor logged `sample.durationNs := 2000000000`, `during.cueEndMs := 4294968295` and `after.rgba.size() := 16`. At 4 s visibility still gave `CHECK_FALSE( true )`.
 - Risk: Old translations can cover later scenes. This checks overlay pixels after decoding, independently of F057's decoder lookup.
 - Status: open
 
@@ -796,18 +815,20 @@ Both runs of `BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built the QA binary
 
 Pass 2026-12-19T04:55:28+05:30 (c24d864) added deleted credits in Chapters (F036), HTTP Start Over (F038), DTS profiles (F050), late Dolby Vision (F054), Ether seek offsets (F097) and UHD PGS placement (F098). New cases 0 passed, 6 failed. QA 111 passed, 14 failed, 0 skipped.
 
-## F099 - A pasted HTTP download hands gzip bytes to the demuxer
+## F099 - HTTP and Ether downloads can hand gzip bytes to the demuxer
 - Scenario: Play `long-mixed.mkv` from two loopback URLs. One serves the fixture unchanged and the other serves a gzip representation with `Content-Encoding: gzip`. Both serve byte ranges and supply their own strong ETags.
 - Expected: Deliver the original Matroska header at media offset zero or refuse the encoded response before exposing bytes to the demuxer.
 - Observed: `QA a gzip cache cannot pass compressed ranges to the MKV demuxer` read the correct four-byte header on the plain link. On the gzip link the standard reader logged `input.httpCode() := 206`, `input.size() := 5038405`, an empty error and `gzipHeader := true`. The Matroska header check gave `CHECK( false )`.
-- Risk: A proxy can make a playable download unreadable. This checks AVIO output for a manual link. It does not exercise Ether's strict reader.
+- At `39bdcbb`, `QA a second encoding header cannot certify gzip as an Ether original` used the strict Ether reader with a grant matching the cached object's length and ETag. On loopback, gzip alone produced `ENCODING_MISMATCH`. Appending a second `Content-Encoding: identity` header to the same compressed response should still fail. Instead the reader logged `input.httpCode() := 206`, `gzipHeader := true`, an empty error, `CHECK_FALSE( true )` for grant verification and `CHECK( 2 <= 0 )` for the bytes returned.
+- Risk: A proxy can make a playable download unreadable. The strict reader can also mark compressed bytes as verified original media.
 - Status: open
 
-## F100 - The Audio chooser hides the original mix below six playable dubs
+## F100 - Scrolling past refused audio tracks can hide a mix or lose focus
 - Scenario: Open a remux listing six AC3 dubs before the default Japanese TrueHD track titled `Original`. Press Down ten times in the required startup chooser.
 - Expected: Let the viewer see the original track and its refusal reason without selecting a substitute.
 - Observed: `QA the remote can reveal a refused original below six playable dubs` found seven model rows and a visible Portuguese dub. The last row carried `no Starfish codec for audio codec: truehd`. The remote stopped at `film.menu().focusedRow() := 5` with `film.menu().windowStart() := 0`. Checking for the original title in the visible elements gave `CHECK( false )`. Playback had not started.
-- Risk: A viewer deciding whether to accept a dub cannot see why the original is missing.
+- The original case now passes in the working tree at `39bdcbb`. In `QA scrolling past refused mixes cannot strand the Audio chooser`, open the chooser on English AC3 followed by six unsupported FLAC dubs. Press Down once to inspect the remaining tracks, then Up seven times and OK to select AC3. The menu logged `scrolled := 1` with empty focus. After Up, `menu.windowStart() := 1` and `menu.focusedRow() := -1`. OK gave `CHECK( -1 == 1 )` for the chosen stream. The remote should be able to return to the playable mix.
+- Risk: A viewer can miss the original's refusal reason or lose the ability to select any mix without leaving the chooser.
 - Status: open
 
 ## F101 - A subtitle setup failure leaves the selection result error empty
@@ -829,3 +850,190 @@ Six cases already on disk had no ledger evidence. They are covered in F010, F038
 Both `BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` runs built QA on the working tree with pre-existing changes. CTest stopped the script before QA with 12 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. Ran the script's Docker QA command separately without filters. All six new failures also reproduced in three focused runs. All 26 failing cases map to 24 ledger entries. No TV or live Ether server was used.
 
 Pass 2026-12-19T09:38:28+05:30 (c24d864) added Ether revocation (F005), relative proxy signatures (F044), clipped dub labels (F050), pending captions (F072), gzip downloads (F099) and hidden TrueHD (F100). New cases 0 passed, 6 failed. QA 111 passed, 26 failed, 0 skipped.
+
+## F103 - Ether offers a different movie under the selected Home card
+- Scenario: Press OK on Sanitized Movie, item `00000000000000010000000000002a2f`, in Ether Recently Added. Have the injected catalogue return HTTP 200 with Detail for item `00000000000000010000000000002bbb`, titled Another Movie, with file 9200. Press Down.
+- Expected: Reject the mismatched reply and keep the other movie's version out of the selected card's actions.
+- Observed: `QA Ether shelf refuses another movie in the Detail response` logged `title := Another Movie`, `action := Play` and an offer ending in `Another.Movie.mkv`. Down focused the row keyed by the requested item and file 9200, giving `CHECK_FALSE( true )` for selectable.
+- Risk: A stale catalogue reply can lead the viewer to choose a file from another title. The test stopped before requesting a grant.
+- Status: open
+
+## F104 - Ether Versions hides the difference between the original and a redub
+- Scenario: Open a movie with two 2160p HDR HEVC/EAC3 offers, 9001 and 9002. Their filenames share `Sanitized.Movie.2019.2160p.UHD.BluRay.REMUX.HEVC.HDR.EAC3.5.1.` and end in `Original.mkv` and `Redub.mkv`. Press Down twice from Play and compare the focused rows painted with the fixture font.
+- Expected: Show enough of the filename to distinguish the two releases before OK.
+- Observed: `QA Ether shelf shows which original the remote will select` reached both file IDs and verified distinct labels. Both sizes displayed as 19 GB. The painter logged `first.size() := 67` and `CHECK_FALSE( true )` for identical glyph sequences.
+- Risk: The viewer can choose the wrong release even when Ether supplied the distinguishing text. This compares the host painter's row glyphs.
+- Status: open
+
+## F105 - HTTP 429 retries run out before the advertised reopening time
+- Scenario: Open a signed link on loopback. The server replies 429 with an HTTP-date Retry-After four seconds ahead, then serves a 2 MiB object once the deadline arrives.
+- Expected: Wait until the announced time and retry within the reader's 60 s budget.
+- Observed: `QA a dated CDN cooldown leaves a retry for the movie` logged `range-avio open failed: range 0-2097151 failed after 4 attempts: HTTP 429`, `early.load() := 3`, `servedDuringOpen := 0` and `CHECK( false )` for opened. Reopening the same URL at the deadline returned HTTP 206.
+- Risk: A brief rate limit makes a working download fail to open and forces a manual retry.
+- Status: open
+
+## F106 - Subtitle diagnostics count a discarded caption as decoded
+- Scenario: Enable XSUB on a damaged recording. Supply a packet truncated at `[00:00:01.000-` followed by an intact 2×2 white caption for 4–6 s. Sample the composed frame at 5 s.
+- Expected: Report one decoded packet, matching the decoder's count on the same pair.
+- Observed: `QA a skipped XSUB caption is not a successful decode` reproduced FFmpeg's `coded frame size 14 too small` and confirmed the second caption was visible in the composed frame. It logged `decoder.packetsSkipped() := 1`, `state.cues := 1` and an empty error detail. Comparing the service's decoded count with the decoder gave `CHECK( 2 == 1 )`.
+- Risk: When the viewer reports missing lines, diagnostics overstate how many packets the decoder accepted.
+- Status: open
+
+`BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built QA. CTest stopped the script before doctest with 13 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. Two unfiltered runs of the script's Docker QA command returned the same 33 failures. All six new cases also failed in each of three focused runs. The existing F047 timed out at `qa_remembered_tracks.cpp:54` with `REQUIRE( false )` for `ready()` in both full runs and once in isolation. That timeout does not establish which language was saved. No TV or live Ether service was used.
+
+Pass 2026-12-20T03:52:53+05:30 (39bdcbb) added WMA Lossless selection (F001), Ether shelf Resume (F076), mismatched Detail (F103), release labels (F104), dated HTTP 429 retries (F105) and XSUB decode counts (F106). New cases 0 passed, 6 failed. QA 110 passed, 33 failed, 0 skipped.
+
+## F107 - An Ether UHD offer can open a different file under the UHD label
+- Scenario: Open Sanitized Movie from Recently Added with no checkpoint. Press Down from Play and OK on the 2160p HDR version, file 9001. The injected catalogue reuses an old 1080p offer ID. The grant service returns the extended UHD cut for today's offer and the theatrical HD cut for its saved exact selector.
+- Expected: Resolve the selected current offer or refuse the conflict. A previous viewing must not override a fresh version choice.
+- Observed: `QA an explicit Ether version row cannot reopen a retired offer` staged the extended UHD cut without a saved pin. With `priorPin := true`, both the focused row and `grant.versionLabel` still said 2160p HDR and 19 GB. The staged PlayDefault grant logged `grant.byteLength := 4000000000`, `CHECK( theatrical == extended )` and `CHECK( hd == uhd )`.
+- At `39bdcbb`, `QA a fresh Ether grant cannot contradict the selected file size` selected file 9001 with no pin or checkpoint. The matching grant reached the open binding. When the injected grant instead identified a 4 GB replacement, the player should have refused the conflict or asked again. Both the focused offer and `grant.versionLabel` still said 2160p HDR and 19 GB. The open binding logged `grant.representationId := hd` and `CHECK( 4000000000 == 19044761600 )` for the granted versus advertised byte count. This establishes a mismatch before transfer. No picture resolution was measured.
+- At `39bdcbb`, `QA Ether refuses ambiguous version rows sharing a file ID` used two current 2160p HDR offers with no saved pin. With IDs 9001 and 9002, two Down presses reached Redub. With both IDs set to 9001, Detail exposed two buttons under the same ID ending in `Original.mkv` and `Redub.mkv`. Down and OK logged `focused := true`, `tv.opens := 1` and `CHECK( false )` for `tv.starts.empty()`. Refuse conflicting selectors before starting. The injected grant cannot tell the two choices apart.
+- Risk: The viewer can receive a different cut or soundtrack under the selected label. These tests inspect selection and playback commands before media transfer. F037 covers Resume and Start Over from older checkpoints.
+- Status: open
+
+## F108 - Search stops scrolling at the eighth saved episode
+- Scenario: Save nine signed HTTP links named `Harbour.S01E01.mkv` through `Harbour.S01E09.mkv`. Search for Harbour, press OK on Results and press Down eight times from the first episode, one tap per shell step.
+- Expected: Scroll to episode nine and let OK stage its exact link.
+- Observed: `QA Down reaches the ninth episode in Search` first verified that searching for `S01E09` alone staged the ninth URI. The season query logged `narrow := false`, `tv.shell.focusedId() := search-result-7` and a row beginning `Harbour.S01E08.mkv`. The ninth episode check gave `REQUIRE( false )`.
+- Risk: Viewers browsing a season have to know a more specific search term to reach later episodes.
+- Status: open
+
+## F109 - Ether Search loses the episode numbers shown on Home
+- Scenario: Use the episode in the Ether Home fixture and a second card with a distinct content ID for the following episode. Search for Sanitized Series. Read the first result and press Down to the second.
+- Expected: Distinguish season 2 episodes 4 and 5 using the supplied metadata.
+- Observed: `QA Ether Search distinguishes episodes with the same series title` verified `S2 E4` in the Home preview. Focus moved from `search-result-0` to `search-result-1`. The two labels failed `CHECK( first != second )` with identical text `Sanitized Series - Ether catalogue - cached (remote) - 2021 - episode`.
+- Risk: The viewer cannot tell which episode to open from the results and may see spoilers.
+- Status: open
+
+Both runs of `BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built QA on the working tree with pre-existing changes. CTest stopped the script before the QA step with 12 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. Two unfiltered runs of the script's Docker QA command produced the same 38 failures. All six new cases also failed in each of three focused runs. The F047 timeout from the previous pass did not recur. No TV or live Ether service was used.
+
+Pass 2026-12-20T04:47:36+05:30 (39bdcbb) added isolated score selection (F029), bare query tickets (F061), paused caption rollover (F064), reused Ether offers (F107), Search scrolling (F108) and episode labels (F109). New cases 0 passed, 6 failed. QA 111 passed, 38 failed, 0 skipped.
+
+## F110 - Playback diagnostics report an unknown HEVC profile as -99
+- Scenario: Share a playback report for a 4K HEVC remux. Probe `u4k10bit.mkv` and repeat route planning with only the video profile changed to FFmpeg's `AV_PROFILE_UNKNOWN` to simulate incomplete metadata.
+- Expected: Keep the observed HEVC codec and width. Publish a null video profile when the probe cannot identify it.
+- Observed: `QA an unreported HEVC profile stays unknown in playback evidence` confirmed profile 2 for the intact inventory. With the scripted unknown, the report logged `report.at("width").dump() := 3840`, `report.at("profile").dump() := -99` and `CHECK( false )` for the null check.
+- Risk: A viewer troubleshooting a refusal can send a report that presents an internal sentinel as a measured video profile. This checks diagnostic JSON only. F071 covers AAC decoder options.
+- Status: open
+
+`BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built the QA binary. CTest stopped the script before doctest with 12 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. Running the script's Docker QA stage separately twice produced the same 44 failures. All six new cases failed in three focused runs as well. The tests used host fixtures, loopback and injected responses. No TV or live Ether service was used.
+
+Pass 2026-12-20T05:41:00+05:30 (39bdcbb) added Large text Resume (F043), search history (F080), repeated 403s (F084), conflicting encodings (F099), fresh grant size (F107) and unknown HEVC profile (F110). New cases 0 passed, 6 failed. QA 111 passed, 44 failed, 0 skipped.
+
+## F111 - Add Source silently drops the last signature character at the entry limit
+- Scenario: Start Add Source with a 2,048-byte HTTPS movie link ending in a partial signature. Press OK on the keyboard's `a` key to finish the signature, move down to Save and press OK.
+- Expected: Keep the full link, warn that the key was refused or block submission until the viewer corrects the entry.
+- Observed: `QA Add Source warns when the remote cannot finish a long signature` submitted the complete link from a 2,047-byte draft. At `size := 2048` it logged an empty `warning`, `submitted := true` and `result.uri.size() := 2048`. Comparing the submission with the intended link gave `CHECK( false )` for `intact`.
+- Risk: The viewer can submit an incomplete signature with no indication that a key was lost. This checks the editor's submission only. F070 covers a successful edit hidden by clipping.
+- Status: open
+
+## F112 - A valid MP4 subtitle track gets an ASS header complaint
+- Scenario: Select English `mov_text` with a binary tx3g sample description, a DejaVu Sans font table and a length-prefixed `Hello` cue.
+- Expected: Accept MP4 timed text without requiring an ASS script section.
+- Observed: `QA MP4 timed text does not need an ASS script header` decoded `0,0,Default,,0,0,0,,Hello` and selected stream 2. The service reported error code `none` alongside `state.errorDetail := subtitle header has no [Script Info] section` and `state.degradation := built_in_style`. The forbidden section name appeared at offset 23.
+- Risk: The selection state gives a misleading reason to suspect a damaged track when investigating subtitles. The test checks the service detail only. No on-screen warning or loss of text was established.
+- Status: open
+
+## F113 - Skipping to the exact end of the credits can fail playback
+- Scenario: Press +10s once with five seconds left in `dual-audio.mkv`. Use the HUD target immediately, feed the demuxed packets through end of input and model a decoder that presents only pictures at or after the seek target.
+- Expected: Ignore the skip, land on a playable picture or finish cleanly when there are no pictures left.
+- Observed: `QA skipping the last seconds cannot wait for a picture past the final frame` landed the control skip with 11 seconds left. With five left it logged `*io.seekTargetNs := 60021000000`, `lastPicture := 59933000000` and `core.snapshot().eosRequested := false`. The core entered Failed with `seek did not land: no presentation within 5000 ms of the target from the new segment`. The pending seek check gave `CHECK_FALSE( true )`.
+- Risk: A viewer skipping the credits can hit a playback error instead of reaching the end. Unlike F062, this occurs with no input delay and a target exactly equal to the duration. Presentation callbacks were scripted.
+- Status: open
+
+`BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built QA. CTest stopped the final run before the QA stage with 13 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. Three unfiltered runs of the script's Docker QA command had the same 50 failures, including the F047 timeout at `qa_remembered_tracks.cpp:54` (`REQUIRE( false )` for `ready()`). Three focused runs agreed on the six new cases. Search discarded the queued OK and a fresh OK opened E03 once shown. Both caption failures also reproduced against the unit target's libass-enabled objects. No TV or live Ether service was used.
+
+Pass 2026-12-20T09:39:42+05:30 (39bdcbb) added Search repeat handling, Ether frame rate (F032), timed PGS (F093), signed-link entry (F111), MP4 subtitle diagnostics (F112) and credits skipping (F113). New cases 1 passed, 5 failed. QA 111 passed, 50 failed, 0 skipped.
+
+## F114 - The Starfish Load request omits a known Dolby Digital Plus Atmos profile
+- Scenario: Play the `spike-eac3.mkv` inventory with a scripted 48 kHz six-channel E-AC3 mix. Start PlaybackCore with the profile unknown, then repeat with FFmpeg's `AV_PROFILE_EAC3_DDP_ATMOS`.
+- Expected: Include `"immersive":"ATMOS"` in BUFFERSTREAM contents for the known Atmos profile as documented in `docs/kodi-reference.md`. Leave it absent for the unknown control.
+- Observed: `QA an observed EAC3 Atmos mix reaches the BUFFERSTREAM declaration` selected the same stream both times. The control passed. With `mix.profile := 30`, the serialized Load included `"ac3PlusInfo":{"channels":6,"frequency":48.0}` and `"audio":"AC3 PLUS"` but omitted `immersive`. Reading it with an empty default gave `CHECK(  == ATMOS )`.
+- Risk: The adapter lacks the explicit immersive signal for a known Atmos mix. The test stops at Load. It establishes neither metadata loss in the packets nor receiver output.
+- Status: open
+
+## F115 - An Ether seek fails when a cache omits Last-Modified despite matching If-Match
+- Scenario: Open an 8 MiB loopback original with a strong ETag and Last-Modified. Read A at zero and seek to 6 MiB. The server verifies If-Match and returns the same final 2 MiB of D with the pinned ETag, total and exact offsets. Omit only Last-Modified on this response.
+- Expected: With the same locator, validated range and matching strong grant validator, read D. This is a compatibility concern for review. The reader header explicitly treats disappearing Last-Modified as fatal, while Astra's grant v1 requirements do not require this date.
+- Observed: `QA an Ether seek survives a cache hit without Last-Modified` read D with the date present. The cache run logged `matched.load() := 2` across the two seeks, `input.httpCode() := 206`, `input.lastError() := resource changed mid-stream: Last-Modified is missing from this response` and `REQUIRE( -5 == 1 )` for the one-byte read.
+- Risk: A cache that omits an optional date can interrupt a chapter jump on an unchanged original. The test measures AVIO reads only.
+- Status: open
+
+## F116 - Search misses a saved remux when the viewer types spaces between words
+- Scenario: Save `https://cdn.test/Harbour.Lights.2024.2160p.mkv?sig=QA`. Enter `harbour lights` in Search, move to Results and press OK.
+- Expected: Match the two adjacent title words across the filename separator and let the viewer open that exact link.
+- Observed: `QA a two word movie search finds a dotted download filename` staged the exact URI for `harbour.lights`. With `query := harbour lights` it logged `message := No matches`, `shell.focusedId() := search-results` and `REQUIRE( false )` for reaching a result row.
+- Risk: Finding a saved movie by title requires remembering how its release filename was punctuated. This occurs with a single saved source, independently of F108's scrolling limit.
+- Status: open
+
+Both runs of `BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built QA. CTest stopped the script before the QA step with 12 unit failures and `home route QA FAILED: add card logical rect`. Shell goldens passed. The script's unfiltered Docker QA command ran all 167 cases twice. The first run had 112 passed and 55 failed. Only F047 changed on the second run, timing out at `qa_remembered_tracks.cpp:54` with `REQUIRE( false )` for `ready()`. The timeout does not establish which language was saved. All six new failures also reproduced in three focused runs. No TV or live Ether server was used.
+
+Pass 2026-12-20T10:34:43+05:30 (39bdcbb) added EIA-608 admission (F057), short Ether Resume (F076), conflicting file IDs (F107), Atmos signalling (F114), cache seek (F115) and dotted filename Search (F116). New cases 0 passed, 6 failed. QA 111 passed, 56 failed, 0 skipped.
+
+## F117 - Pause during a slow skip leaves the movie running
+- Scenario: Play the `dual-audio.mkv` inventory, press +10s at 40 ms and withhold the next packets for one simulated second. Move Left to the enabled Pause button and press OK before the first picture at the destination. Supply ten more pictures and their audio.
+- Expected: Accept or queue Pause so playback stays paused when data returns, or clearly disable the action while seeking.
+- Observed: `QA Pause during a slow skip holds the movie when the picture returns` got TogglePause from the HUD while PlayerSession was Seeking. The session logged `target := 10040000000`, `accepted := false`, `after.fedVideo - before := 10`, `after.hasLanding := true` and `after.positionNs := 10400000000`. The phase was Playing, giving `CHECK( 7 == 9 )` against Paused.
+- Risk: A viewer stepping away while a download catches up can miss the next scene. The host test uses scripted packets and presentation callbacks. F002 covers the reverse order of operations.
+- Status: open
+
+Six tests already in the working tree had no ledger evidence. They failed in both full runs and in a separate focused run. Two extend F065 and F067. The other four follow.
+
+## F118 - The shell forwards Ether links that expired in transit
+- Scenario: Renew the current Ether original with a fake transport that holds each response for 100 ms. Compare a 15-minute grant with one expiring 50 ms after the reported server time.
+- Expected: Accept the long-lived grant. Report a renewal failure when the new link has no remaining lifetime.
+- Observed: `QA an Ether renewal that expires in transit cannot replace the playing link` received a positive lifetime for the control. For `expiry := 2026-12-20T10:00:00.050Z` the shell sent the new binding to the renewal callback with `remaining := 0` and an empty `reason`. Both the rotation and empty-reason checks gave `CHECK_FALSE( true )`.
+- At `39bdcbb`, `QA first Play cannot stage an Ether link already expired in transit` pressed Play on Sanitized Movie with no checkpoint. The 15-minute grant had positive remaining time after a 100 ms delay. A 50 ms grant should be refused before opening. Instead the pending Play logged `grant.expiresAt := 2026-12-20T10:00:00.050Z`, `grant.grantRemainingNs := 0`, `grant.grantDeadlineSteadyNs := 0` and `CHECK_FALSE( true )` for `tv.play->source.available`.
+- Risk: The first download or a later range request could use an expired link. The tests stop at pending Play and the renewal callback, before a media request.
+- Status: open
+
+## F119 - Add Source rejects a local movie filename containing a space
+- Scenario: Enter `/media/usb/Harbour Lights.mkv` in Add Source, press Down to Save and press OK.
+- Expected: Submit the absolute local path with the space intact.
+- Observed: `QA Add Source preserves spaces in a local movie title` submitted `/media/usb/Harbour.Lights.mkv` unchanged. The spaced title logged `path := /media/usb/Harbour Lights.mkv`, `warning := A URL or path cannot contain spaces` and `REQUIRE( false )` for submission.
+- Risk: A viewer cannot save a common movie filename. The editor rejected it before any filesystem access.
+- Status: open
+
+## F120 - A late seek in a shifted TV recording skips the last keyframe
+- Scenario: Scan `ts-shifted.ts` to the end, seek to 11.5 seconds and read the remaining video packets.
+- Expected: Supply the preceding keyframe so a flushed decoder can start decoding the last pictures.
+- Observed: `QA a late skip in a shifted TV recording still supplies a decodable picture` logged `movie.timeOrigin().ns := 299976778000`, `precedingKey := 11023222000` and `finalPicture := 11923222000`. The demuxer accepted the seek and returned `pictures := 6`. The keyframe count gave `CHECK( 0 >  0 )`.
+- Risk: The viewer could lose the ending after a skip. The target precedes the final picture and the missing keyframe was observed at the demuxer, before any decoder or Feed calls.
+- Status: open
+
+## F121 - Untimed SubRip dialogue gets an opening timestamp
+- Scenario: Decode the first SubRip packet from `long-mixed.mkv`. Reopen the decoder and repeat with both PTS and DTS absent, simulating a damaged download.
+- Expected: Discard the untimed cue or keep its start unknown.
+- Observed: `QA an untimed SubRip line cannot become an opening caption` logged `original.text.front().startMs := 2000`. The untimed packet produced `line.ass := 0,0,Default,,0,0,0,,{\an8}TOP CUE scene two`, `line.durationMs := 4000` and `CHECK( 0 != 0 )` for the start time.
+- Risk: Dialogue from a later scene could appear over the opening picture. This checks the decoded cue only.
+- Status: open
+
+Both runs of `BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built the QA binary. CTest stopped the script before QA with 15 then 17 unit failures, `home route QA FAILED: add card logical rect` and three shell image mismatches. The script's Docker QA command ran all 179 working-tree cases twice. The first run had 128 passed and 51 failed. Only F047 changed, timing out at `qa_remembered_tracks.cpp:54` with `REQUIRE( false )` for `ready()` on the first run and passing on the second. Three focused runs agreed on the six new cases. No TV or live Ether server was used.
+
+Pass 2026-12-20T15:29:44+05:30 (39bdcbb) added same-URL replacement (F004), MP4 commentary (F029), Ether HDR10 (F032), Audio chooser focus (F100), Pause during a skip (F117) and the Large text clock (passed). New cases 1 passed, 5 failed. QA 129 passed, 50 failed, 0 skipped.
+
+## F122 - Ether orders an unresolved Auto slot as an explicit UHD file
+- Scenario: Open Sanitized Movie from Recently Added with no checkpoint. Press Down from Play and OK on the 2160p HDR row. Compare a concrete file 9001 with the same numbered row marked `placeholder: true` and `auto_slot: true` by the injected catalogue.
+- Expected: Only the concrete file may issue an explicit grant request. An unresolved slot cannot promise the displayed version.
+- Observed: `QA a numbered Ether placeholder cannot be ordered as a specific original` confirmed both flags survived parsing. The concrete file issued one explicit request. The placeholder still showed 2160p HDR and 19 GB, logged `focused := true` and `tv.play.has_value() := true`, and gave `CHECK( 1 == 0 )` for explicit requests naming file 9001.
+- Risk: The viewer thinks a specific release is selected when Ether has yet to resolve it. This observes the grant request and staged Play, before any media transfer.
+- Status: open
+
+## F123 - The playback report keeps the previous Next request after a Chapters selection
+- Scenario: At 20 seconds, press Right three times and OK on Next. At 61 seconds in Act, press Right and OK to open Chapters, then Down and OK on Finale.
+- Expected: While the current picture still belongs to Act (index 1), the report should show Finale (index 2) as the latest requested chapter.
+- Observed: `QA the Chapters list replaces the earlier Next request in diagnostics` confirmed Next first requested index 1. The menu then logged `shown := 0:02:00 - Finale` and the player binding received `jumps.back() := 2`. The UI snapshot's requested index gave `CHECK( 1 == 2 )`.
+- Risk: A viewer reporting a stalled jump can supply a playback report that names the wrong request. The binding received the right target. The test stops before landing.
+- Status: open
+
+## F124 - Rewind stops working while the last pictures are still playing
+- Scenario: Play the last second of `dual-audio.mkv` with a scripted decoder. After the second picture at 59.133 seconds, press Left and OK on -10s. Compare the same packets with and without the reader's end-of-input signal, before the decoder reports playback complete.
+- Expected: Both presses should seek to 49.133 seconds while the control remains available.
+- Observed: `QA rewind still works while the final pictures are playing` accepted the seek before end of input. After end of input it logged `before.positionNs := 59133000000`, `pictures.back() := 59933000000`, `target := 49133000000`, `draining := true`, `io.seeks := 0` and an empty session error. The session returned `CHECK( false )` for `accepted`.
+- Risk: Someone who missed the final line cannot replay it with the visible skip button. The fixture has 800 ms of pictures left at the tested position. The test measures session admission with scripted callbacks.
+- Status: open
+
+`SILO_BUILD_TARGET=qa_tests BUILD_ARGS=-DSILO_M2_MESA=OFF tools/qa-run.sh` built the QA binary. Rebuilding after concurrent shell header edits cleared two crashes. CTest stopped the runner before QA with 15 unit failures on the last invocation, `home route QA FAILED: add card logical rect` and three shell image mismatches. The runner's Docker QA command ran all 185 working-tree cases twice with the same 56 failures. Both focused runs reproduced all six new failures. No TV or live Ether server was used.
+
+Pass 2026-12-20T16:52:22+05:30 (39bdcbb) added TrueHD substitution (F032), conflicting HTTP dates (F049), expired first Play (F118), a numbered Auto slot (F122), chapter diagnostics (F123) and final-scene rewind (F124). New cases 0 passed, 6 failed. QA 129 passed, 56 failed, 0 skipped.

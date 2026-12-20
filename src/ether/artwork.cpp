@@ -2,21 +2,43 @@
 
 #include <algorithm>
 #include <csetjmp>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <jpeglib.h>
 #include <png.h>
+#include <sstream>
+#include <utility>
+#include <vector>
 
 namespace ether {
 namespace {
-constexpr size_t kBudget = 16 * 1024 * 1024;
-constexpr size_t kMaxEntries = 64;
+
+constexpr size_t kBudget = 48 * 1024 * 1024;
+constexpr size_t kMaxEntries = 192;
 constexpr size_t kMaxEncoded = 4 * 1024 * 1024;
+constexpr uint64_t kDiskBudgetBytes = 64ULL * 1024 * 1024;
+constexpr size_t kDiskMaxFiles = 512;
 
 bool sane(unsigned w, unsigned h) {
     return w && h && w <= 4096 && h <= 4096 && uint64_t(w) * h <= 9'000'000;
 }
 
-// libjpeg uses longjmp on corrupt input. Keep all mutable state in the
-// caller, and no destructors between setjmp and the libjpeg calls.
+uint64_t fnv1a64(std::string_view data) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : data) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+bool validImageMagic(std::string_view bytes) {
+    if (bytes.size() < 8) return false;
+    if (bytes.starts_with("\xff\xd8")) return true;
+    return bytes.starts_with("\x89PNG\r\n\x1a\n");
+}
+
 struct Jpeg {
     jpeg_decompress_struct decoder{};
     jpeg_error_mgr errors{};
@@ -52,6 +74,7 @@ bool readJpeg(Jpeg& state, std::string_view bytes, int limit, ui::Image& out) {
     }
     return jpeg_finish_decompress(&d) && state.errors.num_warnings == 0;
 }
+
 } // namespace
 
 std::string artworkPath(const EtherSettings& settings, std::string_view ticket, bool hero) {
@@ -72,11 +95,13 @@ std::string artworkPath(const EtherSettings& settings, std::string_view ticket, 
     if (const auto q = ticket.find('?'); q != ticket.npos) {
         const auto query = ticket.substr(q);
         if (!query.starts_with("?w=") || query.size() <= 3 ||
-            query.substr(3).find_first_not_of("0123456789") != query.npos) return {};
+            query.substr(3).find_first_not_of("0123456789") != query.npos)
+            return {};
         ticket = ticket.substr(0, q);
     }
     if (ticket.empty() || ticket == "." || ticket == ".." ||
-        ticket.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~") != ticket.npos)
+        ticket.find_first_not_of(
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.~") != ticket.npos)
         return {};
     return std::string(endpoint) + std::string(ticket) + (hero ? "?w=1920" : "?w=500");
 }
@@ -92,7 +117,7 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
         p.version = PNG_IMAGE_VERSION;
         if (!png_image_begin_read_from_memory(&p, bytes.data(), bytes.size())) return {};
         const unsigned limit = hero ? 1920 : 1024;
-        if (!sane(p.width, p.height) || std::max(p.width,p.height) > limit) {
+        if (!sane(p.width, p.height) || std::max(p.width, p.height) > limit) {
             png_image_free(&p);
             return {};
         }
@@ -100,39 +125,72 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
         out->width = p.width;
         out->height = p.height;
         out->rgb.assign(PNG_IMAGE_SIZE(p), 0);
-        const png_color background{18,18,22};
+        const png_color background{11, 12, 16};
         if (!png_image_finish_read(&p, &background, out->rgb.data(), 0, nullptr)) return {};
     }
     return out;
 }
 
-Artwork::Artwork() : worker_([this] { run(); }) {}
+Artwork::Artwork() {
+    workers_.reserve(kWorkerCount);
+    activeWorkers_.store(static_cast<int>(kWorkerCount));
+    for (std::size_t i = 0; i < kWorkerCount; ++i) {
+        workers_.emplace_back([this] { run(); });
+    }
+}
+
 Artwork::~Artwork() {
     stop();
-    worker_.join();
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
 }
+
 void Artwork::stop() {
-    std::lock_guard lock(mutex_);
-    closing_ = true;
-    cancel_.request_stop();
-    cv_.notify_one();
+    std::shared_ptr<std::stop_source> oldCancel;
+    {
+        std::lock_guard lock(mutex_);
+        closing_ = true;
+        cancelGen_.fetch_add(1);
+        oldCancel = cancelSource_;
+    }
+    if (oldCancel) oldCancel->request_stop();
+    cv_.notify_all();
 }
+
+void Artwork::setCacheDirectory(std::string dir) {
+    std::lock_guard lock(mutex_);
+    cacheDir_ = std::move(dir);
+    if (!cacheDir_.empty()) {
+        std::error_code ec;
+        std::filesystem::create_directories(cacheDir_, ec);
+    }
+}
+
 void Artwork::configure(EtherSettings settings, Transport transport) {
-    std::lock_guard lock(mutex_);
-    ++generation_;
-    cancel_.request_stop();
-    cache_.clear();
-    queue_.clear();
-    visible_.clear();
-    bytes_ = 0;
-    settings_ = std::move(settings);
-    transport_ = std::move(transport);
+    std::shared_ptr<std::stop_source> oldCancel;
+    {
+        std::lock_guard lock(mutex_);
+        ++generation_;
+        cancelGen_.fetch_add(1);
+        oldCancel = std::exchange(cancelSource_, std::make_shared<std::stop_source>());
+        cache_.clear();
+        queue_.clear();
+        visible_.clear();
+        inFlight_.clear();
+        bytes_ = 0;
+        settings_ = std::move(settings);
+        transport_ = std::move(transport);
+    }
+    if (oldCancel) oldCancel->request_stop();
 }
+
 void Artwork::beginFrame() {
     std::lock_guard lock(mutex_);
     ++frame_;
     visible_.clear();
 }
+
 std::shared_ptr<const ui::Image> Artwork::lookup(std::string_view ticket, bool hero) {
     if (ticket.empty()) return {};
     std::lock_guard lock(mutex_);
@@ -144,54 +202,171 @@ std::shared_ptr<const ui::Image> Artwork::lookup(std::string_view ticket, bool h
         e.used = frame_;
         if (e.image || std::chrono::steady_clock::now() < e.retry) return e.image;
     }
-    if (visible_.size() < 24 && std::find(visible_.begin(), visible_.end(), job) == visible_.end())
+    if (visible_.size() < 32 && std::find(visible_.begin(), visible_.end(), job) == visible_.end())
         visible_.push_back(std::move(job));
     return {};
 }
+
 void Artwork::endFrame() {
     std::lock_guard lock(mutex_);
-    if (active_ && std::find(visible_.begin(), visible_.end(), *active_) == visible_.end())
-        cancel_.request_stop();
     queue_.clear();
-    for (auto& job : visible_)
-        if (active_ != job && (!cache_.contains(job.path) || !cache_.at(job.path).image))
+    for (auto& job : visible_) {
+        if (inFlight_.contains(job.path)) continue;
+        const auto it = cache_.find(job.path);
+        if (it == cache_.end() ||
+            (!it->second.image && std::chrono::steady_clock::now() >= it->second.retry)) {
             queue_.push_back(std::move(job));
-    if (!queue_.empty()) cv_.notify_one();
+        }
+    }
+    if (!queue_.empty()) cv_.notify_all();
 }
+
 void Artwork::evict() {
     while (bytes_ > kBudget || cache_.size() > kMaxEntries) {
-        const auto victim = std::min_element(cache_.begin(), cache_.end(),
+        const auto victim = std::min_element(
+            cache_.begin(), cache_.end(),
             [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
         if (victim->second.image) bytes_ -= victim->second.image->rgb.size();
         cache_.erase(victim);
     }
 }
+
+std::string Artwork::diskPathFor(std::string_view serverId, std::string_view path) const {
+    if (cacheDir_.empty()) return {};
+    std::string key;
+    key.reserve(serverId.size() + 1 + path.size());
+    key.append(serverId);
+    key.push_back('|');
+    key.append(path);
+    const uint64_t h1 = fnv1a64(key);
+    key.push_back('!');
+    const uint64_t h2 = fnv1a64(key);
+    char name[40];
+    std::snprintf(name, sizeof(name), "%016llx%016llx.img",
+                  static_cast<unsigned long long>(h1),
+                  static_cast<unsigned long long>(h2));
+    return cacheDir_ + "/" + name;
+}
+
+std::string Artwork::readDisk(const std::string& file) const {
+    if (file.empty()) return {};
+    std::error_code ec;
+    const auto sz = std::filesystem::file_size(file, ec);
+    if (ec || sz < 8 || sz > kMaxEncoded) return {};
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return {};
+    std::string out(static_cast<std::size_t>(sz), '\0');
+    in.read(out.data(), static_cast<std::streamsize>(sz));
+    if (!in || !validImageMagic(out)) return {};
+    return out;
+}
+
+void Artwork::writeDisk(const std::string& file, std::string_view bytes) {
+    if (file.empty() || !validImageMagic(bytes) || bytes.size() > kMaxEncoded) return;
+    const std::string tmp = file + ".tmp";
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return;
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!out) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return;
+    }
+    if ((diskWrites_.fetch_add(1) & 31) == 0) pruneDiskIfNeeded();
+}
+
+void Artwork::pruneDiskIfNeeded() {
+    namespace fs = std::filesystem;
+    if (cacheDir_.empty()) return;
+    std::error_code ec;
+    struct Item {
+        fs::path path;
+        uint64_t size;
+        fs::file_time_type mtime;
+    };
+    std::vector<Item> items;
+    uint64_t total = 0;
+    for (const auto& e : fs::directory_iterator(cacheDir_, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        if (e.path().extension() != ".img") continue;
+        const uint64_t sz = e.file_size(ec);
+        if (ec) continue;
+        total += sz;
+        items.push_back({e.path(), sz, e.last_write_time(ec)});
+    }
+    if (total <= kDiskBudgetBytes && items.size() <= kDiskMaxFiles) return;
+    std::sort(items.begin(), items.end(),
+              [](const Item& a, const Item& b) { return a.mtime < b.mtime; });
+    std::size_t idx = 0;
+    while (idx < items.size() &&
+           (total > kDiskBudgetBytes || items.size() - idx > kDiskMaxFiles)) {
+        fs::remove(items[idx].path, ec);
+        total = total > items[idx].size ? total - items[idx].size : 0;
+        ++idx;
+    }
+}
+
 void Artwork::run() {
-    std::unique_lock lock(mutex_);
     for (;;) {
-        cv_.wait(lock, [this] { return closing_ || !queue_.empty(); });
-        if (closing_) break;
-        Job job = std::move(queue_.front());
-        queue_.pop_front();
-        active_ = job;
-        cancel_ = std::stop_source{};
-        auto token = cancel_.get_token();
-        const auto generation = generation_;
-        auto transport = transport_;
-        auto settings = settings_;
-        lock.unlock();
-        EtherSession session(std::move(transport), std::move(settings));
-        const auto response = session.getJson(job.path, {{"Accept","image/jpeg, image/png"}}, token);
-        auto image = response.ok() && response.status == 200 && !token.stop_requested()
-                         ? decodeArtwork(response.body, job.hero) : nullptr;
-        lock.lock();
-        active_.reset();
-        if (generation != generation_ || token.stop_requested()) continue;
+        Job job;
+        uint64_t generation = 0;
+        uint64_t myCancel = 0;
+        std::shared_ptr<std::stop_source> cancelSource;
+        Transport transport;
+        EtherSettings settings;
+        std::string diskFile;
+        {
+            std::unique_lock lock(mutex_);
+            cv_.wait(lock, [this] { return closing_ || !queue_.empty(); });
+            if (closing_) break;
+            job = std::move(queue_.front());
+            queue_.pop_front();
+            if (inFlight_.contains(job.path)) continue;
+            inFlight_.insert(job.path);
+            generation = generation_;
+            myCancel = cancelGen_.load();
+            cancelSource = cancelSource_;
+            transport = transport_;
+            settings = settings_;
+            diskFile = diskPathFor(settings.serverId.empty() ? settings.baseUrl : settings.serverId,
+                                   job.path);
+        }
+
+        // 1. Check persistent flash cache first (< 1 ms, zero network!).
+        std::shared_ptr<const ui::Image> image;
+        if (!diskFile.empty()) {
+            const std::string cached = readDisk(diskFile);
+            if (!cached.empty()) image = decodeArtwork(cached, job.hero);
+        }
+
+        // 2. Miss: fetch over network in parallel across 6 workers and persist.
+        const std::stop_token cancelToken =
+            cancelSource ? cancelSource->get_token() : std::stop_token{};
+        if (!image && cancelGen_.load() == myCancel && !cancelToken.stop_requested()) {
+            EtherSession session(std::move(transport), std::move(settings));
+            const auto response =
+                session.getJson(job.path, {{"Accept", "image/jpeg, image/png"}}, cancelToken);
+            if (response.ok() && response.status == 200 && cancelGen_.load() == myCancel &&
+                !cancelToken.stop_requested()) {
+                image = decodeArtwork(response.body, job.hero);
+                if (image && !diskFile.empty()) writeDisk(diskFile, response.body);
+            }
+        }
+
+        std::lock_guard lock(mutex_);
+        inFlight_.erase(job.path);
+        if (generation != generation_ || cancelGen_.load() != myCancel) continue;
         if (image) bytes_ += image->rgb.size();
         cache_[job.path] = {std::move(image), frame_,
                             std::chrono::steady_clock::now() + std::chrono::seconds(30)};
         evict();
+        revision_.fetch_add(1, std::memory_order_release);
     }
-    stopped_.store(true);
+    activeWorkers_.fetch_sub(1);
 }
+
 } // namespace ether

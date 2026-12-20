@@ -79,9 +79,11 @@ public:
     static int visibleCardsFor(bool thumbnail);
 
     struct Result {
-        enum class Kind { None, Open, AddSource, Sources, Back, TopBar };
+        enum class Kind { None, Open, ContextMenu, AddSource, Sources, Back, TopBar };
         Kind kind = Kind::None;
-        std::string id; // the card id, set only for Open
+        std::string id; // the card id, set for Open and ContextMenu
+        std::string title; // display title for ContextMenu
+        bool fromContinueWatching = false;
     };
 
     HomeScreen(HomeModel model, FrameTime now);

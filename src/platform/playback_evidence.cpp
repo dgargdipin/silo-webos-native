@@ -306,7 +306,9 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                                     : json(nullptr)},
         {"sourceCodec", nullString(route.videoSourceCodec)},
         {"wireCodec", nullString(route.videoCodec)},
-        {"profile", route.videoStreamIndex >= 0 ? json(route.videoProfile) : json(nullptr)},
+        {"profile", (route.videoStreamIndex >= 0 && route.videoProfile >= 0)
+                        ? json(route.videoProfile)
+                        : json(nullptr)},
         {"width", nullPositive(route.width)},
         {"height", nullPositive(route.height)},
         {"fpsRate", nullPositive(route.fpsRate)},
@@ -355,12 +357,12 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                                      : json(nullptr)},
         {"sourceCodec", nullString(route.audio.sourceCodec)},
         {"wireCodec", nullString(route.audio.wireCodec)},
-        {"profile", nullptr}, // not carried by the route
+        {"profile", nullptr}, // aacInfo.profile is published inside framing
         {"sampleRateHz", audioCandidate ? nullPositive(audioCandidate->sampleRate)
                                         : json(nullptr)},
         {"channels", audioCandidate ? nullPositive(audioCandidate->channels) : json(nullptr)},
         {"layout", nullptr},   // not exposed by the demuxer
-        {"framing", nullptr},  // not carried by the route
+        {"framing", nullString(route.audio.optInfoJson)},
         // What Silo submits: software output or native elementary packets.
         // Receiver passthrough is not an observed fact.
         {"route", plannedAudioRoute(route.audio)},
@@ -376,8 +378,12 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"queuePackets", nullptr},
         {"queueBytes", nullptr},
         {"maxFeedGapMs", nullptr},
-        {"bufferUsedBytes", nullptr},   // not observable
-        {"bufferTotalBytes", nullptr},  // not observable
+        {"bufferUsedBytes", stats.audioBufferUsedBytes >= 0
+                                ? json(stats.audioBufferUsedBytes)
+                                : json(nullptr)},
+        {"bufferTotalBytes", stats.audioBufferTotalBytes >= 0
+                                 ? json(stats.audioBufferTotalBytes)
+                                 : json(nullptr)},
         {"presentedPtsNs", nullptr},    // independent audio clock unobservable
     };
 
@@ -392,6 +398,15 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                           {"numValue", event.numValue},
                           {"text", media::redactText(event.text)}});
     }
+    json startupEvents = json::array();
+    for (const player::PipelineEvent& event : stats.startupEvents) {
+        startupEvents.push_back({{"seq", event.seq},
+                                 {"timestampMs", event.timestampMs},
+                                 {"generation", event.generation},
+                                 {"type", event.type},
+                                 {"numValue", event.numValue},
+                                 {"text", media::redactText(event.text)}});
+    }
     pj["pipeline"] = {
         {"bufferLowCount", nullptr}, // firmware does not identify the stream
         // Genuine PLAYING callbacks the adapter published: the baseline a
@@ -401,6 +416,7 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"bufferFullCount", measured(stats.bufferFullEvents)},
         {"feedBufferFullCount", measured(stats.feedBufferFull)},
         {"feedErrors", measured(stats.feedErrors)},
+        {"startupEvents", std::move(startupEvents)},
         {"errors", measured(stats.errors)},
         {"firstError", nullText(stats.firstError)},
         {"lastError", nullText(stats.lastError)},

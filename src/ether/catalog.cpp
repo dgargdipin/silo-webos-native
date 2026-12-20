@@ -16,6 +16,8 @@ namespace {
 constexpr const char* kHomeSectionsPath = "/api/v2/home/sections";       // api.md §5.2
 constexpr const char* kHomeCapabilitiesPath = "/api/v2/home/capabilities"; // api.md §5.1
 constexpr const char* kItemDetailPrefix = "/api/v2/catalog/items/";     // api.md §5.3
+constexpr const char* kSeriesPrefix = "/api/v2/catalog/series/";
+constexpr const char* kCatalogSearchPath = "/api/v2/catalog";
 
 std::string pathSegment(const std::string& value) {
     std::string out;
@@ -220,6 +222,95 @@ std::optional<ItemDetail> CatalogueService::cachedDetail(const std::string& cont
     return it->second; // copied outside the lock
 }
 
+std::optional<std::vector<SeriesChild>> CatalogueService::cachedSeasons(
+    const std::string& seriesId) const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache) return std::nullopt;
+    const auto it = cache->seasons.find(seriesId);
+    if (it == cache->seasons.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<std::vector<SeriesChild>> CatalogueService::cachedEpisodes(
+    const std::string& seriesId, int seasonNumber) const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache) return std::nullopt;
+    const auto it = cache->episodes.find({seriesId, seasonNumber});
+    if (it == cache->episodes.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<std::vector<UserLibrary>> CatalogueService::cachedLibraries() const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache || !cache->haveLibraries) return std::nullopt;
+    return cache->libraries;
+}
+
+std::optional<HomePage> CatalogueService::cachedLibrarySections(
+    const std::string& libraryId) const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache) return std::nullopt;
+    const auto it = cache->librarySections.find(libraryId);
+    if (it == cache->librarySections.end()) return std::nullopt;
+    return it->second;
+}
+
+std::optional<std::vector<CollectionSummary>> CatalogueService::cachedServerCollections() const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache || !cache->haveServerCollections) return std::nullopt;
+    return cache->serverCollections;
+}
+
+std::optional<std::vector<CollectionSummary>> CatalogueService::cachedPersonalCollections() const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache || !cache->havePersonalCollections) return std::nullopt;
+    return cache->personalCollections;
+}
+
+std::optional<std::vector<TitleCard>> CatalogueService::cachedCollectionItems(
+    const std::string& collectionId) const {
+    std::shared_ptr<const ScopeCache> cache;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = caches_.find(scope_.key());
+        if (it != caches_.end()) cache = it->second;
+    }
+    if (!cache) return std::nullopt;
+    const auto it = cache->collectionItems.find(collectionId);
+    if (it == cache->collectionItems.end()) return std::nullopt;
+    return it->second;
+}
+
 EtherSettings CatalogueService::settings() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return session_.settings();
@@ -307,6 +398,246 @@ std::uint64_t CatalogueService::requestDetail(const std::string& contentId) {
         const SettingsCheck check = checkSettings(session_.settings());
         if (!check.ok || session_.settings().token.empty()) return 0;
         id = enqueueLocked(CatalogueRequestKind::Detail, contentId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestSeasons(const std::string& seriesId) {
+    if (seriesId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        id = enqueueLocked(CatalogueRequestKind::Seasons, seriesId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestEpisodes(const std::string& seriesId, int seasonNumber) {
+    if (seriesId.empty() || seasonNumber < 0) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        for (const Request& queued : pending_) {
+            if (queued.kind == CatalogueRequestKind::Episodes &&
+                queued.contentId == seriesId && queued.seasonNumber == seasonNumber) {
+                return queued.id;
+            }
+        }
+        if (pending_.size() >= kMaxPending) return 0;
+        Request request;
+        request.id = nextRequestId_++;
+        request.generation = generation_;
+        request.kind = CatalogueRequestKind::Episodes;
+        request.scopeKey = scope_.key();
+        request.contentId = seriesId;
+        request.seasonNumber = seasonNumber;
+        pending_.push_back(std::move(request));
+        id = pending_.back().id;
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestSearch(const std::string& query) {
+    if (query.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        // Replace any older queued Search so typing stays snappy.
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                      [](const Request& r) {
+                                          return r.kind == CatalogueRequestKind::Search;
+                                      }),
+                       pending_.end());
+        if (pending_.size() >= kMaxPending) return 0;
+        Request request;
+        request.id = nextRequestId_++;
+        request.generation = generation_;
+        request.kind = CatalogueRequestKind::Search;
+        request.scopeKey = scope_.key();
+        request.contentId = query;
+        pending_.push_back(std::move(request));
+        id = pending_.back().id;
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestMarkWatched(const std::string& contentId) {
+    if (contentId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        id = enqueueLocked(CatalogueRequestKind::MarkWatched, contentId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestDismiss(const std::string& contentId) {
+    if (contentId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        id = enqueueLocked(CatalogueRequestKind::Dismiss, contentId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestSaveAudioPref(const std::string& seriesId,
+                                                     const std::string& language) {
+    if (seriesId.empty() || language.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        // Coalesce repeated picks for the same series while queued.
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                      [&](const Request& r) {
+                                          return r.kind == CatalogueRequestKind::SaveAudioPref &&
+                                                 r.contentId == seriesId;
+                                      }),
+                       pending_.end());
+        if (pending_.size() >= kMaxPending) return 0;
+        Request request;
+        request.id = nextRequestId_++;
+        request.generation = generation_;
+        request.kind = CatalogueRequestKind::SaveAudioPref;
+        request.scopeKey = scope_.key();
+        request.contentId = seriesId;
+        request.payload = nlohmann::json{{"audio_language", language}}.dump();
+        pending_.push_back(std::move(request));
+        id = pending_.back().id;
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestSaveSubtitlePref(const std::string& seriesId,
+                                                        const std::string& language,
+                                                        const std::string& mode) {
+    if (seriesId.empty() || (language.empty() && mode.empty())) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                      [&](const Request& r) {
+                                          return r.kind == CatalogueRequestKind::SaveSubtitlePref &&
+                                                 r.contentId == seriesId;
+                                      }),
+                       pending_.end());
+        if (pending_.size() >= kMaxPending) return 0;
+        nlohmann::json body = nlohmann::json::object();
+        if (!language.empty()) body["subtitle_language"] = language;
+        if (!mode.empty()) body["subtitle_mode"] = mode;
+        Request request;
+        request.id = nextRequestId_++;
+        request.generation = generation_;
+        request.kind = CatalogueRequestKind::SaveSubtitlePref;
+        request.scopeKey = scope_.key();
+        request.contentId = seriesId;
+        request.payload = body.dump();
+        pending_.push_back(std::move(request));
+        id = pending_.back().id;
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestLibraries() {
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        for (const Request& q : pending_) {
+            if (q.kind == CatalogueRequestKind::Libraries) return q.id;
+        }
+        id = enqueueLocked(CatalogueRequestKind::Libraries, {});
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestLibrarySections(const std::string& libraryId) {
+    if (libraryId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        for (const Request& q : pending_) {
+            if (q.kind == CatalogueRequestKind::LibrarySections && q.contentId == libraryId)
+                return q.id;
+        }
+        id = enqueueLocked(CatalogueRequestKind::LibrarySections, libraryId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestCollections() {
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        const bool hasServer = std::any_of(pending_.begin(), pending_.end(), [](const Request& q) {
+            return q.kind == CatalogueRequestKind::ServerCollections;
+        });
+        if (!hasServer) id = enqueueLocked(CatalogueRequestKind::ServerCollections, {});
+        const bool hasPersonal = std::any_of(pending_.begin(), pending_.end(), [](const Request& q) {
+            return q.kind == CatalogueRequestKind::PersonalCollections;
+        });
+        if (!hasPersonal) {
+            const auto pid = enqueueLocked(CatalogueRequestKind::PersonalCollections, {});
+            if (id == 0) id = pid;
+        }
+    }
+    cv_.notify_all();
+    return id;
+}
+
+std::uint64_t CatalogueService::requestCollectionItems(const std::string& collectionId,
+                                                       const std::string& libraryId,
+                                                       bool personal) {
+    if (collectionId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        for (const Request& q : pending_) {
+            if (q.kind == CatalogueRequestKind::CollectionItems && q.contentId == collectionId)
+                return q.id;
+        }
+        if (pending_.size() >= kMaxPending) return 0;
+        Request request;
+        request.id = nextRequestId_++;
+        request.generation = generation_;
+        request.kind = CatalogueRequestKind::CollectionItems;
+        request.scopeKey = scope_.key();
+        request.contentId = collectionId;
+        request.libraryId = libraryId;
+        request.personalCollection = personal;
+        pending_.push_back(std::move(request));
+        id = pending_.back().id;
     }
     cv_.notify_all();
     return id;
@@ -538,6 +869,7 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
     out.kind = request.kind;
     out.scopeKey = request.scopeKey;
     out.contentId = request.contentId;
+    out.seasonNumber = request.seasonNumber;
 
     if (response.status == 401 || response.status == 403) {
         out.state = CatalogueState::Unauthorized;
@@ -581,6 +913,24 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
         out.reasonCode = "loaded";
         return out;
     }
+    if (request.kind == CatalogueRequestKind::Seasons ||
+        request.kind == CatalogueRequestKind::Episodes ||
+        request.kind == CatalogueRequestKind::Search) {
+        const Parsed<std::vector<SeriesChild>> parsed = parseSeriesChildren(response.body);
+        if (!parsed.ok()) {
+            out.state = CatalogueState::Offline;
+            out.reasonCode = std::string("contract_") + contractErrorName(parsed.error);
+            out.reason = session.redacted("series children refused: " +
+                                          std::string(contractErrorName(parsed.error)) + ": " +
+                                          parsed.detail);
+            return out;
+        }
+        out.children = parsed.value;
+        out.count = out.children.size();
+        out.state = CatalogueState::Loaded;
+        out.reasonCode = "loaded";
+        return out;
+    }
     const Parsed<ItemDetail> parsed = parseItemDetail(response.body);
     if (!parsed.ok()) {
         out.state = CatalogueState::Offline;
@@ -588,6 +938,15 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
         out.reason = session.redacted("catalogue document refused: " +
                                       std::string(contractErrorName(parsed.error)) + ": " +
                                       parsed.detail);
+        return out;
+    }
+    if (!out.contentId.empty() && !parsed.value.contentId.empty() &&
+        parsed.value.contentId != out.contentId) {
+        // Refuse mismatched Detail responses so a stale reply for another item
+        // can never populate the requested card's actions (F103).
+        out.state = CatalogueState::Offline;
+        out.reasonCode = "contract_content_id_mismatch";
+        out.reason = "catalogue detail returned a different item id";
         return out;
     }
     out.detail = parsed.value;
@@ -602,6 +961,9 @@ void CatalogueService::run() {
     // exchange per applied session generation/scope, never on the frame thread.
     uint64_t negotiatedGeneration = 0;
     std::string negotiatedScope;
+    std::string discoveredProfileId;
+    uint64_t profileGeneration = 0;
+    std::string profileScope;
     for (;;) {
         Request request;
         EtherSession session;
@@ -614,8 +976,35 @@ void CatalogueService::run() {
                 exited_.store(true);
                 return;
             }
-            request = std::move(pending_.front());
-            pending_.pop_front();
+            // Always dispatch interactive playback/detail requests ahead of
+            // background Home/Library/Collection shelf fetches.
+            const auto requestPriority = [](CatalogueRequestKind kind) {
+                switch (kind) {
+                    case CatalogueRequestKind::DirectPlay: return 0;
+                    case CatalogueRequestKind::Detail:
+                    case CatalogueRequestKind::Seasons:
+                    case CatalogueRequestKind::Episodes:
+                    case CatalogueRequestKind::Search:
+                    case CatalogueRequestKind::CollectionItems: return 1;
+                    case CatalogueRequestKind::MarkWatched:
+                    case CatalogueRequestKind::Dismiss:
+                    case CatalogueRequestKind::SaveAudioPref:
+                    case CatalogueRequestKind::SaveSubtitlePref: return 2;
+                    default: return 3;
+                }
+            };
+            std::size_t bestIdx = 0;
+            int bestPrio = requestPriority(pending_[0].kind);
+            for (std::size_t idx = 1; idx < pending_.size(); ++idx) {
+                const int p = requestPriority(pending_[idx].kind);
+                if (p < bestPrio) {
+                    bestPrio = p;
+                    bestIdx = idx;
+                    if (bestPrio == 0) break;
+                }
+            }
+            request = std::move(pending_[bestIdx]);
+            pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(bestIdx));
             if (shuttingDown_ || request.generation != generation_ ||
                 request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
                 cancelled_.erase(request.id);
@@ -730,9 +1119,21 @@ void CatalogueService::run() {
                     break;
             }
             if (isStale()) continue;
+            // Revoked / 401 direct-play responses expire the credential so
+            // subsequent retries stop sending a dead token (F005).
+            const bool authRejected =
+                playResult.httpStatus == 401 ||
+                playResult.error == DirectPlayErrorKind::CredentialExpired ||
+                playResult.reason == DirectPlayReason::AuthRequired ||
+                playResult.reason == DirectPlayReason::AuthRevoked;
+            if (authRejected) session.expire();
             CatalogueResult result =
                 directPlayResult(request, playResult, session, request.generation);
             std::lock_guard<std::mutex> lock(mutex_);
+            if (authRejected && !shuttingDown_ && request.generation == generation_ &&
+                request.scopeKey == scope_.key()) {
+                session_.expire();
+            }
             activeRequestId_ = 0;
             if (shuttingDown_ || request.generation != generation_ ||
                 request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
@@ -815,6 +1216,297 @@ void CatalogueService::run() {
                 response = session.getJson(kHomeSectionsPath, {}, cancel);
                 if (isStale()) continue;
             }
+            // Retry transient cold-start 503s (e.g. catalogue_deadline on
+            // first boot) with bounded cancellable backoff so Home recovers
+            // automatically instead of sticking on offline (http_503).
+            for (int retry = 0; retry < 2 && response.status == 503 && !isStale(); ++retry) {
+                for (int slice = 0; slice < 16 && !cancel.stop_requested() && !isStale(); ++slice) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (cancel.stop_requested() || isStale()) break;
+                response = session.getJson(useLimit && !limitUnsupported ? sectionsPath
+                                                                       : std::string(kHomeSectionsPath),
+                                           {}, cancel);
+            }
+            if (isStale()) continue;
+        } else if (request.kind == CatalogueRequestKind::Seasons) {
+            const std::string path = std::string(kSeriesPrefix) +
+                                     pathSegment(request.contentId) + "/seasons";
+            response = session.getJson(path, {}, cancel);
+            if (isStale()) continue;
+        } else if (request.kind == CatalogueRequestKind::Episodes) {
+            const std::string path = std::string(kSeriesPrefix) +
+                                     pathSegment(request.contentId) + "/seasons/" +
+                                     std::to_string(request.seasonNumber) + "/episodes";
+            response = session.getJson(path, {}, cancel);
+            if (isStale()) continue;
+        } else if (request.kind == CatalogueRequestKind::Search) {
+            const std::string path = std::string(kCatalogSearchPath) + "?q=" +
+                                     pathSegment(request.contentId) + "&limit=24";
+            response = session.getJson(path, {}, cancel);
+            if (isStale()) continue;
+        } else if (request.kind == CatalogueRequestKind::Libraries ||
+                   request.kind == CatalogueRequestKind::LibrarySections ||
+                   request.kind == CatalogueRequestKind::ServerCollections ||
+                   request.kind == CatalogueRequestKind::PersonalCollections ||
+                   request.kind == CatalogueRequestKind::CollectionItems) {
+            std::map<std::string, std::string> extraHeaders;
+            const bool needsProfile =
+                request.kind == CatalogueRequestKind::ServerCollections ||
+                request.kind == CatalogueRequestKind::PersonalCollections ||
+                request.kind == CatalogueRequestKind::CollectionItems;
+            if (needsProfile && session.settings().profileId.empty()) {
+                if (profileGeneration != request.generation ||
+                    profileScope != request.scopeKey) {
+                    discoveredProfileId.clear();
+                    const HttpResponse profResp =
+                        session.getJson("/api/v2/profiles", {}, cancel);
+                    if (isStale()) continue;
+                    if (profResp.error == HttpError::Ok && profResp.status == 200) {
+                        const nlohmann::json doc =
+                            nlohmann::json::parse(profResp.body, nullptr, false);
+                        if (!doc.is_discarded() && doc.is_object() &&
+                            doc.contains("items") && doc["items"].is_array() &&
+                            !doc["items"].empty() && doc["items"][0].is_object() &&
+                            doc["items"][0].contains("id")) {
+                            const auto& pid = doc["items"][0]["id"];
+                            if (pid.is_string())
+                                discoveredProfileId = pid.get<std::string>();
+                            else if (pid.is_number_integer())
+                                discoveredProfileId = std::to_string(pid.get<int64_t>());
+                        }
+                    }
+                    profileGeneration = request.generation;
+                    profileScope = request.scopeKey;
+                }
+                if (!discoveredProfileId.empty())
+                    extraHeaders["X-Profile-Id"] = discoveredProfileId;
+            }
+            std::string path;
+            if (request.kind == CatalogueRequestKind::Libraries) {
+                path = "/api/v2/user/libraries";
+            } else if (request.kind == CatalogueRequestKind::LibrarySections) {
+                path = "/api/v2/library/" + pathSegment(request.contentId) +
+                       "/sections?item_limit=20";
+            } else if (request.kind == CatalogueRequestKind::ServerCollections) {
+                path = "/api/v2/collections/server";
+            } else if (request.kind == CatalogueRequestKind::PersonalCollections) {
+                path = "/api/v2/collections";
+            } else {
+                if (!request.personalCollection && !request.libraryId.empty()) {
+                    path = "/api/v2/library/" + pathSegment(request.libraryId) + "/collections/" +
+                           pathSegment(request.contentId) + "/items?limit=40&source=server";
+                } else {
+                    path = "/api/v2/collections/" + pathSegment(request.contentId) +
+                           "/items?limit=40";
+                }
+            }
+            response = session.getJson(path, extraHeaders, cancel);
+            if (isStale()) continue;
+            CatalogueResult result;
+            result.requestId = request.id;
+            result.generation = request.generation;
+            result.kind = request.kind;
+            result.scopeKey = request.scopeKey;
+            result.contentId = request.contentId;
+            if (response.status == 401 || response.status == 403) {
+                result.state = CatalogueState::Unauthorized;
+                result.reasonCode = "http_" + std::to_string(response.status);
+                result.reason = session.redacted(refusalReason(response, session));
+            } else if (response.error != HttpError::Ok || response.status != 200) {
+                result.state = CatalogueState::Offline;
+                result.reasonCode = response.status > 0
+                                        ? ("http_" + std::to_string(response.status))
+                                        : httpErrorName(response.error);
+                result.reason = session.redacted(refusalReason(response, session));
+            } else {
+                const auto old = snapshotCache();
+                auto next = std::make_shared<ScopeCache>(old ? *old : ScopeCache{});
+                bool parsedOk = false;
+                if (request.kind == CatalogueRequestKind::Libraries) {
+                    auto p = parseUserLibraries(response.body);
+                    if (p.ok()) {
+                        next->libraries = p.value;
+                        next->haveLibraries = true;
+                        result.count = p.value.size();
+                        parsedOk = true;
+                        // Chain section fetches for each non-empty library.
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        if (!shuttingDown_ && request.generation == generation_ &&
+                            request.scopeKey == scope_.key()) {
+                            for (const UserLibrary& lib : p.value) {
+                                if (lib.id.empty() || pending_.size() >= kMaxPending) continue;
+                                const bool alreadyQueued = std::any_of(
+                                    pending_.begin(), pending_.end(), [&](const Request& q) {
+                                        return q.kind == CatalogueRequestKind::LibrarySections &&
+                                               q.contentId == lib.id;
+                                    });
+                                if (alreadyQueued) continue;
+                                Request secReq;
+                                secReq.id = nextRequestId_++;
+                                secReq.generation = generation_;
+                                secReq.kind = CatalogueRequestKind::LibrarySections;
+                                secReq.scopeKey = request.scopeKey;
+                                secReq.contentId = lib.id;
+                                pending_.push_back(std::move(secReq));
+                            }
+                        }
+                    } else {
+                        result.reason = session.redacted(p.detail);
+                    }
+                } else if (request.kind == CatalogueRequestKind::LibrarySections) {
+                    auto p = parseHomePage(response.body);
+                    if (p.ok()) {
+                        next->librarySections[request.contentId] = p.value;
+                        result.count = countHomeTitles(p.value);
+                        parsedOk = true;
+                    } else {
+                        result.reason = session.redacted(p.detail);
+                    }
+                } else if (request.kind == CatalogueRequestKind::ServerCollections) {
+                    auto p = parseServerCollections(response.body);
+                    if (p.ok()) {
+                        next->serverCollections = p.value;
+                        next->haveServerCollections = true;
+                        result.count = p.value.size();
+                        parsedOk = true;
+                    } else {
+                        result.reason = session.redacted(p.detail);
+                    }
+                } else if (request.kind == CatalogueRequestKind::PersonalCollections) {
+                    auto p = parsePersonalCollections(response.body);
+                    if (p.ok()) {
+                        next->personalCollections = p.value;
+                        next->havePersonalCollections = true;
+                        result.count = p.value.size();
+                        parsedOk = true;
+                    } else {
+                        result.reason = session.redacted(p.detail);
+                    }
+                } else {
+                    auto p = parseCollectionItems(response.body);
+                    if (p.ok()) {
+                        next->collectionItems[request.contentId] = p.value;
+                        result.count = p.value.size();
+                        parsedOk = true;
+                    } else {
+                        result.reason = session.redacted(p.detail);
+                    }
+                }
+                if (parsedOk) {
+                    result.state = CatalogueState::Loaded;
+                    result.reasonCode = "loaded";
+                    if (!installCache(std::move(next))) continue;
+                } else {
+                    result.state = CatalogueState::Offline;
+                    result.reasonCode = "contract_error";
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                activeRequestId_ = 0;
+                if (shuttingDown_ || request.generation != generation_ ||
+                    request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                    cancelled_.erase(request.id);
+                    continue;
+                }
+                revision_.fetch_add(1);
+                results_.push_back(std::move(result));
+            }
+            continue;
+        } else if (request.kind == CatalogueRequestKind::SaveAudioPref ||
+                   request.kind == CatalogueRequestKind::SaveSubtitlePref) {
+            const bool audio = request.kind == CatalogueRequestKind::SaveAudioPref;
+            const std::string path = (audio ? std::string("/api/v2/audio-prefs/")
+                                            : std::string("/api/v2/subtitle-prefs/")) +
+                                     pathSegment(request.contentId);
+            response = session.sendJson("PUT", path, request.payload, cancel);
+            if (isStale()) continue;
+            if (response.status == 401) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shuttingDown_ && request.generation == generation_ &&
+                    request.scopeKey == scope_.key()) {
+                    session_.expire();
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                activeRequestId_ = 0;
+                cancelled_.erase(request.id);
+            }
+            continue;
+        } else if (request.kind == CatalogueRequestKind::MarkWatched ||
+                   request.kind == CatalogueRequestKind::Dismiss) {
+            const bool watched = request.kind == CatalogueRequestKind::MarkWatched;
+            const std::string path = (watched ? std::string("/api/v2/watched/")
+                                              : std::string("/api/v2/not-interested/")) +
+                                     pathSegment(request.contentId);
+            response = session.sendAction(watched ? "POST" : "PUT", path, cancel);
+            if (isStale()) continue;
+            CatalogueResult result;
+            result.requestId = request.id;
+            result.generation = request.generation;
+            result.kind = request.kind;
+            result.scopeKey = request.scopeKey;
+            result.contentId = request.contentId;
+            if (response.error == HttpError::Ok &&
+                (response.status == 200 || response.status == 204)) {
+                result.state = CatalogueState::Loaded;
+                result.reasonCode = watched ? "watched" : "dismissed";
+                // Optimistically drop from cached Continue Watching so the rail
+                // updates instantaneously, then refresh Home in the background.
+                const auto old = snapshotCache();
+                if (old && old->haveHome) {
+                    auto next = std::make_shared<ScopeCache>(*old);
+                    for (HomeSection& sec : next->home.sections) {
+                        if (sec.sectionType == "continue_watching" ||
+                            sec.id == "home.continue" ||
+                            sec.id == "continue_watching") {
+                            sec.items.erase(
+                                std::remove_if(sec.items.begin(), sec.items.end(),
+                                               [&](const TitleCard& c) {
+                                                   return c.contentId == request.contentId ||
+                                                          c.playContentId == request.contentId;
+                                               }),
+                                sec.items.end());
+                        }
+                    }
+                    installCache(std::move(next));
+                }
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shuttingDown_ && request.generation == generation_ &&
+                    request.scopeKey == scope_.key() && cancelled_.count(request.id) == 0) {
+                    if (pending_.size() < kMaxPending) {
+                        Request refresh;
+                        refresh.id = nextRequestId_++;
+                        refresh.generation = generation_;
+                        refresh.kind = CatalogueRequestKind::Home;
+                        refresh.scopeKey = scope_.key();
+                        pending_.push_back(std::move(refresh));
+                    }
+                }
+            } else {
+                result.state =
+                    (response.status == 401 || response.status == 403)
+                        ? CatalogueState::Unauthorized
+                        : CatalogueState::Offline;
+                result.reasonCode =
+                    response.status > 0 ? ("http_" + std::to_string(response.status))
+                                        : "transport";
+                result.reason = session.redacted(response.detail);
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                activeRequestId_ = 0;
+                if (shuttingDown_ || request.generation != generation_ ||
+                    request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                    cancelled_.erase(request.id);
+                    continue;
+                }
+                revision_.fetch_add(1);
+                results_.push_back(std::move(result));
+            }
+            continue;
         } else {
             const std::string path = std::string(kItemDetailPrefix) + pathSegment(request.contentId);
             response = session.getJson(path, {}, cancel);
@@ -837,6 +1529,45 @@ void CatalogueService::run() {
                 next->haveHome = true;
                 next->homeCount = result.count;
                 homeLoaded = true;
+            } else if (request.kind == CatalogueRequestKind::Seasons) {
+                next->seasons[request.contentId] = result.children;
+                // Prefetch the first non-specials season's episodes immediately
+                // so the show page opens straight onto a populated episode shelf.
+                if (!result.children.empty()) {
+                    int firstSeason = result.children.front().seasonNumber;
+                    for (const SeriesChild& s : result.children) {
+                        if (!s.isSpecials && s.seasonNumber > 0) {
+                            firstSeason = s.seasonNumber;
+                            break;
+                        }
+                    }
+                    if (firstSeason >= 0 &&
+                        !next->episodes.count({request.contentId, firstSeason})) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        const bool alreadyQueued = std::any_of(
+                            pending_.begin(), pending_.end(), [&](const Request& q) {
+                                return q.kind == CatalogueRequestKind::Episodes &&
+                                       q.contentId == request.contentId &&
+                                       q.seasonNumber == firstSeason;
+                            });
+                        if (!shuttingDown_ && request.generation == generation_ &&
+                            request.scopeKey == scope_.key() && !alreadyQueued &&
+                            pending_.size() < kMaxPending) {
+                            Request prefetch;
+                            prefetch.id = nextRequestId_++;
+                            prefetch.generation = generation_;
+                            prefetch.kind = CatalogueRequestKind::Episodes;
+                            prefetch.scopeKey = request.scopeKey;
+                            prefetch.contentId = request.contentId;
+                            prefetch.seasonNumber = firstSeason;
+                            pending_.push_back(std::move(prefetch));
+                        }
+                    }
+                }
+            } else if (request.kind == CatalogueRequestKind::Episodes) {
+                next->episodes[{request.contentId, request.seasonNumber}] = result.children;
+            } else if (request.kind == CatalogueRequestKind::Search) {
+                // Live search results are delivered directly via poll().
             } else {
                 next->details[request.contentId] = result.detail;
             }

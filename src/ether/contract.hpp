@@ -141,6 +141,33 @@ struct MediaVersion {
     int64_t durationSeconds = 0;
     int64_t fileSize = 0;
     int bitrateKbps = 0;
+    // Unresolved logical slot rows emitted by ether-strict (5b31d65bea) cannot
+    // be bound as explicit direct-play files; auto_slot identifies logical Auto.
+    bool placeholder = false;
+    bool autoSlot = false;
+};
+
+// One child row from GET /api/v2/catalog/series/{id}/seasons or
+// GET /api/v2/catalog/series/{id}/seasons/{season}/episodes.
+struct SeriesChild {
+    std::string contentId;
+    std::string playContentId;
+    std::string title;
+    std::string type; // "season" or "episode"
+    std::string overview;
+    int year = 0;
+    int seasonNumber = 0;
+    int episodeNumber = 0;
+    int episodeCount = 0;
+    int runtimeMinutes = 0;
+    bool isSpecials = false;
+    std::string posterUrl;
+    std::string backdropUrl;
+    std::string stillUrl;
+    bool played = false;
+    bool inProgress = false;
+    double positionSeconds = 0;
+    double durationSeconds = 0;
 };
 
 // GET /api/v2/catalog/items/{id} (and /api/v2/watch/{id}).
@@ -222,11 +249,35 @@ struct ApiProblem {
     int status = 0;
 };
 
+struct UserLibrary {
+    std::string id;
+    std::string name;
+    std::string type; // "movies", "series", "mixed"
+    int sortOrder = 0;
+};
+
+struct CollectionSummary {
+    std::string id;
+    std::string title;
+    std::string overview;
+    std::string posterUrl;
+    std::string backdropUrl;
+    int itemCount = 0;
+    std::string libraryId;
+    std::string libraryName;
+    bool personal = false;
+};
+
 Parsed<AuthSession> parseAuthSession(const std::string& body);
 Parsed<HomeCapabilities> parseHomeCapabilities(const std::string& body);
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body);
 Parsed<HomePage> parseHomePage(const std::string& body);
+Parsed<std::vector<UserLibrary>> parseUserLibraries(const std::string& body);
+Parsed<std::vector<CollectionSummary>> parseServerCollections(const std::string& body);
+Parsed<std::vector<CollectionSummary>> parsePersonalCollections(const std::string& body);
+Parsed<std::vector<TitleCard>> parseCollectionItems(const std::string& body);
 Parsed<ItemDetail> parseItemDetail(const std::string& body);
+Parsed<std::vector<SeriesChild>> parseSeriesChildren(const std::string& body);
 Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body);
 Parsed<ProgressAck> parseProgressAck(const std::string& body);
 Parsed<ApiProblem> parseApiProblem(const std::string& body);

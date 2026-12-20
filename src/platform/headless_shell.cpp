@@ -58,8 +58,10 @@ int runHeadlessShell(const debugapi::Config& config) {
     ui::TextEngine engine;
     const bool native = std::getenv("SILO_NATIVE_PREVIEW") != nullptr;
     if (native) {
-        if (!mesa.init(1920,1080) || !surfaces.init() || !text.init() ||
-            !engine.setFontFile("tests/fixtures/DejaVuSans.ttf")) return 3;
+        const bool fontOk =
+            engine.setFontFamilyInSearchPath({"assets/fonts", "fonts"}) ||
+            engine.setFontFile("tests/fixtures/DejaVuSans.ttf");
+        if (!mesa.init(1920, 1080) || !surfaces.init() || !text.init() || !fontOk) return 3;
         runtime.setTextEngine(&engine);
         if (const char* dir = std::getenv("SILO_STATE_DIR"); dir && *dir) {
             const std::string base = std::string(dir) + "/";

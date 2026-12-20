@@ -33,6 +33,28 @@ struct DetailProbe {
     int chapterCount = 0;
 };
 
+// One season pill in the Series show-page selector bar.
+struct DetailSeasonTab {
+    int seasonNumber = 0;
+    std::string label;
+    int episodeCount = 0;
+};
+
+// One 16:9 episode card in the Series show-page horizontal shelf.
+struct DetailEpisodeCard {
+    std::string id; // e.g. "ether-episode:<epId>"
+    int seasonNumber = 0;
+    int episodeNumber = 0;
+    std::string title;
+    std::string overview;
+    std::string artworkUrl;
+    int runtimeMinutes = 0;
+    bool played = false;
+    bool inProgress = false;
+    std::optional<float> progressFraction;
+    std::string resumeLabel; // e.g. "18m left"
+};
+
 // Everything the Detail route shows, all of it from data the app already owns:
 // the library (title, resume point) and the saved source model (versions). The
 // probe is absent until an attempt reported it, and its lines are then drawn
@@ -59,6 +81,17 @@ struct DetailModel {
     std::string linkProblem;
     std::string backdropUrl;
     std::string overview;
+    std::string sectionTitle; // empty defaults to "Versions"
+    // Apple TV-style Series show-page mode: horizontal season pill bar +
+    // 16:9 widescreen episode shelf + focused-episode spotlight strip.
+    bool isSeriesView = false;
+    std::vector<DetailSeasonTab> seasons;
+    int selectedSeasonNumber = -1;
+    bool seasonsLoading = false;
+    bool episodesLoading = false;
+    std::vector<DetailEpisodeCard> episodes;
+    std::string primaryEpisodeId;    // e.g. "ether-episode:<epId>"
+    std::string primaryEpisodeLabel; // e.g. "Resume S1 · E4" or "Play S1 · E1"
 };
 
 // The Detail route: title, resume state, the probe's own summary, and the
@@ -81,11 +114,12 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
 
     struct Result {
-        enum class Kind { None, Play, Back, StartOver };
+        enum class Kind { None, Play, Back, StartOver, SelectSeason };
         Kind kind = Kind::None;
         std::string versionId; // the exact version to start, set only for Play/StartOver
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
         std::optional<std::int64_t> checkpointNs;
+        int seasonNumber = -1; // set only for SelectSeason
     };
     Result handleKey(RemoteKey key, FrameTime now);
     // The attempt's status line (open failures, stopping), visible on Detail
@@ -95,7 +129,10 @@ public:
 
 private:
     void build(std::string_view focusId);
+    void buildSeriesView(std::string_view focusId);
+    void updateEpisodeSpotlight();
     const DetailVersion* versionFor(std::string_view versionId) const;
+    const DetailEpisodeCard* episodeForRow(std::string_view rowId) const;
     std::optional<std::int64_t> checkpointPosition() const;
     bool resumeOfferable() const;
     std::string resumeButtonText() const;
@@ -104,6 +141,9 @@ private:
     VersionPicker picker_;
     std::string status_;
     int versionStart_ = 0;
+    int seasonOffset_ = 0;
+    int episodeOffset_ = 0;
+    bool initialSeriesFocusDone_ = false;
     Element root_;
     FocusGraph graph_;
     FocusController focus_;

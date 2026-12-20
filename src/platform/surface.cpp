@@ -363,10 +363,14 @@ bool Surface::init(const std::string& versionText) {
         wl_webos_shell_surface_set_property(ws, "displayAffinity", dispId);
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_GUIDE", "true");
         wl_webos_shell_surface_set_property(ws, "_WEBOS_ACCESS_POLICY_KEYS_BACK", "true");
-        // The default key mask omits keys. The protocol semantics are
-        // XOR-ish, so the mask is runtime-overridable via a hex file for
-        // A/B without reinstalling (absent = claim navigation/OK/Back).
-        uint32_t mask = 0xFFFFFFFFu; // sentinel: use the protocol default
+        // The protocol default key mask (0xFFFFFFF8) omits Back (2) and Exit (4).
+        // Explicitly enable Back and Exit while keeping Home (1) system-owned.
+        // Runtime-overridable via spike.keymask for A/B without reinstalling.
+        constexpr uint32_t kDefaultKeyMask =
+            WL_WEBOS_SHELL_SURFACE_WEBOS_KEY_DEFAULT |
+            WL_WEBOS_SHELL_SURFACE_WEBOS_KEY_BACK |
+            WL_WEBOS_SHELL_SURFACE_WEBOS_KEY_EXIT;
+        uint32_t mask = kDefaultKeyMask;
         {
             const char* dir = std::getenv("SILO_DEBUG_DIR");
             const std::string base = (dir && *dir)
@@ -379,15 +383,12 @@ bool Surface::init(const std::string& versionText) {
                 try {
                     mask = (uint32_t)std::stoul(hex, nullptr, 0); // accepts 0x...
                 } catch (const std::exception&) {
-                    mask = 0xFFFFFFFFu;
+                    mask = kDefaultKeyMask;
                 }
             }
         }
-        // Default 0xFFFFFFF8 is the protocol's; explicitly sending a value
-        // (even 0) is a request to change it, so only do so on override.
-        const bool haveOverride = mask != 0xFFFFFFFFu;
-        keyMaskUsed_ = haveOverride ? mask : 0xFFFFFFFFu;
-        if (haveOverride) wl_webos_shell_surface_set_key_mask(ws, mask);
+        keyMaskUsed_ = mask;
+        wl_webos_shell_surface_set_key_mask(ws, mask);
         wl_webos_shell_surface_set_state(ws, WL_WEBOS_SHELL_SURFACE_STATE_FULLSCREEN);
     } else if (globals.shell) {
         wl_shell_surface* sh = wl_shell_get_shell_surface(globals.shell, surf);

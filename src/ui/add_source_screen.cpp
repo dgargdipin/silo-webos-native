@@ -44,9 +44,13 @@ Element actionButton(std::string_view id, std::string_view text) {
     e.id = std::string(id);
     e.text = std::string(text);
     e.focusable = true;
-    e.style.width = AxisSize{160};
+    e.style.centered = true;
+    e.style.decoration = Decoration::Action;
+    e.style.radius = 28;
+    e.style.background = Rgb{30, 34, 46};
+    e.style.width = AxisSize{172};
     e.style.height = AxisSize{56};
-    e.style.text = theme::roleStyle(TextRole::Control, 24);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
     return e;
 }
 

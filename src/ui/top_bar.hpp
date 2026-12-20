@@ -9,23 +9,25 @@
 
 namespace ui {
 
-// Stable ids of the root-only Skyline top bar (P0-1). The wordmark is passive;
-// every other item is focusable with Left/Right walking this exact order.
+// Stable ids of the root-only Skyline top bar (Apple TV / Silo tvOS style).
+// The wordmark is passive; every other item is focusable in exact Left/Right order.
 inline constexpr std::string_view kTopBarId = "topbar";
 inline constexpr std::string_view kTopBarWordmarkId = "topbar-wordmark";
 inline constexpr std::string_view kTopBarSearchId = "topbar-search";
 inline constexpr std::string_view kTopBarHomeId = "topbar-home";
+inline constexpr std::string_view kTopBarLibrariesId = "topbar-libraries";
+inline constexpr std::string_view kTopBarCollectionsId = "topbar-collections";
 inline constexpr std::string_view kTopBarSourcesId = "topbar-sources";
 inline constexpr std::string_view kTopBarEtherId = "topbar-ether";
 inline constexpr std::string_view kTopBarEtherStatusId = "topbar-ether-status";
 inline constexpr std::string_view kTopBarSlotId = "topbar-slot";
 
 struct TopBarState {
-    // Selected root tab: "home" or "sources".
+    // Selected root tab: "home", "libraries", "collections", or "sources".
     std::string selectedTab = "home";
     // Focused item id, empty when focus is in the root's content.
     std::string focusedId;
-    // True when focus is in content: the bar paints at its dimmed surface.
+    // True when focus is in content: the bar paints quieter behind content focus.
     bool dimmed = false;
     // Honest Ether action state, as text plus a status colour.
     std::string etherState = "not configured";
@@ -41,95 +43,194 @@ inline Rgb topBarItemBackground(const TopBarState& state, std::string_view id, b
 }
 
 inline Element makeTopBarButton(std::string id, std::string text, const TopBarState& state,
-                                int width, int height, bool selected) {
+                                int width, int height, bool selected,
+                                IconKind icon = IconKind::None) {
     Element e;
     e.type = ElementType::Button;
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
-    e.style.text = theme::roleStyle(TextRole::Control, 25);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 23);
     e.style.centered = true;
     e.style.decoration = Decoration::Tab;
-    if (!selected && e.id != state.focusedId) e.style.text.color = Rgb{201,201,207};
+    e.style.radius = height / 2;
+    e.style.icon = icon;
+    e.style.iconSize = 20;
+    const bool focused = e.id == state.focusedId;
+    if (!selected && !focused) e.style.text.color = Rgb{208, 212, 222};
     e.style.width = AxisSize{width};
     e.style.height = AxisSize{height};
-    const bool focused = e.id == state.focusedId;
-    e.style.background = focused ? theme::topBarFocused()
-                                 : (selected ? theme::topBarSelected() : theme::topBarRest());
+    if (focused) {
+        e.style.background = theme::topBarFocused();
+        e.style.opacity = 255;
+    } else if (selected) {
+        e.style.background = theme::topBarSelected();
+        e.style.opacity = state.dimmed ? 165 : 210;
+        e.style.borderColor = Rgb{255, 255, 255};
+        e.style.borderAlpha = 36;
+        e.style.borderWidth = 1;
+    } else {
+        e.style.background = theme::topBarRest();
+        e.style.opacity = 0;
+    }
     return e;
 }
 
-// Builds the top bar row placed inside the reserved topbar-slot of root
-// routes. The slot already has the 88 px safe inset and 56 px top inset; this
-// row is at y=56, h=64. Wordmark is never focusable and never in focus order.
+// Builds the floating Apple TV Skyline top bar at y=56, h=64 inside the
+// reserved topbar-slot of root routes. Wordmark is passive on the left,
+// translucent capsule pill nav sits centered, and Search + compact Ether
+// status button float cleanly on the right.
 inline Element buildTopBar(const TopBarState& state) {
     Element bar;
     bar.style.decoration = Decoration::Navigation;
     bar.id = std::string(kTopBarId);
     bar.style.flow = Flow::Row;
     bar.style.height = AxisSize{theme::kTopBarHeight};
-    bar.style.gap = theme::kTopBarTabGap;
+    bar.style.gap = 12;
     bar.style.background = state.dimmed ? theme::topBarDimmed() : theme::topBarNormal();
 
+    // Left: crisp widely-tracked SILO wordmark
     Element wordmark;
     wordmark.type = ElementType::Label;
     wordmark.id = std::string(kTopBarWordmarkId);
     wordmark.text = std::string(strings::kWordmark);
     wordmark.focusable = false;
-    wordmark.style.width = AxisSize{theme::kTopBarWordmarkWidth};
-    wordmark.style.height = AxisSize{64};
-    wordmark.style.text = theme::roleStyle(TextRole::Heading, 24);
+    wordmark.style.width = AxisSize{132};
+    wordmark.style.height = AxisSize{theme::kTopBarHeight};
+    wordmark.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::ExtraBold, 24);
+    wordmark.style.text.letterSpacingPx = 6;
+    wordmark.style.text.color = state.dimmed ? Rgb{215, 220, 230} : Rgb{248, 249, 252};
     bar.children.push_back(std::move(wordmark));
+
+    constexpr int kTabH = 52;
+    const bool large = theme::largeText();
+    const int wSearch = large ? 150 : 132;
+    const int wHome = large ? 128 : 112;
+    const int wLibraries = large ? 158 : 140;
+    const int wCollections = large ? 176 : 156;
+    const int wSources = large ? 158 : 132;
+    const int pillWidth = 12 + wSearch + 6 + wHome + 6 + wLibraries + 6 + wCollections + 6 + wSources;
+    const int barContentW = theme::kCanvasWidth - 2 * theme::kSafeMargin;
+    const int leadingWidth = std::max(0, (barContentW - pillWidth) / 2 - 132 - 24);
 
     Element leading;
     leading.id = "topbar-leading";
-    leading.style.width = AxisSize{theme::largeText() ? 492 : 530};
+    leading.style.width = AxisSize{leadingWidth};
     bar.children.push_back(std::move(leading));
 
-    // Search carries its label, so it gets room for the word rather than the
-    // icon-width slot that previously let its glyphs overrun the neighbour.
-    bar.children.push_back(makeTopBarButton(
-        std::string(kTopBarSearchId), std::string(strings::kTopBarSearch), state,
-        theme::largeText() ? 160 : 138, theme::kTopBarHeight, false));
+    // Center: translucent glass capsule holding Search / Home / Libraries / Collections / Sources
+    Element pill;
+    pill.id = "topbar-pill";
+    pill.style.flow = Flow::Row;
+    pill.style.width = AxisSize{pillWidth};
+    pill.style.height = AxisSize{theme::kTopBarHeight};
+    pill.style.padding = Insets{6, 6, 6, 6};
+    pill.style.gap = 6;
+    pill.style.decoration = Decoration::Glass;
+    pill.style.background = Rgb{24, 26, 34};
+    pill.style.opacity = state.dimmed ? 165 : 210;
+    pill.style.radius = theme::kTopBarHeight / 2;
+    pill.style.borderColor = Rgb{255, 255, 255};
+    pill.style.borderAlpha = 32;
+    pill.style.borderWidth = 1;
 
-    bar.children.push_back(makeTopBarButton(
-        std::string(kTopBarHomeId), std::string(strings::kTopBarHome), state, 136,
-        theme::kTopBarHeight, state.selectedTab == "home"));
-    bar.children.push_back(makeTopBarButton(
-        std::string(kTopBarSourcesId), std::string(strings::kTopBarSources), state, theme::largeText() ? 194 : 168,
-        theme::kTopBarHeight, state.selectedTab == "sources"));
+    pill.children.push_back(makeTopBarButton(
+        std::string(kTopBarSearchId), std::string(strings::kTopBarSearch), state,
+        wSearch, kTabH, false, IconKind::Search));
+    pill.children.push_back(makeTopBarButton(
+        std::string(kTopBarHomeId), std::string(strings::kTopBarHome), state,
+        wHome, kTabH, state.selectedTab == "home"));
+    pill.children.push_back(makeTopBarButton(
+        std::string(kTopBarLibrariesId), "Libraries", state,
+        wLibraries, kTabH, state.selectedTab == "libraries"));
+    pill.children.push_back(makeTopBarButton(
+        std::string(kTopBarCollectionsId), "Collections", state,
+        wCollections, kTabH, state.selectedTab == "collections"));
+    pill.children.push_back(makeTopBarButton(
+        std::string(kTopBarSourcesId), std::string(strings::kTopBarSources), state,
+        wSources, kTabH, state.selectedTab == "sources"));
+    bar.children.push_back(std::move(pill));
 
     Element spacer;
     spacer.id = "topbar-spacer";
     spacer.style.height = AxisSize{1};
     bar.children.push_back(std::move(spacer));
 
-    Element ether = makeTopBarButton(std::string(kTopBarEtherId),
-                                     std::string(strings::kTopBarEther), state, 180,
-                                     theme::kTopBarHeight, false);
-    // Technical connection state sits in its own quiet line beneath the label
-    // (never painted into the label's glyph box) and keeps the status colour
-    // as its ink, passed through contrast-safe paint.
+    const bool showStatusText =
+        state.etherState == strings::kTopBarEtherOffline ||
+        state.etherState == strings::kTopBarEtherUnauthorized;
+    const int statusWidth = showStatusText
+                                ? std::max(84, int(state.etherState.size()) * 10 + 12)
+                                : 0;
+    const int nameWidth = large ? 96 : 80;
+    const int etherGap = 8;
+    const int etherPadX = 18;
+    const int etherWidth =
+        etherPadX + 10 + etherGap + nameWidth +
+        (showStatusText ? (etherGap + statusWidth) : 0) + etherPadX;
+
+    // Right: sleek compact glass Ether pill with colored status dot + single-line label
+    const bool etherFocused = std::string(kTopBarEtherId) == state.focusedId;
+    Element ether;
+    ether.type = ElementType::Button;
+    ether.id = std::string(kTopBarEtherId);
+    ether.text = std::string(strings::kTopBarEther);
+    ether.focusable = true;
+    ether.style.decoration = Decoration::Action;
+    ether.style.flow = Flow::Row;
+    ether.style.padding = Insets{etherPadX, 0, etherPadX, 0};
+    ether.style.gap = etherGap;
+    ether.style.width = AxisSize{etherWidth};
+    ether.style.height = AxisSize{theme::kTopBarHeight};
+    ether.style.radius = theme::kTopBarHeight / 2;
     ether.style.text.hidden = true;
-    ether.style.padding = Insets{8, 2, 8, 0};
+    ether.style.background = etherFocused ? theme::topBarFocused() : Rgb{24, 26, 34};
+    ether.style.opacity = etherFocused ? 255 : (state.dimmed ? 165 : 210);
+    ether.style.borderColor = Rgb{255, 255, 255};
+    ether.style.borderAlpha = etherFocused ? 0 : 32;
+    ether.style.borderWidth = 1;
+
+    // Small vertical wrapper keeps the status dot centered next to the label
+    Element dotWrap;
+    dotWrap.id = "topbar-ether-dot-wrap";
+    dotWrap.style.flow = Flow::Column;
+    dotWrap.style.width = AxisSize{10};
+    dotWrap.style.height = AxisSize{theme::kTopBarHeight};
+    dotWrap.style.padding = Insets{0, (theme::kTopBarHeight - 10) / 2, 0, 0};
+    Element dot;
+    dot.id = "topbar-ether-dot";
+    dot.style.width = AxisSize{10};
+    dot.style.height = AxisSize{10};
+    dot.style.radius = 5;
+    dot.style.background = state.etherStateColor;
+    dotWrap.children.push_back(std::move(dot));
+    ether.children.push_back(std::move(dotWrap));
+
     Element name;
     name.id = "topbar-ether-name";
-    name.text = ether.text;
+    name.text = std::string(strings::kTopBarEther);
     name.type = ElementType::Label;
-    name.style.centered = true;
-    name.style.text = theme::roleStyle(TextRole::Control, 23);
-    name.style.height = AxisSize{34};
+    name.style.width = AxisSize{nameWidth};
+    name.style.height = AxisSize{theme::kTopBarHeight};
+    name.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
+    name.style.text.color = etherFocused ? theme::kTextOnLight : Rgb{235, 237, 244};
     ether.children.push_back(std::move(name));
-    Element status;
-    status.type = ElementType::Label;
-    status.id = std::string(kTopBarEtherStatusId);
-    status.text = state.etherState;
-    status.focusable = false;
-    status.style.centered = true;
-    status.style.height = AxisSize{22};
-    status.style.text = theme::roleStyle(TextRole::Caption, 14);
-    status.style.text.color = state.etherStateColor;
-    ether.children.push_back(std::move(status));
+
+    // Preserve status element ID in the tree only when visible (avoids a
+    // trailing empty gap when healthy/loaded).
+    if (showStatusText) {
+        Element status;
+        status.type = ElementType::Label;
+        status.id = std::string(kTopBarEtherStatusId);
+        status.text = state.etherState;
+        status.focusable = false;
+        status.style.width = AxisSize{statusWidth};
+        status.style.height = AxisSize{theme::kTopBarHeight};
+        status.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 15);
+        status.style.text.color = state.etherStateColor;
+        ether.children.push_back(std::move(status));
+    }
+
     bar.children.push_back(std::move(ether));
     return bar;
 }

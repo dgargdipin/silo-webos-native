@@ -70,6 +70,35 @@ const char* callbackEventName(int type) {
     return "OTHER";
 }
 
+const char* rawEventName(int type) {
+    switch (type) {
+        case PF_EVENT_TYPE_STR_VIDEO_INFO: return "VIDEO_INFO";
+        case PF_EVENT_TYPE_STR_VIDEO_TRACK_INFO: return "VIDEO_TRACK_INFO";
+        case PF_EVENT_TYPE_STR_AUDIO_INFO: return "AUDIO_INFO";
+        case PF_EVENT_TYPE_STR_AUDIO_TRACK_INFO: return "AUDIO_TRACK_INFO";
+        case PF_EVENT_TYPE_STR_SUBT_TRACK_INFO: return "SUBT_TRACK_INFO";
+        case PF_EVENT_TYPE_STR_BUFF_EVENT: return "BUFF_EVENT";
+        case PF_EVENT_TYPE_STR_SOURCE_INFO: return "SOURCE_INFO";
+        case PF_EVENT_TYPE_INT_NUM_AUDIO_TRACK: return "NUM_AUDIO_TRACK";
+        case PF_EVENT_TYPE_STR_RESOURCE_INFO: return "RESOURCE_INFO";
+        case PF_EVENT_TYPE_INT_NEED_DATA: return "NEED_DATA";
+        case PF_EVENT_TYPE_INT_ENOUGH_DATA: return "ENOUGH_DATA";
+        case PF_EVENT_TYPE_INT_BUFFERLOW: return "BUFFERLOW_INT";
+        case PF_EVENT_TYPE_STR_BUFFERLOW: return "BUFFERLOW_STR";
+        case PF_EVENT_TYPE_STR_BUFFERFULL: return "BUFFERFULL";
+        case PF_EVENT_TYPE_INT_ERROR: return "INT_ERROR";
+        case PF_EVENT_TYPE_STR_ERROR: return "STR_ERROR";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__LOADCOMPLETED: return "LOADCOMPLETED";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__UNLOADCOMPLETED: return "UNLOADCOMPLETED";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__PLAYING: return "PLAYING";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__PAUSED: return "PAUSED";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__ENDOFSTREAM: return "ENDOFSTREAM";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__TRACKSELECTED: return "TRACKSELECTED";
+        case PF_EVENT_TYPE_STR_STATE_UPDATE__SEEKDONE: return "SEEKDONE";
+        default: return nullptr;
+    }
+}
+
 class StarfishPipeline final : public PipelineAdapter {
 public:
     ~StarfishPipeline() override {
@@ -175,6 +204,9 @@ public:
             stats_.playCalls = 0;
             stats_.initialPlayPending = false;
             stats_.startup.clear();
+            stats_.startupEvents.clear();
+            stats_.audioBufferTotalBytes = -1;
+            stats_.audioBufferUsedBytes = -1;
             stats_.generation++;
             // Audio may not be fed before this load's video setup applies, and
             // the barrier belongs to the generation this Load creates.
@@ -355,6 +387,9 @@ public:
             }
         }
         if (packet.kind == StreamKind::Audio) {
+            // Kodi parity (MediaPipelineWebOS.cpp:1098): never feed negative
+            // priming audio PTS packets to Starfish.
+            if (packet.feedPtsNs() < 0) return FeedResult::Ok;
             // Dependent audio waits for the video segment setup: the scheduler
             // can offer audio while video is absent or backed off, and audio fed
             // before setTimeToDecode -> sendSegmentEvent applied would start a
@@ -399,24 +434,40 @@ public:
             return FeedResult::BufferFull;
         }
         if (reply == FeedResult::Ok) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stats_.feedOk++;
-            if (packet.kind == StreamKind::Video) {
-                stats_.fedVideoPackets++;
-                stats_.fedVideoBytes += packet.size();
-                stats_.lastFedVideoPtsNs = packet.feedPtsNs();
-                stats_.hasLastFedVideoPts = true;
+            bool sampleAudioBuf = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                stats_.feedOk++;
+                if (packet.kind == StreamKind::Video) {
+                    stats_.fedVideoPackets++;
+                    stats_.fedVideoBytes += packet.size();
+                    stats_.lastFedVideoPtsNs = packet.feedPtsNs();
+                    stats_.hasLastFedVideoPts = true;
+                }
+                if (packet.kind == StreamKind::Audio) {
+                    stats_.fedAudioPackets++;
+                    stats_.fedAudioBytes += packet.size();
+                    stats_.lastFedAudioPtsNs = packet.feedPtsNs();
+                    stats_.hasLastFedAudioPts = true;
+                    sampleAudioBuf =
+                        (stats_.fedAudioPackets == 1) || (stats_.fedAudioPackets % 32 == 0);
+                }
+                if (stats_.startup.firstFeedPending(video, true))
+                    stats_.startup.recordFirstFeed(
+                        monotonicNowMs(), stats_.generation, video, true,
+                        "pts=" + std::to_string((long long)packet.feedPtsNs()));
             }
-            if (packet.kind == StreamKind::Audio) {
-                stats_.fedAudioPackets++;
-                stats_.fedAudioBytes += packet.size();
-                stats_.lastFedAudioPtsNs = packet.feedPtsNs();
-                stats_.hasLastFedAudioPts = true;
+            if (sampleAudioBuf) {
+                int total = -1, used = -1;
+                bool ok = false;
+                guarded([&] { ok = api->getAudioBufferSize(total, used); return ok; },
+                        "getAudioBufferSize");
+                if (ok) {
+                    std::lock_guard<std::mutex> lock2(mutex_);
+                    stats_.audioBufferTotalBytes = total;
+                    stats_.audioBufferUsedBytes = used;
+                }
             }
-            if (stats_.startup.firstFeedPending(video, true))
-                stats_.startup.recordFirstFeed(
-                    monotonicNowMs(), stats_.generation, video, true,
-                    "pts=" + std::to_string((long long)packet.feedPtsNs()));
             return FeedResult::Ok;
         }
         {
@@ -953,6 +1004,19 @@ private:
             // above): the unload() caller is released by the notify below.
             std::lock_guard<std::mutex> lock(mutex_);
             teardown_.onCompletionObserved();
+        }
+        if (const char* named = rawEventName(type)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (stats_.startupEvents.size() < 24) {
+                PipelineEvent pe;
+                pe.seq = eventSeq_;
+                pe.timestampMs = nowMs;
+                pe.generation = stats_.generation;
+                pe.type = named;
+                pe.numValue = numValue;
+                pe.text = str;
+                stats_.startupEvents.push_back(std::move(pe));
+            }
         }
         if (event == CallbackEvent::IntError || event == CallbackEvent::StrError) {
             std::fprintf(stderr, "silo-player: %s num=%lld str=%s\n",

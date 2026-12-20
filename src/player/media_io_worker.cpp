@@ -1,10 +1,13 @@
 #include "player/media_io_worker.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <thread>
 #include <utility>
@@ -405,6 +408,53 @@ struct MediaIoWorker::Impl {
         return nullptr;
     }
 
+    // Wraps a raw AAC frame (e.g. from MKV/MP4) in a 7-byte ADTS header so
+    // Starfish receives self-describing elementary AAC frames. Leaves packets
+    // that already start with an ADTS syncword untouched.
+    static void maybePrependAdts(const StreamInfo& audio, Packet& packet) {
+        if (!packet.data || packet.data->empty()) return;
+        const auto& src = *packet.data;
+        if (src.size() >= 7 && static_cast<uint8_t>(src[0]) == 0xFF &&
+            (static_cast<uint8_t>(src[1]) & 0xF6) == 0xF0) return;
+        const std::size_t frameLen = 7 + src.size();
+        if (frameLen >= 8192) return; // 13-bit ADTS frame length limit
+        int freqIdx = 3; // default 48000 Hz
+        switch (audio.sampleRate) {
+            case 96000: freqIdx = 0; break;
+            case 88200: freqIdx = 1; break;
+            case 64000: freqIdx = 2; break;
+            case 48000: freqIdx = 3; break;
+            case 44100: freqIdx = 4; break;
+            case 32000: freqIdx = 5; break;
+            case 24000: freqIdx = 6; break;
+            case 22050: freqIdx = 7; break;
+            case 16000: freqIdx = 8; break;
+            case 12000: freqIdx = 9; break;
+            case 11025: freqIdx = 10; break;
+            case 8000: freqIdx = 11; break;
+            case 7350: freqIdx = 12; break;
+            default: break;
+        }
+        // ADTS stores profile - 1 (0=Main, 1=LC, 2=SSR, 3=LTP). HE-AAC/unknown
+        // signal LC (1) in the ADTS header.
+        const int profile = (audio.profile >= 0 && audio.profile <= 3) ? audio.profile : 1;
+        const int chanCfg = audio.channels >= 8 ? 7 : std::clamp(audio.channels, 1, 7);
+        auto wrapped = std::make_shared<std::string>();
+        wrapped->reserve(frameLen);
+        wrapped->push_back(static_cast<char>(0xFF));
+        wrapped->push_back(static_cast<char>(0xF1)); // MPEG-4, layer 0, no CRC
+        wrapped->push_back(static_cast<char>(((profile & 0x3) << 6) |
+                                             ((freqIdx & 0xF) << 2) |
+                                             ((chanCfg >> 2) & 0x1)));
+        wrapped->push_back(static_cast<char>(((chanCfg & 0x3) << 6) |
+                                             ((frameLen >> 11) & 0x3)));
+        wrapped->push_back(static_cast<char>((frameLen >> 3) & 0xFF));
+        wrapped->push_back(static_cast<char>(((frameLen & 0x7) << 5) | 0x1F));
+        wrapped->push_back(static_cast<char>(0xFC));
+        wrapped->append(src);
+        packet.data = std::move(wrapped);
+    }
+
     bool applySelection(AttemptKey key, const IoSelection& requested, Attempt& attempt) {
         const struct {
             int index;
@@ -423,6 +473,14 @@ struct MediaIoWorker::Impl {
             }
         }
         converter.reset();
+        activeAdtsAudio.reset();
+        if (requested.audio >= 0) {
+            if (const StreamInfo* audio = streamInfo(requested.audio);
+                audio && audio->codecName == "aac" && audio->channels > 0 &&
+                audio->sampleRate > 0) {
+                activeAdtsAudio = *audio;
+            }
+        }
         if (requested.video >= 0) {
             const StreamInfo* video = streamInfo(requested.video);
             if (needsAnnexB(video->codecName)) {
@@ -605,7 +663,7 @@ struct MediaIoWorker::Impl {
             if (hasPendingCommand()) return;
             Packet packet;
             const bool readOk = demuxer.readNext(packet);
-            refreshIoStats();
+        refreshIoStats();
             if (!readOk) {
                 if (demuxer.errorClass() == DemuxError::Cancelled || attempt.cancelled) return;
                 if (attempt.closing) return;
@@ -661,6 +719,9 @@ struct MediaIoWorker::Impl {
                 }
                 packet = std::move(converted);
                 ++packetsConverted;
+            }
+            if (packet.kind == StreamKind::Audio && activeAdtsAudio) {
+                maybePrependAdts(*activeAdtsAudio, packet);
             }
             const size_t bytes = packet.size();
             // A packet above the handoff byte budget would wait forever inside
@@ -838,6 +899,7 @@ struct MediaIoWorker::Impl {
         ioStatsSnapshot = std::move(snapshot);
     }
     std::unique_ptr<AnnexBConverter> converter;
+    std::optional<StreamInfo> activeAdtsAudio;
     // The attempt whose resources the demuxer currently holds. Only this thread
     // opens and closes it.
     std::shared_ptr<Attempt> owner;

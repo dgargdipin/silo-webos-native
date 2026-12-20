@@ -75,7 +75,24 @@ struct CatalogueStatus {
     std::string directPlayFeature; // reserved, redacted diagnostics only
 };
 
-enum class CatalogueRequestKind { None, Home, Detail, DirectPlay };
+enum class CatalogueRequestKind {
+    None,
+    Home,
+    Detail,
+    DirectPlay,
+    Seasons,
+    Episodes,
+    Search,
+    MarkWatched,
+    Dismiss,
+    SaveAudioPref,
+    SaveSubtitlePref,
+    Libraries,
+    LibrarySections,
+    ServerCollections,
+    PersonalCollections,
+    CollectionItems,
+};
 
 // One immutable worker answer. `reason` is redacted before it leaves here.
 struct CatalogueResult {
@@ -89,6 +106,8 @@ struct CatalogueResult {
     HomePage home;
     std::string contentId;
     ItemDetail detail;
+    int seasonNumber = 0;
+    std::vector<SeriesChild> children;
     std::size_t count = 0;
 
     // Direct-play grant answer (kind == DirectPlay). `directPlayGrant` is an
@@ -143,6 +162,15 @@ public:
     CatalogueStatus status() const;
     std::optional<HomePage> cachedHome() const;
     std::optional<ItemDetail> cachedDetail(const std::string& contentId) const;
+    std::optional<std::vector<SeriesChild>> cachedSeasons(const std::string& seriesId) const;
+    std::optional<std::vector<SeriesChild>> cachedEpisodes(const std::string& seriesId,
+                                                           int seasonNumber) const;
+    std::optional<std::vector<UserLibrary>> cachedLibraries() const;
+    std::optional<HomePage> cachedLibrarySections(const std::string& libraryId) const;
+    std::optional<std::vector<CollectionSummary>> cachedServerCollections() const;
+    std::optional<std::vector<CollectionSummary>> cachedPersonalCollections() const;
+    std::optional<std::vector<TitleCard>> cachedCollectionItems(
+        const std::string& collectionId) const;
     EtherSettings settings() const;
     std::string redacted(std::string_view text) const;
     std::string description() const;
@@ -156,6 +184,25 @@ public:
     // queue is full; the status then says why.
     std::uint64_t requestHome();
     std::uint64_t requestDetail(const std::string& contentId);
+    std::uint64_t requestSeasons(const std::string& seriesId);
+    std::uint64_t requestEpisodes(const std::string& seriesId, int seasonNumber);
+    std::uint64_t requestSearch(const std::string& query);
+    // Scrobble / user-data mutations (off-frame):
+    //   MarkWatched -> POST /api/v2/watched/{id}
+    //   Dismiss     -> PUT  /api/v2/not-interested/{id}
+    std::uint64_t requestMarkWatched(const std::string& contentId);
+    std::uint64_t requestDismiss(const std::string& contentId);
+    // Per-series track preference sync (off-frame, fire-and-forget):
+    //   SaveAudioPref    -> PUT /api/v2/audio-prefs/{series_id}
+    //   SaveSubtitlePref -> PUT /api/v2/subtitle-prefs/{series_id}
+    std::uint64_t requestSaveAudioPref(const std::string& seriesId, const std::string& language);
+    std::uint64_t requestSaveSubtitlePref(const std::string& seriesId, const std::string& language,
+                                          const std::string& mode);
+    std::uint64_t requestLibraries();
+    std::uint64_t requestLibrarySections(const std::string& libraryId);
+    std::uint64_t requestCollections();
+    std::uint64_t requestCollectionItems(const std::string& collectionId,
+                                         const std::string& libraryId, bool personal);
     // Direct-play grants run on the same bounded worker so profile/scope/
     // generation/request-id fencing and cancellation apply uniformly. Returns
     // 0 when unconfigured, queue full or the request selector is invalid.
@@ -195,6 +242,10 @@ private:
         CatalogueRequestKind kind = CatalogueRequestKind::None;
         std::string scopeKey;
         std::string contentId;
+        int seasonNumber = 0;
+        std::string payload;
+        std::string libraryId;
+        bool personalCollection = false;
         enum class GrantKind { None, Auto, Explicit, ExactPinned, Renew };
         GrantKind grantKind = GrantKind::None;
         std::string itemId;
@@ -213,6 +264,16 @@ private:
         bool haveHome = false;
         std::size_t homeCount = 0;
         std::map<std::string, ItemDetail> details;
+        std::map<std::string, std::vector<SeriesChild>> seasons;
+        std::map<std::pair<std::string, int>, std::vector<SeriesChild>> episodes;
+        std::vector<UserLibrary> libraries;
+        bool haveLibraries = false;
+        std::map<std::string, HomePage> librarySections;
+        std::vector<CollectionSummary> serverCollections;
+        bool haveServerCollections = false;
+        std::vector<CollectionSummary> personalCollections;
+        bool havePersonalCollections = false;
+        std::map<std::string, std::vector<TitleCard>> collectionItems;
         bool capabilitiesKnown = false;
         HomeCapabilities capabilities;
         bool sectionItemLimitUnsupported = false;
