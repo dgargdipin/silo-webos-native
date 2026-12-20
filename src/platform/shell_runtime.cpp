@@ -2542,7 +2542,7 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
                         result->state == ether::CatalogueState::Loaded
                             ? (result->count > 0 ? std::string()
                                                  : "No extra releases found")
-                            : "Could not load live releases");
+                            : ("Could not load live releases (" + result->reasonCode + ")"));
                 }
                 changed = true;
             }

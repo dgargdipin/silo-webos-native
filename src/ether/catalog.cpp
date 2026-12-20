@@ -1001,6 +1001,27 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
         out.reasonCode = "loaded";
         return out;
     }
+    if (request.kind == CatalogueRequestKind::LiveVersions) {
+        const Parsed<std::vector<MediaVersion>> parsed = parseItemVersions(response.body);
+        if (!parsed.ok()) {
+            out.state = CatalogueState::Offline;
+            out.reasonCode = std::string("contract_") + contractErrorName(parsed.error);
+            out.reason = session.redacted("versions document refused: " +
+                                          std::string(contractErrorName(parsed.error)) + ": " +
+                                          parsed.detail);
+            return out;
+        }
+        out.detail.contentId = out.contentId;
+        out.detail.versions = parsed.value;
+        std::size_t explicitCount = 0;
+        for (const MediaVersion& v : out.detail.versions) {
+            if (!v.placeholder && !v.autoSlot) ++explicitCount;
+        }
+        out.count = explicitCount;
+        out.state = CatalogueState::Loaded;
+        out.reasonCode = "loaded";
+        return out;
+    }
     const Parsed<ItemDetail> parsed = parseItemDetail(response.body);
     if (!parsed.ok()) {
         out.state = CatalogueState::Offline;

@@ -647,6 +647,39 @@ Parsed<std::vector<TitleCard>> parseCollectionItems(const std::string& body) {
     return finish(r, std::move(out));
 }
 
+namespace {
+std::vector<MediaVersion> parseVersionArray(Reader& r, const json& arr) {
+    std::vector<MediaVersion> out;
+    if (!arr.is_array()) {
+        r.fail(ContractError::WrongType, "versions list is not an array");
+        return out;
+    }
+    for (const json& entry : arr) {
+        if (r.failed()) break;
+        if (!entry.is_object()) {
+            r.fail(ContractError::WrongType, "a version entry is not an object");
+            break;
+        }
+        MediaVersion version;
+        version.fileId = needString(r, entry, "file_id");
+        version.resolution = optString(r, entry, "resolution");
+        version.videoCodec = optString(r, entry, "codec_video");
+        version.audioCodec = optString(r, entry, "codec_audio");
+        version.container = optString(r, entry, "container");
+        version.fileName = optString(r, entry, "file_name");
+        version.hdr = optBool(r, entry, "hdr");
+        version.durationSeconds = static_cast<int64_t>(optDouble(r, entry, "duration"));
+        version.fileSize = static_cast<int64_t>(optDouble(r, entry, "file_size"));
+        version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
+        version.placeholder = optBool(r, entry, "placeholder");
+        version.autoSlot = optBool(r, entry, "auto_slot");
+        if (r.failed()) break;
+        out.push_back(std::move(version));
+    }
+    return out;
+}
+} // namespace
+
 Parsed<ItemDetail> parseItemDetail(const std::string& body) {
     Reader r;
     json doc;
@@ -668,32 +701,22 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         }
         const json* versions = member(r, doc, "versions");
         if (versions != nullptr) {
-            if (!versions->is_array()) {
-                r.fail(ContractError::WrongType, "\"versions\" is not an array");
-            } else {
-                for (const json& entry : *versions) {
-                    if (r.failed()) break;
-                    if (!entry.is_object()) {
-                        r.fail(ContractError::WrongType, "a version entry is not an object");
-                        break;
-                    }
-                    MediaVersion version;
-                    version.fileId = needString(r, entry, "file_id");
-                    version.resolution = optString(r, entry, "resolution");
-                    version.videoCodec = optString(r, entry, "codec_video");
-                    version.audioCodec = optString(r, entry, "codec_audio");
-                    version.container = optString(r, entry, "container");
-                    version.fileName = optString(r, entry, "file_name");
-                    version.hdr = optBool(r, entry, "hdr");
-                    version.durationSeconds = static_cast<int64_t>(optDouble(r, entry, "duration"));
-                    version.fileSize = static_cast<int64_t>(optDouble(r, entry, "file_size"));
-                    version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
-                    version.placeholder = optBool(r, entry, "placeholder");
-                    version.autoSlot = optBool(r, entry, "auto_slot");
-                    if (r.failed()) break;
-                    out.versions.push_back(std::move(version));
-                }
-            }
+            out.versions = parseVersionArray(r, *versions);
+        }
+    }
+    return finish(r, std::move(out));
+}
+
+Parsed<std::vector<MediaVersion>> parseItemVersions(const std::string& body) {
+    Reader r;
+    json doc;
+    std::vector<MediaVersion> out;
+    if (decode(r, body, doc)) {
+        const json* items = member(r, doc, "items");
+        if (items == nullptr) {
+            r.fail(ContractError::MissingField, "\"items\" is missing");
+        } else {
+            out = parseVersionArray(r, *items);
         }
     }
     return finish(r, std::move(out));

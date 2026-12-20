@@ -277,6 +277,7 @@ Parsed<std::vector<CollectionSummary>> parseServerCollections(const std::string&
 Parsed<std::vector<CollectionSummary>> parsePersonalCollections(const std::string& body);
 Parsed<std::vector<TitleCard>> parseCollectionItems(const std::string& body);
 Parsed<ItemDetail> parseItemDetail(const std::string& body);
+Parsed<std::vector<MediaVersion>> parseItemVersions(const std::string& body);
 Parsed<std::vector<SeriesChild>> parseSeriesChildren(const std::string& body);
 Parsed<PlaybackPlan> parseOriginalPlaybackPlan(const std::string& body);
 Parsed<ProgressAck> parseProgressAck(const std::string& body);
