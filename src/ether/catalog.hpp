@@ -87,6 +87,8 @@ enum class CatalogueRequestKind {
     Dismiss,
     SaveAudioPref,
     SaveSubtitlePref,
+    SaveProgress,
+    LiveVersions,
     Libraries,
     LibrarySections,
     ServerCollections,
@@ -171,6 +173,7 @@ public:
     std::optional<std::vector<CollectionSummary>> cachedPersonalCollections() const;
     std::optional<std::vector<TitleCard>> cachedCollectionItems(
         const std::string& collectionId) const;
+    bool liveVersionsLoaded(const std::string& contentId) const;
     EtherSettings settings() const;
     std::string redacted(std::string_view text) const;
     std::string description() const;
@@ -198,6 +201,9 @@ public:
     std::uint64_t requestSaveAudioPref(const std::string& seriesId, const std::string& language);
     std::uint64_t requestSaveSubtitlePref(const std::string& seriesId, const std::string& language,
                                           const std::string& mode);
+    std::uint64_t requestSaveProgress(const std::string& contentId, double positionSeconds,
+                                      double durationSeconds, bool played);
+    std::uint64_t requestLiveVersions(const std::string& contentId);
     std::uint64_t requestLibraries();
     std::uint64_t requestLibrarySections(const std::string& libraryId);
     std::uint64_t requestCollections();
@@ -274,6 +280,7 @@ private:
         std::vector<CollectionSummary> personalCollections;
         bool havePersonalCollections = false;
         std::map<std::string, std::vector<TitleCard>> collectionItems;
+        std::set<std::string> liveVersionsLoaded;
         bool capabilitiesKnown = false;
         HomeCapabilities capabilities;
         bool sectionItemLimitUnsupported = false;

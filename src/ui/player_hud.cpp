@@ -19,7 +19,7 @@ constexpr int kSafeX = theme::kSafeMargin;
 // video unobstructed.
 constexpr int kPanelBottom = 42;
 constexpr int kPanelPadding = 32;
-constexpr int kPanelGap = 14;
+constexpr int kPanelGap = 18;
 constexpr int kTitleHeight = 44;
 constexpr int kSubtitleHeight = 26;
 constexpr int kChapterHeight = theme::kTextBody;
@@ -929,8 +929,21 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
     }
 
     if (!visible_) {
-        if (key == RemoteKey::Enter || key == RemoteKey::Right || key == RemoteKey::Left ||
-            key == RemoteKey::Down || key == RemoteKey::Up) {
+        if (key == RemoteKey::Enter) {
+            visible_ = true;
+            focus_.restore(root_, graph_, std::string(kPlayId));
+            animator_.retarget(focus_.focusedId(), now);
+            return {Result::Kind::TogglePause, 0};
+        }
+        if (key == RemoteKey::Left || key == RemoteKey::Right) {
+            visible_ = true;
+            focus_.restore(root_, graph_,
+                           hasTimeline() ? std::string(kTrackId) : std::string(kPlayId));
+            animator_.retarget(focus_.focusedId(), now);
+            return {Result::Kind::SeekRelative,
+                    key == RemoteKey::Left ? -kSeekStepNs : kSeekStepNs};
+        }
+        if (key == RemoteKey::Down || key == RemoteKey::Up) {
             visible_ = true;
             animator_.retarget(focus_.focusedId(), now);
             return {};

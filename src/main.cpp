@@ -1014,6 +1014,18 @@ int main(int argc, char** argv) {
             update.revision = progressRevision;
             update.observedAtMs = nowMs;
             stateWorker.checkpoint(std::move(update));
+            // Real-time server-side progress scrobble (PUT /api/v2/progress/{id}).
+            if (shellRuntime && snap.positionNs >= 10'000'000'000LL) {
+                if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value()) {
+                    shellRuntime->reportEtherProgress(
+                        sel->itemId,
+                        static_cast<double>(snap.positionNs) / 1'000'000'000.0,
+                        snap.durationNs > 0
+                            ? static_cast<double>(snap.durationNs) / 1'000'000'000.0
+                            : 0.0,
+                        false);
+                }
+            }
         }
     };
     // force: a pause or a user stop is a checkpoint of its own; the periodic

@@ -2291,6 +2291,17 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     version.row.reason = "ether_catalogue_no_versions";
                     out.model.versions.push_back(std::move(version));
                     out.etherFileIds.push_back({});
+                } else if (availableExplicit == 0 && !catalogue_->liveVersionsLoaded(itemId)) {
+                    ui::DetailVersion liveRow;
+                    liveRow.row.id = "ether:live-versions";
+                    const bool searching = etherLiveVersionsLoadingId_ == itemId;
+                    liveRow.row.label = searching
+                                            ? "Searching all releases\xE2\x80\xA6"
+                                            : "Find all versions \xC2\xB7 Browse live releases";
+                    liveRow.row.available = !searching;
+                    liveRow.row.reason = searching ? "loading" : "";
+                    out.model.versions.push_back(std::move(liveRow));
+                    out.etherFileIds.push_back({});
                 }
                 if (pin.has_value() && pin->pinned()) {
                     // Prefer the exact pinned edition for Resume/Retry so a
@@ -2522,6 +2533,19 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
         } else if (result->kind == ether::CatalogueRequestKind::Seasons ||
                    result->kind == ether::CatalogueRequestKind::Episodes) {
             if (result->contentId == etherDetailContentId_) changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::LiveVersions) {
+            if (etherLiveVersionsLoadingId_ == result->contentId)
+                etherLiveVersionsLoadingId_.clear();
+            if (result->contentId == etherDetailContentId_) {
+                if (detailScreen_) {
+                    detailScreen_->setStatus(
+                        result->state == ether::CatalogueState::Loaded
+                            ? (result->count > 0 ? std::string()
+                                                 : "No extra releases found")
+                            : "Could not load live releases");
+                }
+                changed = true;
+            }
         } else if (result->kind == ether::CatalogueRequestKind::Libraries ||
                    result->kind == ether::CatalogueRequestKind::LibrarySections ||
                    result->kind == ether::CatalogueRequestKind::ServerCollections ||
@@ -3104,6 +3128,16 @@ bool ShellRuntime::playVersion(const std::string& versionId, media::PlayIntent i
         if (versionId == "ether:auto") {
             return requestEtherAutoGrant(itemId, versionId, intent, checkpointNs);
         }
+        if (versionId == "ether:live-versions") {
+            if (catalogue_ && catalogue_->requestLiveVersions(itemId) != 0) {
+                etherLiveVersionsLoadingId_ = itemId;
+                if (detailScreen_)
+                    detailScreen_->setStatus("Searching live releases\xE2\x80\xA6");
+                refreshDetail(std::chrono::steady_clock::now());
+                return true;
+            }
+            return false;
+        }
         if (versionId.rfind("ether-season:", 0) == 0) {
             const std::size_t lastColon = versionId.rfind(':');
             if (lastColon == std::string::npos) return false;
@@ -3586,6 +3620,12 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
 void ShellRuntime::reportEtherWatched(const std::string& contentId) {
     if (!catalogue_ || contentId.empty()) return;
     catalogue_->requestMarkWatched(contentId);
+}
+
+void ShellRuntime::reportEtherProgress(const std::string& contentId, double positionSeconds,
+                                       double durationSeconds, bool played) {
+    if (!catalogue_ || contentId.empty()) return;
+    catalogue_->requestSaveProgress(contentId, positionSeconds, durationSeconds, played);
 }
 
 std::string ShellRuntime::etherSeriesIdForItem(const std::string& itemId) const {

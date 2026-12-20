@@ -150,6 +150,38 @@ std::string normalizedTrackToken(std::string_view value) {
     return out;
 }
 
+std::string effectiveTrackLanguage(const player::StreamInfo& stream) {
+    const std::string lang = normalizedTrackToken(stream.language);
+    if (!lang.empty() && lang != "und" && lang != "unknown") {
+        if (lang == "en") return "eng";
+        if (lang == "ja" || lang == "jp") return "jpn";
+        if (lang == "es") return "spa";
+        if (lang == "fr") return "fra";
+        if (lang == "de") return "deu";
+        if (lang == "hi") return "hin";
+        if (lang == "ko") return "kor";
+        if (lang == "zh") return "zho";
+        if (lang == "it") return "ita";
+        if (lang == "pt") return "por";
+        if (lang == "ru") return "rus";
+        return lang;
+    }
+    const std::string title = normalizedTrackToken(stream.title);
+    if (title.find("english") != std::string::npos || title == "en" || title == "eng")
+        return "eng";
+    if (title.find("japanese") != std::string::npos || title == "ja" || title == "jpn")
+        return "jpn";
+    if (title.find("spanish") != std::string::npos || title == "es" || title == "spa")
+        return "spa";
+    if (title.find("french") != std::string::npos || title == "fr" || title == "fra")
+        return "fra";
+    if (title.find("german") != std::string::npos || title == "de" || title == "deu")
+        return "deu";
+    if (title.find("hindi") != std::string::npos || title == "hi" || title == "hin")
+        return "hin";
+    return {};
+}
+
 struct CandidateTrack {
     const player::StreamInfo* stream = nullptr;
     std::size_t position = 0;
@@ -271,7 +303,7 @@ PreferenceMatch matchSeriesLanguagePreference(const ProbeFacts& probe,
     const CandidateTrack* best = nullptr;
     int bestScore = -1;
     for (const CandidateTrack& candidate : candidates) {
-        if (normalizedTrackToken(candidate.stream->language) != targetLang) continue;
+        if (effectiveTrackLanguage(*candidate.stream) != targetLang) continue;
         // Prefer normal default tracks over commentary / SDH / forced variants.
         int score = 0;
         if (!candidate.stream->commentary &&
@@ -320,7 +352,7 @@ media::TrackPreference makeStreamPreference(const ProbeFacts& probe,
     preference.identityStrength = strength;
     preference.kind = kind;
     preference.stableTrackId = candidate.stableId;
-    preference.language = normalizedTrackToken(candidate.stream->language);
+    preference.language = effectiveTrackLanguage(*candidate.stream);
     preference.codec = normalizedTrackToken(candidate.stream->codecName);
     preference.channelLayout = normalizedTrackToken(candidate.layout);
     preference.titleHint = candidate.stream->title;

@@ -238,7 +238,7 @@ struct SubtitleService::Impl {
         }
         cv.notify_all();
         result.applied = -1;
-        result.appliedKnown = false;
+        result.appliedKnown = true;
         result.revision = currentState().revision;
         return true;
     }

@@ -780,6 +780,9 @@ std::string PlayerSession::subtitleStyleReason() const {
 bool PlayerSession::disableSubtitles() {
     if (!subtitle_ || !ioOpen_) {
         subtitleSelection_ = player::SelectionResult{};
+        subtitleSelection_.requested = -1;
+        subtitleSelection_.applied = -1;
+        subtitleSelection_.appliedKnown = ioOpen_;
         return true;
     }
     player::SelectionResult result;

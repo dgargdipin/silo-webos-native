@@ -325,6 +325,8 @@ public:
     bool exitRequested() const { return exitConfirm_ != nullptr || exitConfirmed_; }
     // Off-frame Ether watched scrobble (POST /api/v2/watched/{id}).
     void reportEtherWatched(const std::string& contentId);
+    void reportEtherProgress(const std::string& contentId, double positionSeconds,
+                             double durationSeconds, bool played);
     // Series id resolution for per-series audio/subtitle preference sync and fallback.
     std::string etherSeriesIdForItem(const std::string& itemId) const;
     std::string etherDisplayTitleForItem(const std::string& itemId) const;
@@ -431,6 +433,7 @@ private:
     std::string activeCollectionTitle_;
     std::string etherCollectionsError_;
     std::string etherLibrariesError_;
+    std::string etherLiveVersionsLoadingId_;
     std::optional<int> etherReturnSeriesSeason_;
     std::string etherReturnSeriesSeasonTitle_;
     mutable std::map<std::string, ether::SeriesChild> etherEpisodeMeta_;
