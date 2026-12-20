@@ -3623,9 +3623,10 @@ void ShellRuntime::reportEtherWatched(const std::string& contentId) {
 }
 
 void ShellRuntime::reportEtherProgress(const std::string& contentId, double positionSeconds,
-                                       double durationSeconds, bool played) {
+                                       double durationSeconds, bool played, bool refresh) {
     if (!catalogue_ || contentId.empty()) return;
-    catalogue_->requestSaveProgress(contentId, positionSeconds, durationSeconds, played);
+    catalogue_->requestSaveProgress(contentId, positionSeconds, durationSeconds, played,
+                                    refresh);
 }
 
 std::string ShellRuntime::etherSeriesIdForItem(const std::string& itemId) const {

@@ -205,7 +205,8 @@ public:
     std::uint64_t requestSaveSubtitlePref(const std::string& seriesId, const std::string& language,
                                           const std::string& mode);
     std::uint64_t requestSaveProgress(const std::string& contentId, double positionSeconds,
-                                      double durationSeconds, bool played);
+                                      double durationSeconds, bool played,
+                                      bool refresh = false);
     std::uint64_t requestLiveVersions(const std::string& contentId);
     std::uint64_t requestLibraries();
     std::uint64_t requestLibrarySections(const std::string& libraryId);

@@ -580,7 +580,7 @@ std::uint64_t CatalogueService::requestSaveSubtitlePref(const std::string& serie
 std::uint64_t CatalogueService::requestSaveProgress(const std::string& contentId,
                                                     double positionSeconds,
                                                     double durationSeconds,
-                                                    bool played) {
+                                                    bool played, bool refresh) {
     if (contentId.empty() || positionSeconds < 0.0) return 0;
     std::uint64_t id = 0;
     {
@@ -604,7 +604,7 @@ std::uint64_t CatalogueService::requestSaveProgress(const std::string& contentId
             {"position_seconds", positionSeconds},
             {"duration_seconds", std::max(0.0, durationSeconds)},
             {"played", played},
-            {"refresh", played},
+            {"refresh", played || refresh},
         }.dump();
         pending_.push_back(std::move(request));
         id = pending_.back().id;
@@ -1581,6 +1581,28 @@ void CatalogueService::run() {
                 std::lock_guard<std::mutex> lock(mutex_);
                 activeRequestId_ = 0;
                 cancelled_.erase(request.id);
+                if (request.kind == CatalogueRequestKind::SaveProgress &&
+                    response.error == HttpError::Ok &&
+                    (response.status == 200 || response.status == 204) &&
+                    request.payload.find("\"refresh\":true") != std::string::npos &&
+                    !shuttingDown_ && request.generation == generation_ &&
+                    request.scopeKey == scope_.key() && pending_.size() < kMaxPending) {
+                    bool homeQueued = false;
+                    for (const Request& q : pending_) {
+                        if (q.kind == CatalogueRequestKind::Home) {
+                            homeQueued = true;
+                            break;
+                        }
+                    }
+                    if (!homeQueued) {
+                        Request refresh;
+                        refresh.id = nextRequestId_++;
+                        refresh.generation = generation_;
+                        refresh.kind = CatalogueRequestKind::Home;
+                        refresh.scopeKey = scope_.key();
+                        pending_.push_back(std::move(refresh));
+                    }
+                }
             }
             continue;
         } else if (request.kind == CatalogueRequestKind::MarkWatched ||

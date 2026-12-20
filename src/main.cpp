@@ -966,7 +966,8 @@ int main(int argc, char** argv) {
     auto saveProgress = [&](const std::string& identity, media::IdentityStrength strength,
                             const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri, const std::string& sourceId,
-                            bool allowRetire, const std::string& titleOverride = {}) {
+                            bool allowRetire, const std::string& titleOverride = {},
+                            bool forceRefresh = false) {
         if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
         const std::string& id = identity;
         // A refill timeout is a failure: preserve the verified checkpoint but
@@ -1017,7 +1018,7 @@ int main(int argc, char** argv) {
             update.observedAtMs = nowMs;
             stateWorker.checkpoint(std::move(update));
             // Real-time server-side progress scrobble (PUT /api/v2/progress/{id}).
-            if (shellRuntime && snap.positionNs >= 10'000'000'000LL) {
+            if (shellRuntime && snap.positionNs >= 5'000'000'000LL) {
                 if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value()) {
                     shellRuntime->reportEtherProgress(
                         sel->itemId,
@@ -1025,21 +1026,22 @@ int main(int argc, char** argv) {
                         snap.durationNs > 0
                             ? static_cast<double>(snap.durationNs) / 1'000'000'000.0
                             : 0.0,
-                        false);
+                        false, forceRefresh);
                 }
             }
         }
     };
     // force: a pause or a user stop is a checkpoint of its own; the periodic
-    // one waits for another 15 s of verified advance.
+    // one runs every 5 s of verified playback (forward or after a seek).
     auto persistProgress = [&](bool force) {
         if (!session) return;
         const media::SessionSnapshot snap = session->snapshot();
         if (!snap.hasPosition || !snap.positionVerified) return;
-        if (!force && snap.positionNs - lastCheckpointPositionNs < 15'000'000'000LL) return;
+        if (!force && std::llabs(snap.positionNs - lastCheckpointPositionNs) < 5'000'000'000LL)
+            return;
         lastCheckpointPositionNs = snap.positionNs;
         saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri,
-                     attemptSourceId, true, attemptDisplayTitle);
+                     attemptSourceId, true, attemptDisplayTitle, force);
     };
     // Shutdown persistence: a verified checkpoint only, never a completion /
     // watched write. Deduplicated against the last close checkpoint so a
@@ -1071,6 +1073,17 @@ int main(int argc, char** argv) {
         update.revision = progressRevision;
         update.observedAtMs = nowMs;
         stateWorker.checkpoint(std::move(update));
+        if (shellRuntime && snap.positionNs >= 5'000'000'000LL) {
+            if (const auto sel = media::parseDirectPlaySelector(identity); sel.has_value()) {
+                shellRuntime->reportEtherProgress(
+                    sel->itemId,
+                    static_cast<double>(snap.positionNs) / 1'000'000'000.0,
+                    snap.durationNs > 0
+                        ? static_cast<double>(snap.durationNs) / 1'000'000'000.0
+                        : 0.0,
+                    false, /*refresh=*/true);
+            }
+        }
     };
 
     // The per-attempt facts the evidence record is built from. Captured when the
@@ -1210,7 +1223,7 @@ int main(int argc, char** argv) {
                 saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
                              it->uri, it->sourceId,
                              stopped && it->reason != media::SessionOutcome::Failed,
-                             it->displayTitle);
+                             it->displayTitle, /*forceRefresh=*/true);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,

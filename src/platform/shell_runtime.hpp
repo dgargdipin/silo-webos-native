@@ -329,7 +329,7 @@ public:
     // Off-frame Ether watched scrobble (POST /api/v2/watched/{id}).
     void reportEtherWatched(const std::string& contentId);
     void reportEtherProgress(const std::string& contentId, double positionSeconds,
-                             double durationSeconds, bool played);
+                             double durationSeconds, bool played, bool refresh = false);
     // Series id resolution for per-series audio/subtitle preference sync and fallback.
     std::string etherSeriesIdForItem(const std::string& itemId) const;
     std::string etherDisplayTitleForItem(const std::string& itemId) const;

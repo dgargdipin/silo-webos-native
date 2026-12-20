@@ -12,7 +12,7 @@ if [ -d "$stage" ] && [ -n "$(ls -A "$stage")" ]; then
     exit 2
 fi
 mkdir -p "$stage/lib" "$stage/licenses" "$stage/fonts"
-cp build/silo appinfo.json package.json icon.png largeIcon.png tests/fixtures/DejaVuSans.ttf \
+cp build/silo appinfo.json package.json icon.png largeIcon.png splashBackground.png tests/fixtures/DejaVuSans.ttf \
     docs/fonts/DejaVuSans.LICENSE "$stage/"
 if [ -f assets/fonts/Inter-Regular.ttf ]; then
     cp assets/fonts/Inter-*.ttf "$stage/fonts/"
