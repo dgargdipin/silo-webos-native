@@ -87,11 +87,24 @@ std::string CatalogueScope::key() const {
     return "ether|" + serverId + "|" + accountId + "|" + profileId;
 }
 
+namespace {
+std::string sanitizeScopeServerId(std::string value) {
+    // Scope keys are persisted inside DirectPlayPin and progress identities,
+    // which reject "://" so signed URLs can never enter durable stores.
+    for (std::size_t pos = value.find("://"); pos != std::string::npos;
+         pos = value.find("://", pos)) {
+        value.replace(pos, 3, "-");
+    }
+    return value;
+}
+} // namespace
+
 CatalogueScope catalogueScopeFor(const EtherSettings& settings) {
     const SettingsCheck check = checkSettings(settings);
     if (!check.ok) return CatalogueScope::localOnlyScope();
     CatalogueScope scope;
-    scope.serverId = settings.serverId.empty() ? check.normalizedBaseUrl : settings.serverId;
+    scope.serverId = sanitizeScopeServerId(
+        settings.serverId.empty() ? check.normalizedBaseUrl : settings.serverId);
     scope.accountId = settings.accountId;
     scope.profileId = settings.profileId;
     scope.localOnly = false;
