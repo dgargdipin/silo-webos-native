@@ -85,6 +85,7 @@ enum class CatalogueRequestKind {
     Search,
     MarkWatched,
     Dismiss,
+    ContinueWatching,
     SaveAudioPref,
     SaveSubtitlePref,
     SaveProgress,
@@ -256,6 +257,8 @@ private:
         std::string payload;
         std::string libraryId;
         bool personalCollection = false;
+        bool progressCompleted = false;
+        int retriesRemaining = 0;
         enum class GrantKind { None, Auto, Explicit, ExactPinned, Renew };
         GrantKind grantKind = GrantKind::None;
         std::string itemId;

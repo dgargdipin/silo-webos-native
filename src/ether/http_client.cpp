@@ -311,6 +311,30 @@ bool isRedirectStatus(long status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
+// One persistent libcurl easy handle per thread keeps HTTP/1.1 keep-alive
+// sockets, DNS cache, and TLS sessions alive across API and artwork requests.
+// curl_easy_reset() clears all per-request options while preserving the
+// connection pool.
+struct ThreadCurlHandle {
+    CURL* handle = nullptr;
+    ~ThreadCurlHandle() {
+        if (handle) curl_easy_cleanup(handle);
+    }
+    CURL* acquire() {
+        if (!handle) {
+            handle = curl_easy_init();
+        } else {
+            curl_easy_reset(handle);
+        }
+        return handle;
+    }
+};
+
+CURL* acquireThreadCurl() {
+    thread_local ThreadCurlHandle tls;
+    return tls.acquire();
+}
+
 } // namespace
 
 HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::stop_token cancel) {
@@ -350,7 +374,7 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
             return res;
         }
 
-        CURL* curl = curl_easy_init();
+        CURL* curl = acquireThreadCurl();
         if (curl == nullptr) {
             HttpResponse res;
             res.error = HttpError::Transport;
@@ -364,6 +388,10 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
 
         curl_easy_setopt(curl, CURLOPT_URL, url.c_str());
         if (headers != nullptr) curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+        curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPIDLE, 30L);
+        curl_easy_setopt(curl, CURLOPT_TCP_KEEPINTVL, 15L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writeCb);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, &sink);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -416,7 +444,6 @@ HttpResponse perform(const HttpRequest& request, const HttpLimits& limits, std::
         std::string responseBody = std::move(sink.body);
         const bool overflow = sink.overflow;
         curl_slist_free_all(headers);
-        curl_easy_cleanup(curl);
 
         if (cancel.stop_requested() || rc == CURLE_ABORTED_BY_CALLBACK) return cancelled();
         if (overflow) {

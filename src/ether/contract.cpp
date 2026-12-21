@@ -442,6 +442,75 @@ Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) 
     return finish(r, std::move(out));
 }
 
+namespace {
+
+void parseHomeSectionObject(Reader& r, const json& entry, HomeSection& section) {
+    section.id = needString(r, entry, "id");
+    section.title = needString(r, entry, "title", false);
+    section.sectionType = needString(r, entry, "section_type");
+    section.featured = optBool(r, entry, "featured");
+    section.itemLimit = optInt(r, entry, "item_limit");
+    section.totalCount = optInt(r, entry, "total_count");
+    section.hasMore = optBool(r, entry, "has_more");
+    const json* items = member(r, entry, "items");
+    if (items != nullptr) {
+        if (!items->is_array()) {
+            r.fail(ContractError::WrongType, "\"items\" is not an array");
+        } else {
+            for (const json& card : *items) {
+                if (r.failed()) break;
+                if (!card.is_object()) {
+                    r.fail(ContractError::WrongType, "a card entry is not an object");
+                    break;
+                }
+                TitleCard item;
+                item.contentId = needString(r, card, "content_id");
+                item.title = needString(r, card, "title", false);
+                item.type = needString(r, card, "type");
+                item.overview = optString(r, card, "overview");
+                item.year = optInt(r, card, "year");
+                item.runtimeMinutes = optInt(r, card, "runtime");
+                item.genres = optStringArray(r, card, "genres");
+                item.ratingTmdb = optDouble(r, card, "rating_tmdb");
+                item.ratingImdb = optDouble(r, card, "rating_imdb");
+                item.contentRating = optString(r, card, "content_rating");
+                item.playContentId = optString(r, card, "play_content_id");
+                item.posterUrl = optString(r, card, "poster_url");
+                item.backdropUrl = optString(r, card, "backdrop_url");
+                item.logoUrl = optString(r, card, "logo_url");
+                item.stillUrl = optString(r, card, "still_url");
+                item.seriesId = optString(r, card, "series_id");
+                item.seriesTitle = optString(r, card, "series_title");
+                item.seasonNumber = optInt(r, card, "season_number");
+                item.episodeNumber = optInt(r, card, "episode_number");
+                item.itemSource = optString(r, card, "item_source");
+                item.inProgress = item.itemSource == "in_progress";
+                item.overlaySummary = optStringListOrObject(r, card, "overlay_summary");
+                item.progressUpdatedAt = optString(r, card, "progress_updated_at");
+                if (const json* state = optObject(r, card, "user_state")) {
+                    item.played = optBool(r, *state, "played");
+                }
+                item.positionSeconds = optDouble(r, card, "position_seconds");
+                item.durationSeconds = optDouble(r, card, "duration_seconds");
+                if (r.failed()) break;
+                section.items.push_back(std::move(item));
+            }
+        }
+    }
+}
+
+} // namespace
+
+Parsed<HomeSection> parseHomeSection(const std::string& body) {
+    Reader r;
+    json doc;
+    HomeSection out;
+    if (decode(r, body, doc)) {
+        parseHomeSectionObject(r, doc, out);
+    }
+    return finish(r, std::move(out));
+}
+
 Parsed<HomePage> parseHomePage(const std::string& body) {
     Reader r;
     json doc;
@@ -459,58 +528,7 @@ Parsed<HomePage> parseHomePage(const std::string& body) {
                         break;
                     }
                     HomeSection section;
-                    section.id = needString(r, entry, "id");
-                    section.title = needString(r, entry, "title", false);
-                    section.sectionType = needString(r, entry, "section_type");
-                    section.featured = optBool(r, entry, "featured");
-                    section.itemLimit = optInt(r, entry, "item_limit");
-                    section.totalCount = optInt(r, entry, "total_count");
-                    section.hasMore = optBool(r, entry, "has_more");
-                    const json* items = member(r, entry, "items");
-                    if (items != nullptr) {
-                        if (!items->is_array()) {
-                            r.fail(ContractError::WrongType, "\"items\" is not an array");
-                        } else {
-                            for (const json& card : *items) {
-                                if (r.failed()) break;
-                                if (!card.is_object()) {
-                                    r.fail(ContractError::WrongType, "a card entry is not an object");
-                                    break;
-                                }
-                                TitleCard item;
-                                item.contentId = needString(r, card, "content_id");
-                                item.title = needString(r, card, "title", false);
-                                item.type = needString(r, card, "type");
-                                item.overview = optString(r, card, "overview");
-                                item.year = optInt(r, card, "year");
-                                item.runtimeMinutes = optInt(r, card, "runtime");
-                                item.genres = optStringArray(r, card, "genres");
-                                item.ratingTmdb = optDouble(r, card, "rating_tmdb");
-                                item.ratingImdb = optDouble(r, card, "rating_imdb");
-                                item.contentRating = optString(r, card, "content_rating");
-                                item.playContentId = optString(r, card, "play_content_id");
-                                item.posterUrl = optString(r, card, "poster_url");
-                                item.backdropUrl = optString(r, card, "backdrop_url");
-                                item.logoUrl = optString(r, card, "logo_url");
-                                item.stillUrl = optString(r, card, "still_url");
-                                item.seriesId = optString(r, card, "series_id");
-                                item.seriesTitle = optString(r, card, "series_title");
-                                item.seasonNumber = optInt(r, card, "season_number");
-                                item.episodeNumber = optInt(r, card, "episode_number");
-                                item.itemSource = optString(r, card, "item_source");
-                                item.inProgress = item.itemSource == "in_progress";
-                                item.overlaySummary = optStringListOrObject(r, card, "overlay_summary");
-                                item.progressUpdatedAt = optString(r, card, "progress_updated_at");
-                                if (const json* state = optObject(r, card, "user_state")) {
-                                    item.played = optBool(r, *state, "played");
-                                }
-                                item.positionSeconds = optDouble(r, card, "position_seconds");
-                                item.durationSeconds = optDouble(r, card, "duration_seconds");
-                                if (r.failed()) break;
-                                section.items.push_back(std::move(item));
-                            }
-                        }
-                    }
+                    parseHomeSectionObject(r, entry, section);
                     if (r.failed()) break;
                     out.sections.push_back(std::move(section));
                 }

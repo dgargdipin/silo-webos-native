@@ -579,6 +579,13 @@ static CURL* ensureHandle(CURL*& slot, const std::string& url, bool secure,
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, kMaxRedirects);
     curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+    // Abort silently stalled CDN sockets quickly so the retry loop reconnects
+    // on a fresh TCP connection well before PlaybackCore's 20s refill budget.
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1024L);
+    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 6L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPALIVE, 1L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPIDLE, 30L);
+    curl_easy_setopt(c, CURLOPT_TCP_KEEPINTVL, 10L);
     curl_easy_setopt(c, CURLOPT_USERAGENT, "silo-webos-native/range-avio");
     // Only plain HTTP(S), and the locator's own scheme is a floor for every hop:
     // an https locator may not be redirected to http at any point of the chain.

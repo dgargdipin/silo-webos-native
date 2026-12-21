@@ -272,6 +272,7 @@ Parsed<AuthSession> parseAuthSession(const std::string& body);
 Parsed<HomeCapabilities> parseHomeCapabilities(const std::string& body);
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body);
 Parsed<HomePage> parseHomePage(const std::string& body);
+Parsed<HomeSection> parseHomeSection(const std::string& body);
 Parsed<std::vector<UserLibrary>> parseUserLibraries(const std::string& body);
 Parsed<std::vector<CollectionSummary>> parseServerCollections(const std::string& body);
 Parsed<std::vector<CollectionSummary>> parsePersonalCollections(const std::string& body);

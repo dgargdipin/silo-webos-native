@@ -69,7 +69,8 @@ std::string cardSecondLine(const HomeCard& card) {
 
 std::string marqueeMeta(const HomeCard& card, const std::string& second) {
     std::vector<std::string> parts;
-    if (!card.badge.empty()) parts.push_back(card.badge);
+    // card.badge is already rendered as the leading glass badge chip in
+    // home-marquee-meta-row; do not duplicate it in the trailing metadata line.
     if (card.year > 0 && card.badge != std::to_string(card.year)) parts.push_back(std::to_string(card.year));
     if (!card.contentType.empty()) parts.push_back(card.contentType);
     if (card.runtimeMinutes > 0) parts.push_back(std::to_string(card.runtimeMinutes) + "m");
@@ -78,7 +79,8 @@ std::string marqueeMeta(const HomeCard& card, const std::string& second) {
         if (card.positionSeconds >= 10) parts.push_back("Resume");
         const std::string caption = resumeCaption(card);
         if (!caption.empty()) parts.push_back(caption);
-    } else if (!second.empty() && std::find(parts.begin(),parts.end(),second) == parts.end()) {
+    } else if (!second.empty() && second != card.badge &&
+               std::find(parts.begin(), parts.end(), second) == parts.end()) {
         parts.push_back(second);
     }
     std::string out;
@@ -296,6 +298,23 @@ void HomeScreen::reconcileAfterRefresh(
                 before.rowIndex >= 0 && before.rowIndex < (int)oldCardOrder.size()
                     ? oldCardOrder[before.rowIndex]
                     : kEmptyPrior;
+            // On Continue Watching, if the focused episode was just finished or
+            // marked watched and its replacement (next episode) arrived in the
+            // same slot or at the front of the rail, land focus on the new card.
+            const bool isContinue =
+                row.sectionId == "home.continue" || row.sectionId == "continue_watching";
+            if (isContinue && !prior.empty()) {
+                const auto isNewCard = [&](const std::string& cid) {
+                    return std::find(prior.begin(), prior.end(), cid) == prior.end();
+                };
+                const int sameSlot =
+                    std::clamp(before.cardIndex, 0, (int)row.cards.size() - 1);
+                if (isNewCard(row.cards[sameSlot].id)) {
+                    cardIndex = sameSlot;
+                } else if (isNewCard(row.cards[0].id)) {
+                    cardIndex = 0;
+                }
+            }
             const int oldIndex = std::clamp(before.cardIndex, 0,
                                             std::max(0, (int)prior.size() - 1));
             for (int i = oldIndex; i < (int)prior.size() && cardIndex < 0; ++i) {
@@ -696,7 +715,8 @@ Element HomeScreen::marqueeElement() const {
     metaRow.id = "home-marquee-meta-row";
     metaRow.style.flow = Flow::Row;
     metaRow.style.gap = 10;
-    metaRow.style.height = AxisSize{meta.empty() ? 0 : theme::typeScale(40)};
+    const bool hasMetaRow = !meta.empty() || (card && !card->badge.empty());
+    metaRow.style.height = AxisSize{hasMetaRow ? theme::typeScale(40) : 0};
     metaRow.style.padding = Insets{0, 6, 0, 4};
 
     if (card && !card->badge.empty()) {

@@ -613,11 +613,13 @@ std::uint64_t CatalogueService::requestSaveProgress(const std::string& contentId
         request.kind = CatalogueRequestKind::SaveProgress;
         request.scopeKey = scope_.key();
         request.contentId = contentId;
+        request.progressCompleted =
+            played || (durationSeconds > 0.0 && positionSeconds >= 0.90 * durationSeconds);
         request.payload = nlohmann::json{
             {"position_seconds", positionSeconds},
             {"duration_seconds", std::max(0.0, durationSeconds)},
             {"played", played},
-            {"refresh", played || refresh},
+            {"refresh", played || refresh || request.progressCompleted},
         }.dump();
         pending_.push_back(std::move(request));
         id = pending_.back().id;
@@ -1093,6 +1095,7 @@ void CatalogueService::run() {
                     case CatalogueRequestKind::CollectionItems: return 1;
                     case CatalogueRequestKind::MarkWatched:
                     case CatalogueRequestKind::Dismiss:
+                    case CatalogueRequestKind::ContinueWatching:
                     case CatalogueRequestKind::SaveAudioPref:
                     case CatalogueRequestKind::SaveSubtitlePref:
                     case CatalogueRequestKind::SaveProgress: return 2;
@@ -1162,6 +1165,68 @@ void CatalogueService::run() {
             }
             caches_[request.scopeKey] = std::move(next);
             return true;
+        };
+        const auto dropContinueItem = [&](const std::string& itemId) {
+            if (itemId.empty()) return false;
+            const auto old = snapshotCache();
+            if (!old || !old->haveHome) return false;
+            auto next = std::make_shared<ScopeCache>(*old);
+            bool removed = false;
+            for (HomeSection& sec : next->home.sections) {
+                if (sec.sectionType == "continue_watching" || sec.id == "home.continue" ||
+                    sec.id == "continue_watching" || sec.sectionType == "returning_shows" ||
+                    sec.id == "home.ondeck" || sec.id == "home.up_next") {
+                    const auto before = sec.items.size();
+                    sec.items.erase(
+                        std::remove_if(sec.items.begin(), sec.items.end(),
+                                       [&](const TitleCard& c) {
+                                           return c.contentId == itemId ||
+                                                  c.playContentId == itemId;
+                                       }),
+                        sec.items.end());
+                    if (sec.items.size() != before) removed = true;
+                }
+            }
+            if (!removed) return false;
+            return installCache(std::move(next));
+        };
+        const auto enqueueHomeRefreshLocked = [&](int retries) {
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key() || pending_.size() >= kMaxPending) {
+                return;
+            }
+            for (Request& q : pending_) {
+                if (q.kind == CatalogueRequestKind::Home) {
+                    if (retries > q.retriesRemaining) q.retriesRemaining = retries;
+                    return;
+                }
+            }
+            Request refresh;
+            refresh.id = nextRequestId_++;
+            refresh.generation = generation_;
+            refresh.kind = CatalogueRequestKind::Home;
+            refresh.scopeKey = scope_.key();
+            refresh.retriesRemaining = retries;
+            pending_.push_back(std::move(refresh));
+        };
+        const auto enqueueContinueRefreshLocked = [&](int retries) {
+            if (shuttingDown_ || request.generation != generation_ ||
+                request.scopeKey != scope_.key() || pending_.size() >= kMaxPending) {
+                return;
+            }
+            for (Request& q : pending_) {
+                if (q.kind == CatalogueRequestKind::ContinueWatching) {
+                    if (retries > q.retriesRemaining) q.retriesRemaining = retries;
+                    return;
+                }
+            }
+            Request refresh;
+            refresh.id = nextRequestId_++;
+            refresh.generation = generation_;
+            refresh.kind = CatalogueRequestKind::ContinueWatching;
+            refresh.scopeKey = scope_.key();
+            refresh.retriesRemaining = retries;
+            pending_.push_back(std::move(refresh));
         };
 
         // Capability negotiation: one bounded GET /api/v2/playback/capabilities
@@ -1590,32 +1655,111 @@ void CatalogueService::run() {
                     session_.expire();
                 }
             }
+            const bool progressOk = request.kind == CatalogueRequestKind::SaveProgress &&
+                                    response.error == HttpError::Ok &&
+                                    (response.status == 200 || response.status == 204);
+            bool droppedContinue = false;
+            if (progressOk && request.progressCompleted) {
+                droppedContinue = dropContinueItem(request.contentId);
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 activeRequestId_ = 0;
                 cancelled_.erase(request.id);
-                if (request.kind == CatalogueRequestKind::SaveProgress &&
-                    response.error == HttpError::Ok &&
-                    (response.status == 200 || response.status == 204) &&
-                    request.payload.find("\"refresh\":true") != std::string::npos &&
-                    !shuttingDown_ && request.generation == generation_ &&
-                    request.scopeKey == scope_.key() && pending_.size() < kMaxPending) {
-                    bool homeQueued = false;
-                    for (const Request& q : pending_) {
-                        if (q.kind == CatalogueRequestKind::Home) {
-                            homeQueued = true;
-                            break;
+                if (droppedContinue) revision_.fetch_add(1);
+                if (progressOk &&
+                    (request.progressCompleted ||
+                     request.payload.find("\"refresh\":true") != std::string::npos)) {
+                    enqueueContinueRefreshLocked(2);
+                    enqueueHomeRefreshLocked(1);
+                }
+            }
+            continue;
+        } else if (request.kind == CatalogueRequestKind::ContinueWatching) {
+            response = session.getJson("/api/v2/home/sections/home.continue/items", {}, cancel);
+            if (isStale()) continue;
+            bool scheduleRetry = false;
+            int nextRetries = 0;
+            bool updated = false;
+            if (response.status == 401) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (!shuttingDown_ && request.generation == generation_ &&
+                    request.scopeKey == scope_.key()) {
+                    session_.expire();
+                }
+            } else if (response.error == HttpError::Ok && response.status == 200) {
+                const Parsed<HomeSection> parsed = parseHomeSection(response.body);
+                if (parsed.ok()) {
+                    const auto old = snapshotCache();
+                    if (old && old->haveHome) {
+                        auto next = std::make_shared<ScopeCache>(*old);
+                        std::set<std::string> cwIds;
+                        for (const TitleCard& item : parsed.value.items) {
+                            if (!item.contentId.empty()) cwIds.insert(item.contentId);
+                            if (!item.playContentId.empty()) cwIds.insert(item.playContentId);
                         }
-                    }
-                    if (!homeQueued) {
-                        Request refresh;
-                        refresh.id = nextRequestId_++;
-                        refresh.generation = generation_;
-                        refresh.kind = CatalogueRequestKind::Home;
-                        refresh.scopeKey = scope_.key();
-                        pending_.push_back(std::move(refresh));
+                        bool replaced = false;
+                        for (HomeSection& sec : next->home.sections) {
+                            if (sec.sectionType == "continue_watching" ||
+                                sec.id == "home.continue" || sec.id == "continue_watching") {
+                                sec = parsed.value;
+                                replaced = true;
+                            } else if (sec.sectionType == "returning_shows" ||
+                                       sec.id == "home.ondeck" || sec.id == "home.up_next") {
+                                sec.items.erase(
+                                    std::remove_if(sec.items.begin(), sec.items.end(),
+                                                   [&](const TitleCard& c) {
+                                                       return cwIds.count(c.contentId) != 0 ||
+                                                              cwIds.count(c.playContentId) != 0;
+                                                   }),
+                                    sec.items.end());
+                            }
+                        }
+                        if (!replaced && !parsed.value.items.empty()) {
+                            next->home.sections.insert(next->home.sections.begin(), parsed.value);
+                        }
+                        next->homeCount = countHomeTitles(next->home);
+                        updated = installCache(std::move(next));
                     }
                 }
+            } else if (response.status == 404) {
+                const auto old = snapshotCache();
+                if (old && old->haveHome) {
+                    auto next = std::make_shared<ScopeCache>(*old);
+                    const auto before = next->home.sections.size();
+                    next->home.sections.erase(
+                        std::remove_if(next->home.sections.begin(), next->home.sections.end(),
+                                       [](const HomeSection& sec) {
+                                           return sec.sectionType == "continue_watching" ||
+                                                  sec.id == "home.continue" ||
+                                                  sec.id == "continue_watching";
+                                       }),
+                        next->home.sections.end());
+                    if (next->home.sections.size() != before) {
+                        next->homeCount = countHomeTitles(next->home);
+                        updated = installCache(std::move(next));
+                    }
+                }
+            } else if (request.retriesRemaining > 0 && response.status != 403 &&
+                       response.error != HttpError::Cancelled) {
+                scheduleRetry = true;
+                nextRetries = request.retriesRemaining - 1;
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                activeRequestId_ = 0;
+                cancelled_.erase(request.id);
+                if (updated) revision_.fetch_add(1);
+            }
+            if (scheduleRetry) {
+                const auto delay = nextRetries >= 1 ? std::chrono::milliseconds(1000)
+                                                    : std::chrono::milliseconds(2000);
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait_for(lock, delay, [&] {
+                    return shuttingDown_ || request.generation != generation_ ||
+                           request.scopeKey != scope_.key() || !pending_.empty();
+                });
+                enqueueContinueRefreshLocked(nextRetries);
             }
             continue;
         } else if (request.kind == CatalogueRequestKind::MarkWatched ||
@@ -1636,37 +1780,15 @@ void CatalogueService::run() {
                 (response.status == 200 || response.status == 204)) {
                 result.state = CatalogueState::Loaded;
                 result.reasonCode = watched ? "watched" : "dismissed";
-                // Optimistically drop from cached Continue Watching so the rail
-                // updates instantaneously, then refresh Home in the background.
-                const auto old = snapshotCache();
-                if (old && old->haveHome) {
-                    auto next = std::make_shared<ScopeCache>(*old);
-                    for (HomeSection& sec : next->home.sections) {
-                        if (sec.sectionType == "continue_watching" ||
-                            sec.id == "home.continue" ||
-                            sec.id == "continue_watching") {
-                            sec.items.erase(
-                                std::remove_if(sec.items.begin(), sec.items.end(),
-                                               [&](const TitleCard& c) {
-                                                   return c.contentId == request.contentId ||
-                                                          c.playContentId == request.contentId;
-                                               }),
-                                sec.items.end());
-                        }
-                    }
-                    installCache(std::move(next));
-                }
+                // For Dismiss, drop immediately (no replacement episode). For
+                // MarkWatched, fetch the fresh Continue Watching row directly
+                // (~50ms) so the next episode swaps in atomically without
+                // shifting focus away to the neighbour card.
+                if (!watched) (void)dropContinueItem(request.contentId);
                 std::lock_guard<std::mutex> lock(mutex_);
-                if (!shuttingDown_ && request.generation == generation_ &&
-                    request.scopeKey == scope_.key() && cancelled_.count(request.id) == 0) {
-                    if (pending_.size() < kMaxPending) {
-                        Request refresh;
-                        refresh.id = nextRequestId_++;
-                        refresh.generation = generation_;
-                        refresh.kind = CatalogueRequestKind::Home;
-                        refresh.scopeKey = scope_.key();
-                        pending_.push_back(std::move(refresh));
-                    }
+                if (cancelled_.count(request.id) == 0) {
+                    enqueueContinueRefreshLocked(2);
+                    enqueueHomeRefreshLocked(1);
                 }
             } else {
                 result.state =
@@ -1789,6 +1911,8 @@ void CatalogueService::run() {
             homeFailed = true;
             failureCount = next->haveHome ? next->homeCount : 0;
         }
+        bool scheduleHomeRetry = false;
+        int nextHomeRetries = 0;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             activeRequestId_ = 0;
@@ -1801,10 +1925,24 @@ void CatalogueService::run() {
             if (homeLoaded) {
                 setStatusLocked(CatalogueState::Loaded, "loaded", {}, result.count);
             } else if (homeFailed) {
+                if (result.state == CatalogueState::Offline && request.retriesRemaining > 0) {
+                    scheduleHomeRetry = true;
+                    nextHomeRetries = request.retriesRemaining - 1;
+                }
                 setStatusLocked(result.state, result.reasonCode, result.reason, failureCount);
             }
             revision_.fetch_add(1);
             results_.push_back(std::move(result));
+        }
+        if (scheduleHomeRetry) {
+            const auto delay = nextHomeRetries >= 1 ? std::chrono::milliseconds(1500)
+                                                    : std::chrono::milliseconds(3000);
+            std::unique_lock<std::mutex> lock(mutex_);
+            cv_.wait_for(lock, delay, [&] {
+                return shuttingDown_ || request.generation != generation_ ||
+                       request.scopeKey != scope_.key() || !pending_.empty();
+            });
+            enqueueHomeRefreshLocked(nextHomeRetries);
         }
     }
 }

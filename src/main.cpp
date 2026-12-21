@@ -936,6 +936,7 @@ int main(int argc, char** argv) {
     // and never retires one) or Unknown (nothing usable: no checkpoint at all).
     std::string attemptIdentity;
     media::IdentityStrength attemptIdentityStrength = media::IdentityStrength::Unknown;
+    std::string attemptEtherWatchedId;
     // Drains committed state results without blocking this thread. The mirror
     // only ever moves to a state a result committed, so a checkpoint becomes
     // resumable on the frame after its write finished, and a failure is reported
@@ -1001,9 +1002,15 @@ int main(int argc, char** argv) {
             update.completedAtMs = nowMs;
             stateWorker.complete(std::move(update));
             // Server-side scrobble to Ether (POST /api/v2/watched/{id}).
+            // Deduplicate per-attempt periodic retirement ticks during credits,
+            // while still allowing an explicit playback-end refresh.
             if (shellRuntime) {
-                if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value())
-                    shellRuntime->reportEtherWatched(sel->itemId);
+                if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value()) {
+                    if (attemptEtherWatchedId != sel->itemId || forceRefresh) {
+                        attemptEtherWatchedId = sel->itemId;
+                        shellRuntime->reportEtherWatched(sel->itemId);
+                    }
+                }
             }
         } else {
             media::ProgressUpdate update;
@@ -1283,6 +1290,7 @@ int main(int argc, char** argv) {
                 }
                 attemptIdentity.clear();
                 attemptIdentityStrength = media::IdentityStrength::Unknown;
+                attemptEtherWatchedId.clear();
                 resumeCallbackBase.reset();
                 resumePending = false;
                 if (application) {
@@ -1425,6 +1433,7 @@ int main(int argc, char** argv) {
                 lastCheckpointPositionNs = 0;
                 attemptIdentity.clear(); // captured from this attempt's probe
                 attemptIdentityStrength = media::IdentityStrength::Unknown;
+                attemptEtherWatchedId.clear();
                 resumeCallbackBase.reset();
                 resumePending = false;
                 // Admission is not playback: the inventory and the phase come

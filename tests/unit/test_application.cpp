@@ -792,12 +792,12 @@ TEST_CASE("watched retirement removes the session from Continue Watching") {
                         41 * 60'000'000'000LL, 100 * 60'000'000'000LL, 1000);
     REQUIRE(store.recent(10).size() == 1);
     // A confirmed natural end retires the point; an unconfirmed one does not.
-    // Verified progress at 95% of a known duration retires it too.
+    // Verified progress at 90% of a known duration retires it too.
     CHECK_FALSE(platform::Application::shouldRetireProgress(41 * 60'000'000'000LL,
                                                             100 * 60'000'000'000LL, false));
-    CHECK(platform::Application::shouldRetireProgress(96 * 60'000'000'000LL,
+    CHECK(platform::Application::shouldRetireProgress(90 * 60'000'000'000LL,
                                                       100 * 60'000'000'000LL, false));
-    CHECK_FALSE(platform::Application::shouldRetireProgress(94 * 60'000'000'000LL,
+    CHECK_FALSE(platform::Application::shouldRetireProgress(89 * 60'000'000'000LL,
                                                             100 * 60'000'000'000LL, false));
     // An unknown duration is retired only by that confirmed end.
     CHECK_FALSE(platform::Application::shouldRetireProgress(96 * 60'000'000'000LL, 0, false));

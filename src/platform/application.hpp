@@ -271,10 +271,11 @@ public:
     static constexpr const char* kStoppingStatus = "Stopping…";
     // Resume policy: an offer from 10 s onward for an identity the attempt
     // observed (verified or explicitly uncertain), retirement on a confirmed
-    // natural end or verified progress reaching 95% of a KNOWN duration. An
-    // unknown duration retires only on a confirmed natural end.
+    // natural end or verified progress reaching 90% of a KNOWN duration (matching
+    // Ether's WatchedThreshold). An unknown duration retires only on a confirmed
+    // natural end.
     static constexpr std::int64_t kResumeOfferMinNs = 10'000'000'000LL;
-    static constexpr int kResumeRetirePercent = 95;
+    static constexpr int kResumeRetirePercent = 90;
     // A Dolby Vision Profile 7 stream carrying an enhancement layer is refused
     // on the unqualified route; the original route stays reachable only behind
     // this explicit developer opt-in environment flag.

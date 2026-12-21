@@ -1489,6 +1489,10 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             const bool paused = model.paused;
             const bool ok = paused ? player_.resume(error) : player_.pause(error);
             if (!ok) {
+                if (model.buffering) {
+                    shell_->setSourceStatus("Buffering...");
+                    return;
+                }
                 const std::string text = paused ? "Resume refused" : "Pause refused";
                 shell_->setSourceStatus(text);
                 publishNotice(PlaybackNoticeKind::Refusal,
