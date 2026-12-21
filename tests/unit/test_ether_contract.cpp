@@ -595,6 +595,8 @@ TEST_CASE("ether contract parses season pack version metadata and next-episode c
                 "is_pack": true,
                 "pack_label": "Season Pack",
                 "pack_size_bytes": 42949672960,
+                "quality_label": "4K WEB-DL · DD+ Atmos 5.1 · 8.8 GB",
+                "release_name": "Show.S03.2160p.WEB-DL.DDP5.1.Atmos",
                 "file_name": "Show.S03.1080p.WEB-DL.DDP5.1"
             }
         ]
@@ -606,6 +608,8 @@ TEST_CASE("ether contract parses season pack version metadata and next-episode c
     CHECK(parsedVersions.value[0].isPack);
     CHECK(parsedVersions.value[0].packLabel == "Season Pack");
     CHECK(parsedVersions.value[0].packSizeBytes == 42949672960LL);
+    CHECK(parsedVersions.value[0].qualityLabel == "4K WEB-DL · DD+ Atmos 5.1 · 8.8 GB");
+    CHECK(parsedVersions.value[0].releaseName == "Show.S03.2160p.WEB-DL.DDP5.1.Atmos");
 
     const std::string nextJson = R"({
         "content_id": "0000000000000001000e36085bb2c544",

@@ -1060,9 +1060,12 @@ TEST_CASE("PlayerHud: Next Episode pill appears when nextEpisodeLabel is set and
     CHECK(element(hud, "player-hud-next-ep") == nullptr);
 
     model.nextEpisodeLabel = "S3 E20";
+    model.streamBadge = "4K Dolby Vision · HEVC · DD+ 5.1";
     hud.update(model, frameAt(100));
     REQUIRE(element(hud, "player-hud-next-ep") != nullptr);
     CHECK(element(hud, "player-hud-next-ep")->text.find("S3 E20") != std::string::npos);
+    REQUIRE(element(hud, "player-hud-chapter") != nullptr);
+    CHECK(element(hud, "player-hud-chapter")->text.find("4K Dolby Vision") != std::string::npos);
 
     focusControl(hud, "player-hud-next-ep");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextEpisode);

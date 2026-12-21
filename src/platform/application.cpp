@@ -2917,6 +2917,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         state.buffering = model.buffering;
         state.chapterName = model.chapterName;
         state.nextEpisodeLabel = model.nextEpisodeLabel;
+        state.streamBadge = model.streamBadge;
         hud_->updatePlayback(state, now);
         // The choosers follow the session's own selection facts every frame.
         syncTrackModels(now);

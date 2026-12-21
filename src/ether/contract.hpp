@@ -148,6 +148,8 @@ struct MediaVersion {
     bool isPack = false;
     std::string packLabel;
     int64_t packSizeBytes = 0;
+    std::string qualityLabel;
+    std::string releaseName;
 };
 
 // One child row from GET /api/v2/catalog/series/{id}/seasons or

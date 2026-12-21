@@ -778,6 +778,7 @@ int main(int argc, char** argv) {
         // verified: the list works for this session and the UI says so.
         shellRuntime = std::make_unique<platform::ShellRuntime>(
             std::chrono::steady_clock::now(), sourcesPath, /*enableSources=*/true);
+    if (shellRuntime) shellRuntime->setAutoLiveVersions(true);
     // Frame-owned application service (X2): owns the shell route, the one
     // command FIFO for physical and debug input, the pending-open lifecycle and
     // the player's input and transport. Created below, once its playback
@@ -1643,6 +1644,58 @@ int main(int argc, char** argv) {
                         // named chapter; the HUD draws it verbatim.
                         model.chapterName = nav->entries()[index].label;
                     }
+                }
+                if (auto inv = session->inventory()) {
+                    const player::StreamInfo* vs = nullptr;
+                    const player::StreamInfo* as = nullptr;
+                    const int activeAudioIdx =
+                        session->audioSelection().activeIndex >= 0
+                            ? session->audioSelection().activeIndex
+                            : snap.audioStream;
+                    for (const auto& s : inv->streams) {
+                        if (!vs && s.kind == player::StreamKind::Video &&
+                            (snap.videoStream < 0 || s.index == snap.videoStream))
+                            vs = &s;
+                        if (!as && s.kind == player::StreamKind::Audio &&
+                            activeAudioIdx >= 0 && s.index == activeAudioIdx)
+                            as = &s;
+                    }
+                    std::string badge;
+                    auto addPart = [&](std::string_view part) {
+                        if (part.empty()) return;
+                        if (!badge.empty()) badge += " \xC2\xB7 ";
+                        badge.append(part);
+                    };
+                    if (vs) {
+                        std::string videoRes;
+                        if (vs->width >= 3800 || vs->height >= 2000) videoRes = "4K";
+                        else if (vs->width >= 1900 || vs->height >= 1000) videoRes = "1080p";
+                        else if (vs->width >= 1260 || vs->height >= 700) videoRes = "720p";
+                        else if (vs->height > 0) videoRes = std::to_string(vs->height) + "p";
+                        if (vs->hasDovi) videoRes += (videoRes.empty() ? "" : " ") + std::string("Dolby Vision");
+                        else if (vs->colorTransfer == 16) videoRes += (videoRes.empty() ? "" : " ") + std::string("HDR10");
+                        else if (vs->colorTransfer == 18) videoRes += (videoRes.empty() ? "" : " ") + std::string("HLG");
+                        addPart(videoRes);
+                        if (vs->codecName == "hevc") addPart("HEVC");
+                        else if (vs->codecName == "h264") addPart("H.264");
+                        else if (vs->codecName == "av1") addPart("AV1");
+                        else if (vs->codecName == "vp9") addPart("VP9");
+                    }
+                    if (as) {
+                        std::string audio;
+                        if (as->codecName == "eac3") audio = "DD+";
+                        else if (as->codecName == "ac3") audio = "DD";
+                        else if (as->codecName == "truehd") audio = "TrueHD";
+                        else if (as->codecName == "dts") audio = "DTS";
+                        else if (as->codecName == "aac") audio = "AAC";
+                        else if (as->codecName == "flac") audio = "FLAC";
+                        else if (as->codecName == "opus") audio = "Opus";
+                        if (as->channels >= 8) audio += (audio.empty() ? "" : " ") + std::string("7.1");
+                        else if (as->channels >= 6) audio += (audio.empty() ? "" : " ") + std::string("5.1");
+                        else if (as->channels == 2) audio += (audio.empty() ? "" : " ") + std::string("2.0");
+                        addPart(audio);
+                    }
+                    model.streamBadge = std::move(badge);
                 }
             }
             return model;

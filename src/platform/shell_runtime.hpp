@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ether/catalog.hpp"
@@ -165,6 +166,7 @@ public:
     void setEtherHomeCachePath(std::string path) {
         if (catalogue_) catalogue_->setHomeCachePath(std::move(path));
     }
+    void setAutoLiveVersions(bool enabled) { autoLiveVersions_ = enabled; }
     void setArtworkCacheDirectory(std::string dir);
     // Persists the owner's settings (and keeps profile scope current) without
     // the runtime touching the filesystem itself.
@@ -445,6 +447,9 @@ private:
     std::string etherCollectionsError_;
     std::string etherLibrariesError_;
     std::string etherLiveVersionsLoadingId_;
+    bool autoLiveVersions_ = false;
+    std::unordered_set<std::string> etherAutoLiveAttempted_;
+    void maybeAutoLoadLiveVersions(const std::string& itemId);
     std::optional<int> etherReturnSeriesSeason_;
     std::string etherReturnSeriesSeasonTitle_;
     mutable std::map<std::string, ether::SeriesChild> etherEpisodeMeta_;

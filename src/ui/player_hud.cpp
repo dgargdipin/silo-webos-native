@@ -129,6 +129,7 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
     state_.buffering = model.buffering;
     state_.chapterName = std::move(model.chapterName);
     state_.nextEpisodeLabel = std::move(model.nextEpisodeLabel);
+    state_.streamBadge = std::move(model.streamBadge);
     if (model.chapters)
         chapters_ = std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters));
     build();
@@ -342,6 +343,10 @@ void PlayerHud::build() {
     if (!chapter.empty()) {
         if (!subTitle.empty()) subTitle += "  \xC2\xB7  ";
         subTitle += chapter;
+    }
+    if (!state_.streamBadge.empty()) {
+        if (!subTitle.empty()) subTitle += "  \xC2\xB7  ";
+        subTitle += state_.streamBadge;
     }
 
     int panelContentH = theme::typeScale(kTitleHeight);
@@ -615,6 +620,7 @@ void PlayerHud::rebuild(FrameTime now) {
 bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
     if (state.title != state_.title || state.paused != state_.paused) return true;
     if (state.nextEpisodeLabel != state_.nextEpisodeLabel) return true;
+    if (state.streamBadge != state_.streamBadge) return true;
     if (timelineWanted(state) != hasTimeline()) return true;
     if (state.chapterName != state_.chapterName) return true;
     // The next chapter line names a chapter or names none: which chapter it
@@ -784,6 +790,7 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
     state.buffering = model.buffering;
     state.chapterName = std::move(model.chapterName);
     state.nextEpisodeLabel = std::move(model.nextEpisodeLabel);
+    state.streamBadge = std::move(model.streamBadge);
     updatePlayback(state, now);
 }
 

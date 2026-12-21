@@ -143,6 +143,21 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
         if (!label.empty()) label += "  ·  ";
         label += part;
     };
+    const auto decimal = [](int64_t n, int64_t unit) {
+        const auto tenth = (n % unit) * 10 / unit;
+        return std::to_string(n / unit) + (tenth ? "." + std::to_string(tenth) : "");
+    };
+    if (!version.qualityLabel.empty()) {
+        append(version.qualityLabel);
+        if (version.isPack && version.qualityLabel.find("Pack") == std::string::npos)
+            append(version.packLabel.empty() ? std::string("Season Pack") : version.packLabel);
+        if (version.isPack && version.fileSize == 0 && version.packSizeBytes >= 1'000'000'000)
+            append("Pack " + decimal(version.packSizeBytes, 1'000'000'000) + " GB");
+        else if (version.isPack && version.fileSize == 0 && version.packSizeBytes >= 1'000'000)
+            append("Pack " + decimal(version.packSizeBytes, 1'000'000) + " MB");
+        append(!version.releaseName.empty() ? version.releaseName : version.fileName);
+        return label;
+    }
     append(version.resolution);
     if (version.hdr) append("HDR");
     if (version.isPack)
@@ -164,10 +179,6 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
         }
         append(minutes ? duration : std::to_string(version.durationSeconds) + "s");
     }
-    const auto decimal = [](int64_t n, int64_t unit) {
-        const auto tenth = (n % unit) * 10 / unit;
-        return std::to_string(n / unit) + (tenth ? "." + std::to_string(tenth) : "");
-    };
     if (version.fileSize >= 1'000'000'000)
         append(decimal(version.fileSize, 1'000'000'000) + " GB");
     else if (version.fileSize >= 1'000'000)
@@ -179,7 +190,7 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
     else if (version.isPack && version.packSizeBytes >= 1'000'000)
         append("Pack " + decimal(version.packSizeBytes, 1'000'000) + " MB");
     if (version.bitrateKbps > 0) append(decimal(version.bitrateKbps, 1000) + " Mbps");
-    append(version.fileName);
+    append(!version.releaseName.empty() ? version.releaseName : version.fileName);
     return label.empty() ? "Ether edition" : label;
 }
 
@@ -1213,6 +1224,21 @@ void ShellRuntime::cancelPendingEtherRenewals() {
         }
     }
     pendingEtherRenewals_.clear();
+}
+
+void ShellRuntime::maybeAutoLoadLiveVersions(const std::string& itemId) {
+    if (!autoLiveVersions_ || !catalogue_ || itemId.empty()) return;
+    if (catalogue_->liveVersionsLoaded(itemId) || etherLiveVersionsLoadingId_ == itemId) return;
+    if (etherAutoLiveAttempted_.count(itemId) > 0) return;
+    const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
+    if (!detail) return;
+    if (detail->type != "movie" && detail->type != "episode") return;
+    for (const ether::MediaVersion& v : detail->versions) {
+        if (!v.fileId.empty() && !v.autoSlot) return;
+    }
+    etherAutoLiveAttempted_.insert(itemId);
+    if (catalogue_->requestLiveVersions(itemId) != 0)
+        etherLiveVersionsLoadingId_ = itemId;
 }
 
 void ShellRuntime::clearEtherDetailTracking() {
@@ -2493,6 +2519,7 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
             etherDetailState_ = ether::CatalogueState::Loaded;
             etherDetailReasonCode_ = "loaded";
             etherDetailReason_.clear();
+            maybeAutoLoadLiveVersions(etherDetailContentId_);
         } else {
             etherDetailState_ = ether::CatalogueState::Loading;
             etherDetailReasonCode_ = "loading";
@@ -2549,6 +2576,8 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
             etherDetailState_ = result->state;
             etherDetailReasonCode_ = result->reasonCode;
             etherDetailReason_ = result->reason;
+            if (result->state == ether::CatalogueState::Loaded)
+                maybeAutoLoadLiveVersions(etherDetailContentId_);
             changed = true;
         } else if (result->kind == ether::CatalogueRequestKind::DirectPlay) {
             handleEtherGrantResult(*result, now, changed);

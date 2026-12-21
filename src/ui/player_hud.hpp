@@ -42,6 +42,8 @@ struct PlayerHudModel {
     std::string chapterName;
     // Short label when an aired next episode exists (e.g. "S3 E20").
     std::string nextEpisodeLabel;
+    // Concise stream technical summary from the live probe (e.g. "4K HDR10 · HEVC · DD+ 5.1").
+    std::string streamBadge;
 };
 
 // The facts one frame draws, as the caller already holds them. Chapters arrive
@@ -55,6 +57,7 @@ struct HudPlaybackState {
     bool buffering = false;
     std::string chapterName;
     std::string nextEpisodeLabel;
+    std::string streamBadge;
 };
 
 // Playback overlay: title, current chapter, timeline and transport. It owns no
