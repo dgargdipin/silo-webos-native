@@ -36,6 +36,7 @@ constexpr int kTrackWidth =
 constexpr int kTransportHeight = 54;
 constexpr int kButtonWidth = 148;
 constexpr int kChaptersButtonWidth = 168;
+constexpr int kNextEpisodeButtonWidth = 216;
 constexpr Rgb kPanelColor = Rgb{10, 12, 18};
 constexpr Rgb kTrackColor = theme::kTrack;
 constexpr Rgb kProgressColor = Rgb{248, 250, 255};
@@ -51,6 +52,7 @@ constexpr std::string_view kNextId = "player-hud-chapter-next";
 constexpr std::string_view kChaptersId = "player-hud-chapters";
 constexpr std::string_view kAudioId = "player-hud-audio";
 constexpr std::string_view kSubtitlesId = "player-hud-subtitles";
+constexpr std::string_view kNextEpisodeId = "player-hud-next-ep";
 constexpr std::string_view kElapsedId = "player-hud-elapsed";
 constexpr std::string_view kDurationId = "player-hud-duration";
 constexpr std::string_view kProgressId = "player-hud-progress";
@@ -126,6 +128,7 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
     state_.paused = model.paused;
     state_.buffering = model.buffering;
     state_.chapterName = std::move(model.chapterName);
+    state_.nextEpisodeLabel = std::move(model.nextEpisodeLabel);
     if (model.chapters)
         chapters_ = std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters));
     build();
@@ -406,6 +409,7 @@ void PlayerHud::build() {
     // offers no control that would open an empty list.
     if (hasAudioTracks()) transport.push_back(std::string(kAudioId));
     if (hasSubtitleTracks()) transport.push_back(std::string(kSubtitlesId));
+    if (!state_.nextEpisodeLabel.empty()) transport.push_back(std::string(kNextEpisodeId));
 
     progressPx_ = 0;
     tickIds_.clear();
@@ -536,6 +540,14 @@ void PlayerHud::build() {
         } else if (id == kSubtitlesId) {
             bar.children.push_back(
                 button(kSubtitlesId, "Subtitles", kChaptersButtonWidth, kTransportHeight, IconKind::Subtitles));
+        } else if (id == kNextEpisodeId) {
+            std::string nextText = "Next \xC2\xB7 " + state_.nextEpisodeLabel;
+            Element nextBtn = button(kNextEpisodeId, std::move(nextText), kNextEpisodeButtonWidth,
+                                     kTransportHeight, IconKind::NextChapter);
+            nextBtn.style.background = Rgb{38, 62, 112};
+            nextBtn.style.borderColor = Rgb{148, 194, 255};
+            nextBtn.style.borderAlpha = 88;
+            bar.children.push_back(std::move(nextBtn));
         }
     }
     panel.children.push_back(std::move(bar));
@@ -602,6 +614,7 @@ void PlayerHud::rebuild(FrameTime now) {
 
 bool PlayerHud::structuralChange(const HudPlaybackState& state) const {
     if (state.title != state_.title || state.paused != state_.paused) return true;
+    if (state.nextEpisodeLabel != state_.nextEpisodeLabel) return true;
     if (timelineWanted(state) != hasTimeline()) return true;
     if (state.chapterName != state_.chapterName) return true;
     // The next chapter line names a chapter or names none: which chapter it
@@ -770,6 +783,7 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
     state.paused = model.paused;
     state.buffering = model.buffering;
     state.chapterName = std::move(model.chapterName);
+    state.nextEpisodeLabel = std::move(model.nextEpisodeLabel);
     updatePlayback(state, now);
 }
 
@@ -838,6 +852,9 @@ PlayerHud::Result PlayerHud::activate() {
                                             : TrackMenuModel::Kind::Subtitle)
                    ? Result{Result::Kind::OpenTrackMenu, 0, -1}
                    : Result{};
+    }
+    if (id == kNextEpisodeId) {
+        return !state_.nextEpisodeLabel.empty() ? Result{Result::Kind::NextEpisode, 0} : Result{};
     }
     // The timeline carries no playback action of its own: Enter arms the
     // explicit local scrub preview instead of hiding the chrome or seeking.

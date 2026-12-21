@@ -382,6 +382,11 @@ public:
     // Production normal launch with the debug API disabled skips building the
     // full /state player/evidence JSON every frame; unit/default stays enabled.
     void setStateProjectionEnabled(bool enabled) { stateProjectionEnabled_ = enabled; }
+    // Throttle heavy /state snapshot serialization on steady-state frames when
+    // set > 0 (e.g. 250ms in production). Transitions/keys still refresh eagerly;
+    // unit tests keep 0 for synchronous per-step snapshots.
+    void setSnapshotThrottleMs(int ms) { snapshotThrottleMs_ = ms > 0 ? ms : 0; }
+    void refreshSnapshotNow() { refreshSnapshot(); }
     // The list's status line: the player binding reports terminal outcomes
     // through it (playback failures, stop failures, finished, a refused track).
     void setSourceStatus(const std::string& text) { shell_->setSourceStatus(text); }
@@ -399,6 +404,7 @@ private:
         Probing,        // attempt admitted, inventory not published yet
         Deciding,       // the resume offer is on screen, nothing is playing
         Playing,
+        UpNextCountdown, // natural EOF reached with a next episode queued
         Recovering,     // the attempt ended with a typed recovery decision
     };
     // Offers one admitted key to the player; false = the screen below owns it.
@@ -487,6 +493,16 @@ private:
                                  ui::FrameTime now);
     void applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::FrameTime now);
     void clearRecovery();
+    // Strong end-of-episode Up Next overlay + 10 s auto-advance countdown.
+    static constexpr std::int64_t kUpNextCountdownMs = 10'000;
+    static bool isCreditsChapter(std::string_view chapterName);
+    std::string nextEpisodeShortLabel() const;
+    void resetUpNextState();
+    void activateUpNext(ui::FrameTime now);
+    void updateUpNextOverlay(ui::FrameTime now, bool paused);
+    void rebuildUpNextElement();
+    bool handleUpNextKey(ui::RemoteKey key, ui::FrameTime now);
+    void advanceToNextEpisode(ui::FrameTime now);
 
     std::unique_ptr<ShellRuntime> shell_;
     PlayerBinding player_;
@@ -588,10 +604,28 @@ private:
     std::string recoveryUri_;
     std::string recoverySourceId_;
     std::string recoveryIdentity_;
+    std::string recoveryDirectPlayItemId_;
     std::optional<std::int64_t> recoveryPositionNs_;
+    int snapshotThrottleMs_ = 0;
+    std::int64_t lastSnapshotMs_ = -1;
+    std::uint64_t lastSnapshotOverlayRev_ = 0;
+    Phase lastSnapshotPhase_ = Phase::Idle;
+    std::string lastSnapshotShellRoute_;
+    std::string lastSnapshotShellFocus_;
     // The last window the application saw, so Retry can begin on the next
     // command without waiting for another open request.
     WindowState lastWindow_;
+    // Up Next state for the active episode attempt.
+    bool upNextActive_ = false;
+    bool upNextDismissed_ = false;
+    bool upNextPrewarmed_ = false;
+    bool upNextFocusDismiss_ = false;
+    std::int64_t upNextRemainingMs_ = kUpNextCountdownMs;
+    int upNextShownSeconds_ = 10;
+    ui::FrameTime upNextLastTick_{};
+    ui::Element upNextRoot_;
+    std::int64_t lastObservedPositionNs_ = 0;
+    std::int64_t lastObservedDurationNs_ = 0;
 };
 
 } // namespace platform

@@ -149,7 +149,7 @@ struct CoreConfig {
     // 6-10 s before the target, so backward tolerance is wider while forward
     // overshoot stays strict.
     int64_t landingToleranceNs = 5LL * 1000 * 1000 * 1000;
-    int64_t landingBackToleranceNs = 12LL * 1000 * 1000 * 1000;
+    int64_t landingBackToleranceNs = 16LL * 1000 * 1000 * 1000;
     int64_t drainTimeoutNs = 15LL * 1000 * 1000 * 1000;
     // Audio switch budget, measured in active playback only: the time in which
     // SelectCompleted plus accepted target audio near the reprime point must

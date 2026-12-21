@@ -1747,7 +1747,10 @@ int main(int argc, char** argv) {
                                         appDir + "/debugapi.lan", port);
     }
     const bool debugProjectionEnabled = debugCfg.enabled && !debugCfg.token.empty();
-    if (application) application->setStateProjectionEnabled(debugProjectionEnabled);
+    if (application) {
+        application->setStateProjectionEnabled(debugProjectionEnabled);
+        application->setSnapshotThrottleMs(250);
+    }
     debugapi::Server server;
     // Frame-thread snapshot: every field is read on the owning thread and
     // published immutably; HTTP workers never touch live playback state.

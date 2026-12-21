@@ -1052,3 +1052,18 @@ TEST_CASE("PlayerHud: a top layer owns focus and suppresses the chrome underneat
     CHECK_FALSE(hud.hasTopLayer());
     CHECK(hud.activeFocusedId() == "player-hud-audio");
 }
+
+TEST_CASE("PlayerHud: Next Episode pill appears when nextEpisodeLabel is set and activates cleanly") {
+    PlayerHudModel model = playing("The Mentalist — S3 E19 · Every Rose Has Its Thorn",
+                                   60 * kSecond, 2500 * kSecond);
+    PlayerHud hud(model, kStart);
+    CHECK(element(hud, "player-hud-next-ep") == nullptr);
+
+    model.nextEpisodeLabel = "S3 E20";
+    hud.update(model, frameAt(100));
+    REQUIRE(element(hud, "player-hud-next-ep") != nullptr);
+    CHECK(element(hud, "player-hud-next-ep")->text.find("S3 E20") != std::string::npos);
+
+    focusControl(hud, "player-hud-next-ep");
+    CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextEpisode);
+}

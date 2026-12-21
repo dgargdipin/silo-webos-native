@@ -293,6 +293,9 @@ public:
     // opens Detail for that saved/library source. Never starts a version.
     bool openVersionsForSource(const std::string& sourceId, const std::string& uri,
                                ui::FrameTime now);
+    bool openDetailForItem(const std::string& itemId, ui::FrameTime now) {
+        return openDetail(itemId, now);
+    }
     // True when openVersionsForSource can show a version list for this exact
     // source. A direct-source attempt with no saved/library entry returns
     // false so recovery offers an honest Back instead of a fake Versions action.
@@ -330,6 +333,11 @@ public:
     void reportEtherWatched(const std::string& contentId);
     void reportEtherProgress(const std::string& contentId, double positionSeconds,
                              double durationSeconds, bool played, bool refresh = false);
+    // Next-episode discovery, 85% same-pack pre-warm, and instant handoff.
+    void notifyPlaybackStarted(const std::string& itemId);
+    std::optional<ether::TitleCard> nextEpisodeForPlayback() const { return nextEpisode_; }
+    void prewarmNextEpisode();
+    bool startNextEpisode(ui::FrameTime now);
     // Series id resolution for per-series audio/subtitle preference sync and fallback.
     std::string etherSeriesIdForItem(const std::string& itemId) const;
     std::string etherDisplayTitleForItem(const std::string& itemId) const;
@@ -348,7 +356,7 @@ public:
     void setPlayerDiagnostics(PlayerDiagnostics diagnostics);
     void setPipelineStats(const player::PipelineStats& stats);
     debugapi::State snapshot(std::uint64_t frames, std::uint64_t presentErrors,
-                             bool includePlayer = true);
+                             bool includePlayer = true, bool includeElements = true);
 
 private:
     std::string route_ = "home";
@@ -465,6 +473,13 @@ private:
         std::optional<std::int64_t> checkpointNs;
     };
     std::optional<PendingEtherGrant> pendingEtherGrant_;
+    std::string activePlaybackItemId_;
+    std::uint64_t nextEpisodeRequestId_ = 0;
+    std::optional<ether::TitleCard> nextEpisode_;
+    std::uint64_t nextPrewarmRequestId_ = 0;
+    std::string nextPrewarmItemId_;
+    std::optional<media::DirectPlayBinding> prewarmedNextBinding_;
+    std::string prewarmedNextItemId_;
     struct PendingEtherRenewal {
         std::uint64_t requestId = 0;
         std::uint64_t attempt = 0;

@@ -78,6 +78,14 @@ constexpr std::string_view kNoticePanelId = "playback-notice-panel";
 constexpr std::string_view kNoticeTextId = "playback-notice";
 constexpr std::string_view kNoticeReasonId = "playback-notice-reason";
 constexpr std::string_view kNoticeActionsId = "playback-notice-actions";
+constexpr std::string_view kUpNextRootId = "up-next-root";
+constexpr std::string_view kUpNextCardId = "up-next-card";
+constexpr std::string_view kUpNextPlayId = "up-next-play";
+constexpr std::string_view kUpNextDismissId = "up-next-dismiss";
+constexpr int kUpNextWidth = 500;
+constexpr int kUpNextHeight = 196;
+constexpr int kUpNextMarginX = 64;
+constexpr int kUpNextMarginBottom = 64;
 
 std::int64_t frameTimeMs(ui::FrameTime now) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
@@ -487,6 +495,10 @@ std::string Application::currentOverlaySignature() const {
     } else if (resumePrompt_) {
         out += "resume:";
         out += resumePrompt_->focusedId();
+    } else if (upNextActive_ && (phase_ == Phase::UpNextCountdown ||
+                                 !hud_ || (!hud_->visible() && !hud_->hasTopLayer()))) {
+        out += "upnext:";
+        out += upNextFocusDismiss_ ? "dismiss" : "play";
     } else if (hud_) {
         out += "hud:";
         out += hud_->visible() ? "1" : "0";
@@ -780,7 +792,257 @@ ui::PlayerHudModel Application::currentHudModel() const {
     ui::PlayerHudModel model = player_.hudModel ? player_.hudModel() : ui::PlayerHudModel{};
     if (player_.holdReason && player_.holdReason() != player::HoldReason::None)
         model.buffering = true;
+    model.nextEpisodeLabel = nextEpisodeShortLabel();
     return model;
+}
+
+bool Application::isCreditsChapter(std::string_view chapterName) {
+    if (chapterName.empty()) return false;
+    std::string lower;
+    lower.reserve(chapterName.size());
+    for (char c : chapterName)
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return lower.find("credit") != std::string::npos ||
+           lower.find("outro") != std::string::npos ||
+           lower.find("ending") != std::string::npos ||
+           lower.find("epilogue") != std::string::npos ||
+           lower.find("end titles") != std::string::npos ||
+           lower.find("preview") != std::string::npos ||
+           lower.find("next episode") != std::string::npos ||
+           lower.find("next on") != std::string::npos;
+}
+
+std::string Application::nextEpisodeShortLabel() const {
+    if (!shell_) return {};
+    const auto next = shell_->nextEpisodeForPlayback();
+    if (!next || next->contentId.empty()) return {};
+    if (next->seasonNumber > 0 && next->episodeNumber > 0)
+        return "S" + std::to_string(next->seasonNumber) + " E" +
+               std::to_string(next->episodeNumber);
+    return next->title.empty() ? std::string("Next") : next->title;
+}
+
+void Application::resetUpNextState() {
+    upNextActive_ = false;
+    upNextDismissed_ = false;
+    upNextPrewarmed_ = false;
+    upNextFocusDismiss_ = false;
+    upNextRemainingMs_ = kUpNextCountdownMs;
+    upNextShownSeconds_ = 10;
+    upNextRoot_ = ui::Element{};
+    lastObservedPositionNs_ = 0;
+    lastObservedDurationNs_ = 0;
+}
+
+void Application::activateUpNext(ui::FrameTime now) {
+    if (upNextActive_ || upNextDismissed_) return;
+    if (!shell_ || !shell_->nextEpisodeForPlayback()) return;
+    upNextActive_ = true;
+    upNextFocusDismiss_ = false;
+    upNextRemainingMs_ = kUpNextCountdownMs;
+    upNextShownSeconds_ = 10;
+    upNextLastTick_ = now;
+    rebuildUpNextElement();
+}
+
+void Application::rebuildUpNextElement() {
+    upNextRoot_ = ui::Element{};
+    if (!upNextActive_ || !shell_) return;
+    const auto next = shell_->nextEpisodeForPlayback();
+    if (!next || next->contentId.empty()) return;
+
+    const int left = ui::theme::kCanvasWidth - kUpNextWidth - kUpNextMarginX;
+    const int top = ui::theme::kCanvasHeight - kUpNextHeight - kUpNextMarginBottom;
+    upNextRoot_.id = std::string(kUpNextRootId);
+    upNextRoot_.style.flow = ui::Flow::Column;
+    upNextRoot_.style.padding = ui::Insets{left, top, kUpNextMarginX, kUpNextMarginBottom};
+
+    ui::Element card;
+    card.id = std::string(kUpNextCardId);
+    card.style.flow = ui::Flow::Column;
+    card.style.gap = 12;
+    card.style.padding = ui::Insets{24, 20, 24, 20};
+    card.style.width = ui::AxisSize{kUpNextWidth};
+    card.style.height = ui::AxisSize{kUpNextHeight};
+    card.style.decoration = ui::Decoration::Glass;
+    card.style.background = ui::Rgb{12, 16, 24};
+    card.style.opacity = 236;
+    card.style.radius = 22;
+    card.style.borderColor = ui::Rgb{255, 255, 255};
+    card.style.borderAlpha = 44;
+    card.style.borderWidth = 1;
+
+    std::string kicker = "UP NEXT";
+    if (next->seasonNumber > 0 && next->episodeNumber > 0) {
+        kicker += "  \xC2\xB7  S" + std::to_string(next->seasonNumber) + " E" +
+                  std::to_string(next->episodeNumber);
+    }
+    ui::Element kickerEl;
+    kickerEl.type = ui::ElementType::Label;
+    kickerEl.id = "up-next-kicker";
+    kickerEl.text = std::move(kicker);
+    kickerEl.style.height = ui::AxisSize{24};
+    kickerEl.style.text = ui::theme::weightedStyle(ui::TextRole::Caption, ui::FontWeight::Bold, 18);
+    kickerEl.style.text.color = ui::Rgb{132, 184, 255};
+    card.children.push_back(std::move(kickerEl));
+
+    ui::Element titleEl;
+    titleEl.type = ui::ElementType::Label;
+    titleEl.id = "up-next-title";
+    titleEl.text = next->title.empty() ? nextEpisodeShortLabel() : next->title;
+    titleEl.style.height = ui::AxisSize{34};
+    titleEl.style.text = ui::theme::weightedStyle(ui::TextRole::Heading, ui::FontWeight::Bold, 26);
+    titleEl.style.text.color = ui::Rgb{250, 251, 255};
+    card.children.push_back(std::move(titleEl));
+
+    // Thin countdown progress bar draining from 10 s to 0 s.
+    const int barW = kUpNextWidth - 48;
+    const double frac = std::clamp(
+        double(upNextRemainingMs_) / double(kUpNextCountdownMs), 0.0, 1.0);
+    ui::Element barBg;
+    barBg.id = "up-next-bar-bg";
+    barBg.style.width = ui::AxisSize{barW};
+    barBg.style.height = ui::AxisSize{5};
+    barBg.style.radius = 3;
+    barBg.style.background = ui::Rgb{255, 255, 255};
+    barBg.style.opacity = 52;
+    ui::Element barFill;
+    barFill.id = "up-next-bar-fill";
+    barFill.style.width = ui::AxisSize{std::max(0, int(barW * frac))};
+    barFill.style.height = ui::AxisSize{5};
+    barFill.style.radius = 3;
+    barFill.style.background = ui::Rgb{132, 184, 255};
+    barBg.children.push_back(std::move(barFill));
+    card.children.push_back(std::move(barBg));
+
+    ui::Element actions;
+    actions.id = "up-next-actions";
+    actions.style.flow = ui::Flow::Row;
+    actions.style.gap = 14;
+    actions.style.height = ui::AxisSize{50};
+
+    const int secs = std::max(0, upNextShownSeconds_);
+    ui::Element playBtn;
+    playBtn.type = ui::ElementType::Button;
+    playBtn.id = std::string(kUpNextPlayId);
+    playBtn.text = "Play Next (" + std::to_string(secs) + "s)";
+    playBtn.focusable = true;
+    playBtn.style.centered = true;
+    playBtn.style.decoration = ui::Decoration::Action;
+    playBtn.style.width = ui::AxisSize{268};
+    playBtn.style.height = ui::AxisSize{50};
+    playBtn.style.radius = 25;
+    playBtn.style.background = ui::Rgb{44, 78, 146};
+    playBtn.style.opacity = 240;
+    playBtn.style.borderColor = ui::Rgb{164, 206, 255};
+    playBtn.style.borderAlpha = 110;
+    playBtn.style.borderWidth = 1;
+    playBtn.style.text = ui::theme::weightedStyle(ui::TextRole::Control, ui::FontWeight::SemiBold, 20);
+    actions.children.push_back(std::move(playBtn));
+
+    ui::Element dismissBtn;
+    dismissBtn.type = ui::ElementType::Button;
+    dismissBtn.id = std::string(kUpNextDismissId);
+    dismissBtn.text = "Dismiss";
+    dismissBtn.focusable = true;
+    dismissBtn.style.centered = true;
+    dismissBtn.style.decoration = ui::Decoration::Action;
+    dismissBtn.style.width = ui::AxisSize{170};
+    dismissBtn.style.height = ui::AxisSize{50};
+    dismissBtn.style.radius = 25;
+    dismissBtn.style.background = ui::Rgb{32, 36, 48};
+    dismissBtn.style.opacity = 220;
+    dismissBtn.style.borderColor = ui::Rgb{255, 255, 255};
+    dismissBtn.style.borderAlpha = 36;
+    dismissBtn.style.borderWidth = 1;
+    dismissBtn.style.text = ui::theme::weightedStyle(ui::TextRole::Control, ui::FontWeight::SemiBold, 20);
+    actions.children.push_back(std::move(dismissBtn));
+
+    card.children.push_back(std::move(actions));
+    upNextRoot_.children.push_back(std::move(card));
+    ui::solveLayout(upNextRoot_,
+                    ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
+}
+
+void Application::advanceToNextEpisode(ui::FrameTime now) {
+    if (!shell_) {
+        finishAttempt();
+        return;
+    }
+    if (player_.active && player_.active()) {
+        std::string error;
+        if (player_.stop) player_.stop("Next episode", error);
+    }
+    finishAttempt();
+    if (!shell_->startNextEpisode(now)) shell_->setSourceStatus("No next episode available");
+}
+
+void Application::updateUpNextOverlay(ui::FrameTime now, bool paused) {
+    if (!upNextActive_) return;
+    if (!shell_ || !shell_->nextEpisodeForPlayback()) {
+        upNextActive_ = false;
+        upNextRoot_ = ui::Element{};
+        return;
+    }
+    const std::int64_t dtMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                  now - upNextLastTick_)
+                                  .count();
+    upNextLastTick_ = now;
+    if (!paused && dtMs > 0) {
+        upNextRemainingMs_ = std::max<std::int64_t>(0, upNextRemainingMs_ - std::min<std::int64_t>(dtMs, 500));
+    }
+    const int shownSecs = static_cast<int>((upNextRemainingMs_ + 999) / 1000);
+    if (shownSecs != upNextShownSeconds_ || upNextRoot_.children.empty()) {
+        upNextShownSeconds_ = shownSecs;
+        rebuildUpNextElement();
+    } else if (ui::Element* fill = ui::findElement(upNextRoot_, "up-next-bar-fill")) {
+        const int barW = kUpNextWidth - 48;
+        const double frac = std::clamp(
+            double(upNextRemainingMs_) / double(kUpNextCountdownMs), 0.0, 1.0);
+        fill->style.width = ui::AxisSize{std::max(0, int(barW * frac))};
+        ui::solveLayout(upNextRoot_,
+                        ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
+    }
+    if (upNextRemainingMs_ <= 0) {
+        advanceToNextEpisode(now);
+    }
+}
+
+bool Application::handleUpNextKey(ui::RemoteKey key, ui::FrameTime now) {
+    if (!upNextActive_) return false;
+    switch (key) {
+        case ui::RemoteKey::Left:
+            upNextFocusDismiss_ = false;
+            return true;
+        case ui::RemoteKey::Right:
+            upNextFocusDismiss_ = true;
+            return true;
+        case ui::RemoteKey::Enter:
+            if (upNextFocusDismiss_) {
+                upNextDismissed_ = true;
+                upNextActive_ = false;
+                upNextRoot_ = ui::Element{};
+                if (phase_ == Phase::UpNextCountdown) finishAttempt();
+            } else {
+                advanceToNextEpisode(now);
+            }
+            return true;
+        case ui::RemoteKey::Back:
+        case ui::RemoteKey::LongPress:
+            upNextDismissed_ = true;
+            upNextActive_ = false;
+            upNextRoot_ = ui::Element{};
+            if (phase_ == Phase::UpNextCountdown) finishAttempt();
+            return true;
+        case ui::RemoteKey::Up:
+        case ui::RemoteKey::Down:
+            if (phase_ == Phase::Playing && hud_) {
+                applyKeyToPlayer(key, now);
+                return true;
+            }
+            return true;
+    }
+    return true;
 }
 
 player::TerminalReason Application::currentTerminalReason() const {
@@ -811,6 +1073,7 @@ void Application::clearRecovery() {
     recoveryUri_.clear();
     recoverySourceId_.clear();
     recoveryIdentity_.clear();
+    recoveryDirectPlayItemId_.clear();
     recoveryPositionNs_.reset();
 }
 
@@ -844,6 +1107,7 @@ void Application::enterDirectPlayRecovery(const std::string& reasonCode,
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryDirectPlayItemId_ = pendingDirectPlay_ ? pendingDirectPlay_->itemId : std::string();
     recoveryPositionNs_ = pendingIntent_ == media::PlayIntent::ResumeExact
                               ? pendingCheckpointNs_ : std::nullopt;
     if (!recoveryPositionNs_ && player_.verifiedPosition)
@@ -892,6 +1156,7 @@ void Application::enterRecovery(player::TerminalReason reason, ui::FrameTime now
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryDirectPlayItemId_ = pendingDirectPlay_ ? pendingDirectPlay_->itemId : std::string();
     recoveryPositionNs_.reset();
     if (player_.verifiedPosition) recoveryPositionNs_ = player_.verifiedPosition();
     if (!recoveryPositionNs_) {
@@ -939,6 +1204,7 @@ void Application::enterRetryMismatchRecovery(const std::string& detail, ui::Fram
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryDirectPlayItemId_ = pendingDirectPlay_ ? pendingDirectPlay_->itemId : std::string();
     recoveryPositionNs_ = pendingCheckpointNs_;
     hud_.reset();
     resumePrompt_.reset();
@@ -1040,7 +1306,8 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
     }
     const std::string uri = recoveryUri_;
     const std::string sourceId = recoverySourceId_;
-    const bool wasDirectPlay = pendingDirectPlay_.has_value();
+    const std::string directPlayItemId = recoveryDirectPlayItemId_;
+    const bool wasDirectPlay = pendingDirectPlay_.has_value() || !directPlayItemId.empty();
     if (player_.active && player_.active()) {
         std::string error;
         if (player_.stop) player_.stop("Stopped", error);
@@ -1048,10 +1315,17 @@ void Application::applyRecoveryChoice(ui::RecoverySheet::Choice choice, ui::Fram
     clearRecovery();
     retryRequest_.reset();
     finishAttempt();
-    if (choice == ui::RecoverySheet::Choice::Versions && !wasDirectPlay)
-        shell_->openVersionsForSource(sourceId, uri, now);
-    // For a direct-play attempt the Detail route stays underneath the player,
-    // so leaving the recovery sheet already returns to its version list.
+    if (choice == ui::RecoverySheet::Choice::Versions) {
+        if (wasDirectPlay) {
+            // Direct-play launched from Home Continue Watching has Home
+            // underneath, not Detail: open Detail so the viewer actually lands
+            // on the version picker!
+            if (shell_->route() != "detail" && !directPlayItemId.empty())
+                shell_->openDetailForItem(directPlayItemId, now);
+        } else {
+            shell_->openVersionsForSource(sourceId, uri, now);
+        }
+    }
 }
 
 void Application::saveTrackPreference(media::TrackPreference preference) {
@@ -1376,7 +1650,9 @@ ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clea
 
 ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     ShellRuntime::RouteFrame frame;
-    if (!recoverySheet_ && !resumePrompt_ && !hud_ && !notice_) return frame;
+    const bool showUpNext = upNextActive_ && !recoverySheet_ && !resumePrompt_ &&
+                            (!hud_ || (!hud_->visible() && !hud_->hasTopLayer()));
+    if (!recoverySheet_ && !resumePrompt_ && !hud_ && !notice_ && !showUpNext) return frame;
     painter_.beginFrame();
     ui::PaintContext context;
     context.engine = textEngine_;
@@ -1414,6 +1690,15 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
             context.pose = &menuPose;
             painter_.append(menu->root(), context);
         }
+    }
+    if (showUpNext && !upNextRoot_.children.empty()) {
+        ui::PaintContext upNextContext;
+        upNextContext.engine = textEngine_;
+        upNextContext.focusedId = upNextFocusDismiss_ ? std::string(kUpNextDismissId)
+                                                      : std::string(kUpNextPlayId);
+        upNextContext.pose = nullptr;
+        upNextContext.background = ui::Rgb{12, 16, 24};
+        painter_.append(upNextRoot_, upNextContext);
     }
     if (notice_ && !recoverySheet_) {
         // The notice is the frame owner's own overlay: painted even while the
@@ -1460,8 +1745,12 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
         case Phase::Deciding:
             return handleDecisionKey(key, now);
         case Phase::Playing:
+            if (upNextActive_ && (!hud_ || (!hud_->visible() && !hud_->hasTopLayer())))
+                return handleUpNextKey(key, now);
             applyKeyToPlayer(key, now);
             return true;
+        case Phase::UpNextCountdown:
+            return handleUpNextKey(key, now);
         case Phase::Recovering:
             if (recoverySheet_) {
                 const ui::RecoverySheet::Choice choice = recoverySheet_->handleKey(key, now);
@@ -1637,6 +1926,9 @@ void Application::applyKeyToPlayer(ui::RemoteKey key, ui::FrameTime now) {
             }
             return;
         }
+        case ui::PlayerHud::Result::Kind::NextEpisode:
+            advanceToNextEpisode(now);
+            return;
         case ui::PlayerHud::Result::Kind::Back:
             // The HUD was hidden, so Back leaves playback. The attempt's teardown
             // runs on its own thread: Back returns now and the frame loop keeps
@@ -1661,6 +1953,9 @@ void Application::beginAttempt(const WindowState& window, ui::FrameTime now) {
     dismissNotice();
     resetNoticeTracking();
     resetPreferenceTracking();
+    resetUpNextState();
+    if (pendingDirectPlay_ && shell_)
+        shell_->notifyPlaybackStarted(pendingDirectPlay_->itemId);
     subtitleControls_ = player::SubtitleControls{};
     subtitleControlsSavePending_ = false;
     crash::breadcrumb(pendingDirectPlay_ ? "app:before-openGrant" : "app:before-open");
@@ -1932,6 +2227,7 @@ bool Application::refuseUnverifiedDolbyVisionProfile7(ui::FrameTime now) {
     recoveryUri_ = pendingUri_;
     recoverySourceId_ = pendingSourceId_;
     recoveryIdentity_ = probe_.resourceIdentity;
+    recoveryDirectPlayItemId_ = pendingDirectPlay_ ? pendingDirectPlay_->itemId : std::string();
     recoveryPositionNs_.reset();
     std::string stopError;
     if (player_.active && player_.active() && player_.stop) player_.stop("Refused", stopError);
@@ -2407,6 +2703,7 @@ void Application::cancelPending(const std::string& status) {
     probe_ = ProbeFacts{};
     dismissNotice();
     resetNoticeTracking();
+    resetUpNextState();
     // The decision belonged to the attempt that was cancelled: no attempt, no
     // resume fact.
     resume_ = debugapi::ResumeState{};
@@ -2431,6 +2728,7 @@ void Application::finishAttempt() {
     startRefused_ = false;
     dismissNotice();
     resetNoticeTracking();
+    resetUpNextState();
     // The attempt's resume facts describe a decision about it, never the list
     // underneath: a finished attempt publishes none.
     resume_ = debugapi::ResumeState{};
@@ -2575,11 +2873,29 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             if (!player_.active()) {
                 std::string dpCode;
                 std::string dpDetail;
-                if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail))
+                if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail)) {
                     enterDirectPlayRecovery(dpCode, dpDetail, now);
-                else
-                    finishAttempt();
+                } else {
+                    const bool reachedNaturalEnd =
+                        upNextActive_ ||
+                        (lastObservedDurationNs_ > 0 &&
+                         lastObservedPositionNs_ >= lastObservedDurationNs_ * 85 / 100) ||
+                        (lastObservedDurationNs_ <= 0 && observedPlaying());
+                    if (reachedNaturalEnd && !upNextDismissed_ && shell_ &&
+                        shell_->nextEpisodeForPlayback()) {
+                        hud_.reset();
+                        phase_ = Phase::UpNextCountdown;
+                        if (!upNextActive_) activateUpNext(now);
+                        else upNextLastTick_ = now;
+                    } else {
+                        finishAttempt();
+                    }
+                }
             }
+            break;
+        }
+        case Phase::UpNextCountdown: {
+            updateUpNextOverlay(now, false);
             break;
         }
         case Phase::Recovering:
@@ -2591,6 +2907,8 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
     if (hud_ && (phase_ == Phase::Playing || phase_ == Phase::Probing)) {
         const ui::PlayerHudModel model = currentHudModel();
         positionNs_ = model.positionNs;
+        if (model.positionNs) lastObservedPositionNs_ = *model.positionNs;
+        if (model.durationNs) lastObservedDurationNs_ = *model.durationNs;
         ui::HudPlaybackState state;
         state.title = model.title;
         state.positionNs = model.positionNs;
@@ -2598,16 +2916,58 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         state.paused = model.paused;
         state.buffering = model.buffering;
         state.chapterName = model.chapterName;
+        state.nextEpisodeLabel = model.nextEpisodeLabel;
         hud_->updatePlayback(state, now);
         // The choosers follow the session's own selection facts every frame.
         syncTrackModels(now);
+        if (phase_ == Phase::Playing && model.positionNs && model.durationNs &&
+            *model.durationNs > 0) {
+            const std::int64_t pos = *model.positionNs;
+            const std::int64_t dur = *model.durationNs;
+            if (!upNextPrewarmed_ && pos >= dur * 85 / 100 && shell_) {
+                upNextPrewarmed_ = true;
+                shell_->prewarmNextEpisode();
+            }
+            if (!upNextActive_ && !upNextDismissed_ && pos >= dur * 85 / 100 &&
+                isCreditsChapter(model.chapterName) && shell_ &&
+                shell_->nextEpisodeForPlayback()) {
+                activateUpNext(now);
+            }
+            if (upNextActive_) updateUpNextOverlay(now, model.paused);
+        }
     }
     publishPresentedOverlay();
-    refreshSnapshot();
+    const bool ownsSurface = phase_ == Phase::Probing || phase_ == Phase::Deciding ||
+                             phase_ == Phase::Playing || phase_ == Phase::UpNextCountdown ||
+                             phase_ == Phase::Recovering;
+    snapshot_.playerOwnsSurface = ownsSurface;
+    const std::int64_t nowMs = frameTimeMs(now);
+    const bool stateChanged =
+        phase_ != lastSnapshotPhase_ ||
+        presentedOverlay_.revision != lastSnapshotOverlayRev_ ||
+        (!ownsSurface && (shell_->route() != lastSnapshotShellRoute_ ||
+                          shell_->focusedId() != lastSnapshotShellFocus_));
+    if (snapshotThrottleMs_ <= 0 || stateChanged || lastSnapshotMs_ < 0 ||
+        nowMs - lastSnapshotMs_ >= snapshotThrottleMs_) {
+        refreshSnapshot();
+        lastSnapshotMs_ = nowMs;
+        lastSnapshotPhase_ = phase_;
+        lastSnapshotOverlayRev_ = presentedOverlay_.revision;
+        lastSnapshotShellRoute_ = shell_->route();
+        lastSnapshotShellFocus_ = shell_->focusedId();
+    }
 }
 
 void Application::refreshSnapshot() {
-    snapshot_.state = shell_->snapshot(0, 0, stateProjectionEnabled_);
+    const bool ownsSurface = phase_ == Phase::Probing || phase_ == Phase::Deciding ||
+                             phase_ == Phase::Playing || phase_ == Phase::UpNextCountdown ||
+                             phase_ == Phase::Recovering;
+    // When the player owns the surface, skip walking/redacting the hidden Home
+    // tree (we replace elements with the overlay tree below) and skip building
+    // ShellRuntime's fallback player JSON if player_.evidence() will overwrite it.
+    const bool shellIncludePlayer =
+        stateProjectionEnabled_ && !(ownsSurface && static_cast<bool>(player_.evidence));
+    snapshot_.state = shell_->snapshot(0, 0, shellIncludePlayer, !ownsSurface);
     if (stateProjectionEnabled_ && player_.evidence) {
         const std::string evidence = player_.evidence();
         // Retained on purpose: a terminal record must still answer after the
@@ -2673,7 +3033,8 @@ void Application::refreshSnapshot() {
         snapshot_.state.ui.chapter = chapter;
     }
     snapshot_.playerOwnsSurface = phase_ == Phase::Probing || phase_ == Phase::Deciding ||
-                                  phase_ == Phase::Playing || phase_ == Phase::Recovering;
+                                  phase_ == Phase::Playing || phase_ == Phase::UpNextCountdown ||
+                                  phase_ == Phase::Recovering;
     if (!snapshot_.playerOwnsSurface) return;
     snapshot_.state.ui.topLayer = "none";
     snapshot_.state.ui.topLayerFocus.clear();
@@ -2684,6 +3045,9 @@ void Application::refreshSnapshot() {
         debugapi::appendElementTree(recoverySheet_->root(), snapshot_.state.elements);
     } else if (resumePrompt_) {
         debugapi::appendElementTree(resumePrompt_->root(), snapshot_.state.elements);
+    } else if (phase_ == Phase::UpNextCountdown ||
+               (upNextActive_ && (!hud_ || (!hud_->visible() && !hud_->hasTopLayer())))) {
+        debugapi::appendElementTree(upNextRoot_, snapshot_.state.elements);
     } else if (hud_) {
         debugapi::appendElementTree(hud_->root(), snapshot_.state.elements);
         if (const ui::ChapterMenu* menu = hud_->chapterMenu())
@@ -2712,6 +3076,12 @@ void Application::refreshSnapshot() {
         snapshot_.state.focusedElement = resumePrompt_->focusedId();
         snapshot_.state.ui.topLayer = "resume";
         snapshot_.state.ui.topLayerFocus = resumePrompt_->focusedId();
+    } else if (phase_ == Phase::UpNextCountdown ||
+               (upNextActive_ && (!hud_ || (!hud_->visible() && !hud_->hasTopLayer())))) {
+        snapshot_.state.focusedElement =
+            upNextFocusDismiss_ ? std::string(kUpNextDismissId) : std::string(kUpNextPlayId);
+        snapshot_.state.ui.topLayer = "up-next";
+        snapshot_.state.ui.topLayerFocus = snapshot_.state.focusedElement;
     } else if (hud_ && hud_->hasTopLayer()) {
         snapshot_.state.focusedElement = hud_->activeFocusedId();
         snapshot_.state.ui.topLayer = hud_->topLayerName();

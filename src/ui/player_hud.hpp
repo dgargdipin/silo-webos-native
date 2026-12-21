@@ -40,6 +40,8 @@ struct PlayerHudModel {
     // shows that chapter's timestamp instead, so a container that names its
     // chapters is never shown as a bare clock.
     std::string chapterName;
+    // Short label when an aired next episode exists (e.g. "S3 E20").
+    std::string nextEpisodeLabel;
 };
 
 // The facts one frame draws, as the caller already holds them. Chapters arrive
@@ -52,6 +54,7 @@ struct HudPlaybackState {
     bool paused = false;
     bool buffering = false;
     std::string chapterName;
+    std::string nextEpisodeLabel;
 };
 
 // Playback overlay: title, current chapter, timeline and transport. It owns no
@@ -89,6 +92,7 @@ public:
             // overrides (resetControls true). `subtitleControls` carries the
             // resulting values; Reset never changes the selected track.
             SubtitleControlsChanged,
+            NextEpisode,
             Back
         };
         Kind kind = Kind::None;

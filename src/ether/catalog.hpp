@@ -86,6 +86,7 @@ enum class CatalogueRequestKind {
     MarkWatched,
     Dismiss,
     ContinueWatching,
+    NextEpisode,
     SaveAudioPref,
     SaveSubtitlePref,
     SaveProgress,
@@ -109,6 +110,7 @@ struct CatalogueResult {
     HomePage home;
     std::string contentId;
     ItemDetail detail;
+    std::optional<TitleCard> nextEpisode;
     int seasonNumber = 0;
     std::vector<SeriesChild> children;
     std::size_t count = 0;
@@ -199,6 +201,7 @@ public:
     //   Dismiss     -> PUT  /api/v2/not-interested/{id}
     std::uint64_t requestMarkWatched(const std::string& contentId);
     std::uint64_t requestDismiss(const std::string& contentId);
+    std::uint64_t requestNextEpisode(const std::string& contentId);
     // Per-series track preference sync (off-frame, fire-and-forget):
     //   SaveAudioPref    -> PUT /api/v2/audio-prefs/{series_id}
     //   SaveSubtitlePref -> PUT /api/v2/subtitle-prefs/{series_id}

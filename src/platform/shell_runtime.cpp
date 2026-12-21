@@ -145,6 +145,8 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
     };
     append(version.resolution);
     if (version.hdr) append("HDR");
+    if (version.isPack)
+        append(version.packLabel.empty() ? std::string("Season Pack") : version.packLabel);
     std::string codecs = version.videoCodec;
     if (!version.audioCodec.empty()) {
         if (!codecs.empty()) codecs += "/";
@@ -172,6 +174,10 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
         append(decimal(version.fileSize, 1'000'000) + " MB");
     else if (version.fileSize > 0)
         append(std::to_string(version.fileSize) + " bytes");
+    else if (version.isPack && version.packSizeBytes >= 1'000'000'000)
+        append("Pack " + decimal(version.packSizeBytes, 1'000'000'000) + " GB");
+    else if (version.isPack && version.packSizeBytes >= 1'000'000)
+        append("Pack " + decimal(version.packSizeBytes, 1'000'000) + " MB");
     if (version.bitrateKbps > 0) append(decimal(version.bitrateKbps, 1000) + " Mbps");
     append(version.fileName);
     return label.empty() ? "Ether edition" : label;
@@ -460,6 +466,13 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     cancelPendingEtherGrant();
     pendingPlay_.reset();
     cancelPendingEtherRenewals();
+    activePlaybackItemId_.clear();
+    nextEpisodeRequestId_ = 0;
+    nextEpisode_.reset();
+    nextPrewarmRequestId_ = 0;
+    nextPrewarmItemId_.clear();
+    prewarmedNextBinding_.reset();
+    prewarmedNextItemId_.clear();
     etherGrantStatus_.clear();
     etherGrantReasonCode_.clear();
     etherSettings_ = session.settings();
@@ -684,34 +697,21 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // Continue Watching: unfinished entries with an observed position, most
     // recent first (the library already orders by its last update). A watched
     // entry is retired from the rail, not merely drawn at 100%.
-    // When Ether is connected with a loaded Home page, keep custom HTTP test
-    // sources out of Continue Watching so Ether's real Continue Watching owns
-    // the top of Home. Custom HTTP sources stay cleanly under Sources.
+    // When Ether is connected with a loaded Home page, Ether's unified
+    // Continue Watching rail (`home.continue`) is the single authoritative
+    // top rail (enriched below with any fresher local checkpoint). That avoids
+    // stacking a duplicate local Continue Watching rail above Ether's rail.
+    // When Ether is not connected, local library checkpoints drive the rail.
     const bool etherConnected = catalogue_ && page.has_value();
-    if (library_) {
+    if (library_ && !etherConnected) {
         for (const media::LibraryEntry& entry : library_->recent(library_->entries().size())) {
             if (entry.watched || entry.positionNs <= 0) continue;
             const auto selector = etherSelectorForItem(entry.id);
-            if (etherConnected && !selector) continue;
             ui::HomeCard card;
             card.id = entry.id;
             if (selector) {
                 if (selector->scopeKey != scope) continue;
                 card.title = etherEntryTitle(entry);
-                if (page) {
-                    for (const auto& section : page->sections) {
-                        auto match = std::find_if(section.items.begin(), section.items.end(),
-                            [&](const auto& item) { return item.contentId == selector->itemId; });
-                        if (match == section.items.end()) continue;
-                        card.backdropUrl = match->backdropUrl;
-                        card.stillUrl = match->stillUrl;
-                        card.overview = match->overview;
-                        card.year = match->year;
-                        card.runtimeMinutes = match->runtimeMinutes;
-                        card.seriesLabel = match->seriesTitle;
-                        if (!card.backdropUrl.empty()) break;
-                    }
-                }
             } else {
                 card.title =
                     entry.title.empty() ? media::redactUri(entry.sourceUri) : entry.title;
@@ -769,7 +769,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
                        title == "up next" || title == "returning shows" ||
                        title == "returning_shows";
             };
-            const auto buildHomeCard = [](const ether::TitleCard& item, bool upNextBadge) {
+            const auto buildHomeCard = [this, &scope](const ether::TitleCard& item, bool upNextBadge) {
                 ui::HomeCard card;
                 card.id = item.contentId;
                 card.title = item.title.empty() ? item.contentId : item.title;
@@ -789,9 +789,24 @@ ui::HomeModel ShellRuntime::homeModel() const {
                 }
                 card.positionSeconds = static_cast<int>(item.positionSeconds);
                 card.durationSeconds = static_cast<int>(item.durationSeconds);
-                if (item.durationSeconds > 0 && item.positionSeconds > 0)
-                    card.progressFraction = static_cast<float>(
-                        item.positionSeconds / item.durationSeconds);
+                if (card.positionSeconds <= 0 && library_) {
+                    for (const media::LibraryEntry& entry : library_->entries()) {
+                        if (entry.watched || entry.positionNs <= 0) continue;
+                        const auto selector = etherSelectorForItem(entry.id);
+                        if (!selector || selector->scopeKey != scope ||
+                            selector->itemId != item.contentId)
+                            continue;
+                        card.positionSeconds =
+                            static_cast<int>(entry.positionNs / 1'000'000'000LL);
+                        if (card.durationSeconds <= 0 && entry.durationNs > 0)
+                            card.durationSeconds =
+                                static_cast<int>(entry.durationNs / 1'000'000'000LL);
+                        break;
+                    }
+                }
+                if (card.durationSeconds > 0 && card.positionSeconds > 0)
+                    card.progressFraction = static_cast<float>(card.positionSeconds) /
+                                            static_cast<float>(card.durationSeconds);
                 else if (upNextBadge || lowerAscii(item.itemSource) == "next_up")
                     card.badge = "UP NEXT";
                 if (item.year > 0)
@@ -1225,6 +1240,13 @@ void ShellRuntime::applyEtherSettingsNow(const ether::EtherSettings& next) {
     cancelPendingEtherGrant();
     pendingPlay_.reset();
     cancelPendingEtherRenewals();
+    activePlaybackItemId_.clear();
+    nextEpisodeRequestId_ = 0;
+    nextEpisode_.reset();
+    nextPrewarmRequestId_ = 0;
+    nextPrewarmItemId_.clear();
+    prewarmedNextBinding_.reset();
+    prewarmedNextItemId_.clear();
     etherGrantStatus_.clear();
     etherGrantReasonCode_.clear();
     cancelEtherDetailRequest();
@@ -2593,6 +2615,17 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
                 homeStatus_ = watched ? "Could not mark watched" : "Could not dismiss item";
             }
             changed = true;
+        } else if (result->kind == ether::CatalogueRequestKind::NextEpisode) {
+            if (result->requestId == nextEpisodeRequestId_ &&
+                result->contentId == activePlaybackItemId_) {
+                nextEpisodeRequestId_ = 0;
+                if (result->state == ether::CatalogueState::Loaded && result->nextEpisode &&
+                    !result->nextEpisode->contentId.empty()) {
+                    nextEpisode_ = result->nextEpisode;
+                } else {
+                    nextEpisode_.reset();
+                }
+            }
         } else if (result->kind == ether::CatalogueRequestKind::Home) {
             changed = true;
         }
@@ -2845,6 +2878,43 @@ bool ShellRuntime::requestEtherAutoGrant(const std::string& itemId,
 void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, ui::FrameTime now,
                                           bool& changed) {
     if (!catalogue_) return;
+    // Background 85% next-episode pre-warm grant: cache the validated binding
+    // silently without touching active playback or pendingEtherGrant_.
+    if (nextPrewarmRequestId_ != 0 && result.requestId == nextPrewarmRequestId_) {
+        const std::string prewarmItemId = nextPrewarmItemId_;
+        nextPrewarmRequestId_ = 0;
+        if (result.directPlayOk && result.directPlayGrant && nextEpisode_ &&
+            nextEpisode_->contentId == prewarmItemId) {
+            media::DirectPlayBinding binding;
+            if (ether::directPlayBindingFromGrant(*result.directPlayGrant, catalogue_->scope().key(),
+                                                  {}, result.directPlayGrantGeneration, binding)) {
+                if (result.directPlayDeadline.valid) {
+                    binding.grantRemainingNs = result.directPlayDeadline.remaining.count();
+                    binding.grantDeadlineSteadyNs =
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            result.directPlayDeadline.at.time_since_epoch())
+                            .count();
+                }
+                binding.selection = "auto";
+                std::string label;
+                if (!nextEpisode_->seriesTitle.empty()) label = nextEpisode_->seriesTitle;
+                if (nextEpisode_->seasonNumber > 0 && nextEpisode_->episodeNumber > 0) {
+                    if (!label.empty()) label += " \xE2\x80\x94 ";
+                    label += "S" + std::to_string(nextEpisode_->seasonNumber) + " E" +
+                             std::to_string(nextEpisode_->episodeNumber);
+                    if (!nextEpisode_->title.empty()) label += " \xC2\xB7 " + nextEpisode_->title;
+                } else if (!nextEpisode_->title.empty()) {
+                    if (!label.empty()) label += " \xE2\x80\x94 ";
+                    label += nextEpisode_->title;
+                }
+                binding.displayTitle = label.empty() ? nextEpisode_->contentId : label;
+                binding.versionLabel = "Auto";
+                prewarmedNextBinding_ = std::move(binding);
+                prewarmedNextItemId_ = prewarmItemId;
+            }
+        }
+        return;
+    }
     // Live renewal answers are keyed by the renewal request id and never touch
     // the Detail pending-open state.
     if (const auto pendingRenewalIt = pendingEtherRenewals_.find(result.requestId);
@@ -2941,12 +3011,13 @@ void ShellRuntime::handleEtherGrantResult(const ether::CatalogueResult& result, 
         etherGrantReasonCode_ = result.directPlayReasonCode.empty()
                                     ? std::string("DIRECT_PLAY_UNAVAILABLE")
                                     : result.directPlayReasonCode;
-        // If an Auto-selected Continue Watching pin expired or rotated on the
-        // server (EDITION_UNAVAILABLE / OFFER_EXPIRED / OFFER_NOT_FOUND /
-        // EDITION_CHANGED), retry once with a fresh Auto grant preserving the
-        // resume timestamp. Explicitly chosen cuts stay strictly pinned.
+        // If a Continue Watching pin (Auto or Home direct-resume) expired or
+        // rotated on the server (EDITION_UNAVAILABLE / OFFER_EXPIRED /
+        // OFFER_NOT_FOUND / EDITION_CHANGED), retry once with a fresh Auto
+        // grant preserving the resume timestamp. Explicit Detail choices stay
+        // strictly pinned.
         const bool staleAutoPin =
-            pending.exactPinned && pending.selection == "auto" &&
+            pending.exactPinned && (pending.selection == "auto" || etherDirectResumeFromHome_) &&
             (etherGrantReasonCode_ == "EDITION_UNAVAILABLE" ||
              etherGrantReasonCode_ == "OFFER_EXPIRED" ||
              etherGrantReasonCode_ == "OFFER_NOT_FOUND" ||
@@ -3629,6 +3700,73 @@ void ShellRuntime::reportEtherProgress(const std::string& contentId, double posi
                                     refresh);
 }
 
+void ShellRuntime::notifyPlaybackStarted(const std::string& itemId) {
+    activePlaybackItemId_ = itemId;
+    nextEpisodeRequestId_ = 0;
+    nextEpisode_.reset();
+    nextPrewarmRequestId_ = 0;
+    nextPrewarmItemId_.clear();
+    prewarmedNextBinding_.reset();
+    prewarmedNextItemId_.clear();
+    if (!catalogue_ || itemId.empty()) return;
+    nextEpisodeRequestId_ = catalogue_->requestNextEpisode(itemId);
+}
+
+void ShellRuntime::prewarmNextEpisode() {
+    if (!catalogue_ || !catalogue_->directPlaySupported() || !nextEpisode_ ||
+        nextEpisode_->contentId.empty())
+        return;
+    const std::string& nextId = nextEpisode_->contentId;
+    if (prewarmedNextBinding_ && prewarmedNextItemId_ == nextId) return;
+    if (nextPrewarmRequestId_ != 0 && nextPrewarmItemId_ == nextId) return;
+    nextPrewarmItemId_ = nextId;
+    nextPrewarmRequestId_ = catalogue_->requestDirectPlayAuto(nextId);
+}
+
+bool ShellRuntime::startNextEpisode(ui::FrameTime now) {
+    (void)now;
+    if (!catalogue_ || !nextEpisode_ || nextEpisode_->contentId.empty()) return false;
+    const ether::TitleCard next = *nextEpisode_;
+    // Carry over series id so audio/subtitle preferences follow across episodes.
+    const std::string currentSeries = etherSeriesIdForItem(activePlaybackItemId_);
+    if (!currentSeries.empty()) etherEpisodeSeriesId_[next.contentId] = currentSeries;
+    else if (!next.seriesId.empty()) etherEpisodeSeriesId_[next.contentId] = next.seriesId;
+
+    // Zero-RTT handoff when the 85% background pre-warm grant is ready and fresh.
+    if (prewarmedNextBinding_ && prewarmedNextItemId_ == next.contentId) {
+        const std::int64_t deadlineNs = prewarmedNextBinding_->grantDeadlineSteadyNs;
+        const bool stillFresh =
+            deadlineNs <= 0 || (deadlineNs - steadyNsNow()) > 15'000'000'000LL;
+        if (stillFresh) {
+            media::DirectPlayBinding binding = std::move(*prewarmedNextBinding_);
+            prewarmedNextBinding_.reset();
+            prewarmedNextItemId_.clear();
+            invalidatePlayIntent();
+            media::MediaSource source;
+            source.uri = binding.mediaUrl;
+            source.type = media::SourceType::Http;
+            source.available = true;
+            source.versionId = binding.displayLabel();
+            source.sourceId = binding.identityKey();
+            source.directPlay = binding;
+            stagePendingPlay(source, media::PlayIntent::StartOver, std::nullopt);
+            etherPins_[catalogue_->scope().key() + "|" + next.contentId] = binding;
+            publishDirectPlayPin(binding, binding.displayTitle, binding.versionLabel);
+            etherGrantStatus_.clear();
+            homeStatus_.clear();
+            etherGrantReasonCode_ = "ready";
+            SILO_EVENT(EventCode::UiOpenPending,
+                       {.routeBefore = routeIdOf(route_),
+                        .a = static_cast<std::int64_t>(SourceCategory::Ether)});
+            return true;
+        }
+    }
+    prewarmedNextBinding_.reset();
+    prewarmedNextItemId_.clear();
+    return requestEtherAutoGrant(next.contentId, "ether:auto", media::PlayIntent::StartOver,
+                                 std::nullopt);
+}
+
 std::string ShellRuntime::etherSeriesIdForItem(const std::string& itemId) const {
     if (itemId.empty()) return {};
     if (const auto it = etherEpisodeSeriesId_.find(itemId); it != etherEpisodeSeriesId_.end())
@@ -4255,17 +4393,16 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                                                : std::string());
                                 etherDirectResumeFromHome_ = true;
                                 homeStatus_ = "Resuming\xE2\x80\xA6";
-                                // Use ResumeExact only for a verified local TV checkpoint.
-                                // For a cross-device Ether positionSeconds (not yet in local
-                                // library_store), use StartAtChapter so Application jumps
-                                // straight to that timestamp without a false EDITION_CHANGED.
+                                // For one-click Continue Watching resume from Home, jump
+                                // straight to the saved timestamp via StartAtChapter so
+                                // edition rotations or minor timestamp ticks never trip a
+                                // false EDITION_CHANGED wall (explicit Detail Resume still
+                                // enforces ResumeExact).
                                 const std::optional<std::int64_t> resumeNs =
                                     localResumeNs ? localResumeNs : etherResumeNs;
                                 const media::PlayIntent intent =
-                                    localResumeNs
-                                        ? media::PlayIntent::ResumeExact
-                                        : (etherResumeNs ? media::PlayIntent::StartAtChapter
-                                                         : media::PlayIntent::PlayDefault);
+                                    resumeNs ? media::PlayIntent::StartAtChapter
+                                             : media::PlayIntent::PlayDefault;
                                 const bool ok =
                                     !pinnedFile.empty()
                                         ? requestEtherGrant(cid, pinnedFile,
@@ -4535,7 +4672,7 @@ void ShellRuntime::setPlayerDiagnostics(PlayerDiagnostics diagnostics) {
 void ShellRuntime::setPipelineStats(const player::PipelineStats& stats) { stats_ = stats; }
 
 debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t presentErrors,
-                                       bool includePlayer) {
+                                       bool includePlayer, bool includeElements) {
     debugapi::State s;
     s.route = route_;
     s.state = route_;
@@ -4557,7 +4694,7 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     s.height = 1080;
     s.frames = frames;
     s.presentErrors = presentErrors;
-    debugapi::appendElementTree(root(), s.elements);
+    if (includeElements) debugapi::appendElementTree(root(), s.elements);
     if (includePlayer) s.player = playerSnapshotJson(stats_, diagnostics_);
     if (includePlayer && catalogue_) {
         try {

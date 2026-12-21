@@ -145,6 +145,9 @@ struct MediaVersion {
     // be bound as explicit direct-play files; auto_slot identifies logical Auto.
     bool placeholder = false;
     bool autoSlot = false;
+    bool isPack = false;
+    std::string packLabel;
+    int64_t packSizeBytes = 0;
 };
 
 // One child row from GET /api/v2/catalog/series/{id}/seasons or
@@ -273,6 +276,7 @@ Parsed<HomeCapabilities> parseHomeCapabilities(const std::string& body);
 Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body);
 Parsed<HomePage> parseHomePage(const std::string& body);
 Parsed<HomeSection> parseHomeSection(const std::string& body);
+Parsed<TitleCard> parseTitleCard(const std::string& body);
 Parsed<std::vector<UserLibrary>> parseUserLibraries(const std::string& body);
 Parsed<std::vector<CollectionSummary>> parseServerCollections(const std::string& body);
 Parsed<std::vector<CollectionSummary>> parsePersonalCollections(const std::string& body);

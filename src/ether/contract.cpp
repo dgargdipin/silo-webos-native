@@ -444,6 +444,37 @@ Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) 
 
 namespace {
 
+void parseTitleCardObject(Reader& r, const json& card, TitleCard& item) {
+    item.contentId = needString(r, card, "content_id");
+    item.title = needString(r, card, "title", false);
+    item.type = needString(r, card, "type");
+    item.overview = optString(r, card, "overview");
+    item.year = optInt(r, card, "year");
+    item.runtimeMinutes = optInt(r, card, "runtime");
+    item.genres = optStringArray(r, card, "genres");
+    item.ratingTmdb = optDouble(r, card, "rating_tmdb");
+    item.ratingImdb = optDouble(r, card, "rating_imdb");
+    item.contentRating = optString(r, card, "content_rating");
+    item.playContentId = optString(r, card, "play_content_id");
+    item.posterUrl = optString(r, card, "poster_url");
+    item.backdropUrl = optString(r, card, "backdrop_url");
+    item.logoUrl = optString(r, card, "logo_url");
+    item.stillUrl = optString(r, card, "still_url");
+    item.seriesId = optString(r, card, "series_id");
+    item.seriesTitle = optString(r, card, "series_title");
+    item.seasonNumber = optInt(r, card, "season_number");
+    item.episodeNumber = optInt(r, card, "episode_number");
+    item.itemSource = optString(r, card, "item_source");
+    item.inProgress = item.itemSource == "in_progress";
+    item.overlaySummary = optStringListOrObject(r, card, "overlay_summary");
+    item.progressUpdatedAt = optString(r, card, "progress_updated_at");
+    if (const json* state = optObject(r, card, "user_state")) {
+        item.played = optBool(r, *state, "played");
+    }
+    item.positionSeconds = optDouble(r, card, "position_seconds");
+    item.durationSeconds = optDouble(r, card, "duration_seconds");
+}
+
 void parseHomeSectionObject(Reader& r, const json& entry, HomeSection& section) {
     section.id = needString(r, entry, "id");
     section.title = needString(r, entry, "title", false);
@@ -464,34 +495,7 @@ void parseHomeSectionObject(Reader& r, const json& entry, HomeSection& section) 
                     break;
                 }
                 TitleCard item;
-                item.contentId = needString(r, card, "content_id");
-                item.title = needString(r, card, "title", false);
-                item.type = needString(r, card, "type");
-                item.overview = optString(r, card, "overview");
-                item.year = optInt(r, card, "year");
-                item.runtimeMinutes = optInt(r, card, "runtime");
-                item.genres = optStringArray(r, card, "genres");
-                item.ratingTmdb = optDouble(r, card, "rating_tmdb");
-                item.ratingImdb = optDouble(r, card, "rating_imdb");
-                item.contentRating = optString(r, card, "content_rating");
-                item.playContentId = optString(r, card, "play_content_id");
-                item.posterUrl = optString(r, card, "poster_url");
-                item.backdropUrl = optString(r, card, "backdrop_url");
-                item.logoUrl = optString(r, card, "logo_url");
-                item.stillUrl = optString(r, card, "still_url");
-                item.seriesId = optString(r, card, "series_id");
-                item.seriesTitle = optString(r, card, "series_title");
-                item.seasonNumber = optInt(r, card, "season_number");
-                item.episodeNumber = optInt(r, card, "episode_number");
-                item.itemSource = optString(r, card, "item_source");
-                item.inProgress = item.itemSource == "in_progress";
-                item.overlaySummary = optStringListOrObject(r, card, "overlay_summary");
-                item.progressUpdatedAt = optString(r, card, "progress_updated_at");
-                if (const json* state = optObject(r, card, "user_state")) {
-                    item.played = optBool(r, *state, "played");
-                }
-                item.positionSeconds = optDouble(r, card, "position_seconds");
-                item.durationSeconds = optDouble(r, card, "duration_seconds");
+                parseTitleCardObject(r, card, item);
                 if (r.failed()) break;
                 section.items.push_back(std::move(item));
             }
@@ -500,6 +504,16 @@ void parseHomeSectionObject(Reader& r, const json& entry, HomeSection& section) 
 }
 
 } // namespace
+
+Parsed<TitleCard> parseTitleCard(const std::string& body) {
+    Reader r;
+    json doc;
+    TitleCard out;
+    if (decode(r, body, doc)) {
+        parseTitleCardObject(r, doc, out);
+    }
+    return finish(r, std::move(out));
+}
 
 Parsed<HomeSection> parseHomeSection(const std::string& body) {
     Reader r;
@@ -691,6 +705,9 @@ std::vector<MediaVersion> parseVersionArray(Reader& r, const json& arr) {
         version.bitrateKbps = static_cast<int>(optDouble(r, entry, "bitrate"));
         version.placeholder = optBool(r, entry, "placeholder");
         version.autoSlot = optBool(r, entry, "auto_slot");
+        version.isPack = optBool(r, entry, "is_pack");
+        version.packLabel = optString(r, entry, "pack_label");
+        version.packSizeBytes = static_cast<int64_t>(optDouble(r, entry, "pack_size_bytes"));
         if (r.failed()) break;
         out.push_back(std::move(version));
     }

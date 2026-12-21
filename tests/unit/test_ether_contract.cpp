@@ -583,3 +583,44 @@ TEST_CASE("p0-5 optional card, section and detail metadata stays strict") {
         }
     }
 }
+
+TEST_CASE("ether contract parses season pack version metadata and next-episode cards") {
+    const std::string versionsJson = R"({
+        "items": [
+            {
+                "file_id": "rel:pack-1",
+                "resolution": "1080p",
+                "video_codec": "H264",
+                "audio_codec": "EAC3",
+                "is_pack": true,
+                "pack_label": "Season Pack",
+                "pack_size_bytes": 42949672960,
+                "file_name": "Show.S03.1080p.WEB-DL.DDP5.1"
+            }
+        ]
+    })";
+    const auto parsedVersions = ether::parseItemVersions(versionsJson);
+    REQUIRE(parsedVersions.ok());
+    REQUIRE(parsedVersions.value.size() == 1);
+    CHECK(parsedVersions.value[0].fileId == "rel:pack-1");
+    CHECK(parsedVersions.value[0].isPack);
+    CHECK(parsedVersions.value[0].packLabel == "Season Pack");
+    CHECK(parsedVersions.value[0].packSizeBytes == 42949672960LL);
+
+    const std::string nextJson = R"({
+        "content_id": "0000000000000001000e36085bb2c544",
+        "title": "Redacted",
+        "type": "episode",
+        "series_title": "The Mentalist",
+        "season_number": 3,
+        "episode_number": 20,
+        "still_url": "/api/v2/artwork/still"
+    })";
+    const auto parsedNext = ether::parseTitleCard(nextJson);
+    REQUIRE(parsedNext.ok());
+    CHECK(parsedNext.value.contentId == "0000000000000001000e36085bb2c544");
+    CHECK(parsedNext.value.title == "Redacted");
+    CHECK(parsedNext.value.seriesTitle == "The Mentalist");
+    CHECK(parsedNext.value.seasonNumber == 3);
+    CHECK(parsedNext.value.episodeNumber == 20);
+}

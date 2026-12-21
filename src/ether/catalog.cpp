@@ -527,6 +527,24 @@ std::uint64_t CatalogueService::requestDismiss(const std::string& contentId) {
     return id;
 }
 
+std::uint64_t CatalogueService::requestNextEpisode(const std::string& contentId) {
+    if (contentId.empty()) return 0;
+    std::uint64_t id = 0;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const SettingsCheck check = checkSettings(session_.settings());
+        if (!check.ok || session_.settings().token.empty()) return 0;
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(),
+                                      [](const Request& r) {
+                                          return r.kind == CatalogueRequestKind::NextEpisode;
+                                      }),
+                       pending_.end());
+        id = enqueueLocked(CatalogueRequestKind::NextEpisode, contentId);
+    }
+    cv_.notify_all();
+    return id;
+}
+
 std::uint64_t CatalogueService::requestSaveAudioPref(const std::string& seriesId,
                                                      const std::string& language) {
     if (seriesId.empty() || language.empty()) return 0;
@@ -1096,6 +1114,7 @@ void CatalogueService::run() {
                     case CatalogueRequestKind::MarkWatched:
                     case CatalogueRequestKind::Dismiss:
                     case CatalogueRequestKind::ContinueWatching:
+                    case CatalogueRequestKind::NextEpisode:
                     case CatalogueRequestKind::SaveAudioPref:
                     case CatalogueRequestKind::SaveSubtitlePref:
                     case CatalogueRequestKind::SaveProgress: return 2;
@@ -1760,6 +1779,44 @@ void CatalogueService::run() {
                            request.scopeKey != scope_.key() || !pending_.empty();
                 });
                 enqueueContinueRefreshLocked(nextRetries);
+            }
+            continue;
+        } else if (request.kind == CatalogueRequestKind::NextEpisode) {
+            const std::string path =
+                std::string(kItemDetailPrefix) + pathSegment(request.contentId) + "/next";
+            response = session.getJson(path, {}, cancel);
+            if (isStale()) continue;
+            CatalogueResult result;
+            result.requestId = request.id;
+            result.generation = request.generation;
+            result.kind = request.kind;
+            result.scopeKey = request.scopeKey;
+            result.contentId = request.contentId;
+            if (response.error == HttpError::Ok && response.status == 200) {
+                const Parsed<TitleCard> parsed = parseTitleCard(response.body);
+                if (parsed.ok() && !parsed.value.contentId.empty()) {
+                    result.state = CatalogueState::Loaded;
+                    result.reasonCode = "loaded";
+                    result.nextEpisode = parsed.value;
+                    result.count = 1;
+                } else {
+                    result.state = CatalogueState::Offline;
+                    result.reasonCode = "contract_error";
+                }
+            } else {
+                result.state = CatalogueState::Offline;
+                result.reasonCode = response.status == 404 ? "none" : "unavailable";
+            }
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                activeRequestId_ = 0;
+                if (shuttingDown_ || request.generation != generation_ ||
+                    request.scopeKey != scope_.key() || cancelled_.count(request.id) != 0) {
+                    cancelled_.erase(request.id);
+                    continue;
+                }
+                revision_.fetch_add(1);
+                results_.push_back(std::move(result));
             }
             continue;
         } else if (request.kind == CatalogueRequestKind::MarkWatched ||
