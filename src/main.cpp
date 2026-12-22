@@ -772,12 +772,16 @@ int main(int argc, char** argv) {
     const std::string sourcesPath =
         stateDir.durable ? stateDir.path + "/" + media::StateWorker::kSourcesFile : std::string();
     std::unique_ptr<platform::ShellRuntime> shellRuntime;
+    // Non-owning handle kept valid across std::move(shellRuntime) into
+    // application; cleared right before application.reset() on close.
+    platform::ShellRuntime* liveShell = nullptr;
 #ifdef TARGET_WEBOS
     if (!spike.active)
         // Open the real Sources route even when no durable directory could be
         // verified: the list works for this session and the UI says so.
         shellRuntime = std::make_unique<platform::ShellRuntime>(
             std::chrono::steady_clock::now(), sourcesPath, /*enableSources=*/true);
+    liveShell = shellRuntime.get();
     if (shellRuntime) shellRuntime->setAutoLiveVersions(true);
     // Frame-owned application service (X2): owns the shell route, the one
     // command FIFO for physical and debug input, the pending-open lifecycle and
@@ -1007,11 +1011,11 @@ int main(int argc, char** argv) {
             // Server-side scrobble to Ether (POST /api/v2/watched/{id}).
             // Deduplicate per-attempt periodic retirement ticks during credits,
             // while still allowing an explicit playback-end refresh.
-            if (shellRuntime) {
+            if (liveShell) {
                 if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value()) {
                     if (attemptEtherWatchedId != sel->itemId || forceRefresh) {
                         attemptEtherWatchedId = sel->itemId;
-                        shellRuntime->reportEtherWatched(sel->itemId);
+                        liveShell->reportEtherWatched(sel->itemId);
                     }
                 }
             }
@@ -1028,9 +1032,9 @@ int main(int argc, char** argv) {
             update.observedAtMs = nowMs;
             stateWorker.checkpoint(std::move(update));
             // Real-time server-side progress scrobble (PUT /api/v2/progress/{id}).
-            if (shellRuntime && snap.positionNs >= 5'000'000'000LL) {
+            if (liveShell && snap.positionNs >= 5'000'000'000LL) {
                 if (const auto sel = media::parseDirectPlaySelector(id); sel.has_value()) {
-                    shellRuntime->reportEtherProgress(
+                    liveShell->reportEtherProgress(
                         sel->itemId,
                         static_cast<double>(snap.positionNs) / 1'000'000'000.0,
                         snap.durationNs > 0
@@ -1083,9 +1087,9 @@ int main(int argc, char** argv) {
         update.revision = progressRevision;
         update.observedAtMs = nowMs;
         stateWorker.checkpoint(std::move(update));
-        if (shellRuntime && snap.positionNs >= 5'000'000'000LL) {
+        if (liveShell && snap.positionNs >= 5'000'000'000LL) {
             if (const auto sel = media::parseDirectPlaySelector(identity); sel.has_value()) {
-                shellRuntime->reportEtherProgress(
+                liveShell->reportEtherProgress(
                     sel->itemId,
                     static_cast<double>(snap.positionNs) / 1'000'000'000.0,
                     snap.durationNs > 0
@@ -2333,6 +2337,7 @@ int main(int argc, char** argv) {
         // closed. Release application/UI handle state before the loop breaks.
         if (session) session.reset();
         ending.clear();
+        liveShell = nullptr;
         if (application) application.reset();
         shellRuntime.reset();
         library.reset();
