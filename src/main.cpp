@@ -1223,12 +1223,16 @@ int main(int argc, char** argv) {
             const player::RoutePlan terminalRoute = it->session->route();
             const player::PipelineStats terminalStats = it->session->pipelineStats();
             const bool naturalEnd = it->reason == media::SessionOutcome::NaturalEnd;
+            const bool nextEpisodeAdvance = it->status == "Next episode";
             // A teardown that did not happen must not retire the resume point.
             // During PlatformClose the last verified checkpoint was already
             // persisted before the bounded wait and only that checkpoint is
             // written (never a watched/completion write from the close path).
+            // Explicitly advancing to the next episode retires the previous
+            // episode so Continue Watching immediately advances on Ether.
             if (!closingDrain)
-                saveProgress(it->identity, it->identityStrength, terminal, naturalEnd && stopped,
+                saveProgress(it->identity, it->identityStrength, terminal,
+                             (naturalEnd || nextEpisodeAdvance) && stopped,
                              it->uri, it->sourceId,
                              stopped && it->reason != media::SessionOutcome::Failed,
                              it->displayTitle, /*forceRefresh=*/true);

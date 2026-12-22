@@ -5,17 +5,7 @@
 namespace ui {
 namespace {
 
-constexpr int kRowHeight = 56;
-
-std::string tailPreservingVersionLabel(std::string_view label, std::size_t maxChars = 160) {
-    if (label.size() <= maxChars) return std::string(label);
-    // Keep the resolution/codec prefix AND the distinguishing release suffix
-    // (e.g. "Original.mkv" vs "Redub.mkv", fixing F104).
-    const std::size_t suffix = std::min<std::size_t>(28, maxChars / 3);
-    const std::size_t prefix = maxChars - suffix - 3;
-    return std::string(label.substr(0, prefix)) + "..." +
-           std::string(label.substr(label.size() - suffix));
-}
+constexpr int kRowHeight = 76;
 
 } // namespace
 
@@ -23,14 +13,14 @@ Element VersionPicker::rowElement(int index) const {
     const VersionRow& row = rows_[index];
     Element e;
     e.id = rowIdFor(row.id);
-    e.text = tailPreservingVersionLabel(row.label, 160);
+    e.text = row.label;
     e.style.height = AxisSize{kRowHeight};
     e.style.radius = 14;
     e.style.opacity = row.available ? 215 : 185;
     e.style.borderColor = Rgb{255, 255, 255};
     e.style.borderAlpha = row.available ? 28 : 16;
     e.style.borderWidth = 1;
-    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 21);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 19, true, 3);
     if (row.available) {
         e.type = ElementType::Button;
         e.focusable = true;

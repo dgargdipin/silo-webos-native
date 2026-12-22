@@ -147,6 +147,13 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
         const auto tenth = (n % unit) * 10 / unit;
         return std::to_string(n / unit) + (tenth ? "." + std::to_string(tenth) : "");
     };
+    const std::string& releaseTitle =
+        !version.releaseName.empty() ? version.releaseName : version.fileName;
+    const auto withReleaseLine = [&releaseTitle](std::string summary) {
+        if (releaseTitle.empty()) return summary.empty() ? std::string("Ether edition") : summary;
+        if (summary.empty()) return releaseTitle;
+        return summary + "\n" + releaseTitle;
+    };
     if (!version.qualityLabel.empty()) {
         append(version.qualityLabel);
         if (version.isPack && version.qualityLabel.find("Pack") == std::string::npos)
@@ -155,8 +162,7 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
             append("Pack " + decimal(version.packSizeBytes, 1'000'000'000) + " GB");
         else if (version.isPack && version.fileSize == 0 && version.packSizeBytes >= 1'000'000)
             append("Pack " + decimal(version.packSizeBytes, 1'000'000) + " MB");
-        append(!version.releaseName.empty() ? version.releaseName : version.fileName);
-        return label;
+        return withReleaseLine(std::move(label));
     }
     append(version.resolution);
     if (version.hdr) append("HDR");
@@ -190,8 +196,7 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
     else if (version.isPack && version.packSizeBytes >= 1'000'000)
         append("Pack " + decimal(version.packSizeBytes, 1'000'000) + " MB");
     if (version.bitrateKbps > 0) append(decimal(version.bitrateKbps, 1000) + " Mbps");
-    append(!version.releaseName.empty() ? version.releaseName : version.fileName);
-    return label.empty() ? "Ether edition" : label;
+    return withReleaseLine(std::move(label));
 }
 
 // The recorder keeps a category, never a link: what kind of source this is.

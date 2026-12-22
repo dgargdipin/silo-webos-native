@@ -280,7 +280,7 @@ void DetailScreen::build(std::string_view focusId) {
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
     versions.style.gap = 10;
-    versions.style.width = AxisSize{1160};
+    versions.style.width = AxisSize{1920 - 2 * kSafeX};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
@@ -294,12 +294,12 @@ void DetailScreen::build(std::string_view focusId) {
             return VersionPicker::rowIdFor(picker_.rows()[index].id);
         };
         // Exact budget: header (36+10) + bottom status margin (76).
-        // Each version row is 56 px + 10 px gap = 66 px.
+        // Each version row is 76 px + 10 px gap = 86 px.
         int room = 1080 - kTopPadding - 46 - 76;
         for (const auto& child : root_.children)
             room -= child.style.height.px.value_or(0) + kSectionGap;
         const int count = int(picker_.rows().size());
-        const int visible = std::max(1, std::min(6, room / 66));
+        const int visible = std::max(1, std::min(5, room / 86));
         int target = canPlay ? 0 : picker_.nextSelectable(-1, 1).value_or(0);
         for (int i = 0; i < count; ++i)
             if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
