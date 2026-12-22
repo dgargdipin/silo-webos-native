@@ -969,22 +969,24 @@ int main(int argc, char** argv) {
                             const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri, const std::string& sourceId,
                             bool allowRetire, const std::string& titleOverride = {},
-                            bool forceRefresh = false) {
-        if (identity.empty() || strength == media::IdentityStrength::Unknown) return;
+                            bool forceRefresh = false, bool forceRetire = false) {
+        if (identity.empty() || (!forceRetire && strength == media::IdentityStrength::Unknown)) return;
         const std::string& id = identity;
         // A refill timeout is a failure: preserve the verified checkpoint but
         // never turn it into a watched update.
         const bool refillFailure =
-            !naturalEnd && snap.terminalReason == player::TerminalReason::RefillTimeout;
+            !naturalEnd && !forceRetire && snap.terminalReason == player::TerminalReason::RefillTimeout;
         const bool retire =
-            allowRetire && !refillFailure &&
-            platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
-                                                        naturalEnd) &&
-            (naturalEnd || (snap.hasPosition && snap.positionVerified));
+            forceRetire ||
+            (allowRetire && !refillFailure &&
+             platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
+                                                         naturalEnd) &&
+             (naturalEnd || (snap.hasPosition && snap.positionVerified)));
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
         // A weak identity may offer a resume point but never retire one: it
-        // cannot prove the viewer finished this resource.
-        if (retire && strength != media::IdentityStrength::Verified) return;
+        // cannot prove the viewer finished this resource. Explicit Next Episode
+        // advancement is an explicit viewer retirement of the previous episode.
+        if (retire && !forceRetire && strength != media::IdentityStrength::Verified) return;
         const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                std::chrono::system_clock::now().time_since_epoch())
                                .count();
@@ -1232,10 +1234,11 @@ int main(int argc, char** argv) {
             // episode so Continue Watching immediately advances on Ether.
             if (!closingDrain)
                 saveProgress(it->identity, it->identityStrength, terminal,
-                             (naturalEnd || nextEpisodeAdvance) && stopped,
+                             naturalEnd && stopped,
                              it->uri, it->sourceId,
                              stopped && it->reason != media::SessionOutcome::Failed,
-                             it->displayTitle, /*forceRefresh=*/true);
+                             it->displayTitle, /*forceRefresh=*/true,
+                             /*forceRetire=*/nextEpisodeAdvance && stopped);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,
