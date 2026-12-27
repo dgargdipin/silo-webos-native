@@ -621,13 +621,26 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
                                : (capsule ? box.h / 2 : std::min(14, box.h / 3));
         background = posed.focused ? theme::topBarFocused()
                                    : e.style.background.value_or(theme::surfaceRaised());
+        if (!posed.focused && e.style.opacity < 200) {
+            // Translucent Liquid Glass pills blend over the dark scene/scrim;
+            // pick ink against the composited effective tone instead of the raw
+            // white tint colour.
+            const float a = float(e.style.opacity) / 255.0f;
+            const Rgb base = context.background;
+            background = Rgb{
+                std::uint8_t(std::lround(background.r * a + base.r * (1.0f - a))),
+                std::uint8_t(std::lround(background.g * a + base.g * (1.0f - a))),
+                std::uint8_t(std::lround(background.b * a + base.b * (1.0f - a))),
+            };
+        }
         if (posed.focused) textColor = theme::kTextOnLight;
         const bool drawFill = (!tab || posed.focused || background != theme::topBarRest()) &&
                               (posed.focused || e.style.opacity > 0);
         if (drawFill) {
             PaintRect cmd;
             cmd.rect = box;
-            cmd.color = background;
+            cmd.color = posed.focused ? theme::topBarFocused()
+                                      : e.style.background.value_or(theme::surfaceRaised());
             cmd.alpha = posed.focused ? 255 : e.style.opacity;
             cmd.radius = radius;
             if (!posed.focused && kind == Decoration::Glass) {

@@ -1577,7 +1577,13 @@ void Application::rebuildNoticeElement() {
         ui::Insets{kNoticePadding, kNoticePadding, kNoticePadding, kNoticePadding};
     panel.style.width = ui::AxisSize{kNoticeWidth};
     panel.style.height = ui::AxisSize{panelHeight};
-    panel.style.background = ui::theme::surfaceRaised();
+    panel.style.decoration = ui::Decoration::Glass;
+    panel.style.background = ui::Rgb{24, 26, 34};
+    panel.style.opacity = 220;
+    panel.style.radius = 24;
+    panel.style.borderColor = ui::Rgb{255, 255, 255};
+    panel.style.borderAlpha = 44;
+    panel.style.borderWidth = 1;
     ui::Element text;
     text.type = ui::ElementType::Label;
     text.id = std::string(kNoticeTextId);
