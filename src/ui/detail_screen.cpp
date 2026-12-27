@@ -20,6 +20,11 @@ constexpr int kLineHeight = 32;
 constexpr int kSectionGap = 24;
 constexpr int kProgressHeight = 8;
 constexpr int kActionHeight = 64;
+constexpr int kVersionRowHeight = 76;
+constexpr int kVersionRowGap = 10;
+constexpr int kVersionRowPitch = kVersionRowHeight + kVersionRowGap;
+constexpr int kVersionViewportPadY = 8;
+constexpr std::chrono::milliseconds kVersionScrollDuration{220};
 constexpr std::string_view kVersionTitleId = "detail-versions-title";
 
 Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
@@ -82,13 +87,11 @@ std::string hmsLabel(std::int64_t positionNs) {
 
 DetailScreen::DetailScreen(DetailModel model, FrameTime now)
     : model_(std::move(model)), picker_(std::vector<VersionRow>{}) {
-    (void)now;
-    build({});
+    build({}, false, now);
     animator_.reset(focus_.focusedId());
 }
 
 void DetailScreen::refresh(DetailModel model, FrameTime now) {
-    (void)now;
     std::string keep = focus_.focusedId();
     model_ = std::move(model);
     if (model_.isSeriesView && !initialSeriesFocusDone_ && !model_.primaryEpisodeId.empty()) {
@@ -99,8 +102,39 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
             keep = std::string(kPlayId);
         }
     }
-    build(keep);
+    build(keep, false, now);
     animator_.reset(focus_.focusedId());
+}
+
+float DetailScreen::versionTrackY(FrameTime now) const {
+    if (!versionScrollActive_ || theme::reducedMotion()) return versionScrollTo_;
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - versionScrollStart_);
+    const float t = std::clamp(float(elapsed.count()) / float(kVersionScrollDuration.count()), 0.0f, 1.0f);
+    // Quintic ease-out matches FocusAnimator's settle curve for silky tvOS scrolling.
+    const float u = 1.0f - t;
+    const float eased = 1.0f - u * u * u * u * u;
+    return versionScrollFrom_ + (versionScrollTo_ - versionScrollFrom_) * eased;
+}
+
+float DetailScreen::versionScrollOffsetPx(FrameTime now) const {
+    if (!versionScrollActive_ || theme::reducedMotion()) {
+        return versionScrollTo_ + float(versionRenderStart_) * float(kVersionRowPitch);
+    }
+    return versionTrackY(now) + float(versionRenderStart_) * float(kVersionRowPitch);
+}
+
+FocusPose DetailScreen::pose(std::string_view id, FrameTime now) const {
+    FocusPose p = animator_.pose(id, now);
+    if (id.rfind(VersionPicker::kRowPrefix, 0) == 0) {
+        // Wide full-width list rows should highlight with a restrained micro-scale
+        // and soft shadow (not the 1.08x poster zoom that blows out horizontal
+        // margins and overlaps neighboring rows), plus smooth vertical scroll.
+        p.scale = 1.0f + (p.scale - 1.0f) * 0.125f;
+        p.liftPx = 0.0f;
+        p.shadowOffsetPx *= 0.35f;
+        p.offsetY = versionScrollOffsetPx(now);
+    }
+    return p;
 }
 
 std::optional<std::int64_t> DetailScreen::checkpointPosition() const {
@@ -128,6 +162,10 @@ std::string DetailScreen::resumeButtonText() const {
 }
 
 void DetailScreen::build(std::string_view focusId) {
+    build(focusId, false, FrameTime{});
+}
+
+void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime now) {
     if (model_.isSeriesView) {
         buildSeriesView(focusId);
         return;
@@ -299,30 +337,63 @@ void DetailScreen::build(std::string_view focusId) {
         for (const auto& child : root_.children)
             room -= child.style.height.px.value_or(0) + kSectionGap;
         const int count = int(picker_.rows().size());
-        const int visible = std::max(1, std::min(5, room / 86));
+        const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
         int target = canPlay ? 0 : picker_.nextSelectable(-1, 1).value_or(0);
         for (int i = 0; i < count; ++i)
             if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
+        const int oldStart = std::clamp(versionStart_, 0, std::max(0, count - visible));
+        const float curRow0Y = animateScroll ? versionTrackY(now) : -float(oldStart * kVersionRowPitch);
         versionStart_ = std::clamp(versionStart_, std::max(0, target - visible + 1), target);
         versionStart_ = std::min(versionStart_, std::max(0, count - visible));
+        const float targetRow0Y = -float(versionStart_ * kVersionRowPitch);
+        if (animateScroll && !theme::reducedMotion() && std::abs(targetRow0Y - curRow0Y) > 0.5f) {
+            versionScrollFrom_ = curRow0Y;
+            versionScrollTo_ = targetRow0Y;
+            versionScrollStart_ = now;
+            versionScrollActive_ = true;
+        } else {
+            versionScrollFrom_ = targetRow0Y;
+            versionScrollTo_ = targetRow0Y;
+            versionScrollActive_ = false;
+        }
+        int renderStart = versionStart_;
+        int renderEnd = std::min(count, versionStart_ + visible);
+        if (versionScrollActive_) {
+            const float minY = std::min(versionScrollFrom_, versionScrollTo_);
+            const float maxY = std::max(versionScrollFrom_, versionScrollTo_);
+            renderStart = std::clamp(int(std::floor(-maxY / float(kVersionRowPitch))), 0, count - 1);
+            renderEnd = std::clamp(
+                int(std::ceil((-minY + float(visible * kVersionRowPitch)) / float(kVersionRowPitch))),
+                renderStart + 1, count);
+        }
+        versionRenderStart_ = renderStart;
         if (count > visible)
             versions.children.front().text += "   " + std::to_string(versionStart_ + 1) +
                 "\xE2\x80\x93" + std::to_string(std::min(count, versionStart_ + visible)) +
                 " of " + std::to_string(count);
-        for (int i = versionStart_; i < std::min(count, versionStart_ + visible); ++i) {
+        Element viewport;
+        viewport.id = "detail-versions-viewport";
+        viewport.style.flow = Flow::Column;
+        viewport.style.gap = kVersionRowGap;
+        viewport.style.padding = Insets{0, kVersionViewportPadY, 0, kVersionViewportPadY};
+        viewport.style.height = AxisSize{visible * kVersionRowPitch - kVersionRowGap + 2 * kVersionViewportPadY};
+        viewport.style.clipChildren = true;
+        for (int i = renderStart; i < renderEnd; ++i) {
             const std::string id = stableRowId(i);
+            const bool inLogicalWindow = i >= versionStart_ && i < versionStart_ + visible;
             if (picker_.rows()[i].available) {
-                graph_.landingOrder.push_back(id);
-                versions.children.push_back(picker_.rowElement(i));
+                if (inLogicalWindow) graph_.landingOrder.push_back(id);
+                viewport.children.push_back(picker_.rowElement(i));
                 const std::optional<int> up = picker_.nextSelectable(i, -1);
                 const std::optional<int> down = picker_.nextSelectable(i, 1);
                 graph_.neighbors[id] = Neighbors{
                     up ? stableRowId(*up) : std::string(),
                     down ? stableRowId(*down) : std::string(), {}, {}};
             } else {
-                versions.children.push_back(picker_.rowElement(i));
+                viewport.children.push_back(picker_.rowElement(i));
             }
         }
+        versions.children.push_back(std::move(viewport));
     }
     root_.children.push_back(std::move(versions));
     Element statusLabel = label("detail-status", status_, 20, TextRole::Caption);
@@ -945,7 +1016,7 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                                     : direction == Direction::Left  ? link->second.left
                                                                     : link->second.right;
                 if (!target.empty() && !findElement(root_, target)) {
-                    build(target);
+                    build(target, !model_.isSeriesView, now);
                     animator_.retarget(focus_.focusedId(), now);
                     if (model_.isSeriesView &&
                         focus_.focusedId().rfind("detail-season:", 0) == 0) {
@@ -963,6 +1034,30 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             }
             if (!focus_.move(root_, graph_, direction)) return {};
             animator_.retarget(focus_.focusedId(), now);
+            if (!model_.isSeriesView &&
+                focus_.focusedId().rfind(VersionPicker::kRowPrefix, 0) == 0) {
+                const int count = int(picker_.rows().size());
+                int idx = -1;
+                for (int i = 0; i < count; ++i) {
+                    if (VersionPicker::rowIdFor(picker_.rows()[i].id) == focus_.focusedId()) {
+                        idx = i;
+                        break;
+                    }
+                }
+                const int room = [&] {
+                    int r = 1080 - kTopPadding - 46 - 76;
+                    for (const auto& child : root_.children) {
+                        if (child.id == "detail-versions" || child.id == "detail-status") continue;
+                        r -= child.style.height.px.value_or(0) + kSectionGap;
+                    }
+                    return r;
+                }();
+                const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
+                if (idx >= 0 && (idx < versionStart_ || idx >= versionStart_ + visible)) {
+                    build(focus_.focusedId(), true, now);
+                    animator_.retarget(focus_.focusedId(), now);
+                }
+            }
             if (model_.isSeriesView) {
                 updateEpisodeSpotlight();
                 if (focus_.focusedId().rfind("detail-season:", 0) == 0) {

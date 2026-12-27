@@ -38,6 +38,7 @@ struct FocusPose {
     float scale = 1.0f;
     float liftPx = 0.0f;
     float shadowOffsetPx = 0.0f;
+    float offsetY = 0.0f;
 };
 
 // Eased focus transform, 220 ms Apple TV-style spring settle. Poses are sampled

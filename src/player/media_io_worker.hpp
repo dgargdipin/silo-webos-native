@@ -65,11 +65,12 @@ public:
         // than stalling the read loop that also feeds video and audio.
         size_t subtitleCapacity = 64;
         size_t subtitleMaxBytes = 4u * 1024u * 1024u;
-        // The rolling window of cues the read loop has seen, replayed to every
-        // selection (see the class comment). Cues are tiny, so this covers the
-        // read-ahead window of a whole episode; beyond it the oldest cue is
-        // dropped, never a block.
-        size_t subtitleBacklogCapacity = 512;
+        // Per-track rolling window of cues the read loop has seen, replayed to
+        // every selection so unselected PGS/text tracks in multi-track MKVs
+        // cannot evict the selected track's packets.
+        size_t subtitleBacklogCapacity = 64;
+        size_t subtitleBacklogPerTrackMaxBytes = 1u * 1024u * 1024u;
+        size_t subtitleBacklogTotalMaxBytes = 6u * 1024u * 1024u;
         // Host fixtures are well-formed, so the conversion failure path cannot
         // be produced from them. Set only by the test that pins "a failed
         // conversion is Failed, never a pass-through".

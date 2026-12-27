@@ -3726,13 +3726,15 @@ void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSourc
                    (std::uint64_t(std::uint32_t(s.text.letterSpacingPx)) << 32));
     hashOptRgb(h, s.text.color);
     const ui::FocusPose pose = poseFor(e.id);
-    std::uint32_t bits[3]{};
+    std::uint32_t bits[4]{};
     std::memcpy(&bits[0], &pose.scale, sizeof(float));
     std::memcpy(&bits[1], &pose.liftPx, sizeof(float));
     std::memcpy(&bits[2], &pose.shadowOffsetPx, sizeof(float));
+    std::memcpy(&bits[3], &pose.offsetY, sizeof(float));
     hashMix(h, bits[0]);
     hashMix(h, bits[1]);
     hashMix(h, bits[2]);
+    hashMix(h, bits[3]);
     hashMix(h, e.children.size());
     for (const ui::Element& child : e.children) hashElementTree(h, child, poseFor);
 }

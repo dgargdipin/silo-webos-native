@@ -111,7 +111,7 @@ public:
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
-    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+    FocusPose pose(std::string_view id, FrameTime now) const;
 
     struct Result {
         enum class Kind { None, Play, Back, StartOver, SelectSeason };
@@ -129,6 +129,9 @@ public:
 
 private:
     void build(std::string_view focusId);
+    void build(std::string_view focusId, bool animateScroll, FrameTime now);
+    float versionTrackY(FrameTime now) const;
+    float versionScrollOffsetPx(FrameTime now) const;
     void buildSeriesView(std::string_view focusId);
     void updateEpisodeSpotlight();
     const DetailVersion* versionFor(std::string_view versionId) const;
@@ -141,6 +144,11 @@ private:
     VersionPicker picker_;
     std::string status_;
     int versionStart_ = 0;
+    int versionRenderStart_ = 0;
+    float versionScrollFrom_ = 0.0f;
+    float versionScrollTo_ = 0.0f;
+    FrameTime versionScrollStart_{};
+    bool versionScrollActive_ = false;
     int seasonOffset_ = 0;
     int episodeOffset_ = 0;
     bool initialSeriesFocusDone_ = false;

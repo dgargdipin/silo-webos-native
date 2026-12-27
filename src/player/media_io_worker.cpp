@@ -10,6 +10,7 @@
 #include <optional>
 #include <stop_token>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -551,6 +552,7 @@ struct MediaIoWorker::Impl {
         subtitleBytes = 0;
         subtitleBacklog.clear();
         subtitleBacklogBytes = 0;
+        subtitleBacklogCount = 0;
     }
 
     // A selection advances the identity and replays the window: the read loop is
@@ -568,19 +570,18 @@ struct MediaIoWorker::Impl {
         subtitleLane.clear();
         subtitleBytes = 0;
         if (!replay) {
-            subtitleStaleDropped += subtitleBacklog.size();
+            subtitleStaleDropped += subtitleBacklogCount;
             subtitleBacklog.clear();
             subtitleBacklogBytes = 0;
+            subtitleBacklogCount = 0;
             return;
         }
-        // Read order is presentation order here, so the lane receives the window
-        // as it was read. The window is the rolling cue history, so it is
-        // replayed whole (a later selection of the same track rebuilds the same
-        // history): it already respects the lane's byte bound, and dropping its
-        // oldest cue instead would discard the cue on screen.
-        for (const RetainedSubtitle& retained : subtitleBacklog) {
-            if (retained.streamIndex != streamIndex) continue;
-            enqueueSubtitle(Packet(retained.packet));
+        // Read order is presentation order here, so the lane receives only this
+        // track's retained window without letting other tracks evict it.
+        const auto it = subtitleBacklog.find(streamIndex);
+        if (it == subtitleBacklog.end()) return;
+        for (const Packet& retained : it->second.packets) {
+            enqueueSubtitle(Packet(retained));
         }
     }
 
@@ -618,25 +619,57 @@ struct MediaIoWorker::Impl {
         enqueueSubtitle(std::move(packet));
     }
 
-    // The window of cues the read loop has seen, whether or not their track is
-    // extracted: a selection replays it, so it is the rolling history an overlay
-    // can be rebuilt from. Bounded, and never blocking.
+    // Per-track rolling window of cues the read loop has seen, whether or not
+    // their track is currently selected. Keeping separate queues prevents a
+    // noisy PGS track or 20+ language tracks from evicting the chosen track.
     void retainSubtitle(const Packet& packet) {
         std::lock_guard<std::mutex> lock(subtitleMutex);
         const size_t bytes = packet.size();
-        if (bytes > cfg.subtitleMaxBytes) {
+        if (bytes > cfg.subtitleBacklogPerTrackMaxBytes || bytes > cfg.subtitleMaxBytes) {
             ++subtitleBacklogDropped;
             return;
         }
-        while (!subtitleBacklog.empty() &&
-               (subtitleBacklog.size() >= cfg.subtitleBacklogCapacity ||
-                subtitleBacklogBytes + bytes > cfg.subtitleMaxBytes)) {
-            subtitleBacklogBytes -= subtitleBacklog.front().packet.size();
-            subtitleBacklog.pop_front();
+        auto& track = subtitleBacklog[packet.streamIndex];
+        while (!track.packets.empty() &&
+               (track.packets.size() >= cfg.subtitleBacklogCapacity ||
+                track.bytes + bytes > cfg.subtitleBacklogPerTrackMaxBytes)) {
+            const size_t drop = track.packets.front().size();
+            track.bytes -= drop;
+            subtitleBacklogBytes -= drop;
+            --subtitleBacklogCount;
+            track.packets.pop_front();
             ++subtitleBacklogDropped;
         }
+        // Enforce a global byte cap by trimming the largest unselected track
+        // first so the currently selected track stays intact whenever possible.
+        while (subtitleBacklogBytes + bytes > cfg.subtitleBacklogTotalMaxBytes) {
+            int victim = -1;
+            size_t victimBytes = 0;
+            for (const auto& [idx, entry] : subtitleBacklog) {
+                if (entry.packets.empty()) continue;
+                if (idx == subtitleStream) continue;
+                if (entry.bytes > victimBytes) {
+                    victim = idx;
+                    victimBytes = entry.bytes;
+                }
+            }
+            if (victim < 0 && !track.packets.empty()) {
+                victim = packet.streamIndex;
+            }
+            if (victim < 0) break;
+            auto& v = subtitleBacklog[victim];
+            if (v.packets.empty()) break;
+            const size_t drop = v.packets.front().size();
+            v.bytes -= drop;
+            subtitleBacklogBytes -= drop;
+            --subtitleBacklogCount;
+            v.packets.pop_front();
+            ++subtitleBacklogDropped;
+        }
+        track.bytes += bytes;
         subtitleBacklogBytes += bytes;
-        subtitleBacklog.push_back(RetainedSubtitle{packet.streamIndex, packet});
+        ++subtitleBacklogCount;
+        track.packets.push_back(packet);
     }
 
     bool isSelected(const Packet& packet) const {
@@ -854,11 +887,12 @@ struct MediaIoWorker::Impl {
             std::lock_guard<std::mutex> lock(subtitleMutex);
             if (subtitleKey.session == key.session) {
                 subtitleEndOfInput = true;
-                subtitleStaleDropped += subtitleLane.size() + subtitleBacklog.size();
+                subtitleStaleDropped += subtitleLane.size() + subtitleBacklogCount;
                 subtitleLane.clear();
                 subtitleBytes = 0;
                 subtitleBacklog.clear();
                 subtitleBacklogBytes = 0;
+                subtitleBacklogCount = 0;
             }
         }
         IoEvent event;
@@ -913,11 +947,9 @@ struct MediaIoWorker::Impl {
     // consumer, always under its own mutex so neither waits for the other.
     // `streams` is the probed inventory the caller-side admission reads.
     std::vector<StreamInfo> streams;
-    // A subtitle packet the demuxer read, with the stream it belongs to: the
-    // window a selection is rebuilt from. Bounded, and never a block.
-    struct RetainedSubtitle {
-        int streamIndex = -1;
-        Packet packet;
+    struct TrackBacklog {
+        std::deque<Packet> packets;
+        size_t bytes = 0;
     };
     mutable std::mutex subtitleMutex;
     SubtitleKey subtitleKey;
@@ -930,8 +962,9 @@ struct MediaIoWorker::Impl {
     uint64_t subtitleStaleDropped = 0;
     uint64_t subtitleBacklogDropped = 0;
     size_t subtitleBacklogBytes = 0;
+    size_t subtitleBacklogCount = 0;
     std::deque<IoSubtitlePacket> subtitleLane;
-    std::deque<RetainedSubtitle> subtitleBacklog;
+    std::unordered_map<int, TrackBacklog> subtitleBacklog;
     std::atomic<uint64_t> packetsRead{0};
     std::atomic<uint64_t> packetsPushed{0};
     std::atomic<uint64_t> packetsFiltered{0};
@@ -1076,11 +1109,12 @@ void MediaIoWorker::cancel(AttemptKey key) noexcept {
         std::lock_guard<std::mutex> lock(impl_->subtitleMutex);
         if (impl_->subtitleKey.session == key.session) {
             impl_->subtitleStaleDropped +=
-                impl_->subtitleLane.size() + impl_->subtitleBacklog.size();
+                impl_->subtitleLane.size() + impl_->subtitleBacklogCount;
             impl_->subtitleLane.clear();
             impl_->subtitleBytes = 0;
             impl_->subtitleBacklog.clear();
             impl_->subtitleBacklogBytes = 0;
+            impl_->subtitleBacklogCount = 0;
         }
     }
     impl_->handoff.cancel(key);

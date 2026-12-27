@@ -44,7 +44,7 @@ PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& 
     r.w = (int)std::lround(r.w * pose.scale);
     r.h = (int)std::lround(r.h * pose.scale);
     r.x = cx - r.w / 2;
-    r.y = cy - r.h / 2 - (int)std::lround(pose.liftPx);
+    r.y = cy - r.h / 2 - (int)std::lround(pose.liftPx) + (int)std::lround(pose.offsetY);
     const int shadow = (int)std::lround(pose.shadowOffsetPx);
     PosedBox box;
     box.box = r;
@@ -532,13 +532,16 @@ void FramePainter::beginFrame() {
 
 void FramePainter::appendNode(const Element& e, const PaintContext& context, Rect inheritedClip,
                               Rgb inheritedBackground, Rgb inheritedText) {
-    if (!e.visible) return;
-    const Rect clip = intersect(e.clip, inheritedClip);
-    if (clip.w <= 0 || clip.h <= 0) return;
     const PoseSource neutral = [](std::string_view) { return FocusPose{}; };
     const PoseSource& poseFor = context.pose != nullptr ? *context.pose : neutral;
+    if (!e.style.visible) return;
+    const float nodeOffsetY = poseFor(e.id).offsetY;
+    if (!e.visible && nodeOffsetY == 0.0f) return;
+    const Rect clip = intersect(e.clip, inheritedClip);
+    if (clip.w <= 0 || clip.h <= 0) return;
 
     Rect box = e.rect;
+    if (nodeOffsetY != 0.0f) box.y += (int)std::lround(nodeOffsetY);
     Rgb background = inheritedBackground;
     Rgb textColor = inheritedText;
     const auto kind = e.style.decoration;

@@ -1232,6 +1232,8 @@ void Surface::drawSubtitleQuad() {
     if (!present || ow <= 0 || oh <= 0 || !program_) return;
     if (!subtitleTexture_) glGenTextures(1, &subtitleTexture_);
     if (!subtitleTexture_) return;
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_DEPTH_TEST);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, subtitleTexture_);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -1241,6 +1243,7 @@ void Surface::drawSubtitleQuad() {
     // The upload precedes the draw: the first frame of a new identity must
     // never be drawn from the texture the previous one left behind.
     if (upload) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, ow, oh, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
         std::lock_guard<std::mutex> lock(subtitleMutex_);
         subtitleUploadedKey_ = key;
@@ -1252,6 +1255,13 @@ void Surface::drawSubtitleQuad() {
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
+    static unsigned cachedProgram = 0;
+    static GLint cachedTexLoc = -1;
+    if (cachedProgram != program_) {
+        cachedProgram = program_;
+        cachedTexLoc = glGetUniformLocation(program_, "tex");
+    }
+    if (cachedTexLoc >= 0) glUniform1i(cachedTexLoc, 0);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, verts);
@@ -1259,6 +1269,13 @@ void Surface::drawSubtitleQuad() {
     glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
+    if (const GLenum err = glGetError(); err != GL_NO_ERROR) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr, "silo-surface: subtitle quad GL error 0x%x\n", unsigned(err));
+        }
+    }
 }
 
 bool Surface::captureFramePNG(std::string& pngOut) {
