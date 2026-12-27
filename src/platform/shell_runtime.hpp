@@ -325,6 +325,8 @@ public:
     // Platform keyboard (LG IME) BackSpace / Search-submit / Voice-panel hooks.
     bool eraseSearchBackward();
     void submitSearchFromIme();
+    void onImePanelHidden();
+    void setNativeImeAvailable(bool available);
     std::string searchQuery() const;
     void setSearchStatus(const std::string& text);
     void setVoiceInputHandler(std::function<void()> handler);
@@ -702,6 +704,8 @@ private:
     std::atomic<std::uint64_t> routeGeneration_{1};
     std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> playerInput_;
     std::function<void()> voiceInputHandler_;
+    bool nativeImeAvailable_ = false;
+    bool imePanelRequested_ = false;
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
     const ui::TextEngine* textEngine_ = nullptr;

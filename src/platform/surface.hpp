@@ -117,10 +117,13 @@ public:
     // virtual keyboard and Magic Remote voice dictation into Search.
     void setImeHandlers(std::function<void(std::string)> onCommit,
                         std::function<void()> onBackspace,
-                        std::function<void()> onSubmit);
+                        std::function<void()> onSubmit,
+                        std::function<void()> onPanelHidden = nullptr);
     void syncImeState(bool active, bool showPanel, const std::string& currentText = {});
     bool showImePanel(const std::string& currentText = {});
+    void deactivateIme();
     bool imeAvailable() const { return textModel_ != nullptr; }
+    bool imePanelVisible() const { return imePanelVisible_; }
     void onImeCommit(const char* text);
     void onImeDeleteSurrounding(int32_t index, uint32_t length);
     void onImeKeysym(uint32_t sym, uint32_t state);
@@ -233,6 +236,7 @@ private:
     std::function<void(std::string)> imeCommitHandler_;
     std::function<void()> imeBackspaceHandler_;
     std::function<void()> imeSubmitHandler_;
+    std::function<void()> imePanelHiddenHandler_;
     mutable std::mutex handlerMutex_;
     std::function<void()> closeHandler_;
     std::function<void()> fatalDisplayHandler_;

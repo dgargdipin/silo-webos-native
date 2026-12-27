@@ -1392,6 +1392,11 @@ bool ShellRuntime::handleRootChromeKey(ui::RemoteKey key, ui::FrameTime now) {
                 searchReturnBarFocusId_ = id;
                 refreshSearch();
                 enterRoute("search");
+                if (nativeImeAvailable_ && searchScreen_ && searchScreen_->query().empty() &&
+                    voiceInputHandler_) {
+                    imePanelRequested_ = true;
+                    voiceInputHandler_();
+                }
             } else if (id == ui::kTopBarHomeId) {
                 if (route_ != "home") {
                     enterRoute("home");
@@ -1479,11 +1484,13 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
     if (catalogue_) {
         std::set<std::string> seenEther;
         auto addEther = [&](const std::string& contentId, const std::string& title, int year,
-                            const std::string& type, int season = 0, int episode = 0) {
+                            const std::string& type, int season = 0, int episode = 0,
+                            const std::string& posterUrl = {}) {
             if (contentId.empty() || !seenEther.insert(contentId).second) return;
             ui::SearchItem item;
             item.key = "ether:" + contentId;
             item.title = title.empty() ? contentId : title;
+            item.posterUrl = posterUrl;
             item.detail = std::string(ui::strings::kRemoteScope);
             if (year > 0) item.detail += " - " + std::to_string(year);
             if (!type.empty()) item.detail += " - " + type;
@@ -1491,6 +1498,17 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                 item.detail += " - S" + std::to_string(season) + " E" + std::to_string(episode);
             else if (episode > 0)
                 item.detail += " - E" + std::to_string(episode);
+            if (year > 0) item.subtitle = std::to_string(year);
+            if (!type.empty()) {
+                std::string t = type;
+                t[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(t[0])));
+                if (!item.subtitle.empty()) item.subtitle += " \xC2\xB7 ";
+                item.subtitle += t;
+            }
+            if (season > 0 && episode > 0) {
+                if (!item.subtitle.empty()) item.subtitle += " \xC2\xB7 ";
+                item.subtitle += "S" + std::to_string(season) + " E" + std::to_string(episode);
+            }
             items.push_back(std::move(item));
         };
         if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
@@ -1500,6 +1518,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                     std::string title = card.title;
                     int year = card.year;
                     std::string type = card.type;
+                    std::string poster = card.posterUrl;
                     if (const std::optional<ether::ItemDetail> detail =
                             catalogue_->cachedDetail(card.contentId)) {
                         if (!detail->title.empty()) title = detail->title;
@@ -1507,7 +1526,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                         if (!detail->type.empty()) type = detail->type;
                     }
                     addEther(card.contentId, title, year, type, card.seasonNumber,
-                             card.episodeNumber);
+                             card.episodeNumber, poster);
                 }
             }
         }
@@ -1524,7 +1543,8 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                 !item.playContentId.empty() ? item.playContentId : item.contentId;
             if (id.empty()) continue;
             etherEpisodeMeta_[id] = item;
-            addEther(id, item.title, item.year, item.type, item.seasonNumber, item.episodeNumber);
+            addEther(id, item.title, item.year, item.type, item.seasonNumber, item.episodeNumber,
+                     item.posterUrl);
         }
     }
     return items;
@@ -1566,6 +1586,11 @@ bool ShellRuntime::openSearch() {
     searchReturnBarFocusId_ = searchReturnViaBar_ ? topBarFocusId_ : std::string();
     refreshSearch();
     enterRoute("search");
+    if (nativeImeAvailable_ && searchScreen_ && searchScreen_->query().empty() &&
+        voiceInputHandler_) {
+        imePanelRequested_ = true;
+        voiceInputHandler_();
+    }
     return true;
 }
 
@@ -1679,9 +1704,21 @@ bool ShellRuntime::eraseSearchBackward() {
 }
 
 void ShellRuntime::submitSearchFromIme() {
+    imePanelRequested_ = false;
     if (!searchScreen_ || route_ != "search") return;
     syncEtherSearch();
     searchScreen_->focusResults();
+}
+
+void ShellRuntime::onImePanelHidden() {
+    imePanelRequested_ = false;
+    if (!searchScreen_ || route_ != "search") return;
+    searchScreen_->focusResults();
+}
+
+void ShellRuntime::setNativeImeAvailable(bool available) {
+    nativeImeAvailable_ = available;
+    if (searchScreen_) searchScreen_->setNativeImeMode(available);
 }
 
 std::string ShellRuntime::searchQuery() const {
@@ -2659,6 +2696,13 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
                                 : (std::to_string(etherSearchResults_.size()) +
                                    (etherSearchResults_.size() == 1 ? " Ether match"
                                                                     : " Ether matches")));
+                        if (nativeImeAvailable_ && !imePanelRequested_ &&
+                            !etherSearchResults_.empty() &&
+                            (searchScreen_->focusedId() == std::string(ui::SearchScreen::kInputKeyId) ||
+                             searchScreen_->focusedId() == std::string(ui::SearchScreen::kVoiceKeyId))) {
+                            searchScreen_->refresh(searchItems(), now);
+                            searchScreen_->focusResults();
+                        }
                     }
                 } else {
                     etherSearchResults_.clear();
@@ -4551,6 +4595,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         invalidateChrome();
                         break;
                     case ui::SearchScreen::Result::Kind::VoiceInput:
+                        imePanelRequested_ = true;
                         if (voiceInputHandler_) voiceInputHandler_();
                         break;
                     case ui::SearchScreen::Result::Kind::None:

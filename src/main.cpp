@@ -2173,8 +2173,13 @@ int main(int argc, char** argv) {
             [liveShell, &callbacksFenced]() {
                 if (callbacksFenced.load() || !liveShell) return;
                 liveShell->submitSearchFromIme();
+            },
+            [liveShell, &callbacksFenced]() {
+                if (callbacksFenced.load() || !liveShell) return;
+                liveShell->onImePanelHidden();
             });
         if (liveShell) {
+            liveShell->setNativeImeAvailable(surface.imeAvailable());
             liveShell->setVoiceInputHandler([&surface, liveShell]() {
                 if (!surface.showImePanel(liveShell->searchQuery())) {
                     liveShell->setSearchStatus("Voice / TV keyboard unavailable on this firmware");
@@ -3656,13 +3661,12 @@ int main(int argc, char** argv) {
             scene = platform::FrameScene::Spike;
         } else if (application) {
             const debugapi::State& st = application->snapshot().state;
-            static bool imeRouteActive = false;
-            const bool wantIme = (st.route == "search" && !application->snapshot().playerOwnsSurface);
-            if (wantIme != imeRouteActive) {
-                imeRouteActive = wantIme;
-                surface.syncImeState(wantIme, false,
-                                     wantIme && liveShell ? liveShell->searchQuery() : std::string{});
+            static bool wasInSearch = false;
+            const bool inSearch = (st.route == "search" && !application->snapshot().playerOwnsSurface);
+            if (wasInSearch && !inSearch) {
+                surface.deactivateIme();
             }
+            wasInSearch = inSearch;
             if (st.route == "home") {
                 scene = st.rails.empty() ? platform::FrameScene::EmptyHome
                                          : platform::FrameScene::Rail;

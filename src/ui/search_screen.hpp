@@ -19,7 +19,9 @@ namespace ui {
 struct SearchItem {
     std::string key;
     std::string title;
-    std::string detail; // source/version/unavailable distinction when known
+    std::string detail;    // source/version/unavailable distinction when known
+    std::string subtitle;  // compact card caption (e.g. "2025 · Movie")
+    std::string posterUrl; // artwork URL for poster-grid cards
 };
 
 // Search route: a compact D-pad keyboard on the left and up to a screenful of
@@ -29,6 +31,7 @@ struct SearchItem {
 // refresh while their item survives.
 class SearchScreen {
 public:
+    static constexpr std::string_view kInputKeyId = "search-input";
     static constexpr std::string_view kSpaceKeyId = "search-key-space";
     static constexpr std::string_view kBackspaceKeyId = "search-key-backspace";
     static constexpr std::string_view kClearKeyId = "search-clear";
@@ -37,6 +40,8 @@ public:
     static constexpr std::string_view kClearHistoryId = "search-clear-history";
     static constexpr std::string_view kResultsListId = "search-results-list";
     static constexpr int kVisibleResults = 8;
+    static constexpr int kGridCols = 6;
+    static constexpr int kGridVisibleRows = 2;
     static constexpr std::size_t kMaxRecent = 8;
 
     struct Result {
@@ -45,7 +50,10 @@ public:
         std::string key; // SearchItem key, set only on Open
     };
 
-    explicit SearchScreen(std::vector<SearchItem> items = {}, FrameTime now = {});
+    explicit SearchScreen(std::vector<SearchItem> items = {}, FrameTime now = {},
+                          bool nativeImeMode = false);
+    void setNativeImeMode(bool on);
+    bool nativeImeMode() const { return nativeImeMode_; }
     // Replaces the searchable index while keeping the focused element when it
     // survives; a focused removed result moves to its nearest neighbour.
     void refresh(std::vector<SearchItem> items, FrameTime now);
@@ -87,6 +95,7 @@ private:
     void indexing(std::vector<SearchItem> items);
     void recomputeMatches();
     void rebuild(const std::string& preferredFocus);
+    void rebuildNativeIme(const std::string& preferredFocus);
     void rememberQuery(const std::string& query);
     FocusSnapshot snapshotFocus() const;
     int matchPositionForSlot(int slot) const;
@@ -103,6 +112,7 @@ private:
     std::vector<std::string> recent_;
     std::string error_;
     std::string status_;
+    bool nativeImeMode_ = false;
 
     Element root_;
     FocusGraph graph_;

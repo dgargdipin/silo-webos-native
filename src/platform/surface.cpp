@@ -350,11 +350,29 @@ void Surface::setCloseHandler(std::function<void()> handler) {
 
 void Surface::setImeHandlers(std::function<void(std::string)> onCommit,
                              std::function<void()> onBackspace,
-                             std::function<void()> onSubmit) {
+                             std::function<void()> onSubmit,
+                             std::function<void()> onPanelHidden) {
     std::lock_guard<std::mutex> lock(keyMutex_);
     imeCommitHandler_ = std::move(onCommit);
     imeBackspaceHandler_ = std::move(onBackspace);
     imeSubmitHandler_ = std::move(onSubmit);
+    imePanelHiddenHandler_ = std::move(onPanelHidden);
+}
+
+void Surface::deactivateIme() {
+    if (closed_ || !textModel_ || !display_) return;
+    if (!imeActive_ && !imePanelVisible_) return;
+    auto* tm = static_cast<wl_proxy*>(textModel_);
+    auto* disp = (wl_display*)display_;
+    const TextModelOps& ops = textModelOps();
+    if (ops.hideInputPanel >= 0)
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.hideInputPanel));
+    if (imeSeat_ && ops.deactivate >= 0)
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
+    imeActive_ = false;
+    imePanelVisible_ = false;
+    imeSeat_ = nullptr;
+    wl_display_flush(disp);
 }
 
 void Surface::syncImeState(bool active, bool showPanel, const std::string& currentText) {
@@ -363,16 +381,7 @@ void Surface::syncImeState(bool active, bool showPanel, const std::string& curre
     auto* disp = (wl_display*)display_;
     const TextModelOps& ops = textModelOps();
     if (!active) {
-        if (imeActive_ || imePanelVisible_) {
-            if (ops.hideInputPanel >= 0)
-                wl_proxy_marshal(tm, static_cast<uint32_t>(ops.hideInputPanel));
-            if (imeSeat_ && ops.deactivate >= 0)
-                wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
-            imeActive_ = false;
-            imePanelVisible_ = false;
-            imeSeat_ = nullptr;
-            wl_display_flush(disp);
-        }
+        deactivateIme();
         return;
     }
     if (ops.activate < 0) return;
@@ -448,13 +457,9 @@ void Surface::onImeCommit(const char* text) {
         onSubmit = imeSubmitHandler_;
     }
     if (!cleaned.empty() && onCommit) onCommit(std::move(cleaned));
-    if (sawNewline && onSubmit) {
-        if (textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
-            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
-                             static_cast<uint32_t>(textModelOps().hideInputPanel));
-            wl_display_flush((wl_display*)display_);
-        }
-        onSubmit();
+    if (sawNewline) {
+        deactivateIme();
+        if (onSubmit) onSubmit();
     }
 }
 
@@ -478,11 +483,7 @@ void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
         }
         if (onBackspace) onBackspace();
     } else if (sym == 0xff0du || sym == 0xff8du) { // XKB_KEY_Return / KP_Enter
-        if (textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
-            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
-                             static_cast<uint32_t>(textModelOps().hideInputPanel));
-            wl_display_flush((wl_display*)display_);
-        }
+        deactivateIme();
         std::function<void()> onSubmit;
         {
             std::lock_guard<std::mutex> lock(keyMutex_);
@@ -493,8 +494,24 @@ void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
 }
 
 void Surface::onImePanelState(uint32_t state) {
-    imePanelVisible_ = (state != 0);
-    std::fprintf(stderr, "silo-surface: ime input_panel_state=%u\n", state);
+    const bool wasVisible = imePanelVisible_;
+    std::fprintf(stderr, "silo-surface: ime input_panel_state=%u (was=%d active=%d)\n",
+                 state, int(wasVisible), int(imeActive_));
+    if (state != 0) {
+        imePanelVisible_ = true;
+        return;
+    }
+    // Panel dismissed (Done / Search / Back / Voice finished): deactivate
+    // text_model immediately so webOS stops intercepting D-pad and Enter keys.
+    deactivateIme();
+    if (wasVisible) {
+        std::function<void()> onHidden;
+        {
+            std::lock_guard<std::mutex> lock(keyMutex_);
+            onHidden = imePanelHiddenHandler_;
+        }
+        if (onHidden) onHidden();
+    }
 }
 
 void Surface::setFatalDisplayHandler(std::function<void()> handler) {
@@ -1289,6 +1306,7 @@ std::vector<uint32_t> Surface::recentRawCodes() const {
 }
 
 void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId) {
+    if (imeActive_ && !imePanelVisible_) deactivateIme();
     rawKeyEvents_++;
     {
         std::lock_guard<std::mutex> lock(codeMutex_);
