@@ -33,13 +33,14 @@ public:
     static constexpr std::string_view kBackspaceKeyId = "search-key-backspace";
     static constexpr std::string_view kClearKeyId = "search-clear";
     static constexpr std::string_view kResultsKeyId = "search-results";
+    static constexpr std::string_view kVoiceKeyId = "search-voice";
     static constexpr std::string_view kClearHistoryId = "search-clear-history";
     static constexpr std::string_view kResultsListId = "search-results-list";
     static constexpr int kVisibleResults = 8;
     static constexpr std::size_t kMaxRecent = 8;
 
     struct Result {
-        enum class Kind { None, Open, Back };
+        enum class Kind { None, Open, Back, VoiceInput };
         Kind kind = Kind::None;
         std::string key; // SearchItem key, set only on Open
     };
@@ -63,6 +64,9 @@ public:
     // is inserted intact; invalid or oversized text is refused with a visible
     // error and the query is unchanged.
     bool commitText(std::string_view text, std::string& error);
+    // Platform keyboard (LG IME) BackSpace / Return actions.
+    bool eraseBackward();
+    void focusResults();
 
 private:
     struct Indexed {

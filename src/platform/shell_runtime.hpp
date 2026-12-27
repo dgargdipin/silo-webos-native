@@ -322,6 +322,12 @@ public:
     // route accepts it; valid text is inserted intact and invalid or oversized
     // text is refused with a visible error and nothing changes.
     bool commitSearchText(std::string_view text, std::string& error);
+    // Platform keyboard (LG IME) BackSpace / Search-submit / Voice-panel hooks.
+    bool eraseSearchBackward();
+    void submitSearchFromIme();
+    std::string searchQuery() const;
+    void setSearchStatus(const std::string& text);
+    void setVoiceInputHandler(std::function<void()> handler);
     // Home Exit flow: Back on the landing route opens the native confirmation.
     // `exitConfirmationPending` is true while the prompt is up; Cancel clears it
     // and leaves the route/focus untouched. `exitConfirmed` becomes true only
@@ -695,6 +701,7 @@ private:
     // Read by submitting threads, bumped by the frame thread on route change.
     std::atomic<std::uint64_t> routeGeneration_{1};
     std::function<KeyResult(ui::RemoteKey, ui::FrameTime)> playerInput_;
+    std::function<void()> voiceInputHandler_;
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
     const ui::TextEngine* textEngine_ = nullptr;

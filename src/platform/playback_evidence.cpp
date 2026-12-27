@@ -420,6 +420,13 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
         {"errors", measured(stats.errors)},
         {"firstError", nullText(stats.firstError)},
         {"lastError", nullText(stats.lastError)},
+        {"felProbeLoad", nullText(stats.felProbeLoad)},
+        {"felProbeActive", nullText(stats.felProbeActive)},
+        {"dvFelState", stats.dvFelState},
+        {"dvFelReason", nullText(stats.dvFelReason)},
+        {"dvFelUnits", stats.dvFelUnits},
+        {"dvFelEnhanced", stats.dvFelEnhanced},
+        {"dvFelFallbackUnits", stats.dvFelFallbackUnits},
         {"recentEvents", std::move(events)},
     };
 

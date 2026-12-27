@@ -1671,6 +1671,32 @@ bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
     return ok;
 }
 
+bool ShellRuntime::eraseSearchBackward() {
+    if (!searchScreen_ || route_ != "search") return false;
+    const bool ok = searchScreen_->eraseBackward();
+    if (ok) syncEtherSearch();
+    return ok;
+}
+
+void ShellRuntime::submitSearchFromIme() {
+    if (!searchScreen_ || route_ != "search") return;
+    syncEtherSearch();
+    searchScreen_->focusResults();
+}
+
+std::string ShellRuntime::searchQuery() const {
+    if (!searchScreen_ || route_ != "search") return {};
+    return searchScreen_->query();
+}
+
+void ShellRuntime::setSearchStatus(const std::string& text) {
+    if (searchScreen_ && route_ == "search") searchScreen_->setStatus(text);
+}
+
+void ShellRuntime::setVoiceInputHandler(std::function<void()> handler) {
+    voiceInputHandler_ = std::move(handler);
+}
+
 bool ShellRuntime::openSearchResult(const std::string& key, ui::FrameTime now) {
     if (key.rfind("source:", 0) == 0) {
         const std::string expectedId = key.substr(7);
@@ -4523,6 +4549,9 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                             if (topBarFocused_) topBarFocusId_ = searchReturnBarFocusId_;
                         }
                         invalidateChrome();
+                        break;
+                    case ui::SearchScreen::Result::Kind::VoiceInput:
+                        if (voiceInputHandler_) voiceInputHandler_();
                         break;
                     case ui::SearchScreen::Result::Kind::None:
                         break;

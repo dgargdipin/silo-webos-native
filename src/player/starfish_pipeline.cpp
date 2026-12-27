@@ -10,24 +10,433 @@
 #ifdef TARGET_WEBOS
 
 #include "player/pipeline_adapter.hpp"
+#include "player/dv_fel_session.hpp"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <thread>
 
 #include <dlfcn.h>
 
+#include <gst/gst.h>
 #include <starfish-media-pipeline/StarfishMediaAPIs.h>
 #include <player-factory/custompipeline.hpp>
 #include <player-factory/customplayer.hpp>
 
 namespace player {
 namespace {
+
+// Read-only hardware/GStreamer topology probe for DV P7 FEL investigation on webOS.
+// Mirrors webosbrew/webos-userland PipelineGStreamerElements layout without mutating
+// any GStreamer element or pad.
+struct StarfishGstElements {
+    void* pipeline;
+    void* videoSrc;
+    uint32_t videoBufferSettings[4];
+    void* audioSrc;
+    uint32_t audioBufferSettings[4];
+    void* videoQueue;
+    void* videoDecoder;
+    void* videoParse;
+    void* videoSink;
+};
+
+int probeVdecFirmwareIsNew() {
+    static const char* const kPaths[] = {"/lib/firmware/vdec.bin", "/usr/lib/firmware/vdec.bin"};
+    for (const char* path : kPaths) {
+        FILE* f = std::fopen(path, "rb");
+        if (!f) continue;
+        std::string buf(65536, '\0');
+        std::string tail;
+        bool found = false;
+        while (true) {
+            const size_t n = std::fread(buf.data(), 1, buf.size(), f);
+            if (n == 0) break;
+            std::string chunk = tail;
+            chunk.append(buf.data(), n);
+            if (chunk.find("vx_codec") != std::string::npos) {
+                found = true;
+                break;
+            }
+            tail = chunk.size() >= 8 ? chunk.substr(chunk.size() - 8) : chunk;
+        }
+        std::fclose(f);
+        return found ? 1 : 0;
+    }
+    return -1;
+}
+
+std::string readGstStringProp(GstElement* elem, const GParamSpec* spec) {
+    if (!elem || !spec || G_PARAM_SPEC_VALUE_TYPE(spec) != G_TYPE_STRING ||
+        !(spec->flags & G_PARAM_READABLE)) {
+        return "-";
+    }
+    GValue v = G_VALUE_INIT;
+    g_value_init(&v, G_TYPE_STRING);
+    g_object_get_property(G_OBJECT(elem), spec->name, &v);
+    const gchar* s = g_value_get_string(&v);
+    std::string out = s ? s : "<null>";
+    g_value_unset(&v);
+    return out;
+}
+
+GstElement* findStarfishGstPipeline(mediapipeline::CustomPipeline* cp, int& matchOffset,
+                                    int& patternIdx) {
+    matchOffset = -1;
+    patternIdx = -1;
+    if (!cp) return nullptr;
+    const auto* mem = reinterpret_cast<const uint8_t*>(cp);
+    // Patterns match Silo's bufferingCtrInfo ({qBuf=0, srcMin=1MB, srcMax=8MB, maxBuf=0})
+    // and Kodi's ({0, 0, 8MB, 0}).
+    static constexpr std::array<uint32_t, 4> kPatterns[] = {
+        {0u, 1u * 1024u * 1024u, 8u * 1024u * 1024u, 0u},
+        {0u, 0u, 8u * 1024u * 1024u, 0u},
+    };
+    const size_t baseOff = offsetof(StarfishGstElements, videoBufferSettings);
+    for (int p = 0; p < 2; ++p) {
+        for (int off = static_cast<int>(baseOff); off < 2048; off += 4) {
+            if (std::memcmp(mem + off, kPatterns[p].data(), sizeof(uint32_t) * 4) != 0) continue;
+            const auto* elems = reinterpret_cast<const StarfishGstElements*>(mem + off - baseOff);
+            if (!elems->pipeline) continue;
+            // Basic sanity: aligned non-null heap pointer and valid GstBin.
+            const auto addr = reinterpret_cast<uintptr_t>(elems->pipeline);
+            if (addr < 0x10000u || (addr & (sizeof(void*) - 1)) != 0) continue;
+            if (GST_IS_BIN(elems->pipeline)) {
+                matchOffset = off;
+                patternIdx = p;
+                return static_cast<GstElement*>(elems->pipeline);
+            }
+        }
+    }
+    return nullptr;
+}
+
+std::string probeGStreamerTopology(StarfishMediaAPIs* api, const char* stage) {
+    guint maj = 0, min = 0, mic = 0, nano = 0;
+    gst_version(&maj, &min, &mic, &nano);
+    const int vdecNew = probeVdecFirmwareIsNew();
+    std::string out = std::string(stage) + " gst=" + std::to_string(maj) + "." +
+                      std::to_string(min) + "." + std::to_string(mic) + "." +
+                      std::to_string(nano) + " vdecNew=" + std::to_string(vdecNew);
+    if (!api || !api->player) return out + " pipe=null_player";
+    try {
+        auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+        auto pipelinePtr = player->getPipeline();
+        if (!pipelinePtr) return out + " pipe=null_pipeline";
+        auto* cp = static_cast<mediapipeline::CustomPipeline*>(pipelinePtr.get());
+        int off = -1, pat = -1;
+        GstElement* bin = findStarfishGstPipeline(cp, off, pat);
+        if (!bin) return out + " pipe=not_found";
+        out += " pipe=ok(off=" + std::to_string(off) + ",pat=" + std::to_string(pat) + ")";
+        GstIterator* it = gst_bin_iterate_recurse(GST_BIN(bin));
+        if (!it) return out + " iter=null";
+        GstElement* parser = nullptr;
+        GstElement* dvBin = nullptr;
+        GValue item = G_VALUE_INIT;
+        std::string names;
+        std::string shvcInfo;
+        unsigned count = 0;
+        unsigned retries = 0;
+        while (count < 96) {
+            const GstIteratorResult r = gst_iterator_next(it, &item);
+            if (r == GST_ITERATOR_RESYNC && ++retries <= 2) {
+                gst_iterator_resync(it);
+                continue;
+            }
+            if (r != GST_ITERATOR_OK) break;
+            auto* e = static_cast<GstElement*>(g_value_get_object(&item));
+            if (e) {
+                const char* tname = G_OBJECT_TYPE_NAME(e);
+                const std::string t = tname ? tname : "?";
+                if (!names.empty()) names += ",";
+                names += t;
+                if (!parser && t == "GstH265Parse") parser = GST_ELEMENT(gst_object_ref(e));
+                if (!dvBin && t == "GstDVBin") dvBin = GST_ELEMENT(gst_object_ref(e));
+                auto* klass = G_OBJECT_GET_CLASS(e);
+                auto* sh = g_object_class_find_property(klass, "shvc-layer");
+                auto* dv = g_object_class_find_property(klass, "dolby-vision-layer");
+                if (sh || dv) {
+                    GstState cur = GST_STATE_NULL, pend = GST_STATE_VOID_PENDING;
+                    gst_element_get_state(e, &cur, &pend, 0);
+                    if (!shvcInfo.empty()) shvcInfo += ";";
+                    shvcInfo += t + "(st=" + std::to_string(int(cur)) +
+                                ",shvc=" + readGstStringProp(e, sh) +
+                                ",w=" + std::string((sh && (sh->flags & G_PARAM_WRITABLE)) ? "1" : "0") +
+                                ",dv=" + readGstStringProp(e, dv) + ")";
+                }
+            }
+            ++count;
+            g_value_reset(&item);
+        }
+        if (G_VALUE_TYPE(&item)) g_value_unset(&item);
+        gst_iterator_free(it);
+        bool h265DirectDvBin = false;
+        if (parser && dvBin) {
+            GstPad* src = gst_element_get_static_pad(parser, "src");
+            GstPad* peer = src ? gst_pad_get_peer(src) : nullptr;
+            GstElement* next = peer ? gst_pad_get_parent_element(peer) : nullptr;
+            h265DirectDvBin = (next == dvBin);
+            if (next) gst_object_unref(next);
+            if (peer) gst_object_unref(peer);
+            if (src) gst_object_unref(src);
+        }
+        if (parser) gst_object_unref(parser);
+        if (dvBin) gst_object_unref(dvBin);
+        out += " directH265ToDVBin=" + std::string(h265DirectDvBin ? "1" : "0");
+        out += " shvc=[" + shvcInfo + "]";
+        out += " elems=[" + names + "]";
+    } catch (...) {
+        out += " pipe=exception";
+    }
+    return out;
+}
+
+bool dvFelEnvEnabled() {
+    const char* raw = std::getenv("SILO_DV_P7_FEL");
+    if (!raw || !*raw) return true; // default ON on webOS (fail-closed to P7 raw)
+    return std::strcmp(raw, "0") != 0 && std::strcmp(raw, "false") != 0 &&
+           std::strcmp(raw, "FALSE") != 0 && std::strcmp(raw, "off") != 0 &&
+           std::strcmp(raw, "OFF") != 0;
+}
+
+bool detectWebOs26Decoder() {
+    const int isNew = probeVdecFirmwareIsNew();
+    if (isNew >= 0) return isNew == 1;
+    guint maj = 0, min = 0, mic = 0, nano = 0;
+    gst_version(&maj, &min, &mic, &nano);
+    return maj > 1 || min > 24 || (min == 24 && mic > 0);
+}
+
+// Stateless deep-element-added callback: configures GstLXVideoDec for 2-layer
+// SHVC mode before it enters PLAYING (matches Kodi FelProbe.inc & gstdovifel.c).
+void onFelDeepElementAdded(GstBin*, GstBin*, GstElement* e, gpointer) {
+    if (!e) return;
+    const char* name = G_OBJECT_TYPE_NAME(e);
+    if (!name || std::strcmp(name, "GstLXVideoDec") != 0) return;
+    auto* sh = g_object_class_find_property(G_OBJECT_GET_CLASS(e), "shvc-layer");
+    const GstState st = GST_STATE(e);
+    if (st <= GST_STATE_READY && sh && (sh->flags & G_PARAM_WRITABLE) &&
+        G_PARAM_SPEC_VALUE_TYPE(sh) == G_TYPE_STRING && readGstStringProp(e, sh) != "el") {
+        g_object_set(G_OBJECT(e), "shvc-layer", "el", nullptr);
+    }
+    std::fprintf(stderr, "silo-player: fel deep-added GstLXVideoDec st=%d shvc=%s\n",
+                 int(st), readGstStringProp(e, sh).c_str());
+}
+
+// Bypasses GstH265Parse's chain function (which cannot split 2-layer SHVC AUs)
+// by forwarding buffers and normalized P8 byte-stream/AU caps straight from
+// h265parse's sink pad to its src pad (into GstDVBin). Owned by GStreamer via
+// the pad probe's GDestroyNotify so teardown is automatic and leak-free.
+struct FelH265Relay {
+    GstPad* src = nullptr;
+    std::atomic<bool> primed{false};
+
+    explicit FelH265Relay(GstPad* s) : src(s) {}
+    ~FelH265Relay() {
+        if (src) gst_object_unref(src);
+    }
+
+    bool forwardEvent(GstEvent* event) {
+        const GstEventType type = GST_EVENT_TYPE(event);
+        if (type == GST_EVENT_CAPS) {
+            GstCaps* caps = nullptr;
+            gst_event_parse_caps(event, &caps);
+            if (!caps || !gst_caps_is_fixed(caps) ||
+                !gst_structure_has_name(gst_caps_get_structure(caps, 0), "video/x-h265")) {
+                gst_event_unref(event);
+                return false;
+            }
+            GstCaps* copy = gst_caps_copy(caps);
+            GstStructure* str = gst_caps_get_structure(copy, 0);
+            gst_structure_remove_field(str, "codec_data");
+            gst_structure_set(str,
+                              "stream-format", G_TYPE_STRING, "byte-stream",
+                              "alignment", G_TYPE_STRING, "au",
+                              "parsed", G_TYPE_BOOLEAN, TRUE,
+                              "width", G_TYPE_INT, 3840,
+                              "height", G_TYPE_INT, 2160,
+                              "dolby-vision", G_TYPE_BOOLEAN, TRUE,
+                              "dolby-vision-profile", G_TYPE_INT, 8,
+                              nullptr);
+            GstEvent* out = gst_event_new_caps(copy);
+            gst_event_set_seqnum(out, gst_event_get_seqnum(event));
+            gst_caps_unref(copy);
+            gst_event_unref(event);
+            event = out;
+        }
+        return gst_pad_push_event(src, event) != FALSE;
+    }
+
+    bool prime(GstPad* sink) {
+        if (primed.load(std::memory_order_acquire)) return true;
+        for (GstEventType type : {GST_EVENT_STREAM_START, GST_EVENT_CAPS, GST_EVENT_SEGMENT}) {
+            GstEvent* existing = gst_pad_get_sticky_event(src, type, 0);
+            GstEvent* original = gst_pad_get_sticky_event(sink, type, 0);
+            const bool available = (existing != nullptr) || (original != nullptr);
+            if (type == GST_EVENT_CAPS && available) {
+                GstEvent* capsEv = original ? original : gst_event_ref(existing);
+                original = nullptr;
+                if (!forwardEvent(capsEv)) {
+                    if (existing) gst_event_unref(existing);
+                    return false;
+                }
+            } else if (!existing && original) {
+                GstEvent* ev = original;
+                original = nullptr;
+                if (!forwardEvent(ev)) return false;
+            }
+            if (original) gst_event_unref(original);
+            if (existing) gst_event_unref(existing);
+            if (!available) return false;
+        }
+        primed.store(true, std::memory_order_release);
+        return true;
+    }
+
+    static GstPadProbeReturn onProbe(GstPad* pad, GstPadProbeInfo* info, gpointer data) {
+        auto& self = *static_cast<FelH265Relay*>(data);
+        const GstPadProbeType type = GST_PAD_PROBE_INFO_TYPE(info);
+        if (type & (GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM | GST_PAD_PROBE_TYPE_EVENT_FLUSH)) {
+            GstEvent* ev = GST_PAD_PROBE_INFO_EVENT(info);
+            if (!ev) return GST_PAD_PROBE_OK;
+            const GstEventType evType = GST_EVENT_TYPE(ev);
+            if (evType == GST_EVENT_STREAM_START || evType == GST_EVENT_FLUSH_STOP) {
+                self.primed.store(false, std::memory_order_release);
+            }
+            if (GST_EVENT_IS_STICKY(ev)) gst_pad_store_sticky_event(pad, ev);
+            self.forwardEvent(gst_event_ref(ev));
+            return GST_PAD_PROBE_DROP;
+        }
+        if (type & GST_PAD_PROBE_TYPE_BUFFER_LIST) {
+            GstBufferList* list = GST_PAD_PROBE_INFO_BUFFER_LIST(info);
+            if (!list) return GST_PAD_PROBE_OK;
+            GstFlowReturn flow = GST_FLOW_NOT_NEGOTIATED;
+            if (self.prime(pad)) flow = gst_pad_push_list(self.src, gst_buffer_list_ref(list));
+            gst_buffer_list_unref(list);
+            GST_PAD_PROBE_INFO_DATA(info) = nullptr;
+            GST_PAD_PROBE_INFO_FLOW_RETURN(info) = flow;
+            return GST_PAD_PROBE_HANDLED;
+        }
+        if (!(type & GST_PAD_PROBE_TYPE_BUFFER)) return GST_PAD_PROBE_OK;
+        GstBuffer* buf = GST_PAD_PROBE_INFO_BUFFER(info);
+        if (!buf) return GST_PAD_PROBE_OK;
+        GstFlowReturn flow = GST_FLOW_NOT_NEGOTIATED;
+        if (self.prime(pad)) flow = gst_pad_push(self.src, gst_buffer_ref(buf));
+        gst_buffer_unref(buf);
+        GST_PAD_PROBE_INFO_DATA(info) = nullptr;
+        GST_PAD_PROBE_INFO_FLOW_RETURN(info) = flow;
+        return GST_PAD_PROBE_HANDLED;
+    }
+
+    static bool install(GstElement* parser, GstElement* dvBin, gulong& probeId, GstPad*& sinkPad) {
+        sinkPad = gst_element_get_static_pad(parser, "sink");
+        GstPad* srcPad = gst_element_get_static_pad(parser, "src");
+        GstPad* peer = srcPad ? gst_pad_get_peer(srcPad) : nullptr;
+        GstElement* next = peer ? gst_pad_get_parent_element(peer) : nullptr;
+        const bool direct = (next == dvBin);
+        if (next) gst_object_unref(next);
+        if (peer) gst_object_unref(peer);
+        if (!sinkPad || !srcPad || !direct || !gst_pad_is_linked(sinkPad)) {
+            if (srcPad) gst_object_unref(srcPad);
+            if (sinkPad) gst_object_unref(sinkPad);
+            sinkPad = nullptr;
+            return false;
+        }
+        auto* relay = new FelH265Relay(srcPad);
+        probeId = gst_pad_add_probe(
+            sinkPad,
+            static_cast<GstPadProbeType>(GST_PAD_PROBE_TYPE_BUFFER |
+                                         GST_PAD_PROBE_TYPE_BUFFER_LIST |
+                                         GST_PAD_PROBE_TYPE_EVENT_DOWNSTREAM |
+                                         GST_PAD_PROBE_TYPE_EVENT_FLUSH),
+            onProbe, relay, [](gpointer p) { delete static_cast<FelH265Relay*>(p); });
+        if (!probeId) {
+            gst_object_unref(sinkPad);
+            sinkPad = nullptr;
+            return false;
+        }
+        return true;
+    }
+};
+
+bool armStarfishFelPipeline(StarfishMediaAPIs* api) {
+    if (!api || !api->player) return false;
+    try {
+        auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+        auto pipelinePtr = player->getPipeline();
+        if (!pipelinePtr) return false;
+        auto* cp = static_cast<mediapipeline::CustomPipeline*>(pipelinePtr.get());
+        int off = -1, pat = -1;
+        GstElement* pipeline = findStarfishGstPipeline(cp, off, pat);
+        if (!pipeline || !GST_IS_BIN(pipeline)) return false;
+
+        GstIterator* it = gst_bin_iterate_recurse(GST_BIN(pipeline));
+        if (!it) return false;
+        GstElement* parser = nullptr;
+        GstElement* dvBin = nullptr;
+        GValue item = G_VALUE_INIT;
+        unsigned count = 0, shvcFound = 0, retries = 0;
+        GstIteratorResult res = GST_ITERATOR_ERROR;
+        while (count < 96) {
+            res = gst_iterator_next(it, &item);
+            if (res == GST_ITERATOR_RESYNC && ++retries <= 2) {
+                gst_iterator_resync(it);
+                continue;
+            }
+            if (res != GST_ITERATOR_OK) break;
+            auto* e = static_cast<GstElement*>(g_value_get_object(&item));
+            if (e) {
+                const char* tn = G_OBJECT_TYPE_NAME(e);
+                if (tn && !parser && std::strcmp(tn, "GstH265Parse") == 0) {
+                    parser = GST_ELEMENT(gst_object_ref(e));
+                }
+                if (g_object_class_find_property(G_OBJECT_GET_CLASS(e), "shvc-layer")) {
+                    ++shvcFound;
+                    if (tn && !dvBin && std::strcmp(tn, "GstDVBin") == 0) {
+                        dvBin = GST_ELEMENT(gst_object_ref(e));
+                    }
+                }
+            }
+            ++count;
+            g_value_reset(&item);
+        }
+        if (G_VALUE_TYPE(&item)) g_value_unset(&item);
+        gst_iterator_free(it);
+
+        bool armed = false;
+        if (parser && dvBin && shvcFound == 1 && res == GST_ITERATOR_DONE) {
+            auto* spec = g_object_class_find_property(G_OBJECT_GET_CLASS(dvBin), "shvc-layer");
+            gulong probeId = 0;
+            GstPad* sinkPad = nullptr;
+            if (spec && G_PARAM_SPEC_VALUE_TYPE(spec) == G_TYPE_STRING &&
+                (spec->flags & G_PARAM_WRITABLE) && readGstStringProp(dvBin, spec) == "none" &&
+                FelH265Relay::install(parser, dvBin, probeId, sinkPad)) {
+                g_object_set(G_OBJECT(dvBin), "shvc-layer", "el", nullptr);
+                armed = (readGstStringProp(dvBin, spec) == "el");
+                if (!armed) gst_pad_remove_probe(sinkPad, probeId);
+                gst_object_unref(sinkPad);
+                if (armed) {
+                    g_signal_connect(pipeline, "deep-element-added",
+                                     G_CALLBACK(onFelDeepElementAdded), nullptr);
+                }
+            }
+        }
+        if (dvBin) gst_object_unref(dvBin);
+        if (parser) gst_object_unref(parser);
+        std::fprintf(stderr, "silo-player: fel arm=%d shvcFound=%u\n", int(armed), shvcFound);
+        return armed;
+    } catch (...) {
+        return false;
+    }
+}
 
 // Monotonic milliseconds for the ordered startup trace: the same clock the
 // callback records use, so feed and callback facts share one timeline.
@@ -205,6 +614,13 @@ public:
             stats_.initialPlayPending = false;
             stats_.startup.clear();
             stats_.startupEvents.clear();
+            stats_.felProbeLoad.clear();
+            stats_.felProbeActive.clear();
+            stats_.dvFelState = "off";
+            stats_.dvFelReason.clear();
+            stats_.dvFelUnits = 0;
+            stats_.dvFelEnhanced = 0;
+            stats_.dvFelFallbackUnits = 0;
             stats_.audioBufferTotalBytes = -1;
             stats_.audioBufferUsedBytes = -1;
             stats_.generation++;
@@ -330,6 +746,19 @@ public:
         pendingStart_ = true;
         seek_.onLoad(); // a new Load has no pending seek fence
         pendingSeg_ = false;
+        felSession_.reset();
+        if (dvFelEnvEnabled() && spec.videoCodec == "H265" && spec.dolbyProfile == 7 &&
+            spec.dolbyElPresent && !spec.dolbyDualTrack && !spec.dolbyEncrypted &&
+            spec.width == 3840 && spec.height == 2160) {
+            DvFelSession::Config cfg;
+            cfg.fpsRate = spec.fpsRate;
+            cfg.fpsScale = spec.fpsScale;
+            cfg.webos26 = detectWebOs26Decoder();
+            felSession_ = std::make_unique<DvFelSession>(cfg);
+            syncFelStats();
+            std::fprintf(stderr, "silo-player: fel session initialized state=%s webos26=%d fps=%d/%d\n",
+                         felSession_->stateName(), int(cfg.webos26), cfg.fpsRate, cfg.fpsScale);
+        }
         return true;
     }
 
@@ -352,40 +781,6 @@ public:
             if (stats_.startupFailed || stats_.setupFailed) return FeedResult::Error;
             if (!stats_.feedReady) return FeedResult::BufferFull;
         }
-        if (packet.kind == StreamKind::Video) {
-            const SeekSetup::Action action = seek_.onVideoFeed();
-            SetupOutcome setup = SetupOutcome::Applied;
-            if (action == SeekSetup::Action::ApplySequence) {
-                setup = applySeekSequence(api.get(), packet.feedPtsNs());
-            } else if (action == SeekSetup::Action::RetrySegment) {
-                setup = retryPendingSegmentEvent(api.get());
-            } else if (pendingSeg_) {
-                setup = retryPendingSegmentEvent(api.get());
-            } else if (pendingStart_) {
-                bool loaded = false;
-                {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    loaded = stats_.loaded;
-                }
-                if (loaded) { // Kodi runs this from the LOADCOMPLETED state
-                    pendingStart_ = false;
-                    setup = applyStartSequence(api.get(), packet.feedPtsNs());
-                }
-            }
-            // No packet reaches a pipeline whose decode-time/segment setup did
-            // not apply: a deferred one retains it, a rejected one ends the
-            // attempt instead of feeding into an unprepared decoder.
-            const FeedResult admission = feedAdmission(setup);
-            if (admission != FeedResult::Ok) {
-                if (admission == FeedResult::Error) {
-                    std::lock_guard<std::mutex> lock(mutex_);
-                    stats_.setupFailed = true;
-                    stats_.feedErrors++;
-                    publishFeedReadiness(stats_);
-                }
-                return admission;
-            }
-        }
         if (packet.kind == StreamKind::Audio) {
             // Kodi parity (MediaPipelineWebOS.cpp:1098): never feed negative
             // priming audio PTS packets to Starfish.
@@ -407,7 +802,68 @@ public:
             }
             if (admission != FeedResult::Ok) return admission;
         }
+        if (packet.kind == StreamKind::Video && felSession_) {
+            // Drain any units already converted from a prior packet before
+            // consuming the new input packet so BufferFull never drops or
+            // duplicates an SHVC unit.
+            while (felSession_->hasPending()) {
+                const FeedResult r = feedSinglePacket(api.get(), felSession_->frontPending());
+                if (r != FeedResult::Ok) return r;
+                felSession_->popPending();
+            }
+            felSession_->pushVideo(packet, [&] { return armStarfishFelPipeline(api.get()); });
+            syncFelStats();
+            while (felSession_->hasPending()) {
+                const FeedResult r = feedSinglePacket(api.get(), felSession_->frontPending());
+                if (r == FeedResult::BufferFull) {
+                    // Input packet was already consumed into felSession_; keep
+                    // remaining SHVC units queued for the next feed() tick.
+                    return FeedResult::Ok;
+                }
+                if (r != FeedResult::Ok) return r;
+                felSession_->popPending();
+            }
+            return FeedResult::Ok;
+        }
+        return feedSinglePacket(api.get(), packet);
+    }
+
+    FeedResult feedSinglePacket(StarfishMediaAPIs* api, const Packet& packet) {
         const bool video = packet.kind == StreamKind::Video;
+        if (video) {
+            const SeekSetup::Action action = seek_.onVideoFeed();
+            SetupOutcome setup = SetupOutcome::Applied;
+            if (action == SeekSetup::Action::ApplySequence) {
+                setup = applySeekSequence(api, packet.feedPtsNs());
+            } else if (action == SeekSetup::Action::RetrySegment) {
+                setup = retryPendingSegmentEvent(api);
+            } else if (pendingSeg_) {
+                setup = retryPendingSegmentEvent(api);
+            } else if (pendingStart_) {
+                bool loaded = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    loaded = stats_.loaded;
+                }
+                if (loaded) { // Kodi runs this from the LOADCOMPLETED state
+                    pendingStart_ = false;
+                    setup = applyStartSequence(api, packet.feedPtsNs());
+                }
+            }
+            // No packet reaches a pipeline whose decode-time/segment setup did
+            // not apply: a deferred one retains it, a rejected one ends the
+            // attempt instead of feeding into an unprepared decoder.
+            const FeedResult admission = feedAdmission(setup);
+            if (admission != FeedResult::Ok) {
+                if (admission == FeedResult::Error) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stats_.setupFailed = true;
+                    stats_.feedErrors++;
+                    publishFeedReadiness(stats_);
+                }
+                return admission;
+            }
+        }
         {
             // Stamped BEFORE the ABI: a Feed that never returns must still be
             // visible as an attempt without a response.
@@ -467,6 +923,21 @@ public:
                     stats_.audioBufferTotalBytes = total;
                     stats_.audioBufferUsedBytes = used;
                 }
+            }
+            bool needActiveProbe = false;
+            const uint64_t targetProbePacket =
+                (felSession_ && felSession_->state() == DvFelSession::State::Armed) ? 60u : 15u;
+            {
+                std::lock_guard<std::mutex> lock2(mutex_);
+                needActiveProbe = (packet.kind == StreamKind::Video &&
+                                   stats_.fedVideoPackets == targetProbePacket &&
+                                   stats_.felProbeActive.empty());
+            }
+            if (needActiveProbe) {
+                std::string probed = probeGStreamerTopology(api, "active");
+                std::fprintf(stderr, "silo-player: fel-probe %s\n", probed.c_str());
+                std::lock_guard<std::mutex> lock2(mutex_);
+                stats_.felProbeActive = std::move(probed);
             }
             return FeedResult::Ok;
         }
@@ -560,6 +1031,10 @@ public:
         // pending EOS: the seek path re-arms explicitly after this call.
         pendingStart_ = false;
         pendingSeg_ = false;
+        if (felSession_) {
+            felSession_->onFlush();
+            syncFelStats();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // The seek re-arms the segment setup: a startup setup refusal does
@@ -617,6 +1092,23 @@ public:
     bool pushEos() override {
         auto api = pinApi();
         if (!api) return false;
+        if (felSession_) {
+            felSession_->onDrain();
+            syncFelStats();
+            int retries = 0;
+            while (felSession_->hasPending() && retries < 100) {
+                const FeedResult r = feedSinglePacket(api.get(), felSession_->frontPending());
+                if (r == FeedResult::Ok) {
+                    felSession_->popPending();
+                    retries = 0;
+                } else if (r == FeedResult::BufferFull) {
+                    ++retries;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                } else {
+                    break;
+                }
+            }
+        }
         // Reserve the request BEFORE entering the ABI: the firmware may call
         // back synchronously from inside pushEOS(), and that completion must
         // settle this request, not a later one. A callback with no pending
@@ -903,6 +1395,12 @@ private:
     // fully applied sequence starts the segment: an accepted segment event
     // with a failed decode-time setup is not a started segment.
     SetupOutcome applyStartSequence(StarfishMediaAPIs* api, int64_t ptsNs) {
+        {
+            std::string probed = probeGStreamerTopology(api, "pre-feed");
+            std::fprintf(stderr, "silo-player: fel-probe %s\n", probed.c_str());
+            std::lock_guard<std::mutex> lock(mutex_);
+            stats_.felProbeLoad = std::move(probed);
+        }
         const bool ttd = applyTimeToDecode(api, ptsNs);
         const SegResult seg = trySendSegmentEvent(api);
         const SetupOutcome outcome =
@@ -1060,10 +1558,28 @@ private:
         if (actions.notify) cv_.notify_all();
     }
 
+    void syncFelStats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!felSession_) {
+            stats_.dvFelState = "off";
+            stats_.dvFelReason.clear();
+            stats_.dvFelUnits = 0;
+            stats_.dvFelEnhanced = 0;
+            stats_.dvFelFallbackUnits = 0;
+            return;
+        }
+        stats_.dvFelState = felSession_->stateName();
+        stats_.dvFelReason = felSession_->reason();
+        stats_.dvFelUnits = felSession_->unitsProduced();
+        stats_.dvFelEnhanced = felSession_->enhancedUnits();
+        stats_.dvFelFallbackUnits = felSession_->fallbackUnits();
+    }
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     PipelineStats stats_;
     std::shared_ptr<StarfishMediaAPIs> api_; // guarded by mutex_
+    std::unique_ptr<DvFelSession> felSession_; // feed/control thread only
     bool pendingStart_ = false; // main-thread only (feed path)
     SeekSetup seek_;        // post-flush fence, shared with the callback thread
     bool pendingSeg_ = false; // main-thread only (feed path)

@@ -214,6 +214,13 @@ struct PipelineStats {
     std::string lastEvent;
     std::string lastError;
     std::string firstError; // first recorded error survives later overwrites
+    std::string felProbeLoad;   // read-only GStreamer topology snapshot at LOADCOMPLETED
+    std::string felProbeActive; // read-only GStreamer topology snapshot after first video feeds
+    std::string dvFelState = "off"; // off | probing | active | fallback | failed
+    std::string dvFelReason;
+    uint64_t dvFelUnits = 0;
+    uint64_t dvFelEnhanced = 0;
+    uint64_t dvFelFallbackUnits = 0;
     // Transport permission for elementary data (audit A9). Play acceptance
     // authorizes bounded decoder input; a PLAYING callback does not. Closed by
     // pause, teardown, failure and a replaced Load; reopened only by an

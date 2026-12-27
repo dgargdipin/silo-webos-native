@@ -113,6 +113,18 @@ public:
     void setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler);
     void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId = 0);
     void resetRemoteInput();
+    // LG webOS Wayland IME (text_model_factory): enables both the native TV
+    // virtual keyboard and Magic Remote voice dictation into Search.
+    void setImeHandlers(std::function<void(std::string)> onCommit,
+                        std::function<void()> onBackspace,
+                        std::function<void()> onSubmit);
+    void syncImeState(bool active, bool showPanel, const std::string& currentText = {});
+    bool showImePanel(const std::string& currentText = {});
+    bool imeAvailable() const { return textModel_ != nullptr; }
+    void onImeCommit(const char* text);
+    void onImeDeleteSurrounding(int32_t index, uint32_t length);
+    void onImeKeysym(uint32_t sym, uint32_t state);
+    void onImePanelState(uint32_t state);
     // Native webOS shell Close callback. Invoked from Wayland dispatch on the
     // frame thread with the same non-blocking contract as a platform callback:
     // the handler records the close request and returns; it never joins
@@ -218,6 +230,9 @@ private:
     std::vector<std::pair<uint32_t, uint32_t>> codeCounts_;
     std::mutex keyMutex_;
     std::function<void(ui::RemoteKey)> remoteKeyHandler_;
+    std::function<void(std::string)> imeCommitHandler_;
+    std::function<void()> imeBackspaceHandler_;
+    std::function<void()> imeSubmitHandler_;
     mutable std::mutex handlerMutex_;
     std::function<void()> closeHandler_;
     std::function<void()> fatalDisplayHandler_;
@@ -240,6 +255,11 @@ private:
     void* webosShellSurface_ = nullptr;
     void* shellSurface_ = nullptr;
     void* exported_ = nullptr;
+    void* textModel_ = nullptr;
+    void* imeSeat_ = nullptr;
+    uint32_t imeSerial_ = 0;
+    bool imeActive_ = false;
+    bool imePanelVisible_ = false;
     void* shellPainter_ = nullptr; // GlesShellPainter* (device only)
     void* textPainter_ = nullptr; // GlesTextPainter* (device only)
     const ui::GlyphAtlas* glyphAtlas_ = nullptr;

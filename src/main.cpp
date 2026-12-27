@@ -1683,7 +1683,12 @@ int main(int argc, char** argv) {
                         else if (vs->width >= 1900 || vs->height >= 1000) videoRes = "1080p";
                         else if (vs->width >= 1260 || vs->height >= 700) videoRes = "720p";
                         else if (vs->height > 0) videoRes = std::to_string(vs->height) + "p";
-                        if (vs->hasDovi) videoRes += (videoRes.empty() ? "" : " ") + std::string("Dolby Vision");
+                        if (vs->hasDovi) {
+                            const bool felActive = session->pipelineStats().dvFelState == "active";
+                            videoRes += (videoRes.empty() ? "" : " ") +
+                                        std::string(felActive ? "Dolby Vision FEL"
+                                                              : "Dolby Vision");
+                        }
                         else if (vs->colorTransfer == 16) videoRes += (videoRes.empty() ? "" : " ") + std::string("HDR10");
                         else if (vs->colorTransfer == 18) videoRes += (videoRes.empty() ? "" : " ") + std::string("HLG");
                         addPart(videoRes);
@@ -2155,6 +2160,27 @@ int main(int argc, char** argv) {
                     .dump();
             });
         }
+        surface.setImeHandlers(
+            [liveShell, &callbacksFenced](std::string text) {
+                if (callbacksFenced.load() || !liveShell) return;
+                std::string err;
+                (void)liveShell->commitSearchText(text, err);
+            },
+            [liveShell, &callbacksFenced]() {
+                if (callbacksFenced.load() || !liveShell) return;
+                (void)liveShell->eraseSearchBackward();
+            },
+            [liveShell, &callbacksFenced]() {
+                if (callbacksFenced.load() || !liveShell) return;
+                liveShell->submitSearchFromIme();
+            });
+        if (liveShell) {
+            liveShell->setVoiceInputHandler([&surface, liveShell]() {
+                if (!surface.showImePanel(liveShell->searchQuery())) {
+                    liveShell->setSearchStatus("Voice / TV keyboard unavailable on this firmware");
+                }
+            });
+        }
         surface.setRemoteKeyHandler([app = application.get(), &callbacksFenced](ui::RemoteKey key) {
             if (callbacksFenced.load()) return; // fence late callbacks during close
             // Physical arrival is recorded separately from admission: "the TV
@@ -2188,12 +2214,15 @@ int main(int argc, char** argv) {
         SILO_EVENT(platform::EventCode::AppCloseRequested,
                    {.a = static_cast<std::int64_t>(platformClose.reason())});
         surface.setRemoteKeyHandler(nullptr);
+        surface.setImeHandlers(nullptr, nullptr, nullptr);
+        surface.syncImeState(false, false);
         if (application) application->stopAcceptingInput();
         platform::recorder().setActive(false);
     };
     closeHooks.fenceLateCallbacks = [&] {
         callbacksFenced.store(true);
         surface.setRemoteKeyHandler(nullptr);
+        surface.setImeHandlers(nullptr, nullptr, nullptr);
     };
     closeHooks.requestMediaStop = [&] {
         closingDrain = true;
@@ -3627,6 +3656,13 @@ int main(int argc, char** argv) {
             scene = platform::FrameScene::Spike;
         } else if (application) {
             const debugapi::State& st = application->snapshot().state;
+            static bool imeRouteActive = false;
+            const bool wantIme = (st.route == "search" && !application->snapshot().playerOwnsSurface);
+            if (wantIme != imeRouteActive) {
+                imeRouteActive = wantIme;
+                surface.syncImeState(wantIme, false,
+                                     wantIme && liveShell ? liveShell->searchQuery() : std::string{});
+            }
             if (st.route == "home") {
                 scene = st.rails.empty() ? platform::FrameScene::EmptyHome
                                          : platform::FrameScene::Rail;

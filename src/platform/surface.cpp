@@ -35,6 +35,7 @@
 #include <wayland-egl.h>
 #include <wayland-webos-shell-client-protocol.h>
 #include <wayland-webos-foreign-client-protocol.h>
+#include <wayland-text-client-protocol.h>
 
 namespace platform {
 namespace {
@@ -106,6 +107,7 @@ struct Globals {
     wl_shell* shell = nullptr;
     wl_webos_shell* webosShell = nullptr;
     wl_webos_foreign* webosForeign = nullptr;
+    text_model_factory* textModelFactory = nullptr;
     std::vector<SeatState*> seats;
     Surface* owner = nullptr;
 };
@@ -177,6 +179,8 @@ void registryHandler(void* data, wl_registry* reg, uint32_t name, const char* if
         g->webosShell = (wl_webos_shell*)wl_registry_bind(reg, name, &wl_webos_shell_interface, version < 2 ? version : 2);
     else if (std::strcmp(iface, "wl_webos_foreign") == 0)
         g->webosForeign = (wl_webos_foreign*)wl_registry_bind(reg, name, &wl_webos_foreign_interface, version < 1 ? version : (version > 2 ? 2 : version));
+    else if (std::strcmp(iface, "text_model_factory") == 0)
+        g->textModelFactory = (text_model_factory*)wl_registry_bind(reg, name, &text_model_factory_interface, 1);
     else if (std::strcmp(iface, wl_seat_interface.name) == 0) {
         static const wl_seat_listener seatListener{seatCapabilities, seatName};
         auto* st = new SeatState(); // process lifetime, like Globals
@@ -231,6 +235,97 @@ void onWindowIdAssigned(void* data, wl_webos_exported*, const char* window_id, u
     if (data) static_cast<Surface*>(data)->onExportedWindowId(window_id, exported_type);
 }
 
+// Runtime ABI-safe lookup for text_model requests: LG webOS versions shift
+// opcodes in libwayland-webos-client.so relative to the buildroot SDK header,
+// so we look up each method by exact name + signature in the TV's own
+// text_model_interface table before marshalling.
+const char* stripVersionPrefix(const char* sig) {
+    if (!sig) return "";
+    while (*sig >= '0' && *sig <= '9') ++sig;
+    return sig;
+}
+
+int findMethodOpcode(const wl_interface* iface, const char* name, const char* expectedSig) {
+    if (!iface || !iface->methods || iface->method_count <= 0) return -1;
+    for (int i = 0; i < iface->method_count; ++i) {
+        const wl_message& m = iface->methods[i];
+        if (m.name && std::strcmp(m.name, name) == 0 &&
+            std::strcmp(stripVersionPrefix(m.signature), expectedSig) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+struct TextModelOps {
+    int activate = -1;            // uoo
+    int deactivate = -1;          // o
+    int setSurroundingText = -1;  // suu
+    int setContentType = -1;      // uu
+    int setEnterKeyType = -1;     // u
+    int setMaxTextLength = -1;    // u
+    int commit = -1;              // ""
+    int showInputPanel = -1;      // ""
+    int hideInputPanel = -1;      // ""
+    bool loaded = false;
+
+    void init(const wl_interface* iface) {
+        if (loaded) return;
+        loaded = true;
+        activate = findMethodOpcode(iface, "activate", "uoo");
+        deactivate = findMethodOpcode(iface, "deactivate", "o");
+        setSurroundingText = findMethodOpcode(iface, "set_surrounding_text", "suu");
+        setContentType = findMethodOpcode(iface, "set_content_type", "uu");
+        setEnterKeyType = findMethodOpcode(iface, "set_enter_key_type", "u");
+        setMaxTextLength = findMethodOpcode(iface, "set_max_text_length", "u");
+        commit = findMethodOpcode(iface, "commit", "");
+        showInputPanel = findMethodOpcode(iface, "show_input_panel", "");
+        hideInputPanel = findMethodOpcode(iface, "hide_input_panel", "");
+        std::fprintf(stderr,
+                     "silo-surface: ime ops act=%d deact=%d surr=%d ctype=%d enter=%d max=%d commit=%d show=%d hide=%d (methods=%d events=%d)\n",
+                     activate, deactivate, setSurroundingText, setContentType, setEnterKeyType,
+                     setMaxTextLength, commit, showInputPanel, hideInputPanel,
+                     iface ? iface->method_count : -1, iface ? iface->event_count : -1);
+    }
+};
+
+TextModelOps& textModelOps() {
+    static TextModelOps ops;
+    return ops;
+}
+
+int onTextModelEvent(const void*, void* target, uint32_t, const wl_message* msg, wl_argument* args) {
+    if (!target || !msg || !msg->name) return 0;
+    auto* surf = static_cast<Surface*>(wl_proxy_get_user_data(static_cast<wl_proxy*>(target)));
+    if (!surf) return 0;
+    const char* sig = stripVersionPrefix(msg->signature);
+    if (std::strcmp(msg->name, "commit_string") == 0) {
+        if (std::strcmp(sig, "us") == 0 && args[1].s) surf->onImeCommit(args[1].s);
+        else if (std::strcmp(sig, "s") == 0 && args[0].s) surf->onImeCommit(args[0].s);
+    } else if (std::strcmp(msg->name, "delete_surrounding_text") == 0) {
+        if (std::strcmp(sig, "uiu") == 0) surf->onImeDeleteSurrounding(args[1].i, args[2].u);
+        else if (std::strcmp(sig, "iu") == 0) surf->onImeDeleteSurrounding(args[0].i, args[1].u);
+    } else if (std::strcmp(msg->name, "keysym") == 0) {
+        if (std::strcmp(sig, "uuuuu") == 0) surf->onImeKeysym(args[2].u, args[3].u);
+        else if (std::strcmp(sig, "uuuu") == 0) surf->onImeKeysym(args[1].u, args[2].u);
+    } else if (std::strcmp(msg->name, "input_panel_state") == 0) {
+        if (sig[0] == 'u') surf->onImePanelState(args[0].u);
+    }
+    return 0;
+}
+
+wl_seat* selectImeSeat(Globals& globals, uint32_t preferredSeatId) {
+    wl_seat* firstSeat = nullptr;
+    wl_seat* firstKeyboardSeat = nullptr;
+    for (SeatState* st : globals.seats) {
+        if (!st || st->removed || !st->seat) continue;
+        if (preferredSeatId != 0 && st->globalId == preferredSeatId) return st->seat;
+        if (!firstKeyboardSeat && st->keyboard) firstKeyboardSeat = st->seat;
+        if (!firstSeat) firstSeat = st->seat;
+    }
+    return firstKeyboardSeat ? firstKeyboardSeat : firstSeat;
+}
+
 bool fatalEglError(EGLint error) {
     switch (error) {
         case EGL_NOT_INITIALIZED:
@@ -251,6 +346,155 @@ Surface::~Surface() { close(); }
 void Surface::setCloseHandler(std::function<void()> handler) {
     std::lock_guard<std::mutex> lock(handlerMutex_);
     closeHandler_ = std::move(handler);
+}
+
+void Surface::setImeHandlers(std::function<void(std::string)> onCommit,
+                             std::function<void()> onBackspace,
+                             std::function<void()> onSubmit) {
+    std::lock_guard<std::mutex> lock(keyMutex_);
+    imeCommitHandler_ = std::move(onCommit);
+    imeBackspaceHandler_ = std::move(onBackspace);
+    imeSubmitHandler_ = std::move(onSubmit);
+}
+
+void Surface::syncImeState(bool active, bool showPanel, const std::string& currentText) {
+    if (closed_ || !textModel_ || !display_ || !wlSurface_) return;
+    auto* tm = static_cast<wl_proxy*>(textModel_);
+    auto* disp = (wl_display*)display_;
+    const TextModelOps& ops = textModelOps();
+    if (!active) {
+        if (imeActive_ || imePanelVisible_) {
+            if (ops.hideInputPanel >= 0)
+                wl_proxy_marshal(tm, static_cast<uint32_t>(ops.hideInputPanel));
+            if (imeSeat_ && ops.deactivate >= 0)
+                wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
+            imeActive_ = false;
+            imePanelVisible_ = false;
+            imeSeat_ = nullptr;
+            wl_display_flush(disp);
+        }
+        return;
+    }
+    if (ops.activate < 0) return;
+    Globals& globals = *sharedGlobals();
+    wl_seat* seat = selectImeSeat(globals, lastKeySeat_.load());
+    if (!seat) return;
+    const bool needActivate = !imeActive_ || imeSeat_ != seat;
+    if (needActivate) {
+        if (imeActive_ && imeSeat_ && ops.deactivate >= 0)
+            wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
+        imeSeat_ = seat;
+        imeActive_ = true;
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.activate), ++imeSerial_, seat,
+                         (wl_surface*)wlSurface_);
+    }
+    if (ops.setContentType >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setContentType),
+                         static_cast<uint32_t>(TEXT_MODEL_CONTENT_HINT_NONE),
+                         static_cast<uint32_t>(TEXT_MODEL_CONTENT_PURPOSE_NORMAL));
+    }
+    if (ops.setEnterKeyType >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setEnterKeyType),
+                         static_cast<uint32_t>(TEXT_MODEL_ENTER_KEY_TYPE_SEARCH));
+    }
+    if (ops.setMaxTextLength >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setMaxTextLength),
+                         static_cast<uint32_t>(120));
+    }
+    if (ops.setSurroundingText >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setSurroundingText), currentText.c_str(),
+                         static_cast<uint32_t>(currentText.size()),
+                         static_cast<uint32_t>(currentText.size()));
+    }
+    if (ops.commit >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.commit));
+    }
+    if (showPanel && ops.showInputPanel >= 0) {
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.showInputPanel));
+    }
+    wl_display_flush(disp);
+}
+
+bool Surface::showImePanel(const std::string& currentText) {
+    if (closed_ || !textModel_ || !display_ || !wlSurface_) return false;
+    if (textModelOps().activate < 0 || textModelOps().showInputPanel < 0) return false;
+    syncImeState(true, true, currentText);
+    return true;
+}
+
+void Surface::onImeCommit(const char* text) {
+    if (closed_ || !text || !*text) return;
+    std::string cleaned;
+    cleaned.reserve(std::strlen(text));
+    bool sawNewline = false;
+    for (const unsigned char* p = reinterpret_cast<const unsigned char*>(text); *p; ++p) {
+        const unsigned char c = *p;
+        if (c == '\r' || c == '\n') {
+            sawNewline = true;
+            continue;
+        }
+        if (c == '\t') {
+            cleaned.push_back(' ');
+            continue;
+        }
+        if (c < 0x20 || c == 0x7F) continue;
+        cleaned.push_back(static_cast<char>(c));
+    }
+    std::function<void(std::string)> onCommit;
+    std::function<void()> onSubmit;
+    {
+        std::lock_guard<std::mutex> lock(keyMutex_);
+        onCommit = imeCommitHandler_;
+        onSubmit = imeSubmitHandler_;
+    }
+    if (!cleaned.empty() && onCommit) onCommit(std::move(cleaned));
+    if (sawNewline && onSubmit) {
+        if (textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
+            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
+                             static_cast<uint32_t>(textModelOps().hideInputPanel));
+            wl_display_flush((wl_display*)display_);
+        }
+        onSubmit();
+    }
+}
+
+void Surface::onImeDeleteSurrounding(int32_t, uint32_t length) {
+    if (closed_ || length == 0) return;
+    std::function<void()> onBackspace;
+    {
+        std::lock_guard<std::mutex> lock(keyMutex_);
+        onBackspace = imeBackspaceHandler_;
+    }
+    if (onBackspace) onBackspace();
+}
+
+void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
+    if (closed_ || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
+    if (sym == 0xff08u) { // XKB_KEY_BackSpace
+        std::function<void()> onBackspace;
+        {
+            std::lock_guard<std::mutex> lock(keyMutex_);
+            onBackspace = imeBackspaceHandler_;
+        }
+        if (onBackspace) onBackspace();
+    } else if (sym == 0xff0du || sym == 0xff8du) { // XKB_KEY_Return / KP_Enter
+        if (textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
+            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
+                             static_cast<uint32_t>(textModelOps().hideInputPanel));
+            wl_display_flush((wl_display*)display_);
+        }
+        std::function<void()> onSubmit;
+        {
+            std::lock_guard<std::mutex> lock(keyMutex_);
+            onSubmit = imeSubmitHandler_;
+        }
+        if (onSubmit) onSubmit();
+    }
+}
+
+void Surface::onImePanelState(uint32_t state) {
+    imePanelVisible_ = (state != 0);
+    std::fprintf(stderr, "silo-surface: ime input_panel_state=%u\n", state);
 }
 
 void Surface::setFatalDisplayHandler(std::function<void()> handler) {
@@ -398,8 +642,27 @@ bool Surface::init(const std::string& versionText) {
         wl_shell_surface_set_toplevel(sh);
     }
 
+    // LG webOS Wayland IME (text_model_factory): enables native TV virtual
+    // keyboard + Magic Remote voice dictation when Search is active.
+    if (globals.textModelFactory) {
+        textModelOps().init(&text_model_interface);
+        text_model* tm = text_model_factory_create_text_model(globals.textModelFactory);
+        if (tm) {
+            wl_proxy_add_dispatcher(reinterpret_cast<wl_proxy*>(tm), onTextModelEvent, nullptr,
+                                    this);
+            textModel_ = tm;
+            std::fprintf(stderr, "silo-surface: ime text_model initialized\n");
+        }
+    } else {
+        std::fprintf(stderr, "silo-surface: no text_model_factory global (IME unavailable)\n");
+    }
+
     // Exported video plane (M1): ask the compositor for a video_object
     // window id on this surface; the pipeline Load payload carries it.
+    if (globals.textModelFactory) {
+        text_model_factory_destroy(globals.textModelFactory);
+        globals.textModelFactory = nullptr;
+    }
     if (globals.webosForeign) {
         wl_webos_exported* exp = wl_webos_foreign_export_element(
             globals.webosForeign, surf, WL_WEBOS_FOREIGN_WEBOS_EXPORTED_TYPE_VIDEO_OBJECT);
@@ -587,6 +850,21 @@ void Surface::destroyWaylandObjects() {
         wl_display_cancel_read(disp);
         readPrepared_ = false;
     }
+    if (textModel_) {
+        auto* tm = static_cast<wl_proxy*>(textModel_);
+        if (imeActive_ && imeSeat_) {
+            if (textModelOps().hideInputPanel >= 0)
+                wl_proxy_marshal(tm, static_cast<uint32_t>(textModelOps().hideInputPanel));
+            if (textModelOps().deactivate >= 0)
+                wl_proxy_marshal(tm, static_cast<uint32_t>(textModelOps().deactivate),
+                                 (wl_seat*)imeSeat_);
+        }
+        text_model_destroy((text_model*)textModel_);
+        textModel_ = nullptr;
+        imeSeat_ = nullptr;
+        imeActive_ = false;
+        imePanelVisible_ = false;
+    }
     if (exported_) {
         wl_webos_exported_destroy((wl_webos_exported*)exported_);
         exported_ = nullptr;
@@ -630,6 +908,10 @@ void Surface::destroyWaylandObjects() {
         delete st;
     }
     globals.seats.clear();
+    if (globals.textModelFactory) {
+        text_model_factory_destroy(globals.textModelFactory);
+        globals.textModelFactory = nullptr;
+    }
     if (globals.webosForeign) {
         wl_webos_foreign_destroy((wl_webos_foreign*)globals.webosForeign);
         globals.webosForeign = nullptr;

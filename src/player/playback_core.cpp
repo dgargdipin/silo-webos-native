@@ -1235,6 +1235,7 @@ LoadSpec PlaybackCore::loadSpecFor(const AudioRoute& audio, int64_t startNs) con
     load.immersiveAtmos = audio.attached() && audio.immersiveAtmos;
     load.dolbyProfile = route_.dolbyProfile;
     load.dolbyDualTrack = route_.dolbyDualTrack;
+    load.dolbyElPresent = route_.hdr.dvElPresent;
     load.hdrInfoJson = buildHdrInfoPayload(route_.hdr);
     return load;
 }

@@ -266,6 +266,13 @@ float iconSdf(vec2 p, float id) {
     else if (abs(id - 21.0) < 0.1) d = min(sdSegment(p, vec2(-0.56, 0.22), vec2(0.56, 0.22)), min(sdSegment(p, vec2(-0.56, 0.22), vec2(-0.56, -0.02)), sdSegment(p, vec2(0.56, 0.22), vec2(0.56, -0.02)))) - 0.075;
     else if (abs(id - 22.0) < 0.1) d = min(sdSegment(p, vec2(-0.22, -0.44), vec2(0.24, 0.0)), sdSegment(p, vec2(0.24, 0.0), vec2(-0.22, 0.44))) - 0.10;
     else if (abs(id - 23.0) < 0.1) d = min(abs(sdRoundBox(p, vec2(0.58, 0.40), 0.14)) - 0.085, sdTriangle(p, vec2(-0.14, -0.18), vec2(-0.14, 0.18), vec2(0.20, 0.0)) - 0.03);
+    else if (abs(id - 24.0) < 0.1) {
+        float cap = sdRoundBox(p - vec2(0.0, -0.22), vec2(0.20, 0.34), 0.20);
+        float arc = max(abs(length(p - vec2(0.0, -0.08)) - 0.38) - 0.07, -(p.y + 0.08));
+        float stem = sdSegment(p, vec2(0.0, 0.30), vec2(0.0, 0.58)) - 0.065;
+        float base = sdSegment(p, vec2(-0.24, 0.58), vec2(0.24, 0.58)) - 0.065;
+        d = min(min(cap, arc), min(stem, base));
+    }
     return d;
 }
 

@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
-project(silo-webos-native CXX)
+project(silo-webos-native C CXX)
 
+set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
@@ -72,6 +73,7 @@ endif()
 add_compile_definitions(SILO_COMMIT="${SILO_COMMIT}" SILO_DIRTY=${SILO_DIRTY})
 
 add_executable(silo src/main.cpp src/player/packet_queue.cpp src/player/adaptive_transport.cpp src/player/load_payload.cpp src/player/io_handoff.cpp
+  src/player/dv_fel_session.cpp third_party/felshvc/felshvc.c
   src/player/pipeline_adapter.cpp src/ui/element.cpp src/ui/layout.cpp src/ui/focus.cpp src/ui/shell.cpp src/ui/paint.cpp src/ui/shell_paint.cpp src/ui/bitmap_font.cpp src/ui/sources_screen.cpp
   src/ui/text_entry.cpp src/ui/add_source_screen.cpp src/ui/search_screen.cpp src/ui/home_screen.cpp src/ui/detail_screen.cpp src/ui/version_picker.cpp src/ui/ether_settings_screen.cpp
   src/platform/remote_input.cpp src/platform/crash_handler.cpp src/platform/diagnostics.cpp src/platform/frame_metrics.cpp src/platform/shell_runtime.cpp src/platform/software_frame.cpp
@@ -92,7 +94,8 @@ if(CMAKE_SYSROOT)
   target_link_libraries(silo PRIVATE ${SILO_PLAYERAPIS_LIBRARY} ${SILO_PF_LIBRARY} luna-service2 dl)
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(SILO_GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
-  target_link_libraries(silo PRIVATE PkgConfig::SILO_GLIB2)
+  pkg_check_modules(SILO_GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gobject-2.0)
+  target_link_libraries(silo PRIVATE PkgConfig::SILO_GLIB2 PkgConfig::SILO_GSTREAMER)
   target_link_libraries(silo PRIVATE EGL GLESv2 wayland-client wayland-egl wayland-webos-client)
   # TV firmware libstdc++ is older than the SDK's (GLIBCXX_3.4.32 missing
   # on device, measured Task 5); Kodi likewise ships no libstdc++ NEEDED.
@@ -165,6 +168,7 @@ if(NOT CMAKE_CROSSCOMPILING)
     src/platform/remote_input.cpp src/platform/crash_handler.cpp src/platform/diagnostics.cpp src/platform/frame_metrics.cpp tests/unit/test_diagnostics.cpp tests/unit/test_frame_metrics.cpp src/platform/shell_runtime.cpp src/platform/debug_server.cpp
     src/platform/application.cpp tests/unit/test_application.cpp tests/unit/test_playback_notice.cpp
     src/player/adaptive_transport.cpp src/player/packet_queue.cpp src/player/load_payload.cpp
+    src/player/dv_fel_session.cpp third_party/felshvc/felshvc.c tests/unit/test_dv_fel.cpp
     src/player/pipeline_adapter.cpp tests/unit/test_debug_commands.cpp src/platform/qa_launch.cpp tests/unit/test_qa_launch.cpp tests/unit/test_scripted_pipeline.cpp src/player/io_handoff.cpp tests/unit/test_io_handoff.cpp tests/unit/test_pipeline_contract.cpp src/ui/text_entry.cpp tests/unit/test_text_entry.cpp tests/unit/test_playback_capture.cpp src/ether/contract.cpp tests/unit/test_ether_contract.cpp src/ui/text_layout.cpp tests/unit/test_text_layout.cpp src/ether/http_client.cpp tests/unit/test_ether_http.cpp src/ether/session.cpp tests/unit/test_ether_session.cpp tests/unit/test_ether_headers_join.cpp src/ether/catalog.cpp src/ether/artwork.cpp tests/unit/test_ether_catalog.cpp src/ui/add_source_screen.cpp tests/unit/test_add_source_screen.cpp src/ui/search_screen.cpp tests/unit/test_search_screen.cpp src/ui/home_screen.cpp tests/unit/test_home_screen.cpp tests/unit/test_review_type.cpp src/ui/detail_screen.cpp tests/unit/test_detail_screen.cpp src/ui/version_picker.cpp tests/unit/test_version_picker.cpp src/ui/ether_settings_screen.cpp tests/unit/test_ether_settings_screen.cpp src/ether/playback.cpp tests/unit/test_ether_playback.cpp src/ether/direct_play.cpp tests/unit/test_ether_direct_play.cpp src/ether/direct_play_renewal.cpp tests/unit/test_direct_play_renewal.cpp tests/unit/test_ether_direct_play_service.cpp src/player/chapter_navigation.cpp tests/unit/test_chapter_navigation.cpp src/ui/chapter_menu.cpp tests/unit/test_chapter_menu.cpp src/ui/track_menu.cpp tests/unit/test_track_menu.cpp src/player/subtitle_controls.cpp src/ui/subtitle_options.cpp tests/unit/test_subtitle_options.cpp src/ui/player_hud.cpp tests/unit/test_player_hud.cpp src/ui/resume_prompt.cpp tests/unit/test_resume_prompt.cpp src/ui/recovery_sheet.cpp src/ui/exit_confirm.cpp tests/unit/test_platform_close.cpp src/platform/platform_close.cpp)
   if(FFmpeg_FOUND)
     target_sources(unit PRIVATE src/player/demuxer.cpp src/player/bitstream.cpp src/player/subtitle_decoder.cpp tests/unit/test_demuxer.cpp tests/unit/test_subtitle_decoder.cpp tests/unit/test_bitstream.cpp src/player/audio_transcode.cpp tests/unit/test_audio_transcode.cpp src/media/player_session.cpp tests/unit/test_player_session.cpp tests/unit/test_playback_core.cpp src/player/playback_core.cpp tests/unit/test_audio_selection.cpp src/platform/playback_evidence.cpp tests/unit/test_playback_evidence.cpp src/player/media_io_worker.cpp tests/unit/test_media_io_worker.cpp tests/unit/test_async_session.cpp

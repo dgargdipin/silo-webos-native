@@ -376,6 +376,13 @@ std::string pipelineStatsJson(const PipelineStats& s) {
     j["lastEvent"] = s.lastEvent;
     j["lastError"] = s.lastError;
     j["firstError"] = s.firstError;
+    if (!s.felProbeLoad.empty()) j["felProbeLoad"] = s.felProbeLoad;
+    if (!s.felProbeActive.empty()) j["felProbeActive"] = s.felProbeActive;
+    j["dvFelState"] = s.dvFelState;
+    if (!s.dvFelReason.empty()) j["dvFelReason"] = s.dvFelReason;
+    j["dvFelUnits"] = s.dvFelUnits;
+    j["dvFelEnhanced"] = s.dvFelEnhanced;
+    j["dvFelFallbackUnits"] = s.dvFelFallbackUnits;
     j["loaded"] = s.loaded;
     j["startupFailed"] = s.startupFailed;
     j["playAccepted"] = s.playAccepted;

@@ -71,6 +71,7 @@ enum class IconKind {
     Space,
     ChevronRight,
     Film,
+    Microphone,
 };
 
 enum class GradientDir { None, Vertical, Horizontal };

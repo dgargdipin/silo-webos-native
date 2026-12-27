@@ -32,6 +32,7 @@ struct LoadSpec {
     int maxFrameRate = 0;
     int dolbyProfile = 0; // >0 => contents.DolbyHdrInfo (Kodi @ eb23114 :622)
     bool dolbyDualTrack = false;
+    bool dolbyElPresent = false;
     bool dolbyEncrypted = false;
     // The route's required setHdrInfo() declaration, when it has one. It is
     // carried by the Load transaction so the adapter can establish Pending

@@ -353,6 +353,26 @@ bool SearchScreen::commitText(std::string_view text, std::string& error) {
     return true;
 }
 
+bool SearchScreen::eraseBackward() {
+    if (!entry_.eraseBackward()) return false;
+    error_.clear();
+    const FocusSnapshot before = snapshotFocus();
+    recomputeMatches();
+    rebuild(resolveFocusAfterMatchChange(before));
+    return true;
+}
+
+void SearchScreen::focusResults() {
+    const bool empty = queryIsEmpty();
+    if (!empty) rememberQuery(entry_.value());
+    std::string target = std::string(kResultsKeyId);
+    if (!empty && !matches_.empty())
+        target = resultId(items_[matches_.front().index].slot);
+    else if (empty && !recent_.empty())
+        target = recentId(0);
+    rebuild(target);
+}
+
 SearchScreen::Result SearchScreen::activate(const std::string& id) {
     if (id.rfind(kKeyPrefix, 0) == 0 && id.size() == kKeyPrefix.size() + 1) {
         if (entry_.insertChar(id.back())) {
@@ -388,6 +408,9 @@ SearchScreen::Result SearchScreen::activate(const std::string& id) {
         recomputeMatches();
         rebuild(resolveFocusAfterMatchChange(before));
         return {};
+    }
+    if (id == kVoiceKeyId) {
+        return {Result::Kind::VoiceInput, {}};
     }
     if (id == kResultsKeyId) {
         const bool empty = queryIsEmpty();
@@ -473,9 +496,18 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     scopeLabel.style.text.color = theme::textMuted();
     left.children.push_back(std::move(scopeLabel));
 
+    Element queryRow;
+    queryRow.id = "search-query-row";
+    queryRow.style.flow = Flow::Row;
+    queryRow.style.gap = 12;
+    queryRow.style.height = AxisSize{72};
+    queryRow.style.width = AxisSize{kBoardWidth};
+
+    constexpr int kVoiceButtonWidth = 166;
     Element queryBox;
     queryBox.id = "search-query-box";
     queryBox.style.flow = Flow::Row;
+    queryBox.style.width = AxisSize{kBoardWidth - kVoiceButtonWidth - 12};
     queryBox.style.height = AxisSize{72};
     queryBox.style.padding = Insets{20, 0, 20, 0};
     queryBox.style.decoration = Decoration::Glass;
@@ -491,7 +523,28 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     queryLabel.style.iconSize = 24;
     queryLabel.style.iconColor = Rgb{160, 170, 190};
     queryBox.children.push_back(std::move(queryLabel));
-    left.children.push_back(std::move(queryBox));
+    queryRow.children.push_back(std::move(queryBox));
+
+    Element voiceBtn;
+    voiceBtn.type = ElementType::Button;
+    voiceBtn.id = std::string(kVoiceKeyId);
+    voiceBtn.text = "Voice";
+    voiceBtn.focusable = true;
+    voiceBtn.style.centered = true;
+    voiceBtn.style.radius = 18;
+    voiceBtn.style.icon = IconKind::Microphone;
+    voiceBtn.style.iconSize = 22;
+    voiceBtn.style.background = Rgb{42, 48, 66};
+    voiceBtn.style.opacity = 235;
+    voiceBtn.style.borderColor = Rgb{255, 255, 255};
+    voiceBtn.style.borderAlpha = 48;
+    voiceBtn.style.borderWidth = 1;
+    voiceBtn.style.width = AxisSize{kVoiceButtonWidth};
+    voiceBtn.style.height = AxisSize{72};
+    voiceBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 20);
+    queryRow.children.push_back(std::move(voiceBtn));
+
+    left.children.push_back(std::move(queryRow));
 
     if (!error_.empty()) {
         Element errorLabel = label("search-error", error_, 22, TextRole::Body);
@@ -682,14 +735,23 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
     }
     root_.children.push_back(std::move(right));
 
-    // Keyboard navigation: rows clamp at their edges; the permanent action row
-    // is always one Down from the last character row and leads into results.
+    // Keyboard navigation: rows clamp at their edges; Up from row 0 reaches
+    // the Voice / TV Keyboard button; the permanent action row is always one
+    // Down from the last character row and leads into results.
+    graph_.landingOrder.push_back(std::string(kVoiceKeyId));
+    {
+        Neighbors vn;
+        vn.down = keyRows[0][0];
+        if (!rightFocusIds.empty()) vn.right = rightFocusIds.front();
+        graph_.neighbors[std::string(kVoiceKeyId)] = std::move(vn);
+    }
     for (int r = 0; r < kCharRowCount; ++r) {
         for (int c = 0; c < static_cast<int>(keyRows[r].size()); ++c) {
             Neighbors n;
             if (c > 0) n.left = keyRows[r][c - 1];
             if (c + 1 < static_cast<int>(keyRows[r].size())) n.right = keyRows[r][c + 1];
             if (r > 0) n.up = keyRows[r - 1][std::min(c, static_cast<int>(keyRows[r - 1].size()) - 1)];
+            else n.up = std::string(kVoiceKeyId);
             if (r + 1 < kCharRowCount)
                 n.down = keyRows[r + 1][std::min(c, static_cast<int>(keyRows[r + 1].size()) - 1)];
             else
