@@ -555,22 +555,62 @@ void Surface::onExportedWindowId(const char* windowId, uint32_t exportedType) {
     exportedReady_.store(true);
     std::fprintf(stderr, "silo-surface: exported window id assigned type=%u id=%s\n",
                  exportedType, exportedWindowId_.c_str());
-    // Full-frame crop/upscale regions (Kodi SetExportedWindow pattern):
-    // original == source == destination == whole surface.
-    if (exported_ && compositor_) {
-        auto* exp = (wl_webos_exported*)exported_;
-        auto* comp = (wl_compositor*)compositor_;
-        wl_region* orig = wl_compositor_create_region(comp);
-        wl_region* src = wl_compositor_create_region(comp);
-        wl_region* dst = wl_compositor_create_region(comp);
-        wl_region_add(orig, 0, 0, width_, height_);
-        wl_region_add(src, 0, 0, width_, height_);
-        wl_region_add(dst, 0, 0, width_, height_);
-        wl_webos_exported_set_crop_region(exp, orig, src, dst);
-        wl_region_destroy(orig);
-        wl_region_destroy(src);
-        wl_region_destroy(dst);
+    int aspectW = 0, aspectH = 0;
+    {
+        std::lock_guard<std::mutex> lock(exportedMutex_);
+        aspectW = videoAspectW_;
+        aspectH = videoAspectH_;
+        videoDstW_ = 0;
+        videoDstH_ = 0;
     }
+    setVideoAspect(aspectW, aspectH);
+}
+
+void Surface::setVideoAspect(int videoWidth, int videoHeight) {
+    if (renderingStopped_.load() || closed_) return;
+    int dw = width_, dh = height_, dx = 0, dy = 0;
+    if (videoWidth > 0 && videoHeight > 0 && width_ > 0 && height_ > 0) {
+        const double srcAspect = double(videoWidth) / double(videoHeight);
+        const double dstAspect = double(width_) / double(height_);
+        if (srcAspect > dstAspect + 0.005) {
+            dh = std::max(2, int(std::lround(double(width_) / srcAspect)));
+            dh &= ~1;
+            dy = (height_ - dh) / 2;
+        } else if (srcAspect < dstAspect - 0.005) {
+            dw = std::max(2, int(std::lround(double(height_) * srcAspect)));
+            dw &= ~1;
+            dx = (width_ - dw) / 2;
+        }
+    }
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(exportedMutex_);
+        videoAspectW_ = videoWidth;
+        videoAspectH_ = videoHeight;
+        if (dx != videoDstX_ || dy != videoDstY_ || dw != videoDstW_ || dh != videoDstH_) {
+            videoDstX_ = dx;
+            videoDstY_ = dy;
+            videoDstW_ = dw;
+            videoDstH_ = dh;
+            changed = true;
+        }
+    }
+    if (!changed || !exported_ || !compositor_) return;
+    auto* exp = (wl_webos_exported*)exported_;
+    auto* comp = (wl_compositor*)compositor_;
+    wl_region* orig = wl_compositor_create_region(comp);
+    wl_region* src = wl_compositor_create_region(comp);
+    wl_region* dst = wl_compositor_create_region(comp);
+    wl_region_add(orig, 0, 0, width_, height_);
+    wl_region_add(src, 0, 0, width_, height_);
+    wl_region_add(dst, dx, dy, dw, dh);
+    wl_webos_exported_set_crop_region(exp, orig, src, dst);
+    wl_region_destroy(orig);
+    wl_region_destroy(src);
+    wl_region_destroy(dst);
+    if (display_) wl_display_flush((wl_display*)display_);
+    std::fprintf(stderr, "silo-surface: exported crop dst=(%d,%d %dx%d) for video %dx%d\n",
+                 dx, dy, dw, dh, videoWidth, videoHeight);
 }
 
 bool Surface::init(const std::string& versionText) {

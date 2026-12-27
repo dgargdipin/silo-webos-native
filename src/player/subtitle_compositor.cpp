@@ -240,7 +240,9 @@ bool SubtitleCompositor::useDefaultStyle(SubtitleError& error, std::string& deta
     if (impl_->headerSeen) return true;
     const int size = std::max(16, cfg_.canvasHeight * controls_.sizePx() / 1080);
     int alignment = 2;
-    int marginV = std::max(20, cfg_.canvasHeight * 20 / 1080);
+    // Broadcast/Apple TV safe bottom margin (56 px at 1080p) instead of 20 px
+    // which pinned captions ~5 px above the bottom edge of the panel.
+    int marginV = std::max(24, cfg_.canvasHeight * 56 / 1080);
     switch (controls_.offset) {
         case SubtitleOffset::Bottom: alignment = 2; break;
         case SubtitleOffset::LowerThird:

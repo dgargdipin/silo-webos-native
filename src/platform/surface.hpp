@@ -202,6 +202,10 @@ public:
     // Foreign-protocol callback entry (called on the Wayland dispatch
     // thread with the assigned window id).
     void onExportedWindowId(const char* windowId, uint32_t exportedType);
+    // Updates the exported video plane's letterboxed/pillarboxed destination
+    // rectangle to preserve the video's display aspect ratio. Pass (0, 0) to
+    // reset back to full surface.
+    void setVideoAspect(int videoWidth, int videoHeight);
 
 private:
     void handleFatalDisplay(const char* where);
@@ -273,6 +277,12 @@ private:
     mutable std::mutex exportedMutex_;
     std::string exportedWindowId_;
     std::atomic<bool> exportedReady_{false};
+    int videoDstX_ = 0;
+    int videoDstY_ = 0;
+    int videoDstW_ = 0;
+    int videoDstH_ = 0;
+    int videoAspectW_ = 0;
+    int videoAspectH_ = 0;
     unsigned int textTexture_ = 0;
     unsigned int overlayTexture_ = 0;
     mutable std::mutex overlayMutex_;

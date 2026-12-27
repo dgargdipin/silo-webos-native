@@ -2593,6 +2593,12 @@ int main(int argc, char** argv) {
             if (session) {
                 const media::SessionSnapshot snap = session->snapshot();
                 const player::PipelineStats stats = session->pipelineStats();
+                const auto& route = session->route();
+                if (snap.phase == media::SessionPhase::Terminal) {
+                    surface.setVideoAspect(0, 0);
+                } else if (route.width > 0 && route.height > 0) {
+                    surface.setVideoAspect(route.width, route.height);
+                }
                 // A resume is observed only by a PLAYING callback that arrived
                 // after it; an accepted Play is readiness, never transport.
                 if (resumeCallbackBase && resumePending &&
