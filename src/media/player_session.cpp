@@ -750,6 +750,10 @@ bool PlayerSession::selectSubtitle(int streamIndex) {
         config.videoHeight = route_.height;
         config.defaultFontPath = cfg_.subtitleFontPath;
         subtitle_ = std::make_unique<player::SubtitleService>(io_, config);
+        for (const player::FontAttachment& att : inventory_->fontAttachments) {
+            player::SubtitleError fontErr = player::SubtitleError::None;
+            subtitle_->addFont(att.name, att.data, fontErr);
+        }
     }
     subtitle_->setControls(subtitleControls_);
     const bool selected = subtitle_->select(key_, *stream, result);

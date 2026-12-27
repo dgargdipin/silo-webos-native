@@ -29,6 +29,7 @@ struct SubtitleTextChunk {
 // straight RGBA, ready for Surface::setOverlay(rgba, w, h, x, y).
 struct SubtitleBitmapRect {
     int x = 0, y = 0, w = 0, h = 0;
+    int sourceWidth = 0, sourceHeight = 0; // decoder canvas size (e.g. PGS PCS 1920x1080)
     std::vector<uint8_t> rgba; // w*h*4
     int64_t startMs = 0;
     int64_t durationMs = 0;
@@ -37,6 +38,11 @@ struct SubtitleBitmapRect {
 struct DecodedSubtitle {
     std::vector<SubtitleTextChunk> text;
     std::vector<SubtitleBitmapRect> bitmaps;
+    // HDMV PGS signals end-of-cue with an empty display set (num_rects == 0)
+    // and replaces prior open-ended display sets at each new presentation time.
+    bool clearsBitmap = false;
+    bool replacesBitmap = false;
+    int64_t clearMs = 0;
 };
 
 // Wraps one FFmpeg subtitle decoder for a single demuxed stream.

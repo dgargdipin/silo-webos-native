@@ -990,7 +990,7 @@ bool Surface::render() {
     if (!program_ || !textTexture_ || textW_ <= 0) return true;
     glDisable(GL_DEPTH_TEST);
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, textTexture_);
@@ -1036,7 +1036,7 @@ void Surface::drawOverlayQuad() {
     const float verts[] = {q.x0, q.y0, q.x1, q.y0, q.x0, q.y1, q.x1, q.y1};
     const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0};
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
@@ -1250,7 +1250,7 @@ void Surface::drawSubtitleQuad() {
     const float verts[] = {q.x0, q.y0, q.x1, q.y0, q.x0, q.y1, q.x1, q.y1};
     const float uvs[] = {0, 1, 1, 1, 0, 0, 1, 0};
     glEnable(GL_BLEND);
-    glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
     glUseProgram(program_);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);

@@ -64,7 +64,7 @@ public:
         // Subtitle lane bound. A cue above the byte budget is dropped rather
         // than stalling the read loop that also feeds video and audio.
         size_t subtitleCapacity = 64;
-        size_t subtitleMaxBytes = 1u * 1024u * 1024u;
+        size_t subtitleMaxBytes = 4u * 1024u * 1024u;
         // The rolling window of cues the read loop has seen, replayed to every
         // selection (see the class comment). Cues are tiny, so this covers the
         // read-ahead window of a whole episode; beyond it the oldest cue is

@@ -1,5 +1,6 @@
 #include "player/subtitle_sidecar.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -29,31 +30,148 @@ std::string trim(const std::string& value) {
     return value.substr(begin, end - begin + 1);
 }
 
+bool iequalsPrefix(const std::string& text, size_t pos, const char* literal) {
+    const size_t len = std::strlen(literal);
+    if (pos + len > text.size()) return false;
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char a = static_cast<unsigned char>(text[pos + i]);
+        const unsigned char b = static_cast<unsigned char>(literal[i]);
+        if (std::tolower(a) != std::tolower(b)) return false;
+    }
+    return true;
+}
+
+// Converts an HTML/CSS color value ("#RRGGBB", "#RGB", or common CSS name) to
+// ASS PrimaryColour override syntax "{\c&HBBGGRR&}".
+bool colorToAssOverride(const std::string& raw, std::string& out) {
+    std::string c = trim(raw);
+    if (c.size() >= 2 && ((c.front() == '"' && c.back() == '"') ||
+                          (c.front() == '\'' && c.back() == '\''))) {
+        c = trim(c.substr(1, c.size() - 2));
+    }
+    for (char& ch : c) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    auto hexVal = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+        return -1;
+    };
+    unsigned r = 0, g = 0, b = 0;
+    if (c.size() == 7 && c[0] == '#') {
+        const int r1 = hexVal(c[1]), r2 = hexVal(c[2]);
+        const int g1 = hexVal(c[3]), g2 = hexVal(c[4]);
+        const int b1 = hexVal(c[5]), b2 = hexVal(c[6]);
+        if (r1 < 0 || r2 < 0 || g1 < 0 || g2 < 0 || b1 < 0 || b2 < 0) return false;
+        r = static_cast<unsigned>(r1 * 16 + r2);
+        g = static_cast<unsigned>(g1 * 16 + g2);
+        b = static_cast<unsigned>(b1 * 16 + b2);
+    } else if (c.size() == 4 && c[0] == '#') {
+        const int r1 = hexVal(c[1]), g1 = hexVal(c[2]), b1 = hexVal(c[3]);
+        if (r1 < 0 || g1 < 0 || b1 < 0) return false;
+        r = static_cast<unsigned>(r1 * 17);
+        g = static_cast<unsigned>(g1 * 17);
+        b = static_cast<unsigned>(b1 * 17);
+    } else {
+        struct Named { const char* name; unsigned r, g, b; };
+        static constexpr Named kNamed[] = {
+            {"white", 255, 255, 255},   {"yellow", 255, 255, 0},   {"cyan", 0, 255, 255},
+            {"aqua", 0, 255, 255},      {"red", 255, 0, 0},        {"green", 0, 128, 0},
+            {"lime", 0, 255, 0},        {"blue", 0, 0, 255},       {"magenta", 255, 0, 255},
+            {"fuchsia", 255, 0, 255},   {"orange", 255, 165, 0},   {"gold", 255, 215, 0},
+            {"silver", 192, 192, 192},  {"gray", 128, 128, 128},   {"grey", 128, 128, 128},
+            {"black", 0, 0, 0},         {"pink", 255, 192, 203},   {"purple", 128, 0, 128},
+        };
+        bool found = false;
+        for (const Named& n : kNamed) {
+            if (c == n.name) {
+                r = n.r; g = n.g; b = n.b;
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "{\\c&H%02X%02X%02X&}", b, g, r);
+    out = buf;
+    return true;
+}
+
 // SRT cue text -> ASS dialogue text, so libass renders the file with the same
-// styling path as an embedded track. A newline would end the event, and a brace
-// would be read as an override tag (ASS has no escape for one), so both are
-// converted; the three common inline tags become override tags.
+// styling path as an embedded track. Preserves ASS placement/style override
+// blocks ({\an8}, {\pos(...)}, {\c&H...&}), converts inline HTML tags
+// (<i>, <b>, <u>, <s>, <font color="...">, </font>) case-insensitively, and
+// turns newlines into \N.
 std::string toAssText(const std::string& text) {
     struct Tag {
         const char* from;
         const char* to;
     };
-    static constexpr Tag kTags[] = {{"<i>", "{\\i1}"},  {"</i>", "{\\i0}"}, {"<b>", "{\\b1}"},
-                                    {"</b>", "{\\b0}"}, {"<u>", "{\\u1}"}, {"</u>", "{\\u0}"}};
+    static constexpr Tag kTags[] = {
+        {"<i>", "{\\i1}"},  {"</i>", "{\\i0}"}, {"<b>", "{\\b1}"},  {"</b>", "{\\b0}"},
+        {"<u>", "{\\u1}"},  {"</u>", "{\\u0}"}, {"<s>", "{\\s1}"},  {"</s>", "{\\s0}"},
+        {"</font>", "{\\c}"},
+    };
     std::string out;
-    out.reserve(text.size() + 8);
+    out.reserve(text.size() + 16);
     for (size_t i = 0; i < text.size();) {
         bool replaced = false;
         for (const Tag& tag : kTags) {
-            const size_t length = std::strlen(tag.from);
-            if (text.compare(i, length, tag.from) == 0) {
+            if (iequalsPrefix(text, i, tag.from)) {
                 out += tag.to;
-                i += length;
+                i += std::strlen(tag.from);
                 replaced = true;
                 break;
             }
         }
         if (replaced) continue;
+        // <font color="..."> (and optional face/size attributes)
+        if (iequalsPrefix(text, i, "<font")) {
+            const size_t close = text.find('>', i + 5);
+            if (close != std::string::npos) {
+                const std::string attrs = text.substr(i + 5, close - (i + 5));
+                std::string lowAttrs = attrs;
+                for (char& ch : lowAttrs)
+                    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+                const size_t cpos = lowAttrs.find("color");
+                if (cpos != std::string::npos) {
+                    const size_t eq = attrs.find('=', cpos + 5);
+                    if (eq != std::string::npos) {
+                        size_t vStart = eq + 1;
+                        while (vStart < attrs.size() &&
+                               (attrs[vStart] == ' ' || attrs[vStart] == '\t'))
+                            ++vStart;
+                        size_t vEnd = vStart;
+                        if (vStart < attrs.size() &&
+                            (attrs[vStart] == '"' || attrs[vStart] == '\'')) {
+                            const char q = attrs[vStart];
+                            vEnd = attrs.find(q, vStart + 1);
+                            if (vEnd != std::string::npos) ++vEnd;
+                            else vEnd = attrs.size();
+                        } else {
+                            while (vEnd < attrs.size() && attrs[vEnd] != ' ' &&
+                                   attrs[vEnd] != '\t')
+                                ++vEnd;
+                        }
+                        std::string overrideTag;
+                        if (colorToAssOverride(attrs.substr(vStart, vEnd - vStart), overrideTag)) {
+                            out += overrideTag;
+                        }
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        // Preserve valid ASS override tag blocks like {\an8}, {\pos(x,y)}, {\i1}.
+        if (text[i] == '{' && i + 1 < text.size() && text[i + 1] == '\\') {
+            const size_t close = text.find('}', i + 2);
+            if (close != std::string::npos &&
+                text.find('\n', i + 2) > close && text.find('{', i + 2) > close) {
+                out.append(text, i, close - i + 1);
+                i = close + 1;
+                continue;
+            }
+        }
         const char c = text[i++];
         if (c == '\r') continue;
         if (c == '\n') {

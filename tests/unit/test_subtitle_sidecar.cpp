@@ -115,3 +115,23 @@ TEST_CASE("subtitle sidecar: malformed or oversized input is classified") {
     CHECK_FALSE(player::loadSrtSidecar("/nonexistent/never.srt", sidecar, error, detail));
     CHECK(error == player::SubtitleError::Malformed);
 }
+
+TEST_CASE("subtitle sidecar: formatting, color, and ASS placement directives are preserved") {
+    const std::string srt =
+        "1\n"
+        "00:00:01,000 --> 00:00:03,000\n"
+        "{\\an8}<B>Bold</B> <I>Italic</I> <s>Strike</s> <font color=\"#FFFF00\">Yellow</font> "
+        "<font color=cyan>Cyan</font>\n";
+    player::SubtitleSidecar sidecar;
+    player::SubtitleError error = player::SubtitleError::None;
+    std::string detail;
+    REQUIRE(player::parseSrt(srt, "fmt.srt", sidecar, error, detail));
+    REQUIRE(sidecar.cues.size() == 1);
+    const std::string& ass = sidecar.cues[0].ass;
+    CHECK(ass.find("{\\an8}") != std::string::npos);
+    CHECK(ass.find("{\\b1}Bold{\\b0}") != std::string::npos);
+    CHECK(ass.find("{\\i1}Italic{\\i0}") != std::string::npos);
+    CHECK(ass.find("{\\s1}Strike{\\s0}") != std::string::npos);
+    CHECK(ass.find("{\\c&H00FFFF&}Yellow{\\c}") != std::string::npos);
+    CHECK(ass.find("{\\c&HFFFF00&}Cyan{\\c}") != std::string::npos);
+}

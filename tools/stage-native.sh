@@ -14,6 +14,9 @@ fi
 mkdir -p "$stage/lib" "$stage/licenses" "$stage/fonts"
 cp build/silo appinfo.json package.json icon.png largeIcon.png splashBackground.png tests/fixtures/DejaVuSans.ttf \
     docs/fonts/DejaVuSans.LICENSE "$stage/"
+if [ -f tests/fixtures/DejaVuSans-Bold.ttf ]; then
+    cp tests/fixtures/DejaVuSans-Bold.ttf "$stage/"
+fi
 if [ -f assets/fonts/Inter-Regular.ttf ]; then
     cp assets/fonts/Inter-*.ttf "$stage/fonts/"
     cp assets/fonts/Inter.LICENSE "$stage/licenses/Inter.LICENSE"

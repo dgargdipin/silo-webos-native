@@ -343,6 +343,7 @@ struct MediaIoWorker::Impl {
             streams = inventory->streams;
         }
         inventory->chapters = demuxer.chapters();
+        inventory->fontAttachments = demuxer.fontAttachments();
         inventory->durationNs = demuxer.durationNs();
         IoEvent event;
         event.kind = IoEvent::Kind::Opened;

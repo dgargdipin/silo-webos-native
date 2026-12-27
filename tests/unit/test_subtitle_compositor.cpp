@@ -579,4 +579,100 @@ TEST_CASE("subtitle compositor: authored ASS sign keeps placement and size; dela
     CHECK(delayed.height == before.height);
 }
 
+TEST_CASE("subtitle compositor: libass honours italic, bold, color, top alignment, and pos placement") {
+    Fixture fixture(assHeader("DejaVu Sans"));
+
+    auto addLine = [&](int ro, const std::string& text, int64_t startMs) {
+        player::SubtitleTextChunk c;
+        c.ass = std::to_string(ro) + ",0,Default,,0,0,0,," + text;
+        c.startMs = startMs;
+        c.durationMs = 2000;
+        player::SubtitleError err = player::SubtitleError::None;
+        std::string detail;
+        REQUIRE(fixture.compositor.addTextChunk(c, err, detail));
+    };
+
+    // 1. Plain vs Italic vs Bold produce distinct glyph pixels
+    addLine(0, "Hello World", 1000);
+    addLine(1, "{\\i1}Hello World{\\i0}", 4000);
+    addLine(2, "{\\b1}Hello World{\\b0}", 7000);
+    // 2. Color override (ASS BBGGRR: &H00FFFF& = yellow -> R>200, G>200, B<50)
+    addLine(3, "{\\c&H00FFFF&}Yellow Text{\\c}", 10000);
+    // 3. Top-center placement {\an8} vs default bottom-center
+    addLine(4, "{\\an8}Top Caption", 13000);
+    // 4. Explicit {\pos(80,180)} placement inside the 640x360 Fixture canvas
+    addLine(5, "{\\pos(80,180)}Pinned", 16000);
+
+    const player::SubtitleFrame plain = fixture.compositor.render(1500LL * 1000000);
+    const player::SubtitleFrame italic = fixture.compositor.render(4500LL * 1000000);
+    const player::SubtitleFrame bold = fixture.compositor.render(7500LL * 1000000);
+    const player::SubtitleFrame yellow = fixture.compositor.render(10500LL * 1000000);
+    const player::SubtitleFrame top = fixture.compositor.render(13500LL * 1000000);
+    const player::SubtitleFrame pinned = fixture.compositor.render(16500LL * 1000000);
+
+    REQUIRE(plain.visible);
+    REQUIRE(italic.visible);
+    REQUIRE(bold.visible);
+    REQUIRE(yellow.visible);
+    REQUIRE(top.visible);
+    REQUIRE(pinned.visible);
+
+    CHECK(italic.rgba != plain.rgba);
+    CHECK(bold.rgba != plain.rgba);
+    // Top-aligned {\an8} renders near top of 640x360 frame; plain renders near bottom.
+    CHECK(top.y < 100);
+    CHECK(plain.y > 260);
+    // Explicit {\pos(80,180)} lands near left-middle (far from centered bottom).
+    CHECK(pinned.x < 120);
+    CHECK(pinned.y >= 100);
+    CHECK(pinned.y <= 220);
+
+    // Confirm yellow pixels exist in the yellow cue (R>200, G>200, B<50, A>200).
+    int yellowPixels = 0;
+    for (size_t i = 0; i + 3 < yellow.rgba.size(); i += 4) {
+        if (yellow.rgba[i] > 200 && yellow.rgba[i + 1] > 200 && yellow.rgba[i + 2] < 50 &&
+            yellow.rgba[i + 3] > 200) {
+            ++yellowPixels;
+        }
+    }
+    CHECK(yellowPixels > 20);
+}
+
 #endif // SILO_HAVE_LIBASS
+
+TEST_CASE("subtitle compositor: PGS endBitmapCuesAt trims lookahead cues and scales per-cue canvas") {
+    player::SubtitleCompositor comp;
+    player::SubtitleCompositor::Config cfg;
+    cfg.canvasWidth = 1280;
+    cfg.canvasHeight = 720;
+    cfg.sourceWidth = 1280;
+    cfg.sourceHeight = 720;
+    player::SubtitleError err = player::SubtitleError::None;
+    std::string detail;
+    REQUIRE(comp.open(cfg, err, detail));
+
+    player::SubtitleBitmapRect cue1;
+    cue1.x = 480;
+    cue1.y = 900;
+    cue1.w = 96;
+    cue1.h = 30;
+    cue1.sourceWidth = 1920;
+    cue1.sourceHeight = 1080;
+    cue1.startMs = 10000;
+    cue1.durationMs = 30000;
+    cue1.rgba.assign(static_cast<size_t>(cue1.w * cue1.h * 4), 255);
+    REQUIRE(comp.addBitmapCue(cue1, err, detail));
+
+    comp.endBitmapCuesAt(13000);
+
+    CHECK_FALSE(comp.render(9500LL * 1000000).visible);
+    const player::SubtitleFrame shown = comp.render(11000LL * 1000000);
+    REQUIRE(shown.visible);
+    CHECK(shown.x == 320);
+    CHECK(shown.y == 600);
+    CHECK(shown.width == 64);
+    CHECK(shown.height == 20);
+    CHECK(shown.cueStartMs == 10000);
+    CHECK(shown.cueEndMs == 13000);
+    CHECK_FALSE(comp.render(13000LL * 1000000).visible);
+}

@@ -62,6 +62,7 @@ struct OpenedMedia {
     bool directPlayBytesVerified = false;
     std::vector<StreamInfo> streams;
     std::vector<Chapter> chapters;
+    std::vector<FontAttachment> fontAttachments;
     int64_t durationNs = 0;
 };
 

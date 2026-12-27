@@ -129,6 +129,7 @@ void Demuxer::close() {
     }
     streams_.clear();
     chapters_.clear();
+    fontAttachments_.clear();
     durationNs_ = 0;
     timeOrigin_ = {};
     timelineJumps_ = 0;
@@ -438,6 +439,38 @@ bool Demuxer::finishOpen(std::string& error) {
                 break;
             case AVMEDIA_TYPE_AUDIO: info.kind = StreamKind::Audio; break;
             case AVMEDIA_TYPE_SUBTITLE: info.kind = StreamKind::Subtitle; break;
+            case AVMEDIA_TYPE_ATTACHMENT: {
+                info.kind = StreamKind::Unknown;
+                if (par->extradata && par->extradata_size > 0 &&
+                    par->extradata_size <= 4 * 1024 * 1024 && fontAttachments_.size() < 16) {
+                    std::string fname;
+                    std::string mime;
+                    if (const AVDictionaryEntry* e = av_dict_get(st->metadata, "filename", nullptr, 0))
+                        fname = e->value;
+                    if (const AVDictionaryEntry* e = av_dict_get(st->metadata, "mimetype", nullptr, 0))
+                        mime = e->value;
+                    auto lower = [](std::string s) {
+                        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                        return s;
+                    };
+                    const std::string lf = lower(fname);
+                    const std::string lm = lower(mime);
+                    const bool isFont =
+                        lm.find("font") != std::string::npos ||
+                        lm.find("truetype") != std::string::npos ||
+                        lm.find("opentype") != std::string::npos ||
+                        lf.ends_with(".ttf") || lf.ends_with(".otf") ||
+                        lf.ends_with(".ttc") || lf.ends_with(".woff");
+                    if (isFont) {
+                        FontAttachment att;
+                        att.name = fname.empty() ? ("attachment-" + std::to_string(i) + ".ttf") : fname;
+                        att.data.assign(reinterpret_cast<const char*>(par->extradata),
+                                        static_cast<size_t>(par->extradata_size));
+                        fontAttachments_.push_back(std::move(att));
+                    }
+                }
+                break;
+            }
             default: info.kind = StreamKind::Unknown; break;
         }
         const char* name = avcodec_get_name(par->codec_id);

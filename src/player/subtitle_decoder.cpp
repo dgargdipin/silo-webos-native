@@ -192,17 +192,46 @@ bool SubtitleDecoder::decode(const Packet& pkt, DecodedSubtitle& out) {
     packetsDecoded_++;
     if (!got) return true;
 
-    const int64_t ptsMs = pkt.hasPts ? pkt.ptsNs / 1000000 : 0;
+    // FFmpeg populates sub.pts in AV_TIME_BASE (microseconds) from the owning
+    // display-set segment (crucial when PGS PCS and END arrive in separate
+    // packets); fall back to packet PTS when AV_NOPTS_VALUE.
+    const int64_t ptsMs = (sub.pts != AV_NOPTS_VALUE)
+                              ? (sub.pts / 1000)
+                              : (pkt.hasPts ? pkt.ptsNs / 1000000 : 0);
     const int64_t pktDurMs = pkt.durationNs > 0 ? pkt.durationNs / 1000000 : 0;
     const int64_t startMs = ptsMs + (int64_t)sub.start_display_time;
-    int64_t durationMs = (int64_t)sub.end_display_time - (int64_t)sub.start_display_time;
-    if (durationMs <= 0) durationMs = pktDurMs;
+    const bool openEndedBitmap = bitmapCodec_ && (sub.end_display_time == UINT32_MAX);
+    int64_t durationMs = 0;
+    if (openEndedBitmap) {
+        // PGS has no explicit end time in the showing display set; FFmpeg sets
+        // end_display_time = UINT32_MAX and clears via the next display set.
+        // Cap fallback duration to 30s in case a clear packet is lost, and mark
+        // this display set as replacing prior open bitmap cues at startMs.
+        durationMs = pktDurMs > 0 ? pktDurMs : 30000;
+        out.replacesBitmap = true;
+        out.clearMs = startMs;
+    } else {
+        durationMs = (int64_t)sub.end_display_time - (int64_t)sub.start_display_time;
+        if (durationMs <= 0) durationMs = pktDurMs;
+        if (bitmapCodec_ && durationMs <= 0) {
+            durationMs = 30000;
+            out.replacesBitmap = true;
+            out.clearMs = startMs;
+        }
+    }
+
+    if (bitmapCodec_ && sub.num_rects == 0) {
+        out.clearsBitmap = true;
+        out.clearMs = startMs;
+    }
 
     for (unsigned r = 0; r < sub.num_rects; ++r) {
         const AVSubtitleRect* rect = sub.rects[r];
         if (!rect) continue;
         if (rect->type == SUBTITLE_BITMAP) {
             SubtitleBitmapRect bmp = convertBitmap(rect, startMs, durationMs);
+            bmp.sourceWidth = impl_->ctx->width;
+            bmp.sourceHeight = impl_->ctx->height;
             if (bmp.w > 0 && bmp.h > 0 && !bmp.rgba.empty())
                 out.bitmaps.push_back(std::move(bmp));
         } else if (rect->ass && rect->ass[0]) {

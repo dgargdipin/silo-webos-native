@@ -762,7 +762,7 @@ TEST_CASE("subtitle service: the bundled face is loaded by the worker on selecti
     player::SelectionResult result;
     REQUIRE(service.select(harness.key, *streamOf(*harness.media, player::StreamKind::Subtitle),
                            result));
-    REQUIRE(harness.pump([&] { return service.state().fonts == 1; }));
+    REQUIRE(harness.pump([&] { return service.state().fonts >= 1; }));
     CHECK(service.state().error == player::SubtitleError::None);
 
     service.stop();

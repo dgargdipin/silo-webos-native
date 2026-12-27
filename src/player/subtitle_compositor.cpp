@@ -377,7 +377,9 @@ bool SubtitleCompositor::addBitmapCue(const SubtitleBitmapRect& cue, SubtitleErr
         detail = "bitmap cue without a size";
         return false;
     }
-    if (cue.w > cfg_.sourceWidth * 4 || cue.h > cfg_.sourceHeight * 4) {
+    const int srcW = cue.sourceWidth > 0 ? cue.sourceWidth : cfg_.sourceWidth;
+    const int srcH = cue.sourceHeight > 0 ? cue.sourceHeight : cfg_.sourceHeight;
+    if (cue.w > srcW * 4 || cue.h > srcH * 4) {
         error = SubtitleError::Oversized;
         detail = "bitmap cue " + std::to_string(cue.w) + "x" + std::to_string(cue.h) +
                  " is larger than the subtitle canvas";
@@ -393,6 +395,14 @@ bool SubtitleCompositor::addBitmapCue(const SubtitleBitmapRect& cue, SubtitleErr
     if (bitmapCues_.size() >= cfg_.maxBitmapCues) bitmapCues_.erase(bitmapCues_.begin());
     bitmapCues_.push_back(cue);
     return true;
+}
+
+void SubtitleCompositor::endBitmapCuesAt(int64_t endMs) {
+    for (SubtitleBitmapRect& cue : bitmapCues_) {
+        if (cue.startMs < endMs && cue.startMs + cue.durationMs > endMs) {
+            cue.durationMs = endMs - cue.startMs;
+        }
+    }
 }
 
 void SubtitleCompositor::flush() {
@@ -501,15 +511,17 @@ SubtitleFrame SubtitleCompositor::render(int64_t presentationNs) {
 #endif
     for (const SubtitleBitmapRect& cue : bitmapCues_) {
         if (nowMs < cue.startMs || nowMs >= cue.startMs + cue.durationMs) continue;
+        const int srcW = cue.sourceWidth > 0 ? cue.sourceWidth : cfg_.sourceWidth;
+        const int srcH = cue.sourceHeight > 0 ? cue.sourceHeight : cfg_.sourceHeight;
         Layer layer;
         // Position, extent and pixels are scaled together from the canvas the
         // cue is authored on to the layout canvas: a bitmap authored on a
         // smaller canvas would otherwise draw unscaled pixels in a scaled rect,
         // losing its last word off the canvas edge.
-        layer.x = (int)((int64_t)cue.x * cfg_.canvasWidth / cfg_.sourceWidth);
-        layer.y = (int)((int64_t)cue.y * cfg_.canvasHeight / cfg_.sourceHeight);
-        layer.w = std::max(1, (int)((int64_t)cue.w * cfg_.canvasWidth / cfg_.sourceWidth));
-        layer.h = std::max(1, (int)((int64_t)cue.h * cfg_.canvasHeight / cfg_.sourceHeight));
+        layer.x = (int)((int64_t)cue.x * cfg_.canvasWidth / srcW);
+        layer.y = (int)((int64_t)cue.y * cfg_.canvasHeight / srcH);
+        layer.w = std::max(1, (int)((int64_t)cue.w * cfg_.canvasWidth / srcW));
+        layer.h = std::max(1, (int)((int64_t)cue.h * cfg_.canvasHeight / srcH));
         layer.srcW = cue.w;
         layer.srcH = cue.h;
         layer.rgba = cue.rgba.data();

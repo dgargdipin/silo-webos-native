@@ -93,9 +93,31 @@ struct SubtitleService::Impl {
             }
             std::string data((std::istreambuf_iterator<char>(file)),
                              std::istreambuf_iterator<char>());
-            const std::string name = std::filesystem::path(facePath).filename().string();
+            const std::filesystem::path primaryPath(facePath);
+            const std::string name = primaryPath.filename().string();
+            std::vector<std::pair<std::string, std::string>> loaded;
+            loaded.emplace_back(name, std::move(data));
+            // Also register sibling style faces (e.g. DejaVuSans-Bold.ttf,
+            // Oblique, BoldOblique) so libass uses true bold/italic faces
+            // whenever bundled alongside the primary face.
+            const std::filesystem::path dir = primaryPath.parent_path();
+            const std::string stem = primaryPath.stem().string();
+            const std::string ext = primaryPath.extension().string();
+            for (const char* suffix : {"-Bold", "-Oblique", "-Italic", "-BoldOblique", "-BoldItalic"}) {
+                const std::filesystem::path sibling = dir / (stem + suffix + ext);
+                std::error_code sec;
+                const auto ssz = std::filesystem::file_size(sibling, sec);
+                if (sec || ssz == 0 || ssz > cfg.maxFontBytes) continue;
+                std::ifstream sfile(sibling, std::ios::binary);
+                if (!sfile) continue;
+                std::string sdata((std::istreambuf_iterator<char>(sfile)),
+                                  std::istreambuf_iterator<char>());
+                if (!sdata.empty()) loaded.emplace_back(sibling.filename().string(), std::move(sdata));
+            }
             std::lock_guard<std::mutex> lock(mutex);
-            fonts.emplace_back(name, std::move(data));
+            for (auto& item : loaded) {
+                if (fonts.size() < cfg.maxFonts) fonts.push_back(std::move(item));
+            }
         });
     }
 
@@ -754,6 +776,10 @@ struct SubtitleService::Impl {
                     continue;
                 }
                 cueCount.fetch_add(1, std::memory_order_relaxed);
+                cuesDirty = true;
+            }
+            if (decoded.clearsBitmap || decoded.replacesBitmap) {
+                compositor.endBitmapCuesAt(decoded.clearMs);
                 cuesDirty = true;
             }
             for (const SubtitleBitmapRect& rect : decoded.bitmaps) {

@@ -105,6 +105,9 @@ public:
     // ReadOrder as the same event: a track's chunks must number their events.
     bool addTextChunk(const SubtitleTextChunk& chunk, SubtitleError& error, std::string& detail);
     bool addBitmapCue(const SubtitleBitmapRect& cue, SubtitleError& error, std::string& detail);
+    // Ends any earlier bitmap cue whose active span extends past endMs (used
+    // for PGS clear/replacement display sets while preserving lookahead cues).
+    void endBitmapCuesAt(int64_t endMs);
 
     // Seek / new selection: every buffered cue belongs to the old identity.
     void flush();

@@ -143,6 +143,11 @@ struct Chapter {
     bool operator==(const Chapter&) const = default;
 };
 
+struct FontAttachment {
+    std::string name;
+    std::string data;
+};
+
 // A container-timeline step reported as a discontinuity. A video/audio stream's
 // decode timestamps only move forward by about one packet at a time, so a step
 // backwards, or one much larger than the packet it follows, is evidence that the
@@ -325,6 +330,7 @@ public:
 
     const std::vector<StreamInfo>& streams() const { return streams_; }
     const std::vector<Chapter>& chapters() const { return chapters_; }
+    const std::vector<FontAttachment>& fontAttachments() const { return fontAttachments_; }
     const StreamInfo* findStream(StreamKind kind) const;
     int64_t durationNs() const { return durationNs_; }
     // The attempt's own time origin, established once when the attempt opened
@@ -380,6 +386,7 @@ private:
     bool sourceFailure(bool& fcancel, std::string& fdetail) const;
     std::vector<StreamInfo> streams_;
     std::vector<Chapter> chapters_;
+    std::vector<FontAttachment> fontAttachments_;
     int selectedAudio_ = -1;
     int64_t durationNs_ = 0;
     TimeOrigin timeOrigin_;

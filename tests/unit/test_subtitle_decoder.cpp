@@ -248,4 +248,118 @@ TEST_CASE("subtitle decoder: WebVTT/SSA stream packets -> libass chunks with cue
     }
 }
 
+TEST_CASE("subtitle decoder: HDMV PGS show, clear, replacement, and canvas scaling") {
+    auto pushBE16 = [](std::vector<uint8_t>& v, uint16_t x) {
+        v.push_back(static_cast<uint8_t>(x >> 8));
+        v.push_back(static_cast<uint8_t>(x & 0xff));
+    };
+    auto pushBE24 = [](std::vector<uint8_t>& v, uint32_t x) {
+        v.push_back(static_cast<uint8_t>((x >> 16) & 0xff));
+        v.push_back(static_cast<uint8_t>((x >> 8) & 0xff));
+        v.push_back(static_cast<uint8_t>(x & 0xff));
+    };
+    auto addSeg = [&](std::vector<uint8_t>& v, uint8_t type, const std::vector<uint8_t>& body) {
+        v.push_back(type);
+        pushBE16(v, static_cast<uint16_t>(body.size()));
+        v.insert(v.end(), body.begin(), body.end());
+    };
+
+    auto makeShow = [&](uint16_t x, uint16_t y, uint16_t compNum) {
+        std::vector<uint8_t> ds;
+        std::vector<uint8_t> pcs;
+        pushBE16(pcs, 1920);
+        pushBE16(pcs, 1080);
+        pcs.push_back(0x10);
+        pushBE16(pcs, compNum);
+        pcs.push_back(0x80);
+        pcs.push_back(0);
+        pcs.push_back(0);
+        pcs.push_back(1);
+        pushBE16(pcs, 0);
+        pcs.push_back(0);
+        pcs.push_back(0);
+        pushBE16(pcs, x);
+        pushBE16(pcs, y);
+        addSeg(ds, 0x16, pcs);
+        std::vector<uint8_t> wds = {1, 0};
+        pushBE16(wds, x);
+        pushBE16(wds, y);
+        pushBE16(wds, 4);
+        pushBE16(wds, 2);
+        addSeg(ds, 0x17, wds);
+        addSeg(ds, 0x14, {0, 0, 1, 235, 128, 128, 255});
+        std::vector<uint8_t> rle = {1, 1, 1, 1, 0, 0, 1, 1, 1, 1, 0, 0};
+        std::vector<uint8_t> ods;
+        pushBE16(ods, 0);
+        ods.push_back(0);
+        ods.push_back(0xC0);
+        pushBE24(ods, static_cast<uint32_t>(4 + rle.size()));
+        pushBE16(ods, 4);
+        pushBE16(ods, 2);
+        ods.insert(ods.end(), rle.begin(), rle.end());
+        addSeg(ds, 0x15, ods);
+        addSeg(ds, 0x80, {});
+        return ds;
+    };
+    auto makeClear = [&](uint16_t compNum) {
+        std::vector<uint8_t> clr;
+        std::vector<uint8_t> pcs;
+        pushBE16(pcs, 1920);
+        pushBE16(pcs, 1080);
+        pcs.push_back(0x10);
+        pushBE16(pcs, compNum);
+        pcs.push_back(0x00);
+        pcs.push_back(0);
+        pcs.push_back(0);
+        pcs.push_back(0);
+        addSeg(clr, 0x16, pcs);
+        addSeg(clr, 0x80, {});
+        return clr;
+    };
+
+    player::StreamInfo stream;
+    stream.index = 6;
+    stream.kind = player::StreamKind::Subtitle;
+    stream.codecName = "hdmv_pgs_subtitle";
+    // MKV headers typically omit PGS dimensions (0x0); decoder learns 1920x1080 from PCS.
+    stream.width = 0;
+    stream.height = 0;
+
+    player::SubtitleDecoder dec;
+    std::string err;
+    REQUIRE(dec.open(stream, err));
+    CHECK(dec.isBitmapCodec());
+
+    auto makePkt = [&](const std::vector<uint8_t>& bytes, int64_t ptsMs) {
+        player::Packet p;
+        p.kind = player::StreamKind::Subtitle;
+        p.streamIndex = 6;
+        p.hasPts = true;
+        p.ptsNs = ptsMs * 1000000LL;
+        p.hasDts = true;
+        p.dtsNs = p.ptsNs;
+        p.durationNs = 0;
+        p.data = std::make_shared<std::string>(reinterpret_cast<const char*>(bytes.data()),
+                                               bytes.size());
+        return p;
+    };
+
+    player::DecodedSubtitle showOut;
+    REQUIRE(dec.decode(makePkt(makeShow(500, 900, 0), 10000), showOut));
+    CHECK(showOut.replacesBitmap);
+    CHECK_FALSE(showOut.clearsBitmap);
+    CHECK(showOut.clearMs == 10000);
+    REQUIRE(showOut.bitmaps.size() == 1);
+    CHECK(showOut.bitmaps[0].startMs == 10000);
+    CHECK(showOut.bitmaps[0].durationMs == 30000);
+    CHECK(showOut.bitmaps[0].sourceWidth == 1920);
+    CHECK(showOut.bitmaps[0].sourceHeight == 1080);
+
+    player::DecodedSubtitle clearOut;
+    REQUIRE(dec.decode(makePkt(makeClear(1), 13000), clearOut));
+    CHECK(clearOut.clearsBitmap);
+    CHECK(clearOut.clearMs == 13000);
+    CHECK(clearOut.bitmaps.empty());
+}
+
 #endif // SILO_HAVE_FFMPEG
