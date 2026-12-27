@@ -1648,6 +1648,10 @@ ShellRuntime::RouteFrame Application::paintFrame(ui::FrameTime now, ui::Rgb clea
     return shell_->paintFrame(now, clear);
 }
 
+int Application::subtitleLiftPx() const {
+    return hud_ ? hud_->subtitleLiftPx() : 0;
+}
+
 ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     ShellRuntime::RouteFrame frame;
     const bool showUpNext = upNextActive_ && !recoverySheet_ && !resumePrompt_ &&

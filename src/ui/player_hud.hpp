@@ -141,6 +141,8 @@ public:
     std::optional<std::int64_t> scrubPreviewNs() const {
         return scrubActive_ ? scrubPreview_ : std::nullopt;
     }
+    // How many pixels captions should lift upward to stay clear of the HUD.
+    int subtitleLiftPx() const;
     // The open chapter list, or null. The caller paints it over the HUD.
     const ChapterMenu* chapterMenu() const { return menu_ ? &*menu_ : nullptr; }
     // The open track menu, or null. appendTo() paints it over the chrome, so a
@@ -216,6 +218,7 @@ private:
     Result seekRelative(bool forward) const;
     void build();
     void buildBufferingNotice();
+    void buildFormatBadge();
     void rebuild(FrameTime now);
     bool structuralChange(const HudPlaybackState& state) const;
     void updateClockLabels();
@@ -229,6 +232,9 @@ private:
     std::shared_ptr<const player::ChapterNavigation> chapters_;
     Element root_;
     Element bufferingNotice_;
+    Element formatBadge_;
+    FrameTime openedAt_{};
+    bool hasOpenedAt_ = false;
     FocusGraph graph_;
     FocusController focus_;
     FocusAnimator animator_;

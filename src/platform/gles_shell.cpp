@@ -122,7 +122,18 @@ void main() {
         vec3 baseBg = vec3(0.0431, 0.0471, 0.0627);
         if (vShape.z > 0.5) {
             rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
-        } else {
+        } else if (mode > 2.5) {
+        // Mode 3: Apple TV Liquid Glass surface (top specular sheen + directional rim)
+        if (vShape.z > 0.5) {
+            float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
+            vec4 g = mix(vColor, vColor2, t);
+            rgb = g.rgb;
+            alpha = g.a;
+        }
+        float sheen = 1.0 - smoothstep(0.0, 0.56, p.y);
+        rgb += vec3(0.085, 0.090, 0.105) * sheen * sheen;
+        rgb *= mix(1.03, 0.86, p.y);
+    } else {
             vec2 d = (p - vec2(0.76, 0.34)) * vec2(1.45, 1.05);
             float glow = max(0.0, 1.0 - 1.25 * length(d));
             float glow2 = max(0.0, 1.0 - 1.6 * length((p - vec2(0.48, 0.16)) * vec2(1.2, 1.4)));
@@ -137,10 +148,32 @@ void main() {
         float topKeep = mix(0.30, 1.0, smoothstep(0.0, 0.26, p.y));
         rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
         alpha = 1.0;
+    } else if (mode > 2.5) {
+        // Mode 3: Apple TV Liquid Glass surface (top specular sheen + directional rim)
+        if (vShape.z > 0.5) {
+            float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
+            vec4 g = mix(vColor, vColor2, t);
+            rgb = g.rgb;
+            alpha = g.a;
+        }
+        float sheen = 1.0 - smoothstep(0.0, 0.56, p.y);
+        rgb += vec3(0.085, 0.090, 0.105) * sheen * sheen;
+        rgb *= mix(1.03, 0.86, p.y);
     } else {
         if (vShape.z > 0.5) {
             rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
-        } else {
+        } else if (mode > 2.5) {
+        // Mode 3: Apple TV Liquid Glass surface (top specular sheen + directional rim)
+        if (vShape.z > 0.5) {
+            float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
+            vec4 g = mix(vColor, vColor2, t);
+            rgb = g.rgb;
+            alpha = g.a;
+        }
+        float sheen = 1.0 - smoothstep(0.0, 0.56, p.y);
+        rgb += vec3(0.085, 0.090, 0.105) * sheen * sheen;
+        rgb *= mix(1.03, 0.86, p.y);
+    } else {
             vec2 d = (p - vec2(0.75, 0.25)) * vec2(1.3, 1.0);
             float glow = max(0.0, 1.0 - 1.15 * length(d));
             rgb = mix(vColor.rgb * 0.34, vColor.rgb * 0.95 + vec3(0.10, 0.11, 0.14), glow * glow);
@@ -156,13 +189,14 @@ void main() {
     if (vShape.x > 0.0 || vShape.w > 0.0 || vBorder.a > 0.001) {
         float dist = sdRoundBox((p - 0.5) * size, 0.5 * size, max(vShape.x, 0.0));
         alpha *= clamp(0.5 - dist, 0.0, 1.0);
-        if (mode > 1.5 && vShape.w > 0.0) {
+        if (mode > 1.5 && mode < 2.5 && vShape.w > 0.0) {
             float ring = smoothstep(-vShape.w - 0.6, -vShape.w + 0.4, dist);
             rgb = mix(rgb, vec3(0.97, 0.97, 0.99), ring * 0.94);
         }
         if (vBorder.a > 0.001 && vBorderW > 0.0) {
             float band = smoothstep(-vBorderW - 0.6, -vBorderW + 0.4, dist);
-            rgb = mix(rgb, vBorder.rgb, band * vBorder.a);
+            float rimGain = mode > 2.5 ? mix(1.45, 0.55, p.y) : 1.0;
+            rgb = mix(rgb, vBorder.rgb, band * min(1.0, vBorder.a * rimGain));
         }
     }
     gl_FragColor = vec4(rgb, alpha);
@@ -462,9 +496,10 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
         const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
                            : r.decoration == ui::Decoration::Cover ? 2.0f
+                           : r.decoration == ui::Decoration::Glass ? 3.0f
                                                                    : 0.0f;
         float sub = 0.0f;
-        if (mode > 0.5f) sub = tex ? 1.0f : 0.0f;
+        if (mode > 0.5f && mode < 2.5f) sub = tex ? 1.0f : 0.0f;
         else sub = r.gradient == ui::GradientDir::Vertical     ? 1.0f
                    : r.gradient == ui::GradientDir::Horizontal ? 2.0f
                                                                : 0.0f;

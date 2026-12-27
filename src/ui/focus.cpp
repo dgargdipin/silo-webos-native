@@ -8,7 +8,7 @@ namespace ui {
 namespace {
 
 constexpr FocusPose kNeutral{1.0f, 0.0f, 0.0f};
-constexpr FocusPose kFocused{1.08f, 10.0f, 14.0f};
+constexpr FocusPose kFocused{1.07f, 6.0f, 16.0f};
 
 bool usable(const Element& root, const std::string& id) {
     if (id.empty()) return false;
@@ -78,7 +78,7 @@ FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
     // a card, clean quintic ease-out when shrinking back to rest.
     float eased = 0.0f;
     if (tr.to.scale > tr.from.scale) {
-        constexpr float c1 = 1.15f;
+        constexpr float c1 = 0.85f;
         constexpr float c3 = c1 + 1.0f;
         const float u = t - 1.0f;
         eased = 1.0f + c3 * u * u * u + c1 * u * u;

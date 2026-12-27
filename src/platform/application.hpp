@@ -393,6 +393,8 @@ public:
     const std::string& sourceStatus() const { return shell_->sourceStatus(); }
     // Screen route paint list plus glyph quads for a textured painter.
     ShellRuntime::RouteFrame paintFrame(ui::FrameTime now, ui::Rgb clear);
+    // Upward pixel shift so live captions glide cleanly above the open HUD.
+    int subtitleLiftPx() const;
     // What the player route paints over the exported video plane: nothing when
     // the chrome is hidden, never a full-canvas clear.
     ShellRuntime::RouteFrame overlayFrame(ui::FrameTime now);

@@ -185,6 +185,8 @@ public:
     // of leaving the previous cue on the new picture. Thread-safe: the frame
     // thread calls it, render() uploads.
     void setSubtitleFrame(const player::SubtitleFrame& frame);
+    // Target upward lift (px) so captions glide smoothly above the open HUD.
+    void setSubtitleLiftPx(int liftPx);
 
     int width() const { return width_; }
     int height() const { return height_; }
@@ -295,6 +297,10 @@ private:
     std::vector<uint8_t> subtitlePixels_;
     int subtitleW_ = 0, subtitleH_ = 0, subtitleX_ = 0, subtitleY_ = 0;
     bool subtitlePresent_ = false;
+    float subtitleLiftFrom_ = 0.0f;
+    float subtitleLiftTo_ = 0.0f;
+    std::chrono::steady_clock::time_point subtitleLiftStart_{};
+    bool subtitleLiftActive_ = false;
     // The identity and serial of the frame the overlay state describes, and the
     // pair the texture below holds: a picture is drawn only from the texture its
     // own identity uploaded.

@@ -1247,6 +1247,24 @@ void Surface::setSubtitleFrame(const player::SubtitleFrame& frame) {
     subtitleY_ = frame.y;
 }
 
+void Surface::setSubtitleLiftPx(int liftPx) {
+    const float target = float(std::max(0, liftPx));
+    std::lock_guard<std::mutex> lock(subtitleMutex_);
+    if (std::abs(target - subtitleLiftTo_) < 0.5f) return;
+    const auto now = std::chrono::steady_clock::now();
+    float current = subtitleLiftTo_;
+    if (subtitleLiftActive_) {
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - subtitleLiftStart_).count();
+        const float t = std::clamp(float(ms) / 180.0f, 0.0f, 1.0f);
+        const float u = 1.0f - t;
+        current = subtitleLiftFrom_ + (subtitleLiftTo_ - subtitleLiftFrom_) * (1.0f - u * u * u * u * u);
+    }
+    subtitleLiftFrom_ = current;
+    subtitleLiftTo_ = target;
+    subtitleLiftStart_ = now;
+    subtitleLiftActive_ = true;
+}
+
 void Surface::drawSubtitleQuad() {
     std::vector<uint8_t> px;
     int ow = 0, oh = 0, ox = 0, oy = 0;
@@ -1254,6 +1272,7 @@ void Surface::drawSubtitleQuad() {
     bool upload = false;
     uint64_t serial = 0;
     player::SubtitleKey key;
+    float liftPx = 0.0f;
     {
         std::lock_guard<std::mutex> lock(subtitleMutex_);
         present = subtitlePresent_;
@@ -1263,6 +1282,17 @@ void Surface::drawSubtitleQuad() {
         oh = subtitleH_;
         ox = subtitleX_;
         oy = subtitleY_;
+        if (subtitleLiftActive_) {
+            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now() - subtitleLiftStart_)
+                                .count();
+            const float t = std::clamp(float(ms) / 180.0f, 0.0f, 1.0f);
+            const float u = 1.0f - t;
+            liftPx = subtitleLiftFrom_ + (subtitleLiftTo_ - subtitleLiftFrom_) * (1.0f - u * u * u * u * u);
+            if (t >= 1.0f) subtitleLiftActive_ = false;
+        } else {
+            liftPx = subtitleLiftTo_;
+        }
         // One composed overlay reaches the texture per frame at most, and only
         // when its identity or its serial changed: the same texture is drawn
         // again otherwise.
@@ -1270,6 +1300,7 @@ void Surface::drawSubtitleQuad() {
         if (upload) px = subtitlePixels_;
     }
     if (!present || ow <= 0 || oh <= 0 || !program_) return;
+    oy = std::max(0, oy - int(std::lround(liftPx)));
     if (!subtitleTexture_) glGenTextures(1, &subtitleTexture_);
     if (!subtitleTexture_) return;
     glDisable(GL_SCISSOR_TEST);

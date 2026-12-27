@@ -8,16 +8,20 @@
 namespace ui {
 namespace {
 
-constexpr int kRowHeight = 64;
-constexpr int kRowGap = theme::kSpaceXs;
+constexpr int kRowHeight = 56;
+constexpr int kRowGap = 6;
+constexpr int kPopoverPad = 24;
+constexpr int kPopoverBottom = 218;
+constexpr int kPopoverRight = 88;
+constexpr int kAudioPopoverWidth = 480;
+constexpr int kSubtitlePopoverWidth = 430;
+constexpr int kTitleBoxHeight = 34;
 // Rows scroll under a fixed-height window, so a long list never grows the
-// overlay past the panel.
+// popover past the lower-right anchor.
 constexpr int kListHeight =
     TrackMenu::kVisibleRows * kRowHeight + (TrackMenu::kVisibleRows - 1) * kRowGap;
-// Fixed content height, so the panel sits above the transport bar it was opened
-// from instead of filling the canvas down over it.
 constexpr int kPanelHeight =
-    2 * theme::kSpaceXl + theme::kTextTitle + theme::kSpaceMd + kListHeight;
+    2 * kPopoverPad + kTitleBoxHeight + 14 + kListHeight;
 constexpr std::string_view kRowPrefix = "track-row-";
 constexpr std::string_view kRootId = "track-menu-root";
 constexpr std::string_view kPanelId = "track-menu-panel";
@@ -202,37 +206,56 @@ void TrackMenu::showRow(int row) {
         focus_.reconcile(root_, graph_);
 }
 
+FocusPose TrackMenu::pose(std::string_view id, FrameTime now) const {
+    FocusPose p = animator_.pose(id, now);
+    // Apple TV popover rows flip cleanly to a solid white capsule with minimal
+    // scale and zero vertical collision with neighbors.
+    p.scale = 1.0f + (p.scale - 1.0f) * 0.22f;
+    p.liftPx = 0.0f;
+    p.shadowOffsetPx *= 0.35f;
+    return p;
+}
+
 void TrackMenu::build(int focusRow) {
     const int count = static_cast<int>(entries_.size());
     const int rows = std::min(count, kVisibleRows);
+    const bool isAudio = model_.kind == TrackMenuModel::Kind::Audio;
+    const int popoverW = isAudio ? kAudioPopoverWidth : kSubtitlePopoverWidth;
+    const int contentListH = rows * kRowHeight + std::max(0, rows - 1) * kRowGap;
+    const int panelH = 2 * kPopoverPad + kTitleBoxHeight + 14 + contentListH;
+    const int padTop = std::max(40, theme::kCanvasHeight - kPopoverBottom - panelH);
+    const int padLeft = std::max(40, theme::kCanvasWidth - kPopoverRight - popoverW);
     builtStart_ = windowStart_;
 
     root_ = Element{};
     root_.id = std::string(kRootId);
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{560, 140, 560, 140};
+    root_.style.padding = Insets{padLeft, padTop, kPopoverRight, kPopoverBottom};
 
     Element panel;
     panel.id = std::string(kPanelId);
     panel.style.flow = Flow::Column;
-    panel.style.gap = theme::kSpaceMd;
-    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
-                                 theme::kSpaceXl};
-    panel.style.height = AxisSize{kPanelHeight};
-    panel.style.decoration = Decoration::Panel;
-    panel.style.background = Rgb{18, 20, 28};
-    panel.style.opacity = 240;
-    panel.style.radius = 28;
-    panel.children.push_back(
-        label(std::string(kTitleId),
-              model_.kind == TrackMenuModel::Kind::Audio ? "Audio tracks" : "Subtitles",
-              36, TextRole::Heading, false, 1, theme::kTextTitle));
+    panel.style.gap = 14;
+    panel.style.padding = Insets{kPopoverPad, kPopoverPad, kPopoverPad, kPopoverPad};
+    panel.style.height = AxisSize{panelH};
+    panel.style.decoration = Decoration::Glass;
+    panel.style.background = Rgb{30, 32, 40};
+    panel.style.opacity = 216;
+    panel.style.radius = 26;
+    panel.style.borderColor = Rgb{255, 255, 255};
+    panel.style.borderAlpha = 48;
+    panel.style.borderWidth = 1;
+    Element heading = label(std::string(kTitleId), isAudio ? "Audio" : "Subtitles",
+                            24, TextRole::Heading, false, 1, kTitleBoxHeight);
+    heading.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 24);
+    heading.style.text.color = Rgb{248, 250, 255};
+    panel.children.push_back(std::move(heading));
 
     Element list;
     list.id = std::string(kListId);
     list.style.flow = Flow::Column;
     list.style.gap = kRowGap;
-    list.style.height = AxisSize{kListHeight};
+    list.style.height = AxisSize{contentListH};
     list.style.clipChildren = true;
 
     graph_ = FocusGraph{};
@@ -246,11 +269,14 @@ void TrackMenu::build(int focusRow) {
         row.focusable = entry.choosable;
         row.enabled = entry.choosable;
         row.style.height = AxisSize{kRowHeight};
-        row.style.radius = 14;
-        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
+        row.style.radius = kRowHeight / 2;
+        row.style.background = Rgb{255, 255, 255};
+        row.style.opacity = 0;
+        row.style.borderAlpha = 0;
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
         if (!entry.choosable) {
             row.style.background = theme::kRefusedRow;
-            row.style.opacity = 225;
+            row.style.opacity = 200;
             row.style.text.color = Rgb{238, 198, 204};
         }
         list.children.push_back(std::move(row));

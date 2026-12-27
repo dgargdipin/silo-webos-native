@@ -902,7 +902,7 @@ void HomeScreen::build() {
         add.focusable = true;
         add.style.width = AxisSize{theme::largeText() ? 304 : 260};
         add.style.centered = true;
-        add.style.decoration = Decoration::Action;
+        add.style.decoration = Decoration::Glass;
         add.style.icon = IconKind::Plus;
         add.style.iconSize = 22;
         add.style.height = AxisSize{64};

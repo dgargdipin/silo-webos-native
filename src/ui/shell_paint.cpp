@@ -622,13 +622,17 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         background = posed.focused ? theme::topBarFocused()
                                    : e.style.background.value_or(theme::surfaceRaised());
         if (posed.focused) textColor = theme::kTextOnLight;
-        const bool drawFill = !tab || posed.focused || background != theme::topBarRest();
+        const bool drawFill = (!tab || posed.focused || background != theme::topBarRest()) &&
+                              (posed.focused || e.style.opacity > 0);
         if (drawFill) {
             PaintRect cmd;
             cmd.rect = box;
             cmd.color = background;
             cmd.alpha = posed.focused ? 255 : e.style.opacity;
             cmd.radius = radius;
+            if (!posed.focused && kind == Decoration::Glass) {
+                cmd.decoration = Decoration::Glass;
+            }
             if (e.style.gradient != GradientDir::None && e.style.background2 && !posed.focused) {
                 cmd.color2 = *e.style.background2;
                 cmd.alpha2 = e.style.opacity2;
@@ -668,6 +672,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             cmd.gradient = e.style.gradient;
         }
         if (isPanel) {
+            if (kind == Decoration::Glass) cmd.decoration = Decoration::Glass;
             cmd.shadowSize = 30.0f;
             cmd.shadowAlpha = 165;
             cmd.shadowOffsetY = 14.0f;

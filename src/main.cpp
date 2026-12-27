@@ -2702,6 +2702,7 @@ int main(int argc, char** argv) {
                 // Playback clears fully transparent and paints only the chrome:
                 // the exported video plane below this surface stays visible.
                 const auto layoutStart = std::chrono::steady_clock::now();
+                surface.setSubtitleLiftPx(application->subtitleLiftPx());
                 const platform::ShellRuntime::RouteFrame overlay = application->overlayFrame(now);
                 platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::HudLayout,
                                               elapsedNs(layoutStart));

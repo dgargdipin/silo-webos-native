@@ -17,29 +17,29 @@ constexpr int kCanvasHeight = theme::kCanvasHeight;
 constexpr int kSafeX = theme::kSafeMargin;
 // The panel hugs the bottom of the frame: the top of the canvas keeps the
 // video unobstructed.
-constexpr int kPanelBottom = 42;
-constexpr int kPanelPadding = 32;
-constexpr int kPanelGap = 18;
-constexpr int kTitleHeight = 44;
+constexpr int kPanelBottom = 46;
+constexpr int kPanelPadding = 0;
+constexpr int kPanelGap = 14;
+constexpr int kTitleHeight = 50;
 constexpr int kSubtitleHeight = 26;
 constexpr int kChapterHeight = theme::kTextBody;
-constexpr int kTimelineHeight = theme::kTextClock;
-constexpr int kTrackBarHeight = 10;
+constexpr int kTimelineHeight = 28;
+constexpr int kTrackBarHeight = 6;
 constexpr int kPlayheadSize = 18;
-constexpr int kTimelineGap = theme::kSpaceMd;
-constexpr int kTimelineLabelWidth = 152;
-// The labels are fixed, so the track keeps the exact remainder the solver
-// would hand it; the progress fill needs that number before layout runs.
+constexpr int kTimelineGap = 12;
+constexpr int kTimelineLabelWidth = 140;
 constexpr int kContentWidth = kCanvasWidth - 2 * kSafeX;
-constexpr int kTrackWidth =
-    kContentWidth - 2 * kPanelPadding - 2 * (kTimelineLabelWidth + kTimelineGap);
-constexpr int kTransportHeight = 54;
-constexpr int kButtonWidth = 148;
-constexpr int kChaptersButtonWidth = 168;
-constexpr int kNextEpisodeButtonWidth = 216;
-constexpr Rgb kPanelColor = Rgb{10, 12, 18};
+constexpr int kTrackWidth = kContentWidth;
+constexpr int kTransportHeight = 52;
+constexpr int kButtonWidth = 128;
+constexpr int kCircleButtonSize = 52;
+constexpr int kChaptersButtonWidth = 152;
+constexpr int kNextEpisodeButtonWidth = 212;
+constexpr int kScrimTopY = 560;
+constexpr Rgb kPanelColor = Rgb{4, 5, 8};
 constexpr Rgb kTrackColor = theme::kTrack;
-constexpr Rgb kProgressColor = Rgb{248, 250, 255};
+constexpr Rgb kProgressColor = Rgb{255, 255, 255};
+constexpr std::chrono::milliseconds kFormatBadgeDuration{4000};
 
 constexpr std::string_view kRootId = "player-hud-root";
 constexpr std::string_view kPanelId = "player-hud-panel";
@@ -94,34 +94,43 @@ Element label(std::string id, std::string text, int basePx, TextRole role = Text
 }
 
 Element button(std::string_view id, std::string text, int width, int height,
-               IconKind icon = IconKind::None) {
+               IconKind icon = IconKind::None, bool circle = false) {
     Element e;
     e.type = ElementType::Button;
     e.id = id;
-    if (!text.empty()) {
+    if (!text.empty() || circle) {
         e.style.centered = true;
-        e.style.decoration = Decoration::Action;
+        e.style.decoration = Decoration::Glass;
         e.style.radius = height / 2;
-        e.style.background = Rgb{30, 33, 44};
-        e.style.opacity = 215;
+        e.style.background = Rgb{255, 255, 255};
+        e.style.opacity = 36;
         e.style.borderColor = Rgb{255, 255, 255};
-        e.style.borderAlpha = 28;
+        e.style.borderAlpha = 52;
         e.style.borderWidth = 1;
     }
     e.style.icon = icon;
-    e.style.iconSize = 18;
-    e.text = std::move(text);
+    e.style.iconSize = circle ? 22 : 18;
+    e.text = circle ? std::string() : std::move(text);
     e.focusable = true;
-    e.style.width = AxisSize{width};
+    e.style.width = AxisSize{circle ? height : width};
     e.style.height = AxisSize{height};
-    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 21);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
     return e;
+}
+
+std::string remainingLabel(const HudPlaybackState& state) {
+    if (!state.durationNs || *state.durationNs <= 0) return {};
+    if (state.positionNs && *state.positionNs >= 0 && *state.positionNs <= *state.durationNs) {
+        const std::int64_t rem = std::max<std::int64_t>(0, *state.durationNs - *state.positionNs);
+        return "-" + player::chapterTimestampLabel(rem);
+    }
+    return player::chapterTimestampLabel(*state.durationNs);
 }
 
 } // namespace
 
 PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
-    : lastActivity_(now), frameTime_(now) {
+    : lastActivity_(now), frameTime_(now), openedAt_(now), hasOpenedAt_(true) {
     state_.title = std::move(model.title);
     state_.positionNs = model.positionNs;
     state_.durationNs = model.durationNs;
@@ -134,11 +143,17 @@ PlayerHud::PlayerHud(PlayerHudModel model, FrameTime now)
         chapters_ = std::make_shared<const player::ChapterNavigation>(std::move(*model.chapters));
     build();
     buildBufferingNotice();
+    buildFormatBadge();
     bufferingNotice_.style.visible = state_.buffering;
     solveLayout(bufferingNotice_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
     // The initial focus is lifted like any other, so exactly one control reads
     // as focused from the first painted frame.
     animator_.retarget(focus_.focusedId(), now);
+}
+
+int PlayerHud::subtitleLiftPx() const {
+    if (!visible_) return 0;
+    return trackMenuOpen_ ? 248 : 228;
 }
 
 bool PlayerHud::hasTimeline() const { return timelineWanted(state_); }
@@ -332,7 +347,8 @@ void PlayerHud::build() {
     const std::string chapter = chapters ? chapterLabel() : std::string();
     const int next = nextChapterIndex(state_);
 
-    // Split "Show Name — S3 E18 · Episode Title" into a crisp Apple TV two-line header.
+    // Split "Show Name — S3 E18 · Episode Title" into Apple TV's two-line open
+    // header: episode eyebrow above bold title (IMG_8726 00:00).
     constexpr std::string_view kEmDashSep = " \xE2\x80\x94 ";
     std::string mainTitle = state_.title;
     std::string subTitle;
@@ -344,17 +360,13 @@ void PlayerHud::build() {
         if (!subTitle.empty()) subTitle += "  \xC2\xB7  ";
         subTitle += chapter;
     }
-    if (!state_.streamBadge.empty()) {
-        if (!subTitle.empty()) subTitle += "  \xC2\xB7  ";
-        subTitle += state_.streamBadge;
-    }
 
     int panelContentH = theme::typeScale(kTitleHeight);
-    if (!subTitle.empty()) panelContentH += 6 + theme::typeScale(kSubtitleHeight);
+    if (!subTitle.empty()) panelContentH += 4 + theme::typeScale(kSubtitleHeight);
     if (next >= 0) panelContentH += kPanelGap + theme::typeScale(kChapterHeight);
-    if (timeline) panelContentH += kPanelGap + theme::typeScale(kTimelineHeight);
+    if (timeline) panelContentH += kPanelGap + kTimelineHeight + 6 + 22;
     panelContentH += kPanelGap + kTransportHeight;
-    const int panelHeight = panelContentH + 2 * kPanelPadding;
+    const int panelHeight = panelContentH;
     const int panelTop = std::max(0, kCanvasHeight - kPanelBottom - panelHeight);
 
     root_ = Element{};
@@ -362,78 +374,66 @@ void PlayerHud::build() {
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{kSafeX, panelTop, kSafeX, kPanelBottom};
 
+    // Open cinema vignette scrim — no opaque rectangular box around the HUD.
     Element panel;
     panel.id = std::string(kPanelId);
     panel.style.flow = Flow::Column;
     panel.style.gap = kPanelGap;
-    panel.style.padding = Insets{kPanelPadding, kPanelPadding - 2, kPanelPadding, kPanelPadding - 2};
-    panel.style.decoration = Decoration::Glass;
     panel.style.background = kPanelColor;
-    panel.style.opacity = 218;
-    panel.style.radius = 28;
-    panel.style.borderColor = Rgb{255, 255, 255};
-    panel.style.borderAlpha = 26;
-    panel.style.borderWidth = 1;
+    panel.style.opacity = 0;
 
     Element titleBlock;
     titleBlock.id = "player-hud-title-block";
     titleBlock.style.flow = Flow::Column;
-    titleBlock.style.gap = 6;
-    Element hudTitle =
-        label("player-hud-title", mainTitle, 38, TextRole::Heading, false, 1, kTitleHeight);
-    hudTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 38);
-    hudTitle.style.text.color = Rgb{250, 251, 255};
-    titleBlock.children.push_back(std::move(hudTitle));
+    titleBlock.style.gap = 4;
     if (!subTitle.empty()) {
-        Element sub = label(std::string(kChapterId), subTitle, 22, TextRole::Body, false, 1,
+        Element sub = label(std::string(kChapterId), subTitle, 20, TextRole::Body, false, 1,
                             kSubtitleHeight);
-        sub.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Medium, 22);
-        sub.style.text.color = Rgb{202, 210, 226};
+        sub.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Medium, 20);
+        sub.style.text.color = Rgb{228, 232, 240};
         titleBlock.children.push_back(std::move(sub));
     }
+    Element hudTitle =
+        label("player-hud-title", mainTitle, 44, TextRole::Heading, false, 1, kTitleHeight);
+    hudTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 44);
+    hudTitle.style.text.color = Rgb{252, 252, 255};
+    titleBlock.children.push_back(std::move(hudTitle));
     panel.children.push_back(std::move(titleBlock));
     if (next >= 0) {
         panel.children.push_back(
-            label(std::string(kNextChapterId), nextChapterLabel(), kChapterHeight, TextRole::Body));
+            label(std::string(kNextChapterId), nextChapterLabel(), 20, TextRole::Caption));
         drawnRemainingSecond_ =
             (chapters_->entries()[next].startNs - *state_.positionNs) / kSecondNs;
     }
 
-    // Controls in focus order: skip-back, play/pause, skip-forward, then the
-    // chapter controls when the file carries chapters and the track choosers
-    // when it carries those streams (P0-8). The timeline sits above the row.
-    std::vector<std::string> transport;
-    transport.push_back(std::string(kSkipBackId));
-    transport.push_back(std::string(kPlayId));
-    transport.push_back(std::string(kSkipForwardId));
-    if (chapters) transport.push_back(std::string(kPrevId));
+    // Focus order: transport pills left, circular Subtitles/Audio buttons right.
+    std::vector<std::string> leftControls;
+    leftControls.push_back(std::string(kSkipBackId));
+    leftControls.push_back(std::string(kPlayId));
+    leftControls.push_back(std::string(kSkipForwardId));
+    if (chapters) leftControls.push_back(std::string(kPrevId));
     if (chapters && state_.positionNs && chapters_->nextIndex(*state_.positionNs) >= 0)
-        transport.push_back(std::string(kNextId));
-    if (chapters) transport.push_back(std::string(kChaptersId));
-    // A menu exists only for the tracks the file carries, so a file with none
-    // offers no control that would open an empty list.
-    if (hasAudioTracks()) transport.push_back(std::string(kAudioId));
-    if (hasSubtitleTracks()) transport.push_back(std::string(kSubtitlesId));
-    if (!state_.nextEpisodeLabel.empty()) transport.push_back(std::string(kNextEpisodeId));
+        leftControls.push_back(std::string(kNextId));
+    if (chapters) leftControls.push_back(std::string(kChaptersId));
+    if (!state_.nextEpisodeLabel.empty()) leftControls.push_back(std::string(kNextEpisodeId));
+
+    std::vector<std::string> rightControls;
+    if (hasAudioTracks()) rightControls.push_back(std::string(kAudioId));
+    if (hasSubtitleTracks()) rightControls.push_back(std::string(kSubtitlesId));
+
+    std::vector<std::string> transport = leftControls;
+    transport.insert(transport.end(), rightControls.begin(), rightControls.end());
 
     progressPx_ = 0;
     tickIds_.clear();
     if (timeline) {
         timelineShown_ = true;
-        // A pending seek has no verified position: the geometry stays, the
-        // position-dependent parts claim nothing.
         progressPx_ = state_.positionNs ? progressWidth() : 0;
         elapsedSecond_ = state_.positionNs ? *state_.positionNs / kSecondNs : -1;
-        Element row;
-        row.id = "player-hud-timeline";
-        row.style.flow = Flow::Row;
-        row.style.gap = kTimelineGap;
-        row.style.height = AxisSize{kTimelineHeight};
-        row.children.push_back(
-            label(std::string(kElapsedId),
-                  state_.positionNs ? player::chapterTimestampLabel(*state_.positionNs)
-                                    : std::string(),
-                  kTimelineHeight, TextRole::Control));
+        Element timelineCol;
+        timelineCol.id = "player-hud-timeline";
+        timelineCol.style.flow = Flow::Column;
+        timelineCol.style.gap = 6;
 
         Element trackSlot;
         trackSlot.id = "player-hud-track-slot";
@@ -445,7 +445,7 @@ void PlayerHud::build() {
 
         Element track = button(kTrackId, {}, kTrackWidth, kTrackBarHeight);
         track.style.background = Rgb{255, 255, 255};
-        track.style.opacity = 64;
+        track.style.opacity = 72;
         track.style.radius = kTrackBarHeight / 2;
         Element fill;
         fill.id = std::string(kProgressId);
@@ -463,9 +463,6 @@ void PlayerHud::build() {
         playhead.style.radius = kPlayheadSize / 2;
         playhead.style.background = Rgb{255, 255, 255};
         track.children.push_back(std::move(playhead));
-        // One 2 px tick per chapter start on the drawable timeline (P0-8).
-        // Layout is linear, so placeChapterTicks() assigns the exact x from the
-        // chapter start fraction after solve; the ids are stable per chapter.
         tickIds_.clear();
         if (chapters) {
             const std::vector<player::ChapterEntry>& entries = chapters_->entries();
@@ -483,9 +480,6 @@ void PlayerHud::build() {
                 tickIds_.push_back(std::move(id));
             }
         }
-        // Local scrub preview marker and target label. They are laid out here
-        // and placed explicitly by updateScrubElements() while armed; hidden
-        // elements draw nothing and consume no focus.
         {
             Element marker;
             marker.type = ElementType::Container;
@@ -496,28 +490,53 @@ void PlayerHud::build() {
             marker.style.background = theme::kProgress;
             marker.style.visible = false;
             track.children.push_back(std::move(marker));
-            Element preview = label(std::string(kScrubPreviewId), {}, 20, TextRole::Caption, false, 1, kTimelineHeight);
+            Element preview = label(std::string(kScrubPreviewId), {}, 20, TextRole::Caption, false, 1, 32);
             preview.focusable = false;
             preview.style.centered = true;
+            preview.style.decoration = Decoration::Glass;
             preview.style.width = AxisSize{kScrubLabelWidth};
-            preview.style.height = AxisSize{kTimelineHeight};
-            preview.style.radius = kTimelineHeight / 2;
-            preview.style.background = Rgb{24, 27, 36};
-            preview.style.opacity = 240;
+            preview.style.height = AxisSize{32};
+            preview.style.radius = 16;
+            preview.style.background = Rgb{26, 28, 36};
+            preview.style.opacity = 230;
             preview.style.borderColor = Rgb{255, 255, 255};
-            preview.style.borderAlpha = 48;
+            preview.style.borderAlpha = 52;
             preview.style.borderWidth = 1;
-            preview.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
+            preview.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 19);
             preview.style.visible = false;
             track.children.push_back(std::move(preview));
         }
         trackSlot.children.push_back(std::move(track));
-        row.children.push_back(std::move(trackSlot));
+        timelineCol.children.push_back(std::move(trackSlot));
 
-        row.children.push_back(
-            label(std::string(kDurationId), player::chapterTimestampLabel(*state_.durationNs),
-                  kTimelineHeight, TextRole::Control));
-        panel.children.push_back(std::move(row));
+        // Timecodes cleanly below the scrub rail: elapsed left, -remaining right.
+        Element times;
+        times.id = "player-hud-times";
+        times.style.flow = Flow::Row;
+        times.style.height = AxisSize{22};
+        Element elapsed = label(std::string(kElapsedId),
+                                state_.positionNs ? player::chapterTimestampLabel(*state_.positionNs)
+                                                  : std::string(),
+                                18, TextRole::Caption, false, 1, 22);
+        elapsed.style.width = AxisSize{kTimelineLabelWidth};
+        elapsed.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 18);
+        elapsed.style.text.color = Rgb{232, 236, 244};
+        Element spacer;
+        spacer.id = "player-hud-times-spacer";
+        spacer.style.width = AxisSize{kTrackWidth - 2 * kTimelineLabelWidth};
+        spacer.style.height = AxisSize{22};
+        Element remaining = label(std::string(kDurationId), remainingLabel(state_),
+                                  18, TextRole::Caption, false, 1, 22);
+        remaining.style.width = AxisSize{kTimelineLabelWidth};
+        remaining.style.alignRight = true;
+        remaining.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 18);
+        remaining.style.text.color = Rgb{232, 236, 244};
+        times.children.push_back(std::move(elapsed));
+        times.children.push_back(std::move(spacer));
+        times.children.push_back(std::move(remaining));
+        timelineCol.children.push_back(std::move(times));
+
+        panel.children.push_back(std::move(timelineCol));
     }
 
     Element bar;
@@ -525,34 +544,54 @@ void PlayerHud::build() {
     bar.style.flow = Flow::Row;
     bar.style.gap = kTimelineGap;
     bar.style.height = AxisSize{kTransportHeight};
-    for (const std::string& id : transport) {
+    int usedLeftW = 0;
+    const auto addLeft = [&](Element e, int w) {
+        if (usedLeftW > 0) usedLeftW += kTimelineGap;
+        usedLeftW += w;
+        bar.children.push_back(std::move(e));
+    };
+    for (const std::string& id : leftControls) {
         if (id == kSkipBackId) {
-            bar.children.push_back(button(kSkipBackId, "-10s", kButtonWidth, kTransportHeight, IconKind::SkipBack));
+            addLeft(button(kSkipBackId, "-10s", kButtonWidth, kTransportHeight, IconKind::SkipBack), kButtonWidth);
         } else if (id == kSkipForwardId) {
-            bar.children.push_back(button(kSkipForwardId, "+10s", kButtonWidth, kTransportHeight, IconKind::SkipForward));
+            addLeft(button(kSkipForwardId, "+10s", kButtonWidth, kTransportHeight, IconKind::SkipForward), kButtonWidth);
         } else if (id == kPlayId) {
-            bar.children.push_back(button(kPlayId, state_.paused ? "Play" : "Pause", kButtonWidth,
-                                          kTransportHeight, state_.paused ? IconKind::Play : IconKind::Pause));
+            addLeft(button(kPlayId, state_.paused ? "Play" : "Pause", kButtonWidth,
+                           kTransportHeight, state_.paused ? IconKind::Play : IconKind::Pause), kButtonWidth);
         } else if (id == kPrevId) {
-            bar.children.push_back(button(kPrevId, "Prev ch", kButtonWidth, kTransportHeight, IconKind::PrevChapter));
+            addLeft(button(kPrevId, "Prev ch", kButtonWidth, kTransportHeight, IconKind::PrevChapter), kButtonWidth);
         } else if (id == kNextId) {
-            bar.children.push_back(button(kNextId, "Next ch", kButtonWidth, kTransportHeight, IconKind::NextChapter));
+            addLeft(button(kNextId, "Next ch", kButtonWidth, kTransportHeight, IconKind::NextChapter), kButtonWidth);
         } else if (id == kChaptersId) {
-            bar.children.push_back(
-                button(kChaptersId, "Chapters", kChaptersButtonWidth, kTransportHeight, IconKind::Chapters));
-        } else if (id == kAudioId) {
-            bar.children.push_back(button(kAudioId, "Audio", kButtonWidth, kTransportHeight, IconKind::Audio));
-        } else if (id == kSubtitlesId) {
-            bar.children.push_back(
-                button(kSubtitlesId, "Subtitles", kChaptersButtonWidth, kTransportHeight, IconKind::Subtitles));
+            addLeft(button(kChaptersId, "Chapters", kChaptersButtonWidth, kTransportHeight, IconKind::Chapters), kChaptersButtonWidth);
         } else if (id == kNextEpisodeId) {
             std::string nextText = "Next \xC2\xB7 " + state_.nextEpisodeLabel;
             Element nextBtn = button(kNextEpisodeId, std::move(nextText), kNextEpisodeButtonWidth,
                                      kTransportHeight, IconKind::NextChapter);
-            nextBtn.style.background = Rgb{38, 62, 112};
-            nextBtn.style.borderColor = Rgb{148, 194, 255};
-            nextBtn.style.borderAlpha = 88;
-            bar.children.push_back(std::move(nextBtn));
+            nextBtn.style.background = Rgb{68, 128, 255};
+            nextBtn.style.opacity = 96;
+            nextBtn.style.borderColor = Rgb{188, 214, 255};
+            nextBtn.style.borderAlpha = 96;
+            addLeft(std::move(nextBtn), kNextEpisodeButtonWidth);
+        }
+    }
+    if (!rightControls.empty()) {
+        const int rightW = int(rightControls.size()) * kCircleButtonSize +
+                           int(rightControls.size() - 1) * kTimelineGap;
+        const int gapW = std::max(0, kContentWidth - usedLeftW - rightW - 2 * kTimelineGap);
+        Element gap;
+        gap.id = "player-hud-transport-spacer";
+        gap.style.width = AxisSize{gapW};
+        gap.style.height = AxisSize{kTransportHeight};
+        bar.children.push_back(std::move(gap));
+        for (const std::string& id : rightControls) {
+            if (id == kAudioId) {
+                bar.children.push_back(
+                    button(kAudioId, {}, kCircleButtonSize, kCircleButtonSize, IconKind::Audio, true));
+            } else if (id == kSubtitlesId) {
+                bar.children.push_back(
+                    button(kSubtitlesId, {}, kCircleButtonSize, kCircleButtonSize, IconKind::Subtitles, true));
+            }
         }
     }
     panel.children.push_back(std::move(bar));
@@ -658,7 +697,7 @@ void PlayerHud::updateClockLabels() {
     // The duration is fixed for one attempt, but a later observation can
     // correct it: the label follows without rebuilding the tree.
     if (Element* duration = findElement(root_, kDurationId)) {
-        const std::string label = player::chapterTimestampLabel(*state_.durationNs);
+        const std::string label = remainingLabel(state_);
         if (duration->text != label) duration->text = label;
     }
 }
@@ -743,8 +782,10 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
         (timelineShown_ && (!state.positionNs || !state_.positionNs)))
         lastActivity_ = now;
     if (structuralChange(state)) {
+        const bool badgeChanged = state.streamBadge != state_.streamBadge;
         state_ = state;
         rebuild(now);
+        if (badgeChanged) buildFormatBadge();
     } else {
         state_.positionNs = state.positionNs;
         state_.durationNs = state.durationNs;
@@ -794,17 +835,55 @@ void PlayerHud::update(PlayerHudModel model, FrameTime now) {
     updatePlayback(state, now);
 }
 
+void PlayerHud::buildFormatBadge() {
+    formatBadge_ = Element{};
+    formatBadge_.id = "player-hud-format-root";
+    formatBadge_.style.flow = Flow::Column;
+    if (state_.streamBadge.empty()) return;
+    const int badgeW = std::clamp(int(state_.streamBadge.size()) * 11 + 40, 180, 420);
+    const int badgeH = 40;
+    formatBadge_.style.padding = Insets{kCanvasWidth - kSafeX - badgeW, 52, kSafeX,
+                                        kCanvasHeight - 52 - badgeH};
+    Element pill = label("player-hud-format-badge", state_.streamBadge, 17, TextRole::Caption, false, 1, badgeH);
+    pill.focusable = false;
+    pill.style.centered = true;
+    pill.style.decoration = Decoration::Glass;
+    pill.style.width = AxisSize{badgeW};
+    pill.style.height = AxisSize{badgeH};
+    pill.style.radius = badgeH / 2;
+    pill.style.background = Rgb{20, 22, 30};
+    pill.style.opacity = 185;
+    pill.style.borderColor = Rgb{255, 255, 255};
+    pill.style.borderAlpha = 44;
+    pill.style.borderWidth = 1;
+    pill.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 17);
+    pill.style.text.color = Rgb{242, 244, 248};
+    formatBadge_.children.push_back(std::move(pill));
+    solveLayout(formatBadge_, LayoutConstraints{kCanvasWidth, kCanvasHeight});
+}
+
 void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) const {
     if (visible_) {
+        // Open Apple TV bottom cinema vignette scrim (zero box borders!).
+        Element scrim;
+        scrim.id = "player-hud-scrim";
+        scrim.style.decoration = Decoration::Scrim;
+        scrim.style.gradient = GradientDir::Vertical;
+        scrim.style.background = Rgb{4, 5, 8};
+        scrim.style.opacity = 0;
+        scrim.style.background2 = Rgb{4, 5, 8};
+        scrim.style.opacity2 = 220;
+        scrim.rect = Rect{0, kScrimTopY, kCanvasWidth, kCanvasHeight - kScrimTopY};
+        scrim.clip = scrim.rect;
+        scrim.visible = true;
+        painter.append(scrim, context);
+
         PaintContext chrome = context;
         chrome.focusedId = underlyingFocusedId();
         static const PoseSource neutralPose = [](std::string_view) { return FocusPose{}; };
         if (hasTopLayer()) chrome.pose = &neutralPose;
         painter.append(root_, chrome);
         if (trackMenuOpen_) {
-            // The track menu is a mode of the chrome, painted over it: its own
-            // focus and easing ride the same frame, sampled at the time this
-            // frame was driven with.
             PaintContext menu = context;
             menu.focusedId = trackMenu_.focusedId();
             const PoseSource pose = [this](std::string_view id) {
@@ -823,8 +902,12 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
             painter.append(subtitleOptions_->root(), options);
         }
     }
-    // The buffering notice is informational, not chrome: it shows while playback
-    // is held even when the bottom HUD has auto-hidden.
+    // Transient 4-second top-right format badge (Dolby Vision / HDR10 / Atmos)
+    // matching IMG_8725 00:40.
+    if (hasOpenedAt_ && !formatBadge_.children.empty() &&
+        frameTime_ - openedAt_ <= kFormatBadgeDuration) {
+        painter.append(formatBadge_, context);
+    }
     if (state_.buffering && bufferingNotice_.style.visible)
         painter.append(bufferingNotice_, context);
 }

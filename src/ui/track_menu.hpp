@@ -66,7 +66,7 @@ public:
     static constexpr int kVisibleRows = 6;
     // Marks making a row's state readable. The bitmap font is ASCII only, so
     // the marks are text and not glyphs.
-    static constexpr std::string_view kActiveMarker = "* ";
+    static constexpr std::string_view kActiveMarker = "\xE2\x9C\x93 ";
     static constexpr std::string_view kPendingMarker = " (pending)";
     static constexpr std::string_view kOffLabel = "Off";
     // Shown for a refused row whose model carries no reason of its own.
@@ -88,7 +88,7 @@ public:
     // First laid-out row, so a caller can assert the scrolling window.
     int windowStart() const { return windowStart_; }
     const TrackMenuModel& model() const { return model_; }
-    FocusPose pose(std::string_view id, FrameTime now) const { return animator_.pose(id, now); }
+    FocusPose pose(std::string_view id, FrameTime now) const;
 
     // Up/Down move focus and scroll the window; Enter reports the focused row;
     // Back leaves the menu without choosing. Left/Right are not this overlay's
