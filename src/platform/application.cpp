@@ -1704,8 +1704,7 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     if (showUpNext && !upNextRoot_.children.empty()) {
         ui::PaintContext upNextContext;
         upNextContext.engine = textEngine_;
-        upNextContext.focusedId = upNextFocusDismiss_ ? std::string(kUpNextDismissId)
-                                                      : std::string(kUpNextPlayId);
+        upNextContext.focusedId = upNextFocusDismiss_ ? kUpNextDismissId : kUpNextPlayId;
         upNextContext.pose = nullptr;
         upNextContext.background = ui::Rgb{12, 16, 24};
         painter_.append(upNextRoot_, upNextContext);

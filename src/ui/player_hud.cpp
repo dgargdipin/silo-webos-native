@@ -879,7 +879,8 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
         painter.append(scrim, context);
 
         PaintContext chrome = context;
-        chrome.focusedId = underlyingFocusedId();
+        const std::string chromeFocus = underlyingFocusedId();
+        chrome.focusedId = chromeFocus;
         static const PoseSource neutralPose = [](std::string_view) { return FocusPose{}; };
         if (hasTopLayer()) chrome.pose = &neutralPose;
         painter.append(root_, chrome);

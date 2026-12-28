@@ -279,7 +279,10 @@ struct MediaIoWorker::Impl {
                      const std::shared_ptr<Attempt>& attempt) {
         // Whatever attempt opened the demuxer, its resources are released here
         // by the next producer: one attempt at a time owns the source.
-        demuxer.close();
+        {
+            std::lock_guard<std::mutex> lifeLock(liveIoMutex);
+            demuxer.close();
+        }
         converter.reset();
         owner = attempt;
         reading = false;
@@ -307,15 +310,17 @@ struct MediaIoWorker::Impl {
         if (transport.estimatedForwardDemandBytesPerSecond <= 0.0)
             transport.estimatedForwardDemandBytesPerSecond =
                 cfg.transport.estimatedForwardDemandBytesPerSecond;
-        const bool opened =
-            isHttpResource(resource)
-                ? demuxer.openUrl(resource, error, cancelled, attempt->stop,
-                                  openOptions.grant
-                                      ? RangeAvio::RangePolicy::Strict
-                                      : openOptions.rangePolicy,
-                                  openOptions.grant ? &*openOptions.grant : nullptr,
-                                  &transport)
-                : demuxer.open(resource, error, cancelled, attempt->stop);
+        const bool opened = [&] {
+            std::lock_guard<std::mutex> lifeLock(liveIoMutex);
+            return isHttpResource(resource)
+                       ? demuxer.openUrl(resource, error, cancelled, attempt->stop,
+                                         openOptions.grant
+                                             ? RangeAvio::RangePolicy::Strict
+                                             : openOptions.rangePolicy,
+                                         openOptions.grant ? &*openOptions.grant : nullptr,
+                                         &transport)
+                       : demuxer.open(resource, error, cancelled, attempt->stop);
+        }();
         refreshIoStats();
         if (!opened) {
             if (attempt->cancelled || attempt->closing) return;
@@ -875,7 +880,10 @@ struct MediaIoWorker::Impl {
         // attempt that is reading now untouched.
         if (owner && owner.get() == &attempt) {
             reading = false;
-            demuxer.close();
+            {
+                std::lock_guard<std::mutex> lifeLock(liveIoMutex);
+                demuxer.close();
+            }
             refreshIoStats();
             converter.reset();
             owner.reset();
@@ -925,6 +933,7 @@ struct MediaIoWorker::Impl {
     // Snapshot of the current attempt's transport counters. The worker refreshes
     // it after open/read/seek, so a frame-thread poll never touches the demuxer
     // the worker may be closing.
+    mutable std::mutex liveIoMutex;
     std::mutex ioStatsMutex;
     std::optional<RangeAvio::Stats> ioStatsSnapshot;
 
@@ -1071,6 +1080,10 @@ SubtitleIoState MediaIoWorker::subtitleState() const {
 }
 
 std::optional<RangeAvio::Stats> MediaIoWorker::ioStats() const {
+    if (impl_->liveIoMutex.try_lock()) {
+        std::lock_guard<std::mutex> lifeLock(impl_->liveIoMutex, std::adopt_lock);
+        if (auto live = impl_->demuxer.ioStats()) return live;
+    }
     std::lock_guard<std::mutex> lock(impl_->ioStatsMutex);
     return impl_->ioStatsSnapshot;
 }

@@ -487,7 +487,24 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                   {"cacheCeilingBytes", transport.cacheCeilingBytes > 0
                                             ? json(transport.cacheCeilingBytes)
                                             : json(nullptr)},
-                  {"contiguousValidatedBytes", transport.contiguousValidatedBytes}};
+                  {"contiguousValidatedBytes", transport.contiguousValidatedBytes},
+                  {"retries", transport.retries},
+                  {"transientFailures", transport.transientFailures},
+                  {"lastTransientStatus", transport.lastTransientStatus > 0
+                                              ? json(transport.lastTransientStatus)
+                                              : json(nullptr)},
+                  {"consecutiveFailures", transport.consecutiveFailures},
+                  {"httpCode", transport.httpCode > 0 ? json(transport.httpCode) : json(nullptr)},
+                  {"pos", transport.pos},
+                  {"windowPos", transport.windowPos},
+                  {"wantStart", transport.wantStart},
+                  {"readyStart", transport.readyStart},
+                  {"inFlight", transport.inFlight},
+                  {"ready", transport.ready},
+                  {"grantTerminal", transport.grantTerminal},
+                  {"transportTerminal", transport.transportTerminal},
+                  {"renewalInFlight", transport.renewalInFlight},
+                  {"lastError", nullString(transport.lastError)}};
     }
     pj["io"] = std::move(io);
 

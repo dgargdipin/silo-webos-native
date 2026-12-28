@@ -314,6 +314,7 @@ bool Demuxer::openUrl(const std::string& url, std::string& error, CancelCheck ca
 #ifdef SILO_HAVE_LIBCURL
     impl_->avio = std::make_unique<RangeAvio>();
     impl_->avio->setStopToken(impl_->stop.get_token());
+    if (cancel_) impl_->avio->setReadInterrupt(cancel_);
     if (transport != nullptr) impl_->avio->configureTransport(*transport);
     std::string aerr;
     if (!impl_->avio->open(normalized, aerr, policy, grant)) {

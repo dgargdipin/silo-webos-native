@@ -361,6 +361,7 @@ struct RangeImpl {
     bool grantVerified = false;
     std::string grantFailure;
     std::string lastError;
+    std::function<bool()> readInterrupt;
 
     // Live grant renewal (endtoend-ruling §3.3). Only active for a grant-bound
     // open carrying a DirectPlayTransportControl; existing strict/no-control
@@ -1131,16 +1132,14 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                 im->lastError = message;
                 if (im->hasGrant && message.rfind("STRICT_GRANT_", 0) == 0)
                     im->grantFailure = message;
-                if (auxiliary) {
-                    im->transportTerminal = true;
-                    im->transportTerminalError = message;
-                    if (im->hasGrant) im->grantTerminal = true;
-                    im->ahead.clear();
-                    im->pendingWindows.clear();
-                    if (im->control)
-                        publishLiveStatusLocked(im, false, im->grantFailure, message);
-                    im->cv.notify_all();
-                }
+                im->transportTerminal = true;
+                im->transportTerminalError = message;
+                if (im->hasGrant) im->grantTerminal = true;
+                im->ahead.clear();
+                im->pendingWindows.clear();
+                if (im->control)
+                    publishLiveStatusLocked(im, false, im->grantFailure, message);
+                im->cv.notify_all();
                 error = im->lastError;
                 return AVERROR(EIO);
             };
@@ -1333,10 +1332,17 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                                 " != Content-Range total " + std::to_string(info.total));
                         }
                         if (meta.etag != im->grantEtag) {
-                            // Never echo the raw pinned or observed validator.
+                            // Never echo the raw pinned or observed validator;
+                            // short SHA-256 digests + byte range distinguish
+                            // replica drift from a missing/weak tag.
+                            const std::string gotFp =
+                                sha256Hex(meta.etag.data(), meta.etag.size()).substr(0, 8);
+                            const std::string pinFp =
+                                sha256Hex(im->grantEtag.data(), im->grantEtag.size()).substr(0, 8);
                             return failTerminal(
-                                "STRICT_GRANT_ETAG_MISMATCH: observed validator does not match "
-                                "the pinned grant validator");
+                                "STRICT_GRANT_ETAG_MISMATCH: observed validator (" + gotFp +
+                                ") does not match the pinned grant validator (" + pinFp +
+                                ") at " + std::to_string(start) + "-" + std::to_string(end));
                         }
                         if (!identityContentEncoding(meta.contentEncoding)) {
                             return failTerminal(
@@ -1475,18 +1481,14 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                         return false;
                     };
                     if (!checkValidator(meta.etag, im->etag, "ETag")) {
-                        if (auxiliary) return markTerminal(im->lastError);
-                        error = im->lastError;
-                        return AVERROR(EIO);
+                        return markTerminal(im->lastError);
                     }
                     // A late validator appearing after an unvalidated read cannot
                     // certify continuity with the earlier bytes (F004).
                     if (im->pinned && im->etag.empty() && !meta.etag.empty()) {
                         im->lastError =
                             "resource changed mid-stream: ETag appeared after unvalidated read";
-                        if (auxiliary) return markTerminal(im->lastError);
-                        error = im->lastError;
-                        return AVERROR(EIO);
+                        return markTerminal(im->lastError);
                     }
                     // When a strong ETag is already pinned and matched this
                     // response, an absent Last-Modified from a cache hit is safe
@@ -1496,9 +1498,7 @@ static int fetchAndValidate(RangeImpl* im, int64_t start, uint64_t token,
                     if (!(strongEtagMatched && meta.lastModified.empty())) {
                         if (!checkValidator(meta.lastModified, im->lastModified,
                                             "Last-Modified")) {
-                            if (auxiliary) return markTerminal(im->lastError);
-                            error = im->lastError;
-                            return AVERROR(EIO);
+                            return markTerminal(im->lastError);
                         }
                     }
 
@@ -2092,6 +2092,17 @@ static void refreshPolicyStatsLocked(RangeImpl* im,
     im->stats.contiguousValidatedBytes = im->contiguousValidatedBytes;
     im->stats.runwayBytes = runwayLocked(im);
     im->stats.totalBytes = im->size;
+    im->stats.httpCode = im->httpCode;
+    im->stats.pos = im->pos;
+    im->stats.windowPos = im->windowPos;
+    im->stats.wantStart = im->wantStart;
+    im->stats.readyStart = im->readyStart;
+    im->stats.inFlight = im->inFlight;
+    im->stats.ready = im->ready;
+    im->stats.grantTerminal = im->grantTerminal;
+    im->stats.transportTerminal = im->transportTerminal;
+    im->stats.renewalInFlight = im->renewal && im->renewal->renewalInFlight();
+    im->stats.lastError = im->lastError;
 }
 
 // The parallel scheduler's bounded lookahead counts already-validated ahead
@@ -2778,6 +2789,7 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
         im->lastError = "cancelled";
         return AVERROR_EXIT;
     }
+    if (im->readInterrupt && im->readInterrupt()) return AVERROR_EXIT;
     if (im->grantTerminal) return AVERROR(EIO);
     if (im->size >= 0 && im->pos >= im->size) return AVERROR_EOF;
     int64_t inWin = im->pos - im->windowPos;
@@ -2792,6 +2804,7 @@ static int readPacket(void* opaque, uint8_t* buf, int bufSize) {
                 im->lastError = "cancelled";
                 return AVERROR_EXIT;
             }
+            if (im->readInterrupt && im->readInterrupt()) return AVERROR_EXIT;
             if (im->grantTerminal || im->transportTerminal) {
                 if (im->lastError.empty()) im->lastError = im->transportTerminalError;
                 return AVERROR(EIO);
@@ -2968,6 +2981,11 @@ RangeAvio::RangeAvio() : impl_(std::make_unique<RangeImpl>()) {}
 RangeAvio::~RangeAvio() { close(); }
 
 void RangeAvio::setStopToken(std::stop_token stop) { impl_->stop = stop; }
+void RangeAvio::setReadInterrupt(std::function<bool()> pred) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->m);
+    impl_->readInterrupt = std::move(pred);
+}
 
 void RangeAvio::configureTransport(const TransportConfig& config) {
     if (!impl_) return;
@@ -3314,6 +3332,7 @@ namespace player {
 RangeAvio::RangeAvio() : impl_(nullptr) {}
 RangeAvio::~RangeAvio() {}
 void RangeAvio::setStopToken(std::stop_token) {}
+void RangeAvio::setReadInterrupt(std::function<bool()>) {}
 bool RangeAvio::open(const std::string&, std::string& error, RangePolicy,
                      const GrantExpectations*) { error = "range-avio: libcurl not linked"; return false; }
 void RangeAvio::configureTransport(const TransportConfig&) {}

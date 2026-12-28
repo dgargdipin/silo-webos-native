@@ -281,6 +281,9 @@ public:
     // which is thread-safe. A token that is already requested keeps every
     // later transfer cancelled (a cancelled attempt cannot be resumed).
     void setStopToken(std::stop_token stop);
+    // Optional non-terminal read interrupt (e.g. a replacement seek): wakes
+    // readPacket() immediately without marking the attempt cancelled.
+    void setReadInterrupt(std::function<bool()> pred);
     bool open(const std::string& url, std::string& error,
               RangePolicy policy = RangePolicy::Standard,
               const GrantExpectations* grant = nullptr);
@@ -373,6 +376,18 @@ public:
         uint64_t lane2BytesTransferred = 0;
         int lastAuxiliaryStatus = 0;
         int64_t totalBytes = -1;
+        // Live transport cursor & error diagnostics (safe; no URL/validator/token).
+        int httpCode = 0;
+        int64_t pos = 0;
+        int64_t windowPos = 0;
+        int64_t wantStart = -1;
+        int64_t readyStart = -1;
+        bool inFlight = false;
+        bool ready = false;
+        bool grantTerminal = false;
+        bool transportTerminal = false;
+        bool renewalInFlight = false;
+        std::string lastError;
     };
     Stats stats() const;
     // Live grant renewal evidence (safe; no URL/validator/handle). Empty/0
