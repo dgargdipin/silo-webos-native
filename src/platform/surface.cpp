@@ -8,6 +8,7 @@
 
 #include "surface.hpp"
 
+#include "platform/crash_handler.hpp"
 #include "platform/gles_shell.hpp"
 #include "platform/gles_text.hpp"
 #include "ui/bitmap_font.hpp"
@@ -326,6 +327,13 @@ wl_seat* selectImeSeat(Globals& globals, uint32_t preferredSeatId) {
     return firstKeyboardSeat ? firstKeyboardSeat : firstSeat;
 }
 
+bool isLiveSeat(const Globals& globals, const void* seat) {
+    if (!seat) return false;
+    for (const SeatState* st : globals.seats)
+        if (st && !st->removed && st->seat == seat) return true;
+    return false;
+}
+
 bool fatalEglError(EGLint error) {
     switch (error) {
         case EGL_NOT_INITIALIZED:
@@ -362,12 +370,13 @@ void Surface::setImeHandlers(std::function<void(std::string)> onCommit,
 void Surface::deactivateIme() {
     if (closed_ || !textModel_ || !display_) return;
     if (!imeActive_ && !imePanelVisible_) return;
+    crash::breadcrumb("ime:deactivate");
     auto* tm = static_cast<wl_proxy*>(textModel_);
     auto* disp = (wl_display*)display_;
     const TextModelOps& ops = textModelOps();
     if (ops.hideInputPanel >= 0)
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.hideInputPanel));
-    if (imeSeat_ && ops.deactivate >= 0)
+    if (imeSeat_ && ops.deactivate >= 0 && isLiveSeat(*sharedGlobals(), imeSeat_))
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
     imeActive_ = false;
     imePanelVisible_ = false;
@@ -385,46 +394,58 @@ void Surface::syncImeState(bool active, bool showPanel, const std::string& curre
         return;
     }
     if (ops.activate < 0) return;
+    crash::breadcrumb("ime:sync");
     Globals& globals = *sharedGlobals();
     wl_seat* seat = selectImeSeat(globals, lastKeySeat_.load());
-    if (!seat) return;
-    const bool needActivate = !imeActive_ || imeSeat_ != seat;
+    if (!seat) {
+        crash::breadcrumb("ime:no_seat");
+        return;
+    }
+    const bool needActivate = !imeActive_ || imeSeat_ != seat || !isLiveSeat(globals, imeSeat_);
     if (needActivate) {
-        if (imeActive_ && imeSeat_ && ops.deactivate >= 0)
+        if (imeActive_ && imeSeat_ && ops.deactivate >= 0 && isLiveSeat(globals, imeSeat_))
             wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
         imeSeat_ = seat;
         imeActive_ = true;
+        crash::breadcrumb("ime:activate");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.activate), ++imeSerial_, seat,
                          (wl_surface*)wlSurface_);
     }
     if (ops.setContentType >= 0) {
+        crash::breadcrumb("ime:content_type");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setContentType),
                          static_cast<uint32_t>(TEXT_MODEL_CONTENT_HINT_NONE),
                          static_cast<uint32_t>(TEXT_MODEL_CONTENT_PURPOSE_NORMAL));
     }
     if (ops.setEnterKeyType >= 0) {
+        crash::breadcrumb("ime:enter_key");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setEnterKeyType),
                          static_cast<uint32_t>(TEXT_MODEL_ENTER_KEY_TYPE_SEARCH));
     }
     if (ops.setMaxTextLength >= 0) {
+        crash::breadcrumb("ime:max_len");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setMaxTextLength),
                          static_cast<uint32_t>(120));
     }
     if (ops.setSurroundingText >= 0) {
+        crash::breadcrumb("ime:surrounding");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.setSurroundingText), currentText.c_str(),
                          static_cast<uint32_t>(currentText.size()),
                          static_cast<uint32_t>(currentText.size()));
     }
     if (ops.commit >= 0) {
+        crash::breadcrumb("ime:commit");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.commit));
     }
     if (showPanel && ops.showInputPanel >= 0) {
+        crash::breadcrumb("ime:show_panel");
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.showInputPanel));
     }
     wl_display_flush(disp);
 }
 
 bool Surface::showImePanel(const std::string& currentText) {
+    crash::breadcrumb("ime:show");
     if (closed_ || !textModel_ || !display_ || !wlSurface_) return false;
     if (textModelOps().activate < 0 || textModelOps().showInputPanel < 0) return false;
     syncImeState(true, true, currentText);
@@ -432,6 +453,7 @@ bool Surface::showImePanel(const std::string& currentText) {
 }
 
 void Surface::onImeCommit(const char* text) {
+    crash::breadcrumb("ime:ev_commit");
     if (closed_ || !text || !*text) return;
     std::string cleaned;
     cleaned.reserve(std::strlen(text));
@@ -464,6 +486,7 @@ void Surface::onImeCommit(const char* text) {
 }
 
 void Surface::onImeDeleteSurrounding(int32_t, uint32_t length) {
+    crash::breadcrumb("ime:ev_del");
     if (closed_ || length == 0) return;
     std::function<void()> onBackspace;
     {
@@ -474,6 +497,7 @@ void Surface::onImeDeleteSurrounding(int32_t, uint32_t length) {
 }
 
 void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
+    crash::breadcrumb("ime:ev_keysym");
     if (closed_ || state != WL_KEYBOARD_KEY_STATE_PRESSED) return;
     if (sym == 0xff08u) { // XKB_KEY_BackSpace
         std::function<void()> onBackspace;
@@ -494,6 +518,7 @@ void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
 }
 
 void Surface::onImePanelState(uint32_t state) {
+    crash::breadcrumb(state != 0 ? "ime:ev_panel_on" : "ime:ev_panel_off");
     const bool wasVisible = imePanelVisible_;
     std::fprintf(stderr, "silo-surface: ime input_panel_state=%u (was=%d active=%d)\n",
                  state, int(wasVisible), int(imeActive_));
@@ -532,7 +557,13 @@ void Surface::onNativeClose() {
 void Surface::handleFatalDisplay(const char* where) {
     bool expected = false;
     if (!displayLost_.compare_exchange_strong(expected, true)) return;
-    std::fprintf(stderr, "silo-surface: fatal display loss (%s)\n", where ? where : "unknown");
+    crash::breadcrumb("surface:fatal_display");
+    char detail[160];
+    const int wlErr = display_ ? wl_display_get_error((wl_display*)display_) : -1;
+    std::snprintf(detail, sizeof detail, "%s (wl_err=%d errno=%d)",
+                  where ? where : "unknown", wlErr, errno);
+    std::fprintf(stderr, "silo-surface: fatal display loss (%s)\n", detail);
+    crash::writeDiagnostic("fatal_display", detail);
     std::function<void()> handler;
     {
         std::lock_guard<std::mutex> lock(handlerMutex_);

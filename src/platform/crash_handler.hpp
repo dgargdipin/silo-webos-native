@@ -18,6 +18,10 @@ void breadcrumb(const char* tag) noexcept;
 // to 95 chars; async-signal-safe via double-buffered fixed array.
 void setContext(const char* route, const char* focus) noexcept;
 
+// Writes a non-signal fatal diagnostic (e.g. Wayland display loss) with the
+// current route, focus, and breadcrumb ring to the configured crash log.
+void writeDiagnostic(const char* kind, const char* detail) noexcept;
+
 // Returns the configured crash log path (empty if not installed).
 const std::string& logPath();
 

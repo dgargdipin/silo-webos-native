@@ -252,6 +252,10 @@ void setContext(const char* route, const char* focus) noexcept {
     if (focus) copyTrunc(g_focus, sizeof(g_focus), focus);
 }
 
+void writeDiagnostic(const char* kind, const char* detail) noexcept {
+    writeCrashFile(kind ? kind : "diagnostic", 0, nullptr, detail, nullptr);
+}
+
 const std::string& logPath() { return g_logPathStr; }
 
 std::string readLastReport() {

@@ -831,8 +831,9 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
 
     constexpr int kInnerW = 1920 - 2 * theme::kSafeMargin; // 1760 px
     constexpr int kTopGap = 14;
-    constexpr int kVoiceW = 212;
-    constexpr int kClearW = 154;
+    constexpr int kBarH = 70;
+    constexpr int kVoiceW = 168;
+    constexpr int kClearW = 132;
     constexpr int kInputW = kInnerW - kVoiceW - kClearW - 2 * kTopGap;
     constexpr int kCardGapX = 24;
     constexpr int kCardW = (kInnerW - (kGridCols - 1) * kCardGapX) / kGridCols; // 273 px
@@ -847,53 +848,54 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     root_.style.gap = 16;
     graph_ = FocusGraph{};
 
-    // Top row: full-width frosted search input bar + Voice/Keys + Clear.
+    // Top row: Apple TV-style Liquid Glass capsule search bar + Voice + Clear.
     Element topRow;
     topRow.id = "search-top-row";
     topRow.style.flow = Flow::Row;
     topRow.style.gap = kTopGap;
     topRow.style.width = AxisSize{kInnerW};
-    topRow.style.height = AxisSize{72};
+    topRow.style.height = AxisSize{kBarH};
 
     Element inputBtn;
     inputBtn.type = ElementType::Button;
     inputBtn.id = std::string(kInputKeyId);
-    inputBtn.text = empty ? std::string("Search movies & shows...") : entry_.value();
+    inputBtn.text = empty ? std::string("Search movies & shows\xE2\x80\xA6") : entry_.value();
     inputBtn.focusable = true;
-    inputBtn.style.padding = Insets{24, 0, 24, 0};
+    inputBtn.style.padding = Insets{28, 0, 28, 0};
     inputBtn.style.decoration = Decoration::Glass;
-    inputBtn.style.background = Rgb{24, 27, 36};
-    inputBtn.style.opacity = 238;
-    inputBtn.style.radius = 18;
+    inputBtn.style.background = Rgb{26, 30, 42};
+    inputBtn.style.opacity = 225;
+    inputBtn.style.radius = kBarH / 2;
     inputBtn.style.borderColor = Rgb{255, 255, 255};
-    inputBtn.style.borderAlpha = 46;
+    inputBtn.style.borderAlpha = 48;
     inputBtn.style.borderWidth = 1;
     inputBtn.style.width = AxisSize{kInputW};
-    inputBtn.style.height = AxisSize{72};
+    inputBtn.style.height = AxisSize{kBarH};
     inputBtn.style.icon = IconKind::Search;
     inputBtn.style.iconSize = 24;
-    inputBtn.style.iconColor = empty ? Rgb{150, 160, 180} : Rgb{235, 240, 250};
-    inputBtn.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 30);
+    inputBtn.style.iconColor = empty ? Rgb{164, 174, 196} : Rgb{240, 244, 252};
+    inputBtn.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 28);
     if (empty) inputBtn.style.text.color = theme::textMuted();
     topRow.children.push_back(std::move(inputBtn));
 
     Element voiceBtn;
     voiceBtn.type = ElementType::Button;
     voiceBtn.id = std::string(kVoiceKeyId);
-    voiceBtn.text = "Voice / Keys";
+    voiceBtn.text = "Voice";
     voiceBtn.focusable = true;
     voiceBtn.style.centered = true;
-    voiceBtn.style.radius = 18;
+    voiceBtn.style.decoration = Decoration::Glass;
+    voiceBtn.style.radius = kBarH / 2;
     voiceBtn.style.icon = IconKind::Microphone;
     voiceBtn.style.iconSize = 22;
-    voiceBtn.style.background = Rgb{42, 48, 68};
-    voiceBtn.style.opacity = 238;
+    voiceBtn.style.background = Rgb{30, 35, 50};
+    voiceBtn.style.opacity = 225;
     voiceBtn.style.borderColor = Rgb{255, 255, 255};
-    voiceBtn.style.borderAlpha = 50;
+    voiceBtn.style.borderAlpha = 48;
     voiceBtn.style.borderWidth = 1;
     voiceBtn.style.width = AxisSize{kVoiceW};
-    voiceBtn.style.height = AxisSize{72};
-    voiceBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
+    voiceBtn.style.height = AxisSize{kBarH};
+    voiceBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 20);
     topRow.children.push_back(std::move(voiceBtn));
 
     Element clearBtn;
@@ -902,17 +904,19 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     clearBtn.text = "Clear";
     clearBtn.focusable = true;
     clearBtn.style.centered = true;
-    clearBtn.style.radius = 18;
+    clearBtn.style.decoration = Decoration::Glass;
+    clearBtn.style.radius = kBarH / 2;
     clearBtn.style.icon = IconKind::Clear;
     clearBtn.style.iconSize = 18;
-    clearBtn.style.background = Rgb{26, 29, 38};
-    clearBtn.style.opacity = 232;
+    clearBtn.style.background = Rgb{24, 28, 38};
+    clearBtn.style.opacity = empty ? 160 : 225;
     clearBtn.style.borderColor = Rgb{255, 255, 255};
-    clearBtn.style.borderAlpha = 32;
+    clearBtn.style.borderAlpha = empty ? 24 : 42;
     clearBtn.style.borderWidth = 1;
     clearBtn.style.width = AxisSize{kClearW};
-    clearBtn.style.height = AxisSize{72};
+    clearBtn.style.height = AxisSize{kBarH};
     clearBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
+    if (empty) clearBtn.style.text.color = theme::textMuted();
     topRow.children.push_back(std::move(clearBtn));
 
     root_.children.push_back(std::move(topRow));
@@ -920,15 +924,13 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     graph_.landingOrder.push_back(std::string(kVoiceKeyId));
     graph_.landingOrder.push_back(std::string(kClearKeyId));
 
-    // Compact status / feedback line.
+    // Compact status / feedback line (only shown when informative).
     std::string statusLine;
     if (!error_.empty()) {
         statusLine = error_;
     } else if (!status_.empty()) {
         statusLine = status_;
-    } else if (empty) {
-        statusLine = "Press OK on the search bar to speak or type with the TV keyboard";
-    } else if (matchCount > 0) {
+    } else if (!empty && matchCount > 0) {
         const int shownEnd = std::min(matchCount, windowStart_ + kPageSize);
         statusLine = std::to_string(matchCount) + (matchCount == 1 ? " result" : " results");
         if (matchCount > kPageSize) {
@@ -936,120 +938,32 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
                           std::to_string(shownEnd);
         }
     }
-    Element statusLabel = label("search-status", statusLine, 19, TextRole::Caption, false, 1, 26);
-    statusLabel.style.text.color = error_.empty() ? theme::textMuted() : theme::kDanger;
-    root_.children.push_back(std::move(statusLabel));
+    if (!statusLine.empty()) {
+        Element statusLabel = label("search-status", statusLine, 19, TextRole::Caption, false, 1, 26);
+        statusLabel.style.text.color = error_.empty() ? theme::textMuted() : theme::kDanger;
+        root_.children.push_back(std::move(statusLabel));
+    }
 
-    // Full-width results area (Row 1 stays above LG's on-screen keyboard!).
+    // Full-width results / Explore area (Row 1 sits above LG's keyboard).
     Element list;
     list.id = std::string(kResultsListId);
     list.style.flow = Flow::Column;
-    list.style.gap = 20;
+    list.style.gap = 18;
     list.style.width = AxisSize{kInnerW};
 
     std::vector<std::vector<std::string>> gridRows;
-    if (empty) {
-        if (recent_.empty()) {
-            Element emptyCard;
-            emptyCard.id = "search-empty-card";
-            emptyCard.style.flow = Flow::Column;
-            emptyCard.style.padding = Insets{36, 36, 36, 36};
-            emptyCard.style.height = AxisSize{160};
-            emptyCard.style.decoration = Decoration::Glass;
-            emptyCard.style.background = Rgb{20, 22, 30};
-            emptyCard.style.opacity = 195;
-            emptyCard.style.radius = 20;
-            emptyCard.style.borderColor = Rgb{255, 255, 255};
-            emptyCard.style.borderAlpha = 22;
-            emptyCard.style.borderWidth = 1;
-            Element emptyMsg = label(
-                "search-empty",
-                "Speak into your Magic Remote or type using the LG TV keyboard.",
-                24, TextRole::Body, true, 2, 72);
-            emptyMsg.style.text.color = theme::textMuted();
-            emptyCard.children.push_back(std::move(emptyMsg));
-            list.children.push_back(std::move(emptyCard));
-        } else {
-            Element rTitle = label("search-results-title", std::string(strings::kSearchRecent),
-                                   26, TextRole::Heading, false, 1, 34);
-            rTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 26);
-            list.children.push_back(std::move(rTitle));
-
-            const int recentCount = std::min<int>(static_cast<int>(recent_.size()), kGridCols);
-            Element chipRow;
-            chipRow.id = "search-recent-row";
-            chipRow.style.flow = Flow::Row;
-            chipRow.style.gap = kCardGapX;
-            chipRow.style.height = AxisSize{kRecentHeight};
-            std::vector<std::string> rowIds;
-            for (int i = 0; i < recentCount; ++i) {
-                const std::string id = recentId(i);
-                Element chip;
-                chip.type = ElementType::Button;
-                chip.id = id;
-                chip.text = recent_[i];
-                chip.focusable = true;
-                chip.style.radius = 14;
-                chip.style.icon = IconKind::Search;
-                chip.style.iconSize = 18;
-                chip.style.background = Rgb{26, 29, 38};
-                chip.style.opacity = 225;
-                chip.style.borderColor = Rgb{255, 255, 255};
-                chip.style.borderAlpha = 28;
-                chip.style.borderWidth = 1;
-                chip.style.width = AxisSize{kCardW};
-                chip.style.height = AxisSize{kRecentHeight};
-                chip.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 20);
-                chipRow.children.push_back(std::move(chip));
-                rowIds.push_back(id);
-                graph_.landingOrder.push_back(id);
-            }
-            list.children.push_back(std::move(chipRow));
-            gridRows.push_back(std::move(rowIds));
-
-            Element clearHist;
-            clearHist.type = ElementType::Button;
-            clearHist.id = std::string(kClearHistoryId);
-            clearHist.text = std::string(strings::kSearchClearHistory);
-            clearHist.focusable = true;
-            clearHist.style.centered = true;
-            clearHist.style.radius = 12;
-            clearHist.style.background = Rgb{24, 27, 36};
-            clearHist.style.opacity = 210;
-            clearHist.style.width = AxisSize{220};
-            clearHist.style.height = AxisSize{48};
-            clearHist.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 18);
-            list.children.push_back(std::move(clearHist));
-            gridRows.push_back({std::string(kClearHistoryId)});
-            graph_.landingOrder.push_back(std::string(kClearHistoryId));
-        }
-    } else if (matches_.empty()) {
-        Element noneCard;
-        noneCard.id = "search-empty-card";
-        noneCard.style.flow = Flow::Column;
-        noneCard.style.padding = Insets{36, 36, 36, 36};
-        noneCard.style.height = AxisSize{140};
-        noneCard.style.decoration = Decoration::Glass;
-        noneCard.style.background = Rgb{20, 22, 30};
-        noneCard.style.opacity = 195;
-        noneCard.style.radius = 20;
-        Element none = label("search-empty", std::string(strings::kSearchNoMatches), 26,
-                             TextRole::Body, true, 2, 60);
-        none.style.text.color = theme::textMuted();
-        noneCard.children.push_back(std::move(none));
-        list.children.push_back(std::move(noneCard));
-    } else {
-        const int end = std::min(matchCount, windowStart_ + kPageSize);
-        for (int rowStart = windowStart_; rowStart < end; rowStart += kGridCols) {
+    auto appendPosterGrid = [&](const std::vector<int>& indices, int startIdx, int countLimit) {
+        const int end = std::min<int>(static_cast<int>(indices.size()), startIdx + countLimit);
+        for (int rowStart = startIdx; rowStart < end; rowStart += kGridCols) {
             Element row;
-            row.id = "search-grid-row-" + std::to_string((rowStart - windowStart_) / kGridCols);
+            row.id = "search-grid-row-" + std::to_string((rowStart - startIdx) / kGridCols);
             row.style.flow = Flow::Row;
             row.style.gap = kCardGapX;
             row.style.height = AxisSize{kCardH};
             std::vector<std::string> rowIds;
             const int rowEnd = std::min(end, rowStart + kGridCols);
             for (int i = rowStart; i < rowEnd; ++i) {
-                const Indexed& indexed = items_[matches_[i].index];
+                const Indexed& indexed = items_[indices[i]];
                 const std::string id = resultId(indexed.slot);
 
                 Element col;
@@ -1108,6 +1022,124 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
             list.children.push_back(std::move(row));
             gridRows.push_back(std::move(rowIds));
         }
+    };
+
+    if (empty) {
+        if (!recent_.empty()) {
+            Element rTitle = label("search-results-title", std::string(strings::kSearchRecent),
+                                   24, TextRole::Heading, false, 1, 32);
+            rTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 24);
+            list.children.push_back(std::move(rTitle));
+
+            const int recentCount = std::min<int>(static_cast<int>(recent_.size()), kGridCols - 1);
+            Element chipRow;
+            chipRow.id = "search-recent-row";
+            chipRow.style.flow = Flow::Row;
+            chipRow.style.gap = 14;
+            chipRow.style.height = AxisSize{48};
+            std::vector<std::string> rowIds;
+            for (int i = 0; i < recentCount; ++i) {
+                const std::string id = recentId(i);
+                Element chip;
+                chip.type = ElementType::Button;
+                chip.id = id;
+                chip.text = recent_[i];
+                chip.focusable = true;
+                chip.style.radius = 24;
+                chip.style.icon = IconKind::Search;
+                chip.style.iconSize = 16;
+                chip.style.background = Rgb{28, 32, 44};
+                chip.style.opacity = 225;
+                chip.style.borderColor = Rgb{255, 255, 255};
+                chip.style.borderAlpha = 32;
+                chip.style.borderWidth = 1;
+                chip.style.padding = Insets{18, 0, 18, 0};
+                chip.style.width = AxisSize{260};
+                chip.style.height = AxisSize{48};
+                chip.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 18);
+                chipRow.children.push_back(std::move(chip));
+                rowIds.push_back(id);
+                graph_.landingOrder.push_back(id);
+            }
+            Element clearHist;
+            clearHist.type = ElementType::Button;
+            clearHist.id = std::string(kClearHistoryId);
+            clearHist.text = std::string(strings::kSearchClearHistory);
+            clearHist.focusable = true;
+            clearHist.style.centered = true;
+            clearHist.style.radius = 24;
+            clearHist.style.background = Rgb{24, 27, 36};
+            clearHist.style.opacity = 200;
+            clearHist.style.borderColor = Rgb{255, 255, 255};
+            clearHist.style.borderAlpha = 24;
+            clearHist.style.borderWidth = 1;
+            clearHist.style.width = AxisSize{190};
+            clearHist.style.height = AxisSize{48};
+            clearHist.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 17);
+            clearHist.style.text.color = theme::textMuted();
+            chipRow.children.push_back(std::move(clearHist));
+            rowIds.push_back(std::string(kClearHistoryId));
+            graph_.landingOrder.push_back(std::string(kClearHistoryId));
+            list.children.push_back(std::move(chipRow));
+            gridRows.push_back(std::move(rowIds));
+        }
+
+        // Populate a lush Apple TV-style "Explore" poster grid from cached items.
+        std::vector<int> explore;
+        explore.reserve(items_.size());
+        for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+            if (!items_[i].item.posterUrl.empty()) explore.push_back(i);
+        if (explore.empty()) {
+            for (int i = 0; i < static_cast<int>(items_.size()); ++i) explore.push_back(i);
+        }
+        if (!explore.empty()) {
+            Element eTitle = label("search-explore-title", "Explore", 26, TextRole::Heading,
+                                   false, 1, 34);
+            eTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 26);
+            list.children.push_back(std::move(eTitle));
+            const int maxExplore = recent_.empty() ? (kGridCols * kGridVisibleRows) : kGridCols;
+            appendPosterGrid(explore, 0, maxExplore);
+        } else if (recent_.empty()) {
+            Element emptyCard;
+            emptyCard.id = "search-empty-card";
+            emptyCard.style.flow = Flow::Column;
+            emptyCard.style.padding = Insets{36, 36, 36, 36};
+            emptyCard.style.height = AxisSize{140};
+            emptyCard.style.decoration = Decoration::Glass;
+            emptyCard.style.background = Rgb{20, 22, 30};
+            emptyCard.style.opacity = 195;
+            emptyCard.style.radius = 20;
+            emptyCard.style.borderColor = Rgb{255, 255, 255};
+            emptyCard.style.borderAlpha = 22;
+            emptyCard.style.borderWidth = 1;
+            Element emptyMsg = label(
+                "search-empty",
+                "Speak into your Magic Remote or type using the LG TV keyboard.",
+                24, TextRole::Body, true, 2, 64);
+            emptyMsg.style.text.color = theme::textMuted();
+            emptyCard.children.push_back(std::move(emptyMsg));
+            list.children.push_back(std::move(emptyCard));
+        }
+    } else if (matches_.empty()) {
+        Element noneCard;
+        noneCard.id = "search-empty-card";
+        noneCard.style.flow = Flow::Column;
+        noneCard.style.padding = Insets{36, 36, 36, 36};
+        noneCard.style.height = AxisSize{140};
+        noneCard.style.decoration = Decoration::Glass;
+        noneCard.style.background = Rgb{20, 22, 30};
+        noneCard.style.opacity = 195;
+        noneCard.style.radius = 20;
+        Element none = label("search-empty", std::string(strings::kSearchNoMatches), 26,
+                             TextRole::Body, true, 2, 60);
+        none.style.text.color = theme::textMuted();
+        noneCard.children.push_back(std::move(none));
+        list.children.push_back(std::move(noneCard));
+    } else {
+        std::vector<int> matchedIndices;
+        matchedIndices.reserve(matches_.size());
+        for (const Match& m : matches_) matchedIndices.push_back(m.index);
+        appendPosterGrid(matchedIndices, windowStart_, kPageSize);
     }
     root_.children.push_back(std::move(list));
 

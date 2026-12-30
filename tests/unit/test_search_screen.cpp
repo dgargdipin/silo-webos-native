@@ -282,3 +282,24 @@ TEST_CASE("m3 search selects exactly the activated result key") {
     const SearchScreen::Result back = screen.handleKey(RemoteKey::Back, kNow);
     CHECK(back.kind == SearchScreen::Result::Kind::Back);
 }
+
+TEST_CASE("native IME search shows Explore poster grid when empty and keeps poster activation exact") {
+    SearchScreen screen(
+        {
+            {"ether:1", "No Poster Yet", "Remote", "2024 · Movie", ""},
+            {"ether:2", "Dune", "Remote", "2021 · Movie", "https://example.invalid/dune.jpg"},
+            {"ether:3", "Arrival", "Remote", "2016 · Movie", "https://example.invalid/arrival.jpg"},
+        },
+        kNow, /*nativeImeMode=*/true);
+
+    REQUIRE(ui::findElement(screen.root(), "search-explore-title") != nullptr);
+    CHECK(ui::findElement(screen.root(), "search-empty") == nullptr);
+    CHECK(screen.focusedId() == SearchScreen::kInputKeyId);
+    // Down enters the Explore poster grid (poster items prioritized first: Dune, Arrival).
+    press(screen, RemoteKey::Down);
+    CHECK(screen.focusedId() == "search-result-1");
+    const SearchScreen::Result open = screen.handleKey(RemoteKey::Enter, kNow);
+    CHECK(open.kind == SearchScreen::Result::Kind::Open);
+    CHECK(open.key == "ether:2");
+    checkSingleFocus(screen);
+}
