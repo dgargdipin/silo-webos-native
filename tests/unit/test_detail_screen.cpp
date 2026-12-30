@@ -481,6 +481,7 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
         version("ether:av:dv2", "2160p DV Remux\nAvatar.2009.2160p.UHD.BluRay.REMUX.DV.HDR-TRiToN"),
         version("ether:av:hdr1", "2160p HDR10 Remux\nAvatar.2009.2160p.UHD.Blu-ray.REMUX.HDR-CiNEPHiLES"),
         version("ether:av:hdr2", "2160p HDR10 Remux\nAvatar.2009.2160p.UHD.Blu-ray.REMUX.HDR-DENDA"),
+        version("ether:av:1080dv", "1080p DV Blu-ray\nAvatar 2009 UHD BluRay 1080p DoVi HDR10 x265-SM737"),
         version("ether:av:1080", "1080p BluRay\nAvatar.2009.1080p.BluRay-DON"),
     };
 
@@ -493,6 +494,7 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
           std::string::npos);
     // Remaining DV Remux & HDR10 Remux releases collapse into grouped slots; singleton 1080p stays direct.
     // The duplicate FraMeSToR copy is suppressed instead of inflating HDR10 Remux to 3 options.
+    // "UHD BluRay 1080p" stays in 1080p DV BluRay (singleton), never leaking into 2160p DV BluRay.
     const std::string dvGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|Dolby Vision|Remux");
     const std::string hdrGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|HDR10|Remux");
     REQUIRE(element(screen, dvGroupRow) != nullptr);
@@ -500,7 +502,8 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
     CHECK(element(screen, dvGroupRow)->text.find("playBD") != std::string::npos);
     REQUIRE(element(screen, hdrGroupRow) != nullptr);
     CHECK(element(screen, hdrGroupRow)->text.find("2 options") != std::string::npos);
-    REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:1080")) != nullptr);
+    CHECK(element(screen, ui::VersionPicker::rowIdFor("version-group:2160p|Dolby Vision|BluRay")) == nullptr);
+    REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:1080dv")) != nullptr);
 
     // Down: Auto -> overridden FraMeSToR -> DV Remux group.
     REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);

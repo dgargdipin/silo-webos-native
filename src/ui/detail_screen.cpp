@@ -130,7 +130,9 @@ std::optional<VersionCategory> classifyVersionCategory(std::string_view label) {
     const std::string low = toLowerAscii(label);
     std::string res;
     int resRank = 0;
-    if (hasToken(low, "2160p") || hasToken(low, "4k") || hasToken(low, "uhd")) {
+    // Check explicit pixel heights before "uhd" so "UHD BluRay 1080p" downscales
+    // land in 1080p instead of 2160p.
+    if (hasToken(low, "2160p") || hasToken(low, "4k")) {
         res = "2160p";
         resRank = 400;
     } else if (hasToken(low, "1440p") || hasToken(low, "2k")) {
@@ -145,6 +147,9 @@ std::optional<VersionCategory> classifyVersionCategory(std::string_view label) {
     } else if (hasToken(low, "480p") || hasToken(low, "576p")) {
         res = "SD";
         resRank = 50;
+    } else if (hasToken(low, "uhd")) {
+        res = "2160p";
+        resRank = 400;
     }
 
     std::string hdr;
