@@ -710,6 +710,7 @@ std::vector<MediaVersion> parseVersionArray(Reader& r, const json& arr) {
         version.packSizeBytes = static_cast<int64_t>(optDouble(r, entry, "pack_size_bytes"));
         version.qualityLabel = optString(r, entry, "quality_label");
         version.releaseName = optString(r, entry, "release_name");
+        version.dynamicRange = optString(r, entry, "dynamic_range");
         if (r.failed()) break;
         out.push_back(std::move(version));
     }

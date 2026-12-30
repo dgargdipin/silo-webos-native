@@ -201,11 +201,41 @@ std::optional<VersionCategory> classifyVersionCategory(std::string_view label) {
 
 std::string shortBestSummary(std::string_view label) {
     const std::size_t nl = label.find('\n');
+    const std::string_view head = nl != std::string_view::npos ? label.substr(0, nl) : label;
     std::string_view pick = (nl != std::string_view::npos && nl + 1 < label.size())
                                 ? label.substr(nl + 1)
                                 : label;
-    if (pick.size() > 92) return std::string(pick.substr(0, 89)) + "\xE2\x80\xA6";
-    return std::string(pick);
+    const bool uncached = toLowerAscii(head).find("uncached") != std::string::npos;
+    std::string out = uncached ? "[Uncached] " : "";
+    const std::size_t maxLen = uncached ? 80 : 92;
+    if (pick.size() > maxLen) {
+        out.append(pick.substr(0, maxLen - 3));
+        out += "\xE2\x80\xA6";
+    } else {
+        out.append(pick);
+    }
+    return out;
+}
+
+std::string normalizedReleaseLine(std::string_view label) {
+    const std::size_t nl = label.find('\n');
+    if (nl == std::string_view::npos || nl + 1 >= label.size()) return {};
+    std::string_view line = label.substr(nl + 1);
+    std::string out;
+    out.reserve(line.size());
+    bool prevSpace = false;
+    for (unsigned char c : line) {
+        const char lc = (c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c);
+        if ((lc >= 'a' && lc <= 'z') || (lc >= '0' && lc <= '9')) {
+            out.push_back(lc);
+            prevSpace = false;
+        } else if (!prevSpace && !out.empty()) {
+            out.push_back(' ');
+            prevSpace = true;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
 }
 
 constexpr std::string_view kGroupIdPrefix = "version-group:";
@@ -318,6 +348,17 @@ void DetailScreen::rebuildVersionDisplayRows() {
     std::vector<std::size_t> standaloneAutoAfter;
     std::vector<std::size_t> standaloneBottom;
     std::vector<std::size_t> singleFallback;
+    // Keep the pinned/overridden version in its own standalone slot so it is
+    // never buried inside a category group, and avoid repeating the exact same
+    // release title inside its category group.
+    std::string pinnedNormRelease;
+    for (const DetailVersion& v : model_.versions) {
+        if (v.row.available && isGroupableEtherVersion(v.row.id) &&
+            !model_.preferredVersionId.empty() && v.row.id == model_.preferredVersionId) {
+            pinnedNormRelease = normalizedReleaseLine(v.row.label);
+            break;
+        }
+    }
     for (std::size_t i = 0; i < model_.versions.size(); ++i) {
         const DetailVersion& v = model_.versions[i];
         if (!v.row.available) {
@@ -340,10 +381,11 @@ void DetailScreen::rebuildVersionDisplayRows() {
             standaloneTop.push_back(i);
             continue;
         }
-        // Keep the pinned/overridden version in its own standalone slot so it
-        // is never buried inside a category group.
         if (!model_.preferredVersionId.empty() && v.row.id == model_.preferredVersionId) {
             standaloneTop.push_back(i);
+            continue;
+        }
+        if (!pinnedNormRelease.empty() && normalizedReleaseLine(v.row.label) == pinnedNormRelease) {
             continue;
         }
         const std::optional<VersionCategory> cat = classifyVersionCategory(v.row.label);
@@ -636,14 +678,19 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         }
         if (versionResumePosition().has_value()) {
             bool hasDirectPlayable = false;
+            bool hasGroupRow = false;
             for (const VersionRow& r : picker_.rows()) {
-                if (r.available && isPlayableVersionId(r.id) &&
-                    r.id.rfind(kGroupIdPrefix, 0) != 0) {
+                if (!r.available) continue;
+                if (r.id.rfind(kGroupIdPrefix, 0) == 0) {
+                    hasGroupRow = true;
+                } else if (isPlayableVersionId(r.id)) {
                     hasDirectPlayable = true;
-                    break;
                 }
             }
-            if (hasDirectPlayable)
+            // Only show "Hold OK for Start Over" in the header when no group
+            // rows share the screen (or inside an expanded group), so it never
+            // contradicts "Hold OK to browse" on grouped rows.
+            if (hasDirectPlayable && (!activeVersionGroupKey_.empty() || !hasGroupRow))
                 versions.children.front().text += "   \xC2\xB7   Hold OK for Start Over";
         }
         Element viewport;

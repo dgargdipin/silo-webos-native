@@ -476,6 +476,7 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
     model.versions = {
         version("ether:auto", "Auto · Best available quality"),
         version("ether:av:override", "2160p HDR10 Remux\nAvatar.2009.REPACK.UHD.BluRay.2160p.HEVC.REMUX-FraMeSToR"),
+        version("ether:av:override-dup", "2160p HDR10 Remux · Uncached\nAvatar.2009.REPACK.UHD.BluRay.2160p.HEVC.REMUX-FraMeSToR"),
         version("ether:av:dv1", "2160p DV Remux\nAvatar.2009.2160p.UHD.Remux.HEVC.DoVi-playBD"),
         version("ether:av:dv2", "2160p DV Remux\nAvatar.2009.2160p.UHD.BluRay.REMUX.DV.HDR-TRiToN"),
         version("ether:av:hdr1", "2160p HDR10 Remux\nAvatar.2009.2160p.UHD.Blu-ray.REMUX.HDR-CiNEPHiLES"),
@@ -487,13 +488,18 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
     // Standalone Auto + standalone overridden FraMeSToR slot stay visible at the top.
     REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:auto")) != nullptr);
     REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:override")) != nullptr);
+    // Top-level grouped header must not contradict group rows' "Hold OK to browse".
+    CHECK(element(screen, "detail-versions-title")->text.find("Hold OK for Start Over") ==
+          std::string::npos);
     // Remaining DV Remux & HDR10 Remux releases collapse into grouped slots; singleton 1080p stays direct.
+    // The duplicate FraMeSToR copy is suppressed instead of inflating HDR10 Remux to 3 options.
     const std::string dvGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|Dolby Vision|Remux");
     const std::string hdrGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|HDR10|Remux");
     REQUIRE(element(screen, dvGroupRow) != nullptr);
     CHECK(element(screen, dvGroupRow)->text.find("2 options") != std::string::npos);
     CHECK(element(screen, dvGroupRow)->text.find("playBD") != std::string::npos);
     REQUIRE(element(screen, hdrGroupRow) != nullptr);
+    CHECK(element(screen, hdrGroupRow)->text.find("2 options") != std::string::npos);
     REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:1080")) != nullptr);
 
     // Down: Auto -> overridden FraMeSToR -> DV Remux group.
@@ -517,6 +523,8 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
     CHECK(element(screen, "detail-versions-title")->text.find("2160p · Dolby Vision · Remux") !=
           std::string::npos);
     CHECK(element(screen, "detail-versions-title")->text.find("Back for groups") !=
+          std::string::npos);
+    CHECK(element(screen, "detail-versions-title")->text.find("Hold OK for Start Over") !=
           std::string::npos);
     CHECK(element(screen, ui::VersionPicker::rowIdFor("ether:av:dv2")) != nullptr);
 

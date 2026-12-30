@@ -156,6 +156,14 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
     };
     if (!version.qualityLabel.empty()) {
         append(version.qualityLabel);
+        if (!version.dynamicRange.empty()) {
+            const std::string& ql = version.qualityLabel;
+            if (ql.find("DV") == std::string::npos && ql.find("Dolby") == std::string::npos &&
+                ql.find("HDR") == std::string::npos && ql.find("HLG") == std::string::npos &&
+                version.dynamicRange != "SDR") {
+                append(version.dynamicRange);
+            }
+        }
         if (version.isPack && version.qualityLabel.find("Pack") == std::string::npos)
             append(version.packLabel.empty() ? std::string("Season Pack") : version.packLabel);
         if (version.isPack && version.fileSize == 0 && version.packSizeBytes >= 1'000'000'000)
@@ -165,7 +173,10 @@ std::string catalogueVersionLabel(const ether::MediaVersion& version) {
         return withReleaseLine(std::move(label));
     }
     append(version.resolution);
-    if (version.hdr) append("HDR");
+    if (!version.dynamicRange.empty() && version.dynamicRange != "SDR")
+        append(version.dynamicRange);
+    else if (version.hdr)
+        append("HDR");
     if (version.isPack)
         append(version.packLabel.empty() ? std::string("Season Pack") : version.packLabel);
     std::string codecs = version.videoCodec;
