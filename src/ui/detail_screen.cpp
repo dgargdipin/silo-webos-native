@@ -450,7 +450,24 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         }
     }
 
+    // Mark rows inside the logical window usable even while an animated scroll
+    // puts their un-offset layout rect just past the viewport clip edge.
     solveLayout(root_, LayoutConstraints{1920, 1080});
+    if (!picker_.rows().empty()) {
+        int room = 1080 - kTopPadding - 46 - 76;
+        for (const auto& child : root_.children) {
+            if (child.id == "detail-versions" || child.id == "detail-status") continue;
+            room -= child.style.height.px.value_or(0) + kSectionGap;
+        }
+        const int count = int(picker_.rows().size());
+        const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
+        const int end = std::min(count, versionStart_ + visible);
+        for (int i = versionStart_; i < end; ++i) {
+            if (!picker_.rows()[i].available) continue;
+            if (Element* row = findElement(root_, VersionPicker::rowIdFor(picker_.rows()[i].id)))
+                row->visible = true;
+        }
+    }
     focus_.restore(root_, graph_, focusId);
 }
 

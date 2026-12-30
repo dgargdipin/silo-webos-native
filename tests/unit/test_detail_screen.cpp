@@ -429,3 +429,38 @@ TEST_CASE("Alternate version rows default to resume and offer Start Over via lon
     CHECK(menu.handleKey(RemoteKey::Back, kNow) == ui::DetailVersionMenu::Choice::Cancel);
     CHECK(menu.handleKey(RemoteKey::LongPress, kNow) == ui::DetailVersionMenu::Choice::Cancel);
 }
+
+TEST_CASE("Detail versions scroll cleanly past the 5th row and back up to Play") {
+    DetailModel model;
+    model.itemId = "avatar-2009";
+    model.title = "Avatar";
+    model.overview = "On the lush alien world of Pandora...";
+    model.progressFraction = 0.08f;
+    model.resumeLabel = "Resume from 8:17";
+    model.resumePositionNs = (8LL * 60 + 17) * 1'000'000'000LL;
+    model.preferredVersionId = "v0";
+    for (int i = 0; i < 12; ++i) {
+        model.versions.push_back(version("v" + std::to_string(i), "Release " + std::to_string(i)));
+    }
+
+    const FrameTime t0{};
+    DetailScreen screen(model, t0);
+    REQUIRE(screen.focusedId() == "detail-play");
+
+    // Scroll all the way down through all 12 rows (crossing the 5-row viewport boundary).
+    for (int i = 0; i < 12; ++i) {
+        const auto res = screen.handleKey(RemoteKey::Down, t0 + std::chrono::milliseconds(i * 50));
+        CHECK(res.kind == DetailScreen::Result::Kind::None);
+        CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("v" + std::to_string(i)));
+    }
+
+    // Scroll all the way back up to Play.
+    for (int i = 10; i >= 0; --i) {
+        const auto res = screen.handleKey(RemoteKey::Up, t0 + std::chrono::milliseconds(1000 + (11 - i) * 50));
+        CHECK(res.kind == DetailScreen::Result::Kind::None);
+        CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("v" + std::to_string(i)));
+    }
+    CHECK(screen.handleKey(RemoteKey::Up, t0 + std::chrono::milliseconds(2000)).kind ==
+          DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-play");
+}
