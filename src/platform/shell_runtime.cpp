@@ -313,6 +313,7 @@ std::uint64_t detailInteractionSignature(const ui::DetailModel& model) {
     h = mixHash(h, hashText("pref:" + model.preferredVersionId));
     h = mixHash(h, hashText("link:" + model.linkProblem));
     h = mixHash(h, model.checkpointNs.value_or(model.resumePositionNs));
+    h = mixHash(h, model.alternateResumeNs.value_or(0));
     h = mixHash(h, model.versions.size());
     for (const ui::DetailVersion& version : model.versions) {
         h = mixHash(h, hashText("v:" + version.row.id));
@@ -402,6 +403,7 @@ ShellRuntime::ShellRuntime(ui::FrameTime now, std::string sourcesPath, bool /*en
 std::string ShellRuntime::presentedTargetId() const {
     if (exitConfirm_) return exitConfirm_->focusedId();
     if (homeContextMenu_) return homeContextMenu_->focusedId();
+    if (detailVersionMenu_) return detailVersionMenu_->focusedId();
     if (addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
@@ -433,6 +435,7 @@ ShellRuntime::PresentedInteraction ShellRuntime::currentPresentedInteraction() c
     PresentedInteraction out;
     if (exitConfirm_) out.owner = "exit-confirm";
     else if (homeContextMenu_) out.owner = "cw-menu";
+    else if (detailVersionMenu_) out.owner = "ver-menu";
     else if (addScreen_) out.owner = "add-source";
     else if (route_ == "detail" && detailScreen_) out.owner = "detail";
     else if (route_ == "search" && searchScreen_) out.owner = "search";
@@ -574,6 +577,7 @@ std::string ShellRuntime::etherProfileScope() const {
 const ui::Element& ShellRuntime::activeRoot() const {
     if (exitConfirm_) return exitConfirm_->root();
     if (homeContextMenu_) return homeContextMenu_->root();
+    if (detailVersionMenu_) return detailVersionMenu_->root();
     if (route_ == "add-source" && addScreen_) return addScreen_->root();
     if (route_ == "detail" && detailScreen_) return detailScreen_->root();
     if (route_ == "search" && searchScreen_) return searchScreen_->root();
@@ -588,6 +592,7 @@ const ui::Element& ShellRuntime::activeRoot() const {
 const std::string& ShellRuntime::activeFocusedId() const {
     if (exitConfirm_) return exitConfirm_->focusedId();
     if (homeContextMenu_) return homeContextMenu_->focusedId();
+    if (detailVersionMenu_) return detailVersionMenu_->focusedId();
     if (route_ == "add-source" && addScreen_) return addScreen_->focusedId();
     if (route_ == "detail" && detailScreen_) return detailScreen_->focusedId();
     if (route_ == "search" && searchScreen_) return searchScreen_->focusedId();
@@ -1841,6 +1846,41 @@ std::string ShellRuntime::etherEntryTitle(const media::LibraryEntry& entry) cons
     return std::string(ui::strings::kEtherCatalogueFallback);
 }
 
+std::optional<std::int64_t> ShellRuntime::resolveEtherResumeNs(const std::string& scopeKey,
+                                                                const std::string& itemId) const {
+    if (itemId.empty()) return std::nullopt;
+    if (library_ && !scopeKey.empty()) {
+        const std::string prefix = "ether-direct|" + scopeKey + "|" + itemId + "|";
+        const media::LibraryEntry* latest = nullptr;
+        for (const media::LibraryEntry& entry : library_->entries()) {
+            if (entry.id.rfind(prefix, 0) != 0) continue;
+            if (!latest || entry.updatedAtMs >= latest->updatedAtMs) latest = &entry;
+        }
+        if (latest) {
+            if (latest->watched) return std::nullopt;
+            if (latest->positionNs >= kResumeOfferMinNs) return latest->positionNs;
+        }
+    }
+    if (const auto epIt = etherEpisodeMeta_.find(itemId);
+        epIt != etherEpisodeMeta_.end() && epIt->second.inProgress &&
+        epIt->second.positionSeconds >= 10) {
+        return static_cast<std::int64_t>(epIt->second.positionSeconds * 1'000'000'000.0);
+    }
+    if (catalogue_) {
+        if (const auto home = catalogue_->cachedHome()) {
+            for (const auto& section : home->sections) {
+                for (const auto& card : section.items) {
+                    if ((card.contentId == itemId || card.playContentId == itemId) &&
+                        card.inProgress && card.positionSeconds >= 10) {
+                        return static_cast<std::int64_t>(card.positionSeconds * 1'000'000'000.0);
+                    }
+                }
+            }
+        }
+    }
+    return std::nullopt;
+}
+
 bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                                     const media::DirectPlaySelector& selector,
                                     const media::LibraryEntry* entry, DetailBuild& out) const {
@@ -1917,6 +1957,8 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 out.model.preferredVersionId.clear();
                 out.model.linkProblem = "Pinned version unavailable";
                 out.model.progressFraction.reset();
+                if (entry && !entry->watched && entry->positionNs >= kResumeOfferMinNs)
+                    out.model.alternateResumeNs = entry->positionNs;
                 return true;
             }
             bool matched = false;
@@ -1942,6 +1984,8 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 out.model.preferredVersionId.clear();
                 out.model.linkProblem = "Pinned version unavailable";
                 out.model.progressFraction.reset();
+                if (entry && !entry->watched && entry->positionNs >= kResumeOfferMinNs)
+                    out.model.alternateResumeNs = entry->positionNs;
                 return true;
             }
             if (entry && entry->positionNs > 0 && entry->durationNs > 0)
@@ -2482,6 +2526,9 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     }
                 }
                 if (out.model.resumeLabel == "Ether catalogue") out.model.resumeLabel = "Ether direct play";
+                out.model.alternateResumeNs = out.model.checkpointNs
+                                                  ? out.model.checkpointNs
+                                                  : resolveEtherResumeNs(scopeKey, itemId);
             } else {
             const bool single = detail->versions.size() == 1;
             for (const ether::MediaVersion& v : detail->versions) {
@@ -2573,6 +2620,7 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
 
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     if (!catalogue_) return false;
+    detailVersionMenu_.reset();
     const std::optional<media::DirectPlaySelector> etherRoute = etherSelectorForItem(itemId);
     const bool catalogueItem = isCatalogueItem(itemId);
     const bool etherDetail = catalogueItem || etherRoute.has_value();
@@ -3627,6 +3675,9 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (homeContextMenu_) {
         return [this, now](std::string_view id) { return homeContextMenu_->pose(id, now); };
     }
+    if (detailVersionMenu_) {
+        return [this, now](std::string_view id) { return detailVersionMenu_->pose(id, now); };
+    }
     if (isRootRoute()) {
         return [this, now](std::string_view id) {
             if (id.rfind("topbar-", 0) == 0) {
@@ -4213,6 +4264,39 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
                 return;
             }
+            if (detailVersionMenu_) {
+                if (!guardShellActivation()) return;
+                const std::string versionId = detailVersionMenu_->versionId();
+                const std::int64_t resumeNs = detailVersionMenu_->resumePositionNs();
+                const media::PlayIntent resumeIntent = detailVersionMenu_->resumeIntent();
+                const auto choice = detailVersionMenu_->handleKey(cmd.key, now);
+                switch (choice) {
+                    case ui::DetailVersionMenu::Choice::Resume:
+                        detailVersionMenu_.reset();
+                        if (!playVersion(versionId, resumeIntent, resumeNs)) {
+                            invalidatePlayIntent();
+                            if (detailScreen_) detailScreen_->setStatus("That version cannot play");
+                        }
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::DetailVersionMenu::Choice::StartOver:
+                        detailVersionMenu_.reset();
+                        if (!playVersion(versionId, media::PlayIntent::StartOver, 0)) {
+                            invalidatePlayIntent();
+                            if (detailScreen_) detailScreen_->setStatus("That version cannot play");
+                        }
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::DetailVersionMenu::Choice::Cancel:
+                        detailVersionMenu_.reset();
+                        publishPresentedInteraction(true);
+                        break;
+                    case ui::DetailVersionMenu::Choice::None:
+                        break;
+                }
+                finishCommand(cmd.id, CommandResult::State::Applied, {}, routeGeneration_);
+                return;
+            }
             if (homeContextMenu_) {
                 if (!guardShellActivation()) return;
                 const std::string itemId = homeContextMenu_->itemId();
@@ -4363,6 +4447,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 switch (r.kind) {
                     case ui::DetailScreen::Result::Kind::Play:
                     case ui::DetailScreen::Result::Kind::StartOver:
+                        detailVersionMenu_.reset();
                         // The row names the exact version: play/start that one
                         // or report the refusal, never a substitute. Play with
                         // an offerable checkpoint still goes through the
@@ -4378,6 +4463,13 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                             detailScreen_->setStatus("That version cannot play");
                         }
                         break;
+                    case ui::DetailScreen::Result::Kind::VersionOptions:
+                        if (r.checkpointNs && *r.checkpointNs > 0) {
+                            detailVersionMenu_ = std::make_unique<ui::DetailVersionMenu>(
+                                r.versionId, r.versionLabel, *r.checkpointNs, r.intent, now);
+                            publishPresentedInteraction(true);
+                        }
+                        break;
                     case ui::DetailScreen::Result::Kind::SelectSeason:
                         if (r.seasonNumber >= 0 &&
                             etherSeriesSeason_ != r.seasonNumber) {
@@ -4391,6 +4483,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         }
                         break;
                     case ui::DetailScreen::Result::Kind::Back:
+                        detailVersionMenu_.reset();
                         invalidatePlayIntent();
                         if (!etherReturnSeriesId_.empty()) {
                             // Unwind Episode Detail -> Series Show Page (same season).
@@ -4793,6 +4886,9 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
     } else if (homeContextMenu_) {
         s.ui.topLayer = "cw-menu";
         s.ui.topLayerFocus = homeContextMenu_->focusedId();
+    } else if (detailVersionMenu_) {
+        s.ui.topLayer = "ver-menu";
+        s.ui.topLayerFocus = detailVersionMenu_->focusedId();
     } else {
         s.ui.topLayer = "none";
         s.ui.topLayerFocus.clear();

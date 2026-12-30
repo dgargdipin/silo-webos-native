@@ -72,6 +72,9 @@ struct DetailModel {
     // Legacy position field retained for older callers. Zero lets the screen
     // parse a "Resume from HH:MM:SS" label, never arbitrary status text.
     std::int64_t resumePositionNs = 0;
+    // Same-profile resumable position for explicit alternate version rows,
+    // even when the pinned preferred version is unavailable or differs.
+    std::optional<std::int64_t> alternateResumeNs;
     std::optional<DetailProbe> probe;
     std::vector<DetailVersion> versions;
     std::string preferredVersionId; // the version Play opens; empty = none
@@ -114,12 +117,13 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const;
 
     struct Result {
-        enum class Kind { None, Play, Back, StartOver, SelectSeason };
+        enum class Kind { None, Play, Back, StartOver, SelectSeason, VersionOptions };
         Kind kind = Kind::None;
-        std::string versionId; // the exact version to start, set only for Play/StartOver
+        std::string versionId; // the exact version to start, set only for Play/StartOver/VersionOptions
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
         std::optional<std::int64_t> checkpointNs;
         int seasonNumber = -1; // set only for SelectSeason
+        std::string versionLabel; // set only for VersionOptions
     };
     Result handleKey(RemoteKey key, FrameTime now);
     // The attempt's status line (open failures, stopping), visible on Detail
@@ -137,6 +141,7 @@ private:
     const DetailVersion* versionFor(std::string_view versionId) const;
     const DetailEpisodeCard* episodeForRow(std::string_view rowId) const;
     std::optional<std::int64_t> checkpointPosition() const;
+    std::optional<std::int64_t> versionResumePosition() const;
     bool resumeOfferable() const;
     std::string resumeButtonText() const;
 

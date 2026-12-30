@@ -25,6 +25,7 @@
 #include "media/state_worker.hpp"
 #include "ui/add_source_screen.hpp"
 #include "ui/detail_screen.hpp"
+#include "ui/detail_version_menu.hpp"
 #include "ui/exit_confirm.hpp"
 #include "ui/home_context_menu.hpp"
 #include "ui/ether_settings_screen.hpp"
@@ -372,6 +373,7 @@ private:
     std::string route_ = "home";
     std::unique_ptr<ui::ExitConfirm> exitConfirm_;
     std::unique_ptr<ui::HomeContextMenu> homeContextMenu_;
+    std::unique_ptr<ui::DetailVersionMenu> detailVersionMenu_;
     bool etherDirectResumeFromHome_ = false;
     bool exitConfirmed_ = false;
     std::atomic<bool> closing_{false};
@@ -575,6 +577,8 @@ private:
     std::optional<media::DirectPlaySelector> etherSelectorForItem(const std::string& itemId) const;
     std::string etherEntryTitle(const media::LibraryEntry& entry) const;
     const media::DirectPlayPin* findPinForSelector(const media::DirectPlaySelector& selector) const;
+    std::optional<std::int64_t> resolveEtherResumeNs(const std::string& scopeKey,
+                                                     const std::string& itemId) const;
     bool buildEtherDetail(const std::string& itemId, const media::DirectPlaySelector& selector,
                           const media::LibraryEntry* entry, DetailBuild& out) const;
 

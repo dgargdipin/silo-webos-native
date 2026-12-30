@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "ui/detail_screen.hpp"
+#include "ui/detail_version_menu.hpp"
 
 namespace {
 
@@ -341,4 +342,90 @@ TEST_CASE("Series show page renders season pills, 16:9 episode shelf, and spotli
     const DetailScreen::Result open = press(screen, RemoteKey::Enter);
     CHECK(open.kind == DetailScreen::Result::Kind::Play);
     CHECK(open.versionId == "ether-episode:s1e6");
+}
+
+TEST_CASE("Alternate version rows default to resume and offer Start Over via long press") {
+    constexpr std::int64_t kPosNs = (20LL * 60 + 17) * 1'000'000'000LL;
+    DetailModel model;
+    model.itemId = "4000059200030020";
+    model.title = "Redacted";
+    model.checkpointNs = kPosNs;
+    model.resumeLabel = "Resume from 20:17";
+    model.preferredVersionId = "ether:4000059200030020:lullozzo";
+    model.versions = {
+        version("ether:4000059200030020:lullozzo", "1080p - Lullozzo"),
+        version("ether:4000059200030020:visum", "1080p AMZN WEBRip - ViSUM"),
+    };
+
+    DetailScreen screen(model, kNow);
+    REQUIRE(element(screen, "detail-versions-title") != nullptr);
+    CHECK(element(screen, "detail-versions-title")->text.find("Hold OK for Start Over") !=
+          std::string::npos);
+
+    // Move to preferred row -> ResumeExact.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:4000059200030020:lullozzo"));
+    const DetailScreen::Result prefPlay = press(screen, RemoteKey::Enter);
+    CHECK(prefPlay.kind == DetailScreen::Result::Kind::Play);
+    CHECK(prefPlay.intent == media::PlayIntent::ResumeExact);
+    CHECK(prefPlay.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Move to alternate ViSUM row -> Enter defaults to StartAtChapter with saved checkpoint.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:4000059200030020:visum"));
+    const DetailScreen::Result altPlay = press(screen, RemoteKey::Enter);
+    CHECK(altPlay.kind == DetailScreen::Result::Kind::Play);
+    CHECK(altPlay.versionId == "ether:4000059200030020:visum");
+    CHECK(altPlay.intent == media::PlayIntent::StartAtChapter);
+    CHECK(altPlay.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Long press on alternate row opens VersionOptions menu carrying label + resume position.
+    const DetailScreen::Result opts = press(screen, RemoteKey::LongPress);
+    CHECK(opts.kind == DetailScreen::Result::Kind::VersionOptions);
+    CHECK(opts.versionId == "ether:4000059200030020:visum");
+    CHECK(opts.versionLabel == "1080p AMZN WEBRip - ViSUM");
+    CHECK(opts.intent == media::PlayIntent::StartAtChapter);
+    CHECK(opts.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Unmatched preferred pin still resumes alternate explicit rows via alternateResumeNs.
+    DetailModel unmatched;
+    unmatched.itemId = "4000059200030020";
+    unmatched.title = "Redacted";
+    unmatched.resumeLabel = "Pinned version unavailable";
+    unmatched.alternateResumeNs = kPosNs;
+    unmatched.versions = {
+        version("ether:4000059200030020:visum", "1080p AMZN WEBRip - ViSUM"),
+        version("ether:live-versions", "Find all versions"),
+    };
+    DetailScreen unmatchedScreen(unmatched, kNow);
+    CHECK(element(unmatchedScreen, "detail-play") == nullptr);
+    CHECK(element(unmatchedScreen, "detail-resume")->text == "Pinned version unavailable");
+    const DetailScreen::Result fallbackPlay = press(unmatchedScreen, RemoteKey::Enter);
+    CHECK(fallbackPlay.kind == DetailScreen::Result::Kind::Play);
+    CHECK(fallbackPlay.versionId == "ether:4000059200030020:visum");
+    CHECK(fallbackPlay.intent == media::PlayIntent::StartAtChapter);
+    CHECK(fallbackPlay.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Non-version helper row ("ether:live-versions") does not carry resume or open options.
+    REQUIRE(press(unmatchedScreen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    const DetailScreen::Result liveRow = press(unmatchedScreen, RemoteKey::Enter);
+    CHECK(liveRow.intent == media::PlayIntent::PlayDefault);
+    CHECK_FALSE(liveRow.checkpointNs.has_value());
+    CHECK(press(unmatchedScreen, RemoteKey::LongPress).kind == DetailScreen::Result::Kind::None);
+
+    // DetailVersionMenu defaults to Resume, moves down to Play from beginning, and cancels on Back.
+    ui::DetailVersionMenu menu("ether:4000059200030020:visum",
+                               "1080p AMZN WEBRip - ViSUM", kPosNs,
+                               media::PlayIntent::StartAtChapter, kNow);
+    REQUIRE(ui::findElement(menu.root(), "ver-menu-resume") != nullptr);
+    CHECK(ui::findElement(menu.root(), "ver-menu-resume")->text == "Resume 0:20:17");
+    CHECK(ui::findElement(menu.root(), "ver-menu-start-over")->text == "Play from beginning");
+    CHECK(menu.focusedId() == "ver-menu-resume");
+    CHECK(menu.handleKey(RemoteKey::Down, kNow) == ui::DetailVersionMenu::Choice::None);
+    CHECK(menu.focusedId() == "ver-menu-start-over");
+    CHECK(menu.handleKey(RemoteKey::Enter, kNow) == ui::DetailVersionMenu::Choice::StartOver);
+    CHECK(menu.handleKey(RemoteKey::Up, kNow) == ui::DetailVersionMenu::Choice::None);
+    CHECK(menu.handleKey(RemoteKey::Enter, kNow) == ui::DetailVersionMenu::Choice::Resume);
+    CHECK(menu.handleKey(RemoteKey::Back, kNow) == ui::DetailVersionMenu::Choice::Cancel);
+    CHECK(menu.handleKey(RemoteKey::LongPress, kNow) == ui::DetailVersionMenu::Choice::Cancel);
 }

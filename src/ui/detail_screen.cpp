@@ -83,6 +83,13 @@ std::string hmsLabel(std::int64_t positionNs) {
     return text;
 }
 
+bool isPlayableVersionId(std::string_view versionId) {
+    return !versionId.empty() && versionId != "ether:live-versions" &&
+           versionId != "ether:empty" && versionId != "ether:pending" &&
+           versionId.rfind("ether-episode:", 0) != 0 &&
+           versionId.rfind("ether-season:", 0) != 0;
+}
+
 } // namespace
 
 DetailScreen::DetailScreen(DetailModel model, FrameTime now)
@@ -148,6 +155,13 @@ std::optional<std::int64_t> DetailScreen::checkpointPosition() const {
             if (parsed > 0) return parsed;
         }
     }
+    return std::nullopt;
+}
+
+std::optional<std::int64_t> DetailScreen::versionResumePosition() const {
+    if (const std::optional<std::int64_t> cp = checkpointPosition()) return cp;
+    if (model_.alternateResumeNs && *model_.alternateResumeNs > 0)
+        return *model_.alternateResumeNs;
     return std::nullopt;
 }
 
@@ -377,6 +391,17 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
             versions.children.front().text += "   " + std::to_string(versionStart_ + 1) +
                 "\xE2\x80\x93" + std::to_string(std::min(count, versionStart_ + visible)) +
                 " of " + std::to_string(count);
+        if (versionResumePosition().has_value()) {
+            bool hasPlayableVersion = false;
+            for (const VersionRow& r : picker_.rows()) {
+                if (r.available && isPlayableVersionId(r.id)) {
+                    hasPlayableVersion = true;
+                    break;
+                }
+            }
+            if (hasPlayableVersion)
+                versions.children.front().text += "   \xC2\xB7   Hold OK for Start Over";
+        }
         Element viewport;
         viewport.id = "detail-versions-viewport";
         viewport.style.flow = Flow::Column;
@@ -1003,10 +1028,37 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                 if (checkpoint && *selected == model_.preferredVersionId) {
                     result.intent = media::PlayIntent::ResumeExact;
                     result.checkpointNs = *checkpoint;
+                } else if (isPlayableVersionId(*selected)) {
+                    if (const std::optional<std::int64_t> resumePos = versionResumePosition()) {
+                        // Alternate versions resume from the saved timestamp via
+                        // StartAtChapter instead of enforcing the old release's pin.
+                        result.intent = media::PlayIntent::StartAtChapter;
+                        result.checkpointNs = *resumePos;
+                    }
                 }
                 return result;
             }
             return {};
+        }
+        case RemoteKey::LongPress: {
+            if (model_.isSeriesView) return {};
+            const std::string& id = focus_.focusedId();
+            const std::optional<std::string> selected = picker_.selectedIdForRow(id);
+            if (!selected || !isPlayableVersionId(*selected)) return {};
+            const DetailVersion* ver = versionFor(*selected);
+            if (!ver) return {};
+            const std::optional<std::int64_t> resumePos = versionResumePosition();
+            if (!resumePos) return {};
+            const std::optional<std::int64_t> checkpoint = checkpointPosition();
+            Result result;
+            result.kind = Result::Kind::VersionOptions;
+            result.versionId = *selected;
+            result.versionLabel = ver->row.label;
+            result.intent = (checkpoint && *selected == model_.preferredVersionId)
+                                ? media::PlayIntent::ResumeExact
+                                : media::PlayIntent::StartAtChapter;
+            result.checkpointNs = *resumePos;
+            return result;
         }
         case RemoteKey::Back:
             return {Result::Kind::Back, {}};
