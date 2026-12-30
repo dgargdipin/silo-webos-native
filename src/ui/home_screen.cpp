@@ -284,25 +284,35 @@ void HomeScreen::reconcileAfterRefresh(
         }
     if (rowIndex >= 0) {
         const HomeRow& row = rows_[rowIndex];
+        const bool isContinue = row.kind == HomeRowKind::ContinueWatching ||
+                                row.sectionId == "home.continue" ||
+                                row.sectionId == "continue_watching";
+        static const std::vector<std::string> kEmptyPrior;
+        const std::vector<std::string>& prior =
+            before.rowIndex >= 0 && before.rowIndex < (int)oldCardOrder.size()
+                ? oldCardOrder[before.rowIndex]
+                : kEmptyPrior;
         int cardIndex = -1;
-        for (int c = 0; c < (int)row.cards.size(); ++c)
-            if (row.cards[c].id == before.cardId) {
-                cardIndex = c;
-                break;
-            }
+        // On Continue Watching, when a newly played or bumped item lands at
+        // slot 0 while the viewer was at the front of the rail, focus the new
+        // slot-0 item instead of following the shifted old card to the right.
+        if (isContinue && !row.cards.empty() && !prior.empty() &&
+            before.cardIndex == 0 && row.cards[0].id != prior[0]) {
+            cardIndex = 0;
+        }
+        if (cardIndex < 0) {
+            for (int c = 0; c < (int)row.cards.size(); ++c)
+                if (row.cards[c].id == before.cardId) {
+                    cardIndex = c;
+                    break;
+                }
+        }
         if (cardIndex < 0 && !row.cards.empty()) {
             // Nearest surviving neighbour in the same shelf using the prior
             // order: search forward from the old position, then backward.
-            static const std::vector<std::string> kEmptyPrior;
-            const std::vector<std::string>& prior =
-                before.rowIndex >= 0 && before.rowIndex < (int)oldCardOrder.size()
-                    ? oldCardOrder[before.rowIndex]
-                    : kEmptyPrior;
             // On Continue Watching, if the focused episode was just finished or
             // marked watched and its replacement (next episode) arrived in the
             // same slot or at the front of the rail, land focus on the new card.
-            const bool isContinue =
-                row.sectionId == "home.continue" || row.sectionId == "continue_watching";
             if (isContinue && !prior.empty()) {
                 const auto isNewCard = [&](const std::string& cid) {
                     return std::find(prior.begin(), prior.end(), cid) == prior.end();
@@ -366,8 +376,25 @@ void HomeScreen::reconcileShelfWindows(
                 if (row.cards[c].id == id) return c;
             return -1;
         };
+        const bool isContinue = row.kind == HomeRowKind::ContinueWatching ||
+                                row.sectionId == "home.continue" ||
+                                row.sectionId == "continue_watching";
+        bool continueFrontChanged = false;
+        if (isContinue) {
+            for (int i = 0; i < (int)oldRowKeys.size(); ++i) {
+                if (oldRowKeys[i] == key && i < (int)oldCardOrder.size() &&
+                    !oldCardOrder[i].empty() && row.cards[0].id != oldCardOrder[i][0]) {
+                    continueFrontChanged = true;
+                    break;
+                }
+            }
+        }
         int start = 0;
-        if (anchorIt != shelfAnchors_.end()) {
+        if (continueFrontChanged) {
+            start = 0;
+            if (focusedRowIndex_ == r && focusedCardIndex_ == 0)
+                rememberedCardId_[r] = row.cards[0].id;
+        } else if (anchorIt != shelfAnchors_.end()) {
             const ShelfAnchor& anchor = anchorIt->second;
             const int anchorIndex = findNew(anchor.anchorId);
             if (anchorIndex >= 0) {
