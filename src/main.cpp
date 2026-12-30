@@ -70,6 +70,7 @@ extern "C" {
 #include "player/artifact_hash.hpp"
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
+#include "player/earc_audio_webos.hpp"
 #include "player/load_payload.hpp"
 #include "player/audio_transcode.hpp"
 #include "player/packet_queue.hpp"
@@ -230,6 +231,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #ifdef TARGET_WEBOS
+    player::initEarcCapabilities();
     std::string text = "silo ";
     text += silo::version();
 #ifdef SILO_HAVE_FFMPEG
@@ -1699,9 +1701,16 @@ int main(int argc, char** argv) {
                     }
                     if (as) {
                         std::string audio;
-                        if (as->codecName == "eac3") audio = "DD+";
+                        if (as->codecName == "eac3") audio = (as->profile == 30) ? "DD+ Atmos" : "DD+";
                         else if (as->codecName == "ac3") audio = "DD";
-                        else if (as->codecName == "truehd") audio = "TrueHD";
+                        else if (as->codecName == "truehd") {
+                            std::string lowerTitle = as->title;
+                            for (char& c : lowerTitle)
+                                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                            const bool atmos =
+                                (as->profile == 30) || (lowerTitle.find("atmos") != std::string::npos);
+                            audio = atmos ? "TrueHD Atmos" : "TrueHD";
+                        }
                         else if (as->codecName == "dts") audio = "DTS";
                         else if (as->codecName == "aac") audio = "AAC";
                         else if (as->codecName == "flac") audio = "FLAC";

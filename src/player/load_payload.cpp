@@ -1,5 +1,8 @@
 #include "player/load_payload.hpp"
+#include "player/earc_audio_webos.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 
 #include <nlohmann/json.hpp>
@@ -77,6 +80,10 @@ std::string audioRouteError(const AudioRoute& route) {
         if (route.wireCodec != "AC3") return "software output must be AC3";
         return {};
     }
+    if (route.earcBypass) {
+        if (route.sourceCodec == "truehd" && route.wireCodec == "TRUEHD_EARC") return {};
+        return "unsupported eARC bypass audio route: " + route.sourceCodec;
+    }
     const std::string native = pipelineCodecName(route.sourceCodec);
     if (native.empty()) return "unsupported audio codec: " + route.sourceCodec;
     if (!route.wireCodec.empty()) {
@@ -104,10 +111,27 @@ constexpr int kDtsProfileHdMa = 60;
 constexpr int kDtsProfileHdMaX = 61;
 constexpr int kDtsProfileHdMaXImax = 62;
 constexpr int kEac3ProfileDdpAtmos = 30;
+constexpr int kTrueHdProfileAtmos = 30;
+
+bool titleMentionsAtmos(const std::string& title) {
+    if (title.empty()) return false;
+    std::string lower = title;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return lower.find("atmos") != std::string::npos;
+}
+
+bool isTrueHdAtmosStream(const StreamInfo& stream) {
+    return stream.codecName == "truehd" &&
+           (stream.profile == kTrueHdProfileAtmos || titleMentionsAtmos(stream.title));
+}
 
 // Kodi ranks profiles, not codec names: DTS-HD MA and DTS:X are demuxed as
 // plain "dts", so the demuxed name alone would rank them as core DTS.
 std::string rankName(const StreamInfo& stream) {
+    if (isTrueHdAtmosStream(stream)) return "truehd_atmos";
+    if (stream.codecName == "eac3" && stream.profile == kEac3ProfileDdpAtmos)
+        return "eac3_ddp_atmos";
     if (stream.codecName != "dts") return stream.codecName;
     switch (stream.profile) {
         case kDtsProfileHdMaXImax: return "dtshd_ma_x_imax";
@@ -150,6 +174,24 @@ AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
     }
     if (stream.codecName.empty()) {
         result.reason = "stream has no source codec";
+        return result;
+    }
+    if (stream.codecName == "truehd") {
+        if (earcTrueHdAvailable()) {
+            if (stream.channels <= 0 || stream.sampleRate <= 0) {
+                result.reason = "audio stream reports no channels or frequency";
+                return result;
+            }
+            result.route.streamIndex = stream.index;
+            result.route.sourceCodec = stream.codecName;
+            result.route.wireCodec = "TRUEHD_EARC";
+            result.route.earcBypass = true;
+            result.route.immersiveAtmos = isTrueHdAtmosStream(stream);
+            result.reason = audioRouteError(result.route);
+            result.supported = result.reason.empty();
+            return result;
+        }
+        result.reason = earcTrueHdUnavailableReason();
         return result;
     }
     const std::string wire = nativeWireCodec(stream);
@@ -271,7 +313,8 @@ std::string buildLoadPayload(const LoadSpec& spec) {
         contents["DolbyHdrInfo"]["trackType"] = spec.dolbyDualTrack ? "dual" : "single";
     }
     contents["codec"]["video"] = spec.videoCodec;
-    if (spec.needAudio && !spec.audioCodec.empty()) {
+    const bool starfishAudio = spec.needAudio && !spec.earcBypass && !spec.audioCodec.empty();
+    if (starfishAudio) {
         contents["codec"]["audio"] = spec.audioCodec;
         if (spec.immersiveAtmos) contents["immersive"] = "ATMOS";
         if (!spec.audioOptJson.empty()) {
@@ -286,7 +329,7 @@ std::string buildLoadPayload(const LoadSpec& spec) {
     json payload;
     payload["mediaTransportType"] = "BUFFERSTREAM";
     payload["option"]["appId"] = spec.appId;
-    payload["option"]["needAudio"] = spec.needAudio && !spec.audioCodec.empty();
+    payload["option"]["needAudio"] = starfishAudio;
     if (!spec.windowId.empty()) payload["option"]["windowId"] = spec.windowId;
     payload["option"]["transmission"]["contentsType"] = "LIVE";
     payload["option"]["transmission"]["trickType"] = "client-side";

@@ -2471,8 +2471,11 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
             const player::AudioRouteResult route = player::buildNativeAudioRoute(stream);
             // The probe has no layout name, only a channel count: the detail
             // line says "6 channels" instead of claiming a layout.
-            const std::string& codec =
-                route.route.wireCodec.empty() ? stream.codecName : route.route.wireCodec;
+            const std::string codec =
+                route.route.wireCodec == "TRUEHD_EARC"
+                    ? (route.route.immersiveAtmos ? std::string("TrueHD Atmos")
+                                                  : std::string("TrueHD"))
+                    : (route.route.wireCodec.empty() ? stream.codecName : route.route.wireCodec);
             row.detail = ui::audioTrackDetail(
                 codec, alignedProbeValue(probe_.channelLayouts, position), stream.channels);
             row.supported = route.supported;

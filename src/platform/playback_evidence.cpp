@@ -1,4 +1,5 @@
 #include "platform/playback_evidence.hpp"
+#include "player/earc_audio_webos.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -78,6 +79,7 @@ const char* cleanupName(media::CleanupResult cleanup) {
 // a native wire route is elementary submission, not proven passthrough.
 const char* plannedAudioRoute(const player::AudioRoute& route) {
     if (!route.attached()) return "none";
+    if (route.earcBypass) return "earcBypass";
     return route.softwareOutput ? "software" : "nativeElementary";
 }
 
@@ -385,6 +387,27 @@ std::string playbackEvidenceJson(const media::SessionSnapshot& session,
                                  ? json(stats.audioBufferTotalBytes)
                                  : json(nullptr)},
         {"presentedPtsNs", nullptr},    // independent audio clock unobservable
+        {"earc",
+         [&] {
+             const player::EarcCapabilitySnapshot cap = player::earcCapabilitySnapshot();
+             return json{
+                 {"state", stats.earcState},
+                 {"reason", nullString(stats.earcReason)},
+                 {"buffers", stats.earcBuffers},
+                 {"converterUid", stats.earcConverterUid},
+                 {"mixed", stats.earcMixed},
+                 {"hwOk", cap.hwOk},
+                 {"ctlOk", cap.ctlOk},
+                 {"ipcOk", cap.ipcOk},
+                 {"gstSinkOk", cap.gstSinkOk},
+                 {"eARCActive", cap.eARCActive},
+                 {"arcActivation", nullString(cap.arcActivation)},
+                 {"digitalPassThrough", cap.digitalPassThrough},
+                 {"soundOutputDigital", nullString(cap.soundOutputDigital)},
+                 {"supportsTrueHD", cap.supportsTrueHD},
+                 {"formats", nullString(cap.formatsCsv)},
+             };
+         }()},
     };
 
     // seq is the adapter's raw event id; the mapped type is published beside

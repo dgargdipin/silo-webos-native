@@ -1225,7 +1225,8 @@ LoadSpec PlaybackCore::loadSpecFor(const AudioRoute& audio, int64_t startNs) con
     load.windowId = windowId_;
     load.videoCodec = route_.videoCodec;
     load.audioCodec = audio.attached() ? audio.wireCodec : "";
-    load.needAudio = audio.attached();
+    load.needAudio = audio.attached() && !audio.earcBypass;
+    load.earcBypass = audio.attached() && audio.earcBypass;
     load.width = route_.width;
     load.height = route_.height;
     load.fpsRate = route_.fpsRate;

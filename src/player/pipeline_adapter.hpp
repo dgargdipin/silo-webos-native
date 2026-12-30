@@ -221,6 +221,11 @@ struct PipelineStats {
     uint64_t dvFelUnits = 0;
     uint64_t dvFelEnhanced = 0;
     uint64_t dvFelFallbackUnits = 0;
+    std::string earcState = "off"; // off | waiting-attach | waiting-segment | waiting-passthrough | active | error
+    std::string earcReason;
+    uint64_t earcBuffers = 0;
+    unsigned int earcConverterUid = 0;
+    bool earcMixed = true;
     // Transport permission for elementary data (audit A9). Play acceptance
     // authorizes bounded decoder input; a PLAYING callback does not. Closed by
     // pause, teardown, failure and a replaced Load; reopened only by an

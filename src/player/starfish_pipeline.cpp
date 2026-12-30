@@ -11,6 +11,7 @@
 
 #include "player/pipeline_adapter.hpp"
 #include "player/dv_fel_session.hpp"
+#include "player/earc_audio_webos.hpp"
 
 #include <array>
 #include <atomic>
@@ -89,9 +90,10 @@ std::string readGstStringProp(GstElement* elem, const GParamSpec* spec) {
 }
 
 GstElement* findStarfishGstPipeline(mediapipeline::CustomPipeline* cp, int& matchOffset,
-                                    int& patternIdx) {
+                                    int& patternIdx, GstElement** videoSinkOut = nullptr) {
     matchOffset = -1;
     patternIdx = -1;
+    if (videoSinkOut) *videoSinkOut = nullptr;
     if (!cp) return nullptr;
     const auto* mem = reinterpret_cast<const uint8_t*>(cp);
     // Patterns match Silo's bufferingCtrInfo ({qBuf=0, srcMin=1MB, srcMax=8MB, maxBuf=0})
@@ -112,7 +114,35 @@ GstElement* findStarfishGstPipeline(mediapipeline::CustomPipeline* cp, int& matc
             if (GST_IS_BIN(elems->pipeline)) {
                 matchOffset = off;
                 patternIdx = p;
-                return static_cast<GstElement*>(elems->pipeline);
+                GstElement* bin = static_cast<GstElement*>(elems->pipeline);
+                if (videoSinkOut) {
+                    const auto vsAddr = reinterpret_cast<uintptr_t>(elems->videoSink);
+                    if (elems->videoSink && vsAddr >= 0x10000u &&
+                        (vsAddr & (sizeof(void*) - 1)) == 0 && GST_IS_ELEMENT(elems->videoSink)) {
+                        *videoSinkOut = static_cast<GstElement*>(elems->videoSink);
+                    } else {
+                        // Fallback: walk bin for the video sink element.
+                        GstIterator* it = gst_bin_iterate_recurse(GST_BIN(bin));
+                        GValue item = G_VALUE_INIT;
+                        while (it && gst_iterator_next(it, &item) == GST_ITERATOR_OK) {
+                            auto* e = static_cast<GstElement*>(g_value_get_object(&item));
+                            if (e) {
+                                const char* tn = G_OBJECT_TYPE_NAME(e);
+                                const std::string s = tn ? tn : "";
+                                if (s.find("VideoSink") != std::string::npos ||
+                                    s.find("vsink") != std::string::npos ||
+                                    s.find("video_sink") != std::string::npos) {
+                                    *videoSinkOut = e;
+                                    g_value_unset(&item);
+                                    break;
+                                }
+                            }
+                            g_value_unset(&item);
+                        }
+                        if (it) gst_iterator_free(it);
+                    }
+                }
+                return bin;
             }
         }
     }
@@ -649,6 +679,8 @@ public:
         }
         // Release the previous pipeline OUTSIDE the lock: its teardown may
         // invoke a callback synchronously, and onEvent takes mutex_.
+        earcBypass_.reset();
+        syncEarcStats();
         retired.reset();
         auto api = std::make_shared<StarfishMediaAPIs>();
         {
@@ -759,6 +791,12 @@ public:
             std::fprintf(stderr, "silo-player: fel session initialized state=%s webos26=%d fps=%d/%d\n",
                          felSession_->stateName(), int(cfg.webos26), cfg.fpsRate, cfg.fpsScale);
         }
+        if (spec.earcBypass) {
+            earcBypass_ = std::make_unique<EarcAudioBypass>(spec.immersiveAtmos);
+            syncEarcStats();
+            std::fprintf(stderr, "silo-player: eARC TrueHD bypass initialized atmos=%d\n",
+                         int(spec.immersiveAtmos));
+        }
         return true;
     }
 
@@ -801,6 +839,43 @@ public:
                 }
             }
             if (admission != FeedResult::Ok) return admission;
+            if (earcBypass_) {
+                tryAttachEarc(api.get());
+                const FeedResult r = earcBypass_->addPacket(packet);
+                bool videoStarted = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    videoStarted = stats_.frameReady > 0;
+                }
+                if (videoStarted) earcBypass_->onVideoStarted();
+                if (r == FeedResult::Ok) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stats_.feedOk++;
+                    stats_.fedAudioPackets++;
+                    stats_.fedAudioBytes += packet.size();
+                    stats_.lastFedAudioPtsNs = packet.feedPtsNs();
+                    stats_.hasLastFedAudioPts = true;
+                } else if (r == FeedResult::BufferFull) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stats_.feedBufferFull++;
+                } else {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    stats_.feedErrors++;
+                }
+                syncEarcStats();
+                return r;
+            }
+        }
+        if (packet.kind == StreamKind::Video && earcBypass_) {
+            tryAttachEarc(api.get());
+            earcBypass_->sync();
+            bool videoStarted = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                videoStarted = stats_.frameReady > 0;
+            }
+            if (videoStarted) earcBypass_->onVideoStarted();
+            syncEarcStats();
         }
         if (packet.kind == StreamKind::Video && felSession_) {
             // Drain any units already converted from a prior packet before
@@ -957,6 +1032,11 @@ public:
     // Single-invocation, idempotent teardown (UnloadLifecycle): one Unload ABI
     // call per Load, success only from an observed UNLOADCOMPLETED.
     bool unload(int timeoutMs, std::string& error) override {
+        if (earcBypass_) {
+            earcBypass_->shutdown();
+            earcBypass_.reset();
+            syncEarcStats();
+        }
         auto api = pinApi();
         // No pipeline instance exists: nothing was installed and nothing can be
         // torn down. api_ is only released by a Load, which arms a fresh
@@ -1035,6 +1115,10 @@ public:
             felSession_->onFlush();
             syncFelStats();
         }
+        if (earcBypass_) {
+            earcBypass_->flush();
+            syncEarcStats();
+        }
         {
             std::lock_guard<std::mutex> lock(mutex_);
             // The seek re-arms the segment setup: a startup setup refusal does
@@ -1068,6 +1152,10 @@ public:
         }
         bool ok = false;
         guarded([&] { ok = api->Play(); return ok; }, "Play");
+        if (ok && earcBypass_) {
+            earcBypass_->setPlaying(true);
+            syncEarcStats();
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         // A paused transport reopens ONLY through an accepted resume Play.
         onResumePlayReturn(stats_, ok);
@@ -1082,6 +1170,10 @@ public:
         bool ok = false;
         guarded([&] { ok = api->Pause(); return ok; }, "Pause");
         if (!ok) return false;
+        if (earcBypass_) {
+            earcBypass_->setPlaying(false);
+            syncEarcStats();
+        }
         std::lock_guard<std::mutex> lock(mutex_);
         // A paused pipeline takes no elementary data.
         onTransportPause(stats_);
@@ -1575,11 +1667,51 @@ private:
         stats_.dvFelFallbackUnits = felSession_->fallbackUnits();
     }
 
+    void tryAttachEarc(StarfishMediaAPIs* api) {
+        if (!earcBypass_ || earcBypass_->isAttached() || !api || !api->player) return;
+        const char* mediaId = api->getMediaID();
+        if (!mediaId || !*mediaId) return;
+        try {
+            auto* player = static_cast<mediapipeline::CustomPlayer*>(api->player.get());
+            auto pipelinePtr = player->getPipeline();
+            if (!pipelinePtr) return;
+            auto* cp = static_cast<mediapipeline::CustomPipeline*>(pipelinePtr.get());
+            int off = -1, pat = -1;
+            GstElement* videoSink = nullptr;
+            GstElement* gstPipe = findStarfishGstPipeline(cp, off, pat, &videoSink);
+            if (gstPipe && videoSink) {
+                earcBypass_->attach(gstPipe, videoSink, mediaId);
+                syncEarcStats();
+            }
+        } catch (...) {
+            // Never unwind from firmware pipeline inspection.
+        }
+    }
+
+    void syncEarcStats() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!earcBypass_) {
+            stats_.earcState = "off";
+            stats_.earcReason.clear();
+            stats_.earcBuffers = 0;
+            stats_.earcConverterUid = 0;
+            stats_.earcMixed = true;
+            return;
+        }
+        const EarcBypassStats es = earcBypass_->stats();
+        stats_.earcState = es.state;
+        stats_.earcReason = es.reason;
+        stats_.earcBuffers = es.buffersPushed;
+        stats_.earcConverterUid = es.converterUid;
+        stats_.earcMixed = es.isMixed;
+    }
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     PipelineStats stats_;
     std::shared_ptr<StarfishMediaAPIs> api_; // guarded by mutex_
     std::unique_ptr<DvFelSession> felSession_; // feed/control thread only
+    std::unique_ptr<EarcAudioBypass> earcBypass_; // feed/control thread only
     bool pendingStart_ = false; // main-thread only (feed path)
     SeekSetup seek_;        // post-flush fence, shared with the callback thread
     bool pendingSeg_ = false; // main-thread only (feed path)

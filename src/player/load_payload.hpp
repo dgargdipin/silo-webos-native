@@ -18,6 +18,7 @@ struct LoadSpec {
     std::string videoCodec; // pipeline name, e.g. "H264", "HEVC"
     std::string audioCodec; // pipeline name, e.g. "AAC", "EAC3" ("" if none)
     bool needAudio = true;
+    bool earcBypass = false; // Starfish runs video-only; LG audiosink handles eARC MAT/bitstream
     int width = 0;
     int height = 0;
     int fpsRate = 0;
@@ -108,7 +109,8 @@ struct AudioRoute {
     std::string wireCodec;       // pipeline codec name; "" = not attached yet
     std::string optInfoJson;     // Kodi codec-specific options
     bool softwareOutput = false; // true when Silo transcodes before feeding
-    bool immersiveAtmos = false; // true for observed E-AC3 Dolby Digital Plus Atmos
+    bool earcBypass = false;     // true when audio routes via LG eARC audiosink bypass
+    bool immersiveAtmos = false; // true for observed E-AC3 / TrueHD Dolby Atmos
     bool attached() const { return streamIndex >= 0 && !wireCodec.empty(); }
 };
 
