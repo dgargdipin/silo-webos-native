@@ -742,6 +742,42 @@ TEST_CASE("start over begins at zero") {
     removeSources(list);
 }
 
+TEST_CASE("ResumeExact tolerates a newer durable checkpoint on the same verified edition") {
+    constexpr std::int64_t kStaleDetailNs = 20 * 60'000'000'000LL;
+    constexpr std::int64_t kFreshStoredNs = 20 * 60'000'000'000LL + 5'000'000'000LL;
+    const auto list = sourcesWithOneMedia("resume-exact-tick");
+    std::filesystem::path media = list;
+    media.replace_extension(".mkv");
+    const std::string srcId = media::sourceIdFor(media.string());
+    auto library = std::make_shared<media::LibraryStore>();
+    library->recordProgress("file:/media/film.mkv:1:2", "Film", media.string(),
+                            media::IdentityStrength::Verified, kStaleDetailNs,
+                            100LL * 60 * 1'000'000'000, 5000, srcId);
+    StubPlayer player;
+    awaitStartDecision(player);
+    player.resumeData.identity = "file:/media/film.mkv:1:2";
+    player.resumeData.positionNs = kFreshStoredNs;
+    player.probeFacts.resourceIdentity = "file:/media/film.mkv:1:2";
+    Application app(std::make_unique<ShellRuntime>(kStart, list.string()), player.binding());
+    app.setLibrary(library);
+    REQUIRE(app.snapshot().state.focusedElement == "home-cw-0");
+    // Open Detail (captures kStaleDetailNs on detail-play).
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 16ms, kReady);
+    REQUIRE(app.snapshot().state.route == "detail");
+    REQUIRE(app.snapshot().state.focusedElement == "detail-play");
+    // Press ResumeExact while durable resumeData already advanced to kFreshStoredNs.
+    REQUIRE(app.submit({AppCommand::Kind::Key, ui::RemoteKey::Enter, {}}).accepted);
+    app.step(kStart + 32ms, kReady); // open() admits the probe
+    app.step(kStart + 48ms, kReady); // poll() runs decideStart()
+    CHECK(player.startCalls == 1);
+    CHECK(player.startPositionNs == kFreshStoredNs);
+    REQUIRE(app.snapshot().state.resume.decision.has_value());
+    CHECK(*app.snapshot().state.resume.decision == "resume");
+    CHECK(app.recoverySheet() == nullptr);
+    removeSources(list);
+}
+
 TEST_CASE("chapter keys seek through the chapter list") {
     const auto list = sourcesWithOneMedia("chapters");
     StubPlayer player;

@@ -2157,17 +2157,31 @@ void Application::openDecision(ui::FrameTime now) {
         return;
     }
     if (intent == media::PlayIntent::ResumeExact) {
-        const bool validated =
-            identityKnown && probe_.identityStrength != media::IdentityStrength::Unknown &&
-            stored.positionNs >= kResumeOfferMinNs &&
-            (!checkpoint || *checkpoint == stored.positionNs);
-        if (validated) {
-            // The exact edition and checkpoint were already chosen and the
-            // probe just validated the same bytes: start directly.
-            decisionStartNs_ = stored.positionNs;
-            resume_.offeredPositionNs = stored.positionNs;
+        const bool bytesMatch =
+            identityKnown && probe_.identityStrength != media::IdentityStrength::Unknown;
+        if (bytesMatch) {
+            if (!stored.watched && stored.positionNs >= kResumeOfferMinNs) {
+                // The exact edition bytes matched. Resume from the freshest
+                // durable checkpoint so a concurrent scrobble tick or rounding
+                // delta never trips a false EDITION_CHANGED recovery wall.
+                decisionStartNs_ = stored.positionNs;
+                resume_.offeredPositionNs = stored.positionNs;
+                resumeOfferPending_ = false;
+                resume_.decision = "resume";
+                showStartDecision(now);
+                return;
+            }
+            if (checkpoint && *checkpoint >= kResumeOfferMinNs) {
+                decisionStartNs_ = *checkpoint;
+                resume_.offeredPositionNs = *checkpoint;
+                resumeOfferPending_ = false;
+                resume_.decision = "resume";
+                showStartDecision(now);
+                return;
+            }
+            decisionStartNs_ = 0;
             resumeOfferPending_ = false;
-            resume_.decision = "resume";
+            resume_.decision = "startOver";
             showStartDecision(now);
             return;
         }
