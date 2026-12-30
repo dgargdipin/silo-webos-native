@@ -1946,6 +1946,17 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 version.row.reason = "ether_catalogue_no_versions";
                 out.model.versions.push_back(std::move(version));
                 out.etherFileIds.push_back({});
+            } else if (!catalogue_->liveVersionsLoaded(selector.itemId)) {
+                ui::DetailVersion liveRow;
+                liveRow.row.id = "ether:live-versions";
+                const bool searching = etherLiveVersionsLoadingId_ == selector.itemId;
+                liveRow.row.label = searching
+                                        ? "Searching all releases\xE2\x80\xA6"
+                                        : "Find all versions \xC2\xB7 Browse live releases";
+                liveRow.row.available = !searching;
+                liveRow.row.reason = searching ? "loading" : "";
+                out.model.versions.push_back(std::move(liveRow));
+                out.etherFileIds.push_back({});
             }
             if (!scopeMatches) {
                 out.model.preferredVersionId.clear();
@@ -2451,7 +2462,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     version.row.reason = "ether_catalogue_no_versions";
                     out.model.versions.push_back(std::move(version));
                     out.etherFileIds.push_back({});
-                } else if (availableExplicit == 0 && !catalogue_->liveVersionsLoaded(itemId)) {
+                } else if (!catalogue_->liveVersionsLoaded(itemId)) {
                     ui::DetailVersion liveRow;
                     liveRow.row.id = "ether:live-versions";
                     const bool searching = etherLiveVersionsLoadingId_ == itemId;
