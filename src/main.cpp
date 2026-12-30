@@ -1704,20 +1704,30 @@ int main(int argc, char** argv) {
                         if (as->codecName == "eac3") audio = (as->profile == 30) ? "DD+ Atmos" : "DD+";
                         else if (as->codecName == "ac3") audio = "DD";
                         else if (as->codecName == "truehd") {
-                            std::string lowerTitle = as->title;
-                            for (char& c : lowerTitle)
-                                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                            const bool atmos =
-                                (as->profile == 30) || (lowerTitle.find("atmos") != std::string::npos);
-                            audio = atmos ? "TrueHD Atmos" : "TrueHD";
+                            if (player::earcTrueHdAvailable()) {
+                                std::string lowerTitle = as->title;
+                                for (char& c : lowerTitle)
+                                    c = static_cast<char>(
+                                        std::tolower(static_cast<unsigned char>(c)));
+                                const bool atmos =
+                                    (as->profile == 30) ||
+                                    (lowerTitle.find("atmos") != std::string::npos);
+                                audio = atmos ? "TrueHD Atmos" : "TrueHD";
+                            } else {
+                                audio = "TrueHD → DD";
+                            }
                         }
                         else if (as->codecName == "dts") audio = "DTS";
                         else if (as->codecName == "aac") audio = "AAC";
                         else if (as->codecName == "flac") audio = "FLAC";
                         else if (as->codecName == "opus") audio = "Opus";
-                        if (as->channels >= 8) audio += (audio.empty() ? "" : " ") + std::string("7.1");
-                        else if (as->channels >= 6) audio += (audio.empty() ? "" : " ") + std::string("5.1");
-                        else if (as->channels == 2) audio += (audio.empty() ? "" : " ") + std::string("2.0");
+                        const int badgeCh =
+                            (as->codecName == "truehd" && !player::earcTrueHdAvailable())
+                                ? (as->channels >= 6 ? 6 : as->channels)
+                                : as->channels;
+                        if (badgeCh >= 8) audio += (audio.empty() ? "" : " ") + std::string("7.1");
+                        else if (badgeCh >= 6) audio += (audio.empty() ? "" : " ") + std::string("5.1");
+                        else if (badgeCh == 2) audio += (audio.empty() ? "" : " ") + std::string("2.0");
                         addPart(audio);
                     }
                     model.streamBadge = std::move(badge);

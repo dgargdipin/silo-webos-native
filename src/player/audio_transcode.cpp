@@ -8,12 +8,14 @@ extern "C" {
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/frame.h>
+#include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libavutil/opt.h>
 #include <libswresample/swresample.h>
 }
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace player {
@@ -26,6 +28,10 @@ struct AudioTranscoder::Impl {
     AVFrame* frame = nullptr;
     int64_t nextPts = 0;
     int outRate = 48000;
+    int swrInRate = 0;
+    int swrInFmt = -1;
+    int swrInChannels = 0;
+    uint64_t swrInMask = 0;
     std::vector<std::vector<float>> acc; // planar float backlog (encoder frame_size chunks)
     int64_t accPts = 0;
 };
@@ -77,7 +83,7 @@ bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, i
     av_channel_layout_default(&layout, outChannels);
     impl_->enc->sample_rate = impl_->outRate;
     impl_->enc->ch_layout = layout;
-    impl_->enc->bit_rate = outChannels > 2 ? 384000 : 192000;
+    impl_->enc->bit_rate = outChannels > 2 ? 640000 : 256000;
     impl_->enc->time_base = AVRational{1, impl_->outRate};
     impl_->enc->sample_fmt = AV_SAMPLE_FMT_FLTP; // native ac3 is float-only
     std::fprintf(stderr, "tc: enc pre-open src=%s nb=%d order=%d mask=%lu fmt=%d rate=%d br=%lld\n",
@@ -103,6 +109,10 @@ void AudioTranscoder::reset() {
         swr_free(&impl_->swr);
         impl_->swr = nullptr;
     }
+    impl_->swrInRate = 0;
+    impl_->swrInFmt = -1;
+    impl_->swrInChannels = 0;
+    impl_->swrInMask = 0;
     impl_->acc.clear();
     impl_->accPts = 0;
     impl_->nextPts = 0;
@@ -115,7 +125,7 @@ bool AudioTranscoder::transcode(const Packet& in, std::vector<Packet>& out) {
     pkt->data = (uint8_t*)in.data->data();
     pkt->size = (int)in.size();
     const int64_t inPtsNs = in.hasPts ? in.ptsNs : (in.hasDts ? in.dtsNs : -1);
-    pkt->pts = inPtsNs >= 0 ? inPtsNs * impl_->outRate / 1000000000LL : AV_NOPTS_VALUE;
+    pkt->pts = inPtsNs >= 0 ? av_rescale(inPtsNs, impl_->outRate, 1000000000LL) : AV_NOPTS_VALUE;
     pkt->dts = pkt->pts;
     if (avcodec_send_packet(impl_->dec, pkt) < 0) { av_packet_free(&pkt); return false; }
     av_packet_free(&pkt);
@@ -126,30 +136,59 @@ bool AudioTranscoder::transcode(const Packet& in, std::vector<Packet>& out) {
         if (rc == AVERROR(EAGAIN) || rc == AVERROR_EOF) break;
         if (rc < 0) return false;
         AVFrame* f = impl_->frame;
-        AVChannelLayout outLayout = f->ch_layout;
-        if (!impl_->swr) {
+        AVChannelLayout inLayout{};
+        if (f->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+            const int ch = f->ch_layout.nb_channels > 0 ? f->ch_layout.nb_channels
+                                                        : impl_->dec->ch_layout.nb_channels;
+            av_channel_layout_default(&inLayout, ch > 0 ? ch : 2);
+        } else {
+            av_channel_layout_copy(&inLayout, &f->ch_layout);
+        }
+        const uint64_t inMask =
+            inLayout.order == AV_CHANNEL_ORDER_NATIVE ? inLayout.u.mask : 0ULL;
+        const bool swrChanged = !impl_->swr || impl_->swrInRate != f->sample_rate ||
+                                impl_->swrInFmt != f->format ||
+                                impl_->swrInChannels != inLayout.nb_channels ||
+                                impl_->swrInMask != inMask;
+        if (swrChanged) {
+            if (impl_->swr) swr_free(&impl_->swr);
             impl_->swr = swr_alloc();
             av_opt_set_chlayout(impl_->swr, "out_chlayout", &impl_->enc->ch_layout, 0);
             av_opt_set_int(impl_->swr, "out_sample_rate", impl_->outRate, 0);
             av_opt_set_sample_fmt(impl_->swr, "out_sample_fmt", impl_->enc->sample_fmt, 0);
-            av_opt_set_chlayout(impl_->swr, "in_chlayout", &f->ch_layout, 0);
+            av_opt_set_chlayout(impl_->swr, "in_chlayout", &inLayout, 0);
             av_opt_set_int(impl_->swr, "in_sample_rate", f->sample_rate, 0);
             av_opt_set_sample_fmt(impl_->swr, "in_sample_fmt", (AVSampleFormat)f->format, 0);
-            if (!impl_->swr || swr_init(impl_->swr) < 0) return false;
+            if (!impl_->swr || swr_init(impl_->swr) < 0) {
+                av_channel_layout_uninit(&inLayout);
+                return false;
+            }
+            impl_->swrInRate = f->sample_rate;
+            impl_->swrInFmt = f->format;
+            impl_->swrInChannels = inLayout.nb_channels;
+            impl_->swrInMask = inMask;
         }
+        av_channel_layout_uninit(&inLayout);
         AVFrame* rf = av_frame_alloc();
         rf->format = impl_->enc->sample_fmt;
         rf->sample_rate = impl_->outRate;
         rf->ch_layout = impl_->enc->ch_layout;
-        rf->nb_samples = (int)swr_get_out_samples(impl_->swr, f->nb_samples);
+        const int outCap = (int)swr_get_out_samples(impl_->swr, f->nb_samples);
+        rf->nb_samples = outCap > 0 ? outCap : 1;
         if (av_frame_get_buffer(rf, 0) < 0) { av_frame_free(&rf); return false; }
         int converted = swr_convert(impl_->swr, rf->data, rf->nb_samples,
                                     (const uint8_t**)f->data, f->nb_samples);
-        if (converted <= 0) { av_frame_free(&rf); continue; }
+        if (converted <= 0) { av_frame_free(&rf); av_frame_unref(f); continue; }
         const int nch = rf->ch_layout.nb_channels;
         if (impl_->acc.empty()) {
             impl_->acc.assign(nch, {});
             impl_->accPts = f->pts != AV_NOPTS_VALUE ? f->pts : impl_->nextPts;
+        } else if (f->pts != AV_NOPTS_VALUE) {
+            const int64_t expectedPts = impl_->accPts + static_cast<int64_t>(impl_->acc[0].size());
+            if (std::llabs(f->pts - expectedPts) > impl_->outRate / 5) {
+                for (auto& chBuf : impl_->acc) chBuf.clear();
+                impl_->accPts = f->pts;
+            }
         }
         for (int c = 0; c < nch; ++c)
             impl_->acc[c].insert(impl_->acc[c].end(), (const float*)rf->data[c], (const float*)rf->data[c] + converted);
@@ -173,10 +212,14 @@ bool AudioTranscoder::transcode(const Packet& in, std::vector<Packet>& out) {
                         outPkt.kind = StreamKind::Audio;
                         outPkt.streamIndex = in.streamIndex;
                         outPkt.hasPts = true;
-                        outPkt.ptsNs = impl_->accPts * 1000000000LL / impl_->outRate;
+                        const int64_t encPts =
+                            opkt->pts != AV_NOPTS_VALUE
+                                ? (opkt->pts > 0 ? opkt->pts : 0)
+                                : impl_->accPts;
+                        outPkt.ptsNs = av_rescale(encPts, 1000000000LL, impl_->outRate);
                         outPkt.hasDts = true;
                         outPkt.dtsNs = outPkt.ptsNs;
-                        outPkt.durationNs = frameSize * 1000000000LL / impl_->outRate;
+                        outPkt.durationNs = av_rescale(frameSize, 1000000000LL, impl_->outRate);
                         outPkt.keyFrame = true;
                         outPkt.data = std::shared_ptr<const std::string>(std::move(bytes));
                         out.push_back(std::move(outPkt));

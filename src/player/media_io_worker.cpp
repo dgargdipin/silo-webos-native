@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "player/audio_transcode.hpp"
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/io_handoff.hpp"
@@ -253,6 +254,7 @@ struct MediaIoWorker::Impl {
         }
         demuxer.close();
         converter.reset();
+        audioTranscoder.reset();
         owner.reset();
         exited.store(true);
     }
@@ -284,6 +286,7 @@ struct MediaIoWorker::Impl {
             demuxer.close();
         }
         converter.reset();
+        audioTranscoder.reset();
         owner = attempt;
         reading = false;
         sequence = 0;
@@ -480,12 +483,29 @@ struct MediaIoWorker::Impl {
             }
         }
         converter.reset();
+        audioTranscoder.reset();
         activeAdtsAudio.reset();
         if (requested.audio >= 0) {
-            if (const StreamInfo* audio = streamInfo(requested.audio);
-                audio && audio->codecName == "aac" && audio->channels > 0 &&
-                audio->sampleRate > 0) {
-                activeAdtsAudio = *audio;
+            if (const StreamInfo* audio = streamInfo(requested.audio)) {
+                if (requested.transcodeAudioToAc3) {
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+                    auto tc = std::make_unique<AudioTranscoder>();
+                    if (!tc->open(audio->codecName, audio->sampleRate, audio->channels,
+                                  audio->extradata)) {
+                        publishFailed(key, attempt,
+                                      "audio transcode is unavailable for " + audio->codecName);
+                        return false;
+                    }
+                    audioTranscoder = std::move(tc);
+#else
+                    publishFailed(key, attempt,
+                                  "audio transcode not compiled for " + audio->codecName);
+                    return false;
+#endif
+                } else if (audio->codecName == "aac" && audio->channels > 0 &&
+                           audio->sampleRate > 0) {
+                    activeAdtsAudio = *audio;
+                }
             }
         }
         if (requested.video >= 0) {
@@ -535,6 +555,7 @@ struct MediaIoWorker::Impl {
             publishFailed(key, attempt, "bitstream reset failed");
             return false;
         }
+        if (audioTranscoder) audioTranscoder->reset();
         // A new segment invalidates every cue of the one it left: nothing from
         // before the seek may be composited onto the new picture. The track
         // stays selected, with a new revision.
@@ -759,6 +780,49 @@ struct MediaIoWorker::Impl {
                 packet = std::move(converted);
                 ++packetsConverted;
             }
+            if (packet.kind == StreamKind::Audio && audioTranscoder && audioTranscoder->active()) {
+                std::vector<Packet> transcoded;
+                if (!audioTranscoder->transcode(packet, transcoded)) {
+                    ++packetsFailed;
+                    ++packetsRead;
+                    publishFailed(key, attempt,
+                                  "audio transcode failed for stream " +
+                                      std::to_string(packet.streamIndex));
+                    return;
+                }
+                if (transcoded.empty()) {
+                    ++packetsFiltered;
+                    ++packetsRead;
+                    continue;
+                }
+                bool pushedAny = false;
+                for (Packet& tcPkt : transcoded) {
+                    const size_t tcBytes = tcPkt.size();
+                    if (tcBytes > cfg.limits.maxBytes) {
+                        ++packetsFailed;
+                        ++packetsRead;
+                        publishFailed(key, attempt,
+                                      "packet of " + std::to_string(tcBytes) +
+                                          " bytes exceeds the handoff byte budget");
+                        return;
+                    }
+                    IoPacket out;
+                    out.key = key;
+                    out.packet = std::move(tcPkt);
+                    out.packet.seq = ++sequence;
+                    if (!handoff.pushPacket(std::move(out))) {
+                        ++packetsRefused;
+                        ++packetsRead;
+                        return;
+                    }
+                    bytesPushed += tcBytes;
+                    lastPushed = sequence;
+                    pushedAny = true;
+                }
+                if (pushedAny) ++packetsPushed;
+                ++packetsRead;
+                continue;
+            }
             if (packet.kind == StreamKind::Audio && activeAdtsAudio) {
                 maybePrependAdts(*activeAdtsAudio, packet);
             }
@@ -943,6 +1007,7 @@ struct MediaIoWorker::Impl {
         ioStatsSnapshot = std::move(snapshot);
     }
     std::unique_ptr<AnnexBConverter> converter;
+    std::unique_ptr<AudioTranscoder> audioTranscoder;
     std::optional<StreamInfo> activeAdtsAudio;
     // The attempt whose resources the demuxer currently holds. Only this thread
     // opens and closes it.

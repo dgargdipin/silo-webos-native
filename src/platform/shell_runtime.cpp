@@ -1486,6 +1486,11 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
         for (const media::LibraryEntry& entry : library_->entries()) {
             const auto selector = media::parseDirectPlaySelector(entry.id);
             if (selector && selector->scopeKey != etherProfileScope()) continue;
+            // Internal Ether direct-play resume checkpoints (one per played
+            // edition/representation) are not separate local titles; hide them
+            // from Search when Ether is connected so played versions don't
+            // duplicate the catalog card as posterless "local library" entries.
+            if (catalogue_ && (selector || entry.sourceUri.rfind("ether:", 0) == 0)) continue;
             ui::SearchItem item;
             item.key = "library:" + entry.id;
             item.title = entry.title.empty() ? media::displayTitle(entry.sourceUri) : entry.title;

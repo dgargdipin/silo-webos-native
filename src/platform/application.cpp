@@ -2475,9 +2475,20 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
                 route.route.wireCodec == "TRUEHD_EARC"
                     ? (route.route.immersiveAtmos ? std::string("TrueHD Atmos")
                                                   : std::string("TrueHD"))
-                    : (route.route.wireCodec.empty() ? stream.codecName : route.route.wireCodec);
+                    : (route.route.softwareOutput && stream.codecName == "truehd"
+                           ? std::string("TrueHD → AC3")
+                           : (route.route.wireCodec.empty() ? stream.codecName
+                                                            : route.route.wireCodec));
+            const int displayChannels =
+                route.route.softwareOutput && stream.codecName == "truehd"
+                    ? (stream.channels >= 6 ? 6 : (stream.channels > 0 ? stream.channels : 2))
+                    : stream.channels;
             row.detail = ui::audioTrackDetail(
-                codec, alignedProbeValue(probe_.channelLayouts, position), stream.channels);
+                codec,
+                route.route.softwareOutput && stream.codecName == "truehd"
+                    ? std::string()
+                    : alignedProbeValue(probe_.channelLayouts, position),
+                displayChannels);
             row.supported = route.supported;
             row.refusalReason = route.reason;
         }

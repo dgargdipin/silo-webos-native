@@ -129,7 +129,18 @@ bool isTrueHdAtmosStream(const StreamInfo& stream) {
 // Kodi ranks profiles, not codec names: DTS-HD MA and DTS:X are demuxed as
 // plain "dts", so the demuxed name alone would rank them as core DTS.
 std::string rankName(const StreamInfo& stream) {
-    if (isTrueHdAtmosStream(stream)) return "truehd_atmos";
+    if (stream.codecName == "truehd") {
+        if (earcTrueHdAvailable()) return isTrueHdAtmosStream(stream) ? "truehd_atmos" : "truehd";
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+        // Software fallback decodes TrueHD -> 640 kbps AC3 5.1 (no Atmos height
+        // metadata), so rank alongside AC3: native DD+ Atmos / EAC3 / DTS win
+        // automatically when eARC is unavailable, while TrueHD default tracks
+        // and TrueHD-only remuxes still play immediately without blocking.
+        return "ac3";
+#else
+        return isTrueHdAtmosStream(stream) ? "truehd_atmos" : "truehd";
+#endif
+    }
     if (stream.codecName == "eac3" && stream.profile == kEac3ProfileDdpAtmos)
         return "eac3_ddp_atmos";
     if (stream.codecName != "dts") return stream.codecName;
@@ -177,11 +188,11 @@ AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
         return result;
     }
     if (stream.codecName == "truehd") {
+        if (stream.channels <= 0 || stream.sampleRate <= 0) {
+            result.reason = "audio stream reports no channels or frequency";
+            return result;
+        }
         if (earcTrueHdAvailable()) {
-            if (stream.channels <= 0 || stream.sampleRate <= 0) {
-                result.reason = "audio stream reports no channels or frequency";
-                return result;
-            }
             result.route.streamIndex = stream.index;
             result.route.sourceCodec = stream.codecName;
             result.route.wireCodec = "TRUEHD_EARC";
@@ -191,8 +202,25 @@ AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
             result.supported = result.reason.empty();
             return result;
         }
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+        // Fast software fallback (TrueHD -> 640 kbps AC3 5.1 via AudioTranscoder)
+        // when eARC + Pass Through + receiver TrueHD support is not active.
+        const int outRate =
+            (stream.sampleRate == 32000 || stream.sampleRate == 44100 || stream.sampleRate == 48000)
+                ? stream.sampleRate
+                : 48000;
+        const int outChannels = stream.channels >= 6 ? 6 : (stream.channels > 0 ? stream.channels : 2);
+        result.route = makeAudioRoute(stream.index, stream.codecName,
+                                      audioOptInfoJson("AC3", outChannels, outRate, -1, false),
+                                      "AC3");
+        result.route.immersiveAtmos = false;
+        result.reason = audioRouteError(result.route);
+        result.supported = result.reason.empty();
+        return result;
+#else
         result.reason = earcTrueHdUnavailableReason();
         return result;
+#endif
     }
     const std::string wire = nativeWireCodec(stream);
     if (wire.empty()) {

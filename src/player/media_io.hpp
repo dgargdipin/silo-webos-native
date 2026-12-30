@@ -72,6 +72,7 @@ struct IoSelection {
     int audio = -1;
     int subtitle = -1;
     int64_t startNs = 0;
+    bool transcodeAudioToAc3 = false;
 };
 
 // Identity of one subtitle extraction. It has a revision of its own because a

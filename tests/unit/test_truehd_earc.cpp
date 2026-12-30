@@ -119,9 +119,21 @@ TEST_CASE("buildNativeAudioRoute selects TRUEHD_EARC and LoadSpec disables Starf
 
     {
         EarcOverrideGuard off(false);
-        const auto refused = player::buildNativeAudioRoute(thd);
-        CHECK_FALSE(refused.supported);
-        CHECK_FALSE(refused.route.earcBypass);
+        const auto fallback = player::buildNativeAudioRoute(thd);
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+        REQUIRE(fallback.supported);
+        CHECK_FALSE(fallback.route.earcBypass);
+        CHECK(fallback.route.softwareOutput);
+        CHECK(fallback.route.wireCodec == "AC3");
+        CHECK_FALSE(fallback.route.immersiveAtmos);
+        CHECK(player::audioStreamPriority(thd) == 1);
+        const auto opt = nlohmann::json::parse(fallback.route.optInfoJson);
+        CHECK(opt["ac3PlusInfo"]["channels"] == 6);
+        CHECK(opt["ac3PlusInfo"]["frequency"] == 48.0);
+#else
+        CHECK_FALSE(fallback.supported);
+        CHECK_FALSE(fallback.route.earcBypass);
+#endif
     }
 
     {

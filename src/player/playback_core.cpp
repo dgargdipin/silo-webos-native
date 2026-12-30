@@ -395,6 +395,7 @@ bool PlaybackCore::start(const StartSpec& spec, std::string& error) {
     selection.audio = route_.audio.streamIndex;
     selection.subtitle = -1;
     selection.startNs = spec.startNs;
+    selection.transcodeAudioToAc3 = route_.audio.softwareOutput;
     if (!io_.prepare(key_, selection)) {
         error = "media prepare was refused for this attempt";
         fail(error);
@@ -1266,6 +1267,7 @@ bool PlaybackCore::loadAudioRoute(const AudioRoute& audio, int streamIndex, int6
     // The reader is positioned at the captured position BEFORE the Load, so the
     // reload resumes there instead of reopening the resource or asking again.
     selection.startNs = resumeNs;
+    selection.transcodeAudioToAc3 = audio.softwareOutput;
     if (!io_.select(key_, selection)) {
         error = "the media selection was refused for this attempt";
         return false;
