@@ -109,6 +109,8 @@ struct Globals {
     wl_webos_shell* webosShell = nullptr;
     wl_webos_foreign* webosForeign = nullptr;
     text_model_factory* textModelFactory = nullptr;
+    uint32_t lastInputSerial = 0;
+    bool imeNeedsRecreate = false;
     std::vector<SeatState*> seats;
     Surface* owner = nullptr;
 };
@@ -116,23 +118,26 @@ struct Globals {
 void keyboardKeymap(void*, wl_keyboard*, uint32_t, int fd, uint32_t) {
     if (fd >= 0) close(fd); // we never read the keymap
 }
-void keyboardEnter(void* data, wl_keyboard*, uint32_t, wl_surface* surface, wl_array*) {
+void keyboardEnter(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface, wl_array*) {
     auto* st = static_cast<SeatState*>(data);
+    if (serial != 0) st->globals->lastInputSerial = serial;
     if (st->globals->owner) {
         st->globals->owner->onKeyboardEnter(surface);
         st->globals->owner->resetRemoteInput();
     }
 }
-void keyboardLeave(void* data, wl_keyboard*, uint32_t, wl_surface* surface) {
+void keyboardLeave(void* data, wl_keyboard*, uint32_t serial, wl_surface* surface) {
     // A held OK must not turn into an action after focus loss.
     auto* st = static_cast<SeatState*>(data);
+    if (serial != 0) st->globals->lastInputSerial = serial;
     if (st->globals->owner) {
         st->globals->owner->onKeyboardLeave(surface);
         st->globals->owner->resetRemoteInput();
     }
 }
-void keyboardKey(void* data, wl_keyboard*, uint32_t, uint32_t, uint32_t key, uint32_t state) {
+void keyboardKey(void* data, wl_keyboard*, uint32_t serial, uint32_t, uint32_t key, uint32_t state) {
     auto* st = static_cast<SeatState*>(data);
+    if (serial != 0) st->globals->lastInputSerial = serial;
     if (!st->globals->owner) return;
     st->globals->owner->onEvdevKey(key, state == WL_KEYBOARD_KEY_STATE_PRESSED,
                                    std::chrono::steady_clock::now(), st->globalId);
@@ -374,19 +379,20 @@ void Surface::deactivateIme() {
     auto* tm = static_cast<wl_proxy*>(textModel_);
     auto* disp = (wl_display*)display_;
     const TextModelOps& ops = textModelOps();
-    if (ops.hideInputPanel >= 0)
+    Globals& globals = *sharedGlobals();
+    if (imePanelVisible_ && ops.hideInputPanel >= 0)
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.hideInputPanel));
-    if (imeSeat_ && ops.deactivate >= 0 && isLiveSeat(*sharedGlobals(), imeSeat_))
+    if (imeActive_ && imeSeat_ && ops.deactivate >= 0 && isLiveSeat(globals, imeSeat_))
         wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
     imeActive_ = false;
     imePanelVisible_ = false;
     imeSeat_ = nullptr;
+    globals.imeNeedsRecreate = true;
     wl_display_flush(disp);
 }
 
 void Surface::syncImeState(bool active, bool showPanel, const std::string& currentText) {
     if (closed_ || !textModel_ || !display_ || !wlSurface_) return;
-    auto* tm = static_cast<wl_proxy*>(textModel_);
     auto* disp = (wl_display*)display_;
     const TextModelOps& ops = textModelOps();
     if (!active) {
@@ -396,6 +402,24 @@ void Surface::syncImeState(bool active, bool showPanel, const std::string& curre
     if (ops.activate < 0) return;
     crash::breadcrumb("ime:sync");
     Globals& globals = *sharedGlobals();
+    if (globals.imeNeedsRecreate && globals.textModelFactory) {
+        crash::breadcrumb("ime:recreate");
+        text_model_destroy(static_cast<text_model*>(textModel_));
+        textModel_ = nullptr;
+        imeActive_ = false;
+        imePanelVisible_ = false;
+        imeSeat_ = nullptr;
+        globals.imeNeedsRecreate = false;
+        text_model* fresh = text_model_factory_create_text_model(globals.textModelFactory);
+        if (!fresh) {
+            crash::breadcrumb("ime:recreate_fail");
+            return;
+        }
+        wl_proxy_add_dispatcher(reinterpret_cast<wl_proxy*>(fresh), onTextModelEvent, nullptr,
+                                this);
+        textModel_ = fresh;
+    }
+    auto* tm = static_cast<wl_proxy*>(textModel_);
     wl_seat* seat = selectImeSeat(globals, lastKeySeat_.load());
     if (!seat) {
         crash::breadcrumb("ime:no_seat");
@@ -407,8 +431,10 @@ void Surface::syncImeState(bool active, bool showPanel, const std::string& curre
             wl_proxy_marshal(tm, static_cast<uint32_t>(ops.deactivate), (wl_seat*)imeSeat_);
         imeSeat_ = seat;
         imeActive_ = true;
+        const uint32_t serial =
+            globals.lastInputSerial != 0 ? globals.lastInputSerial : ++imeSerial_;
         crash::breadcrumb("ime:activate");
-        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.activate), ++imeSerial_, seat,
+        wl_proxy_marshal(tm, static_cast<uint32_t>(ops.activate), serial, seat,
                          (wl_surface*)wlSurface_);
     }
     if (ops.setContentType >= 0) {
@@ -526,8 +552,10 @@ void Surface::onImePanelState(uint32_t state) {
         imePanelVisible_ = true;
         return;
     }
-    // Panel dismissed (Done / Search / Back / Voice finished): deactivate
-    // text_model immediately so webOS stops intercepting D-pad and Enter keys.
+    // Panel already dismissed by the compositor: clear visibility first so
+    // deactivateIme() does not send a redundant hide_input_panel(), and mark
+    // the text_model to be cleanly recreated before the next show request.
+    imePanelVisible_ = false;
     deactivateIme();
     if (wasVisible) {
         std::function<void()> onHidden;
@@ -558,10 +586,26 @@ void Surface::handleFatalDisplay(const char* where) {
     bool expected = false;
     if (!displayLost_.compare_exchange_strong(expected, true)) return;
     crash::breadcrumb("surface:fatal_display");
-    char detail[160];
+    char detail[256];
     const int wlErr = display_ ? wl_display_get_error((wl_display*)display_) : -1;
-    std::snprintf(detail, sizeof detail, "%s (wl_err=%d errno=%d)",
-                  where ? where : "unknown", wlErr, errno);
+    if (display_ && wlErr == EPROTO) {
+        const wl_interface* iface = nullptr;
+        uint32_t id = 0;
+        const uint32_t code = wl_display_get_protocol_error((wl_display*)display_, &iface, &id);
+        std::snprintf(detail, sizeof detail, "%s (wl_err=%d proto=%s#%u code=%u)",
+                      where ? where : "unknown", wlErr,
+                      (iface && iface->name) ? iface->name : "unknown", id, code);
+    } else if (display_ && wlErr == EINVAL) {
+        const wl_interface* iface = nullptr;
+        uint32_t id = 0;
+        const uint32_t code = wl_display_get_protocol_error((wl_display*)display_, &iface, &id);
+        std::snprintf(detail, sizeof detail, "%s (wl_err=%d errno=%d proto=%s#%u code=%u)",
+                      where ? where : "unknown", wlErr, errno,
+                      (iface && iface->name) ? iface->name : "unknown", id, code);
+    } else {
+        std::snprintf(detail, sizeof detail, "%s (wl_err=%d errno=%d)",
+                      where ? where : "unknown", wlErr, errno);
+    }
     std::fprintf(stderr, "silo-surface: fatal display loss (%s)\n", detail);
     crash::writeDiagnostic("fatal_display", detail);
     std::function<void()> handler;
@@ -747,10 +791,8 @@ bool Surface::init(const std::string& versionText) {
 
     // Exported video plane (M1): ask the compositor for a video_object
     // window id on this surface; the pipeline Load payload carries it.
-    if (globals.textModelFactory) {
-        text_model_factory_destroy(globals.textModelFactory);
-        globals.textModelFactory = nullptr;
-    }
+    // Keep globals.textModelFactory alive so text_model can be cleanly
+    // recreated across IME open/dismiss cycles on webOS 10.3.1.
     if (globals.webosForeign) {
         wl_webos_exported* exp = wl_webos_foreign_export_element(
             globals.webosForeign, surf, WL_WEBOS_FOREIGN_WEBOS_EXPORTED_TYPE_VIDEO_OBJECT);
@@ -952,6 +994,14 @@ void Surface::destroyWaylandObjects() {
         imeSeat_ = nullptr;
         imeActive_ = false;
         imePanelVisible_ = false;
+    }
+    {
+        Globals& globals = *sharedGlobals();
+        if (globals.textModelFactory) {
+            text_model_factory_destroy(globals.textModelFactory);
+            globals.textModelFactory = nullptr;
+        }
+        globals.imeNeedsRecreate = false;
     }
     if (exported_) {
         wl_webos_exported_destroy((wl_webos_exported*)exported_);
