@@ -294,6 +294,8 @@ TEST_CASE("native IME search shows Explore poster grid when empty and keeps post
 
     REQUIRE(ui::findElement(screen.root(), "search-explore-title") != nullptr);
     CHECK(ui::findElement(screen.root(), "search-empty") == nullptr);
+    CHECK(ui::findElement(screen.root(), std::string(SearchScreen::kVoiceKeyId)) == nullptr);
+    CHECK(ui::findElement(screen.root(), std::string(SearchScreen::kClearKeyId)) == nullptr);
     CHECK(screen.focusedId() == SearchScreen::kInputKeyId);
     // Down enters the Explore poster grid (poster items prioritized first: Dune, Arrival).
     press(screen, RemoteKey::Down);
@@ -301,5 +303,10 @@ TEST_CASE("native IME search shows Explore poster grid when empty and keeps post
     const SearchScreen::Result open = screen.handleKey(RemoteKey::Enter, kNow);
     CHECK(open.kind == SearchScreen::Result::Kind::Open);
     CHECK(open.key == "ether:2");
+    // Once text is entered, Clear appears beside the search capsule (still no Voice button).
+    std::string err;
+    REQUIRE(screen.commitText("du", err));
+    CHECK(ui::findElement(screen.root(), std::string(SearchScreen::kVoiceKeyId)) == nullptr);
+    CHECK(ui::findElement(screen.root(), std::string(SearchScreen::kClearKeyId)) != nullptr);
     checkSingleFocus(screen);
 }

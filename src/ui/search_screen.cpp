@@ -832,9 +832,8 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     constexpr int kInnerW = 1920 - 2 * theme::kSafeMargin; // 1760 px
     constexpr int kTopGap = 14;
     constexpr int kBarH = 70;
-    constexpr int kVoiceW = 168;
-    constexpr int kClearW = 132;
-    constexpr int kInputW = kInnerW - kVoiceW - kClearW - 2 * kTopGap;
+    constexpr int kClearW = 136;
+    const int kInputW = empty ? kInnerW : (kInnerW - kClearW - kTopGap);
     constexpr int kCardGapX = 24;
     constexpr int kCardW = (kInnerW - (kGridCols - 1) * kCardGapX) / kGridCols; // 273 px
     constexpr int kPosterH = 296;
@@ -848,7 +847,7 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     root_.style.gap = 16;
     graph_ = FocusGraph{};
 
-    // Top row: Apple TV-style Liquid Glass capsule search bar + Voice + Clear.
+    // Top row: single full-width Liquid Glass Search capsule (+ Clear when non-empty).
     Element topRow;
     topRow.id = "search-top-row";
     topRow.style.flow = Flow::Row;
@@ -877,52 +876,32 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     inputBtn.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 28);
     if (empty) inputBtn.style.text.color = theme::textMuted();
     topRow.children.push_back(std::move(inputBtn));
+    graph_.landingOrder.push_back(std::string(kInputKeyId));
 
-    Element voiceBtn;
-    voiceBtn.type = ElementType::Button;
-    voiceBtn.id = std::string(kVoiceKeyId);
-    voiceBtn.text = "Voice";
-    voiceBtn.focusable = true;
-    voiceBtn.style.centered = true;
-    voiceBtn.style.decoration = Decoration::Glass;
-    voiceBtn.style.radius = kBarH / 2;
-    voiceBtn.style.icon = IconKind::Microphone;
-    voiceBtn.style.iconSize = 22;
-    voiceBtn.style.background = Rgb{30, 35, 50};
-    voiceBtn.style.opacity = 225;
-    voiceBtn.style.borderColor = Rgb{255, 255, 255};
-    voiceBtn.style.borderAlpha = 48;
-    voiceBtn.style.borderWidth = 1;
-    voiceBtn.style.width = AxisSize{kVoiceW};
-    voiceBtn.style.height = AxisSize{kBarH};
-    voiceBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 20);
-    topRow.children.push_back(std::move(voiceBtn));
-
-    Element clearBtn;
-    clearBtn.type = ElementType::Button;
-    clearBtn.id = std::string(kClearKeyId);
-    clearBtn.text = "Clear";
-    clearBtn.focusable = true;
-    clearBtn.style.centered = true;
-    clearBtn.style.decoration = Decoration::Glass;
-    clearBtn.style.radius = kBarH / 2;
-    clearBtn.style.icon = IconKind::Clear;
-    clearBtn.style.iconSize = 18;
-    clearBtn.style.background = Rgb{24, 28, 38};
-    clearBtn.style.opacity = empty ? 160 : 225;
-    clearBtn.style.borderColor = Rgb{255, 255, 255};
-    clearBtn.style.borderAlpha = empty ? 24 : 42;
-    clearBtn.style.borderWidth = 1;
-    clearBtn.style.width = AxisSize{kClearW};
-    clearBtn.style.height = AxisSize{kBarH};
-    clearBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
-    if (empty) clearBtn.style.text.color = theme::textMuted();
-    topRow.children.push_back(std::move(clearBtn));
+    if (!empty) {
+        Element clearBtn;
+        clearBtn.type = ElementType::Button;
+        clearBtn.id = std::string(kClearKeyId);
+        clearBtn.text = "Clear";
+        clearBtn.focusable = true;
+        clearBtn.style.centered = true;
+        clearBtn.style.decoration = Decoration::Glass;
+        clearBtn.style.radius = kBarH / 2;
+        clearBtn.style.icon = IconKind::Clear;
+        clearBtn.style.iconSize = 18;
+        clearBtn.style.background = Rgb{24, 28, 38};
+        clearBtn.style.opacity = 225;
+        clearBtn.style.borderColor = Rgb{255, 255, 255};
+        clearBtn.style.borderAlpha = 42;
+        clearBtn.style.borderWidth = 1;
+        clearBtn.style.width = AxisSize{kClearW};
+        clearBtn.style.height = AxisSize{kBarH};
+        clearBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
+        topRow.children.push_back(std::move(clearBtn));
+        graph_.landingOrder.push_back(std::string(kClearKeyId));
+    }
 
     root_.children.push_back(std::move(topRow));
-    graph_.landingOrder.push_back(std::string(kInputKeyId));
-    graph_.landingOrder.push_back(std::string(kVoiceKeyId));
-    graph_.landingOrder.push_back(std::string(kClearKeyId));
 
     // Compact status / feedback line (only shown when informative).
     std::string statusLine;
@@ -1144,16 +1123,15 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     root_.children.push_back(std::move(list));
 
     // Focus graph for top bar <-> full-width poster grid.
-    const std::string topIds[3] = {std::string(kInputKeyId), std::string(kVoiceKeyId),
-                                   std::string(kClearKeyId)};
-    for (int i = 0; i < 3; ++i) {
+    std::vector<std::string> topIds = {std::string(kInputKeyId)};
+    if (!empty) topIds.push_back(std::string(kClearKeyId));
+    for (std::size_t i = 0; i < topIds.size(); ++i) {
         Neighbors n;
         if (i > 0) n.left = topIds[i - 1];
-        if (i + 1 < 3) n.right = topIds[i + 1];
+        if (i + 1 < topIds.size()) n.right = topIds[i + 1];
         if (!gridRows.empty() && !gridRows[0].empty()) {
-            const int targetCol = i == 0 ? 0
-                                : i == 1 ? std::min<int>(4, static_cast<int>(gridRows[0].size()) - 1)
-                                         : static_cast<int>(gridRows[0].size()) - 1;
+            const int targetCol =
+                i == 0 ? 0 : static_cast<int>(gridRows[0].size()) - 1;
             n.down = gridRows[0][targetCol];
         }
         graph_.neighbors[topIds[i]] = std::move(n);
@@ -1168,7 +1146,7 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
                 const auto& prev = gridRows[r - 1];
                 n.up = prev[std::min(c, static_cast<int>(prev.size()) - 1)];
             } else if (windowStart_ == 0) {
-                n.up = c >= 5 ? topIds[2] : (c == 4 ? topIds[1] : topIds[0]);
+                n.up = (!empty && c >= 5) ? topIds[1] : topIds[0];
             }
             if (r + 1 < static_cast<int>(gridRows.size())) {
                 const auto& next = gridRows[r + 1];
