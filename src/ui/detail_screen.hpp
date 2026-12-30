@@ -138,16 +138,27 @@ private:
     float versionScrollOffsetPx(FrameTime now) const;
     void buildSeriesView(std::string_view focusId);
     void updateEpisodeSpotlight();
-    const DetailVersion* versionFor(std::string_view versionId) const;
+    struct DisplayVersionGroup {
+        std::string key;
+        std::string title;
+        int rankScore = 0;
+        std::vector<std::size_t> memberIndices; // indices into model_.versions
+    };
+    void rebuildVersionDisplayRows();
+    const DisplayVersionGroup* versionGroupForRow(std::string_view rowId) const;
     const DetailEpisodeCard* episodeForRow(std::string_view rowId) const;
+    const DetailVersion* versionFor(std::string_view versionId) const;
     std::optional<std::int64_t> checkpointPosition() const;
     std::optional<std::int64_t> versionResumePosition() const;
     bool resumeOfferable() const;
     std::string resumeButtonText() const;
 
     DetailModel model_;
+    std::vector<DisplayVersionGroup> versionGroups_;
+    std::string lastItemId_;
     VersionPicker picker_;
     std::string status_;
+    std::string activeVersionGroupKey_;
     int versionStart_ = 0;
     int versionRenderStart_ = 0;
     float versionScrollFrom_ = 0.0f;

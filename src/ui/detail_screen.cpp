@@ -90,17 +90,144 @@ bool isPlayableVersionId(std::string_view versionId) {
            versionId.rfind("ether-season:", 0) != 0;
 }
 
+bool isGroupableEtherVersion(std::string_view versionId) {
+    return isPlayableVersionId(versionId) && versionId != "ether:auto" &&
+           versionId.rfind("ether:", 0) == 0;
+}
+
+std::string toLowerAscii(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back((c >= 'A' && c <= 'Z') ? char(c + ('a' - 'A')) : char(c));
+    }
+    return out;
+}
+
+bool isWordChar(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+bool hasToken(std::string_view haystack, std::string_view needle) {
+    std::size_t pos = 0;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        const bool leftOk = pos == 0 || !isWordChar(haystack[pos - 1]);
+        const std::size_t end = pos + needle.size();
+        const bool rightOk = end == haystack.size() || !isWordChar(haystack[end]);
+        if (leftOk && rightOk) return true;
+        pos = pos + 1;
+    }
+    return false;
+}
+
+struct VersionCategory {
+    std::string key;
+    std::string title;
+    int rankScore = 0;
+};
+
+std::optional<VersionCategory> classifyVersionCategory(std::string_view label) {
+    const std::string low = toLowerAscii(label);
+    std::string res;
+    int resRank = 0;
+    if (hasToken(low, "2160p") || hasToken(low, "4k") || hasToken(low, "uhd")) {
+        res = "2160p";
+        resRank = 400;
+    } else if (hasToken(low, "1440p") || hasToken(low, "2k")) {
+        res = "1440p";
+        resRank = 300;
+    } else if (hasToken(low, "1080p") || hasToken(low, "fhd")) {
+        res = "1080p";
+        resRank = 200;
+    } else if (hasToken(low, "720p")) {
+        res = "720p";
+        resRank = 100;
+    } else if (hasToken(low, "480p") || hasToken(low, "576p")) {
+        res = "SD";
+        resRank = 50;
+    }
+
+    std::string hdr;
+    int hdrRank = 0;
+    if (low.find("dolby vision") != std::string::npos || hasToken(low, "dovi") ||
+        hasToken(low, "dv")) {
+        hdr = "Dolby Vision";
+        hdrRank = 30;
+    } else if (low.find("hdr10+") != std::string::npos || hasToken(low, "hdr10p") ||
+               low.find("hdr10plus") != std::string::npos) {
+        hdr = "HDR10+";
+        hdrRank = 20;
+    } else if (hasToken(low, "hdr10") || hasToken(low, "hdr")) {
+        hdr = "HDR10";
+        hdrRank = 10;
+    }
+
+    std::string src;
+    int srcRank = 0;
+    if (low.find("remux") != std::string::npos) {
+        src = "Remux";
+        srcRank = 5;
+    } else if (low.find("bluray") != std::string::npos || low.find("blu-ray") != std::string::npos ||
+               low.find("blu ray") != std::string::npos || hasToken(low, "bdrip") ||
+               hasToken(low, "brrip")) {
+        src = "BluRay";
+        srcRank = 4;
+    } else if (low.find("web-dl") != std::string::npos || hasToken(low, "webdl")) {
+        src = "WEB-DL";
+        srcRank = 3;
+    } else if (low.find("webrip") != std::string::npos || low.find("web-rip") != std::string::npos ||
+               hasToken(low, "web")) {
+        src = "WEBRip";
+        srcRank = 2;
+    } else if (hasToken(low, "hdtv")) {
+        src = "HDTV";
+        srcRank = 1;
+    }
+
+    if (res.empty() && hdr.empty() && src.empty()) return std::nullopt;
+
+    std::string title;
+    auto add = [&title](const std::string& p) {
+        if (p.empty()) return;
+        if (!title.empty()) title += " \xC2\xB7 ";
+        title += p;
+    };
+    add(res);
+    add(hdr);
+    add(src);
+    return VersionCategory{res + "|" + hdr + "|" + src, std::move(title),
+                           resRank + hdrRank + srcRank};
+}
+
+std::string shortBestSummary(std::string_view label) {
+    const std::size_t nl = label.find('\n');
+    std::string_view pick = (nl != std::string_view::npos && nl + 1 < label.size())
+                                ? label.substr(nl + 1)
+                                : label;
+    if (pick.size() > 92) return std::string(pick.substr(0, 89)) + "\xE2\x80\xA6";
+    return std::string(pick);
+}
+
+constexpr std::string_view kGroupIdPrefix = "version-group:";
+
 } // namespace
 
 DetailScreen::DetailScreen(DetailModel model, FrameTime now)
-    : model_(std::move(model)), picker_(std::vector<VersionRow>{}) {
+    : model_(std::move(model)), picker_(std::vector<VersionRow>{}), lastItemId_(model_.itemId) {
     build({}, false, now);
     animator_.reset(focus_.focusedId());
 }
 
 void DetailScreen::refresh(DetailModel model, FrameTime now) {
     std::string keep = focus_.focusedId();
+    const bool itemChanged = model.itemId != lastItemId_;
+    lastItemId_ = model.itemId;
     model_ = std::move(model);
+    if (itemChanged) {
+        activeVersionGroupKey_.clear();
+        versionStart_ = 0;
+        keep.clear();
+    }
     if (model_.isSeriesView && !initialSeriesFocusDone_ && !model_.primaryEpisodeId.empty()) {
         initialSeriesFocusDone_ = true;
         if (keep.empty() || keep.rfind("detail-season:", 0) == 0) {
@@ -179,15 +306,120 @@ void DetailScreen::build(std::string_view focusId) {
     build(focusId, false, FrameTime{});
 }
 
+void DetailScreen::rebuildVersionDisplayRows() {
+    versionGroups_.clear();
+    std::vector<VersionRow> rows;
+    rows.reserve(model_.versions.size());
+
+    // Build category buckets for explicit Ether versions, leaving Auto, the
+    // pinned/overridden version (own standalone slot), non-Ether local rows,
+    // unavailable rows, and helper rows ungrouped.
+    std::vector<std::size_t> standaloneTop;
+    std::vector<std::size_t> standaloneAutoAfter;
+    std::vector<std::size_t> standaloneBottom;
+    std::vector<std::size_t> singleFallback;
+    for (std::size_t i = 0; i < model_.versions.size(); ++i) {
+        const DetailVersion& v = model_.versions[i];
+        if (!v.row.available) {
+            standaloneBottom.push_back(i);
+            continue;
+        }
+        if (v.row.id == "ether:auto") {
+            if (i == 0)
+                standaloneTop.push_back(i);
+            else
+                standaloneAutoAfter.push_back(i);
+            continue;
+        }
+        if (v.row.id == "ether:live-versions" || v.row.id == "ether:empty" ||
+            v.row.id == "ether:pending") {
+            standaloneBottom.push_back(i);
+            continue;
+        }
+        if (!isGroupableEtherVersion(v.row.id)) {
+            standaloneTop.push_back(i);
+            continue;
+        }
+        // Keep the pinned/overridden version in its own standalone slot so it
+        // is never buried inside a category group.
+        if (!model_.preferredVersionId.empty() && v.row.id == model_.preferredVersionId) {
+            standaloneTop.push_back(i);
+            continue;
+        }
+        const std::optional<VersionCategory> cat = classifyVersionCategory(v.row.label);
+        if (!cat) {
+            singleFallback.push_back(i);
+            continue;
+        }
+        auto it = std::find_if(versionGroups_.begin(), versionGroups_.end(),
+                               [&](const DisplayVersionGroup& g) { return g.key == cat->key; });
+        if (it == versionGroups_.end()) {
+            DisplayVersionGroup g;
+            g.key = cat->key;
+            g.title = cat->title;
+            g.rankScore = cat->rankScore;
+            g.memberIndices.push_back(i);
+            versionGroups_.push_back(std::move(g));
+        } else {
+            it->memberIndices.push_back(i);
+        }
+    }
+
+    std::stable_sort(versionGroups_.begin(), versionGroups_.end(),
+                     [](const DisplayVersionGroup& a, const DisplayVersionGroup& b) {
+                         return a.rankScore > b.rankScore;
+                     });
+
+    // If the viewer drilled into a group that still exists, show all its members.
+    if (!activeVersionGroupKey_.empty()) {
+        auto it = std::find_if(versionGroups_.begin(), versionGroups_.end(),
+                               [&](const DisplayVersionGroup& g) {
+                                   return g.key == activeVersionGroupKey_;
+                               });
+        if (it != versionGroups_.end() && it->memberIndices.size() >= 2) {
+            for (std::size_t idx : it->memberIndices) rows.push_back(model_.versions[idx].row);
+            picker_ = VersionPicker(std::move(rows));
+            return;
+        }
+        activeVersionGroupKey_.clear();
+    }
+
+    for (std::size_t idx : standaloneTop) rows.push_back(model_.versions[idx].row);
+    for (const DisplayVersionGroup& g : versionGroups_) {
+        if (g.memberIndices.size() == 1) {
+            rows.push_back(model_.versions[g.memberIndices.front()].row);
+            continue;
+        }
+        const DetailVersion& best = model_.versions[g.memberIndices.front()];
+        VersionRow row;
+        row.id = std::string(kGroupIdPrefix) + g.key;
+        row.available = true;
+        row.label = g.title + "   \xC2\xB7   " + std::to_string(g.memberIndices.size()) +
+                    " options   \xC2\xB7   Hold OK to browse\nBest: " +
+                    shortBestSummary(best.row.label);
+        rows.push_back(std::move(row));
+    }
+    for (std::size_t idx : singleFallback) rows.push_back(model_.versions[idx].row);
+    for (std::size_t idx : standaloneAutoAfter) rows.push_back(model_.versions[idx].row);
+    for (std::size_t idx : standaloneBottom) rows.push_back(model_.versions[idx].row);
+    picker_ = VersionPicker(std::move(rows));
+}
+
+const DetailScreen::DisplayVersionGroup* DetailScreen::versionGroupForRow(
+    std::string_view selectedId) const {
+    if (selectedId.rfind(kGroupIdPrefix, 0) != 0) return nullptr;
+    const std::string_view key = selectedId.substr(kGroupIdPrefix.size());
+    for (const DisplayVersionGroup& g : versionGroups_)
+        if (g.key == key) return &g;
+    return nullptr;
+}
+
 void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime now) {
     if (model_.isSeriesView) {
         buildSeriesView(focusId);
         return;
     }
-    std::vector<VersionRow> rows;
-    rows.reserve(model_.versions.size());
-    for (const DetailVersion& version : model_.versions) rows.push_back(version.row);
-    picker_ = VersionPicker(std::move(rows));
+    rebuildVersionDisplayRows();
 
     root_ = Element{};
     root_.id = "detail-root";
@@ -347,6 +579,14 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
                               model_.sectionTitle.empty() ? "Versions" : model_.sectionTitle,
                               26, TextRole::Heading, false, 1, 36);
         vhead.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 26);
+        if (!activeVersionGroupKey_.empty()) {
+            for (const DisplayVersionGroup& g : versionGroups_) {
+                if (g.key == activeVersionGroupKey_) {
+                    vhead.text = g.title;
+                    break;
+                }
+            }
+        }
         versions.children.push_back(std::move(vhead));
         const auto stableRowId = [this](int index) {
             return VersionPicker::rowIdFor(picker_.rows()[index].id);
@@ -391,15 +631,19 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
             versions.children.front().text += "   " + std::to_string(versionStart_ + 1) +
                 "\xE2\x80\x93" + std::to_string(std::min(count, versionStart_ + visible)) +
                 " of " + std::to_string(count);
+        if (!activeVersionGroupKey_.empty()) {
+            versions.children.front().text += "   \xC2\xB7   Back for groups";
+        }
         if (versionResumePosition().has_value()) {
-            bool hasPlayableVersion = false;
+            bool hasDirectPlayable = false;
             for (const VersionRow& r : picker_.rows()) {
-                if (r.available && isPlayableVersionId(r.id)) {
-                    hasPlayableVersion = true;
+                if (r.available && isPlayableVersionId(r.id) &&
+                    r.id.rfind(kGroupIdPrefix, 0) != 0) {
+                    hasDirectPlayable = true;
                     break;
                 }
             }
-            if (hasPlayableVersion)
+            if (hasDirectPlayable)
                 versions.children.front().text += "   \xC2\xB7   Hold OK for Start Over";
         }
         Element viewport;
@@ -1040,20 +1284,37 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                 return result;
             }
             if (const std::optional<std::string> selected = picker_.selectedIdForRow(id);
-                selected.has_value() && versionFor(*selected) != nullptr) {
-                Result result{Result::Kind::Play, *selected};
-                if (checkpoint && *selected == model_.preferredVersionId) {
-                    result.intent = media::PlayIntent::ResumeExact;
-                    result.checkpointNs = *checkpoint;
-                } else if (isPlayableVersionId(*selected)) {
-                    if (const std::optional<std::int64_t> resumePos = versionResumePosition()) {
-                        // Alternate versions resume from the saved timestamp via
-                        // StartAtChapter instead of enforcing the old release's pin.
+                selected.has_value()) {
+                if (const DisplayVersionGroup* group = versionGroupForRow(*selected);
+                    group != nullptr && !group->memberIndices.empty()) {
+                    const std::string& bestId = model_.versions[group->memberIndices.front()].row.id;
+                    Result result{Result::Kind::Play, bestId};
+                    if (checkpoint && bestId == model_.preferredVersionId) {
+                        result.intent = media::PlayIntent::ResumeExact;
+                        result.checkpointNs = *checkpoint;
+                    } else if (const std::optional<std::int64_t> resumePos =
+                                   versionResumePosition()) {
                         result.intent = media::PlayIntent::StartAtChapter;
                         result.checkpointNs = *resumePos;
                     }
+                    return result;
                 }
-                return result;
+                if (versionFor(*selected) != nullptr) {
+                    Result result{Result::Kind::Play, *selected};
+                    if (checkpoint && *selected == model_.preferredVersionId) {
+                        result.intent = media::PlayIntent::ResumeExact;
+                        result.checkpointNs = *checkpoint;
+                    } else if (isPlayableVersionId(*selected)) {
+                        if (const std::optional<std::int64_t> resumePos =
+                                versionResumePosition()) {
+                            // Alternate versions resume from the saved timestamp via
+                            // StartAtChapter instead of enforcing the old release's pin.
+                            result.intent = media::PlayIntent::StartAtChapter;
+                            result.checkpointNs = *resumePos;
+                        }
+                    }
+                    return result;
+                }
             }
             return {};
         }
@@ -1061,7 +1322,19 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             if (model_.isSeriesView) return {};
             const std::string& id = focus_.focusedId();
             const std::optional<std::string> selected = picker_.selectedIdForRow(id);
-            if (!selected || !isPlayableVersionId(*selected)) return {};
+            if (!selected) return {};
+            // Long-press on a category group drills in to show every option inside it.
+            if (const DisplayVersionGroup* group = versionGroupForRow(*selected);
+                group != nullptr && group->memberIndices.size() >= 2) {
+                activeVersionGroupKey_ = group->key;
+                versionStart_ = 0;
+                const std::string firstMemberRow =
+                    VersionPicker::rowIdFor(model_.versions[group->memberIndices.front()].row.id);
+                build(firstMemberRow, false, now);
+                animator_.retarget(focus_.focusedId(), now);
+                return {};
+            }
+            if (!isPlayableVersionId(*selected)) return {};
             const DetailVersion* ver = versionFor(*selected);
             if (!ver) return {};
             const std::optional<std::int64_t> resumePos = versionResumePosition();
@@ -1078,6 +1351,15 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             return result;
         }
         case RemoteKey::Back:
+            if (!model_.isSeriesView && !activeVersionGroupKey_.empty()) {
+                const std::string returnRow =
+                    VersionPicker::rowIdFor(std::string(kGroupIdPrefix) + activeVersionGroupKey_);
+                activeVersionGroupKey_.clear();
+                versionStart_ = 0;
+                build(returnRow, false, now);
+                animator_.retarget(focus_.focusedId(), now);
+                return {};
+            }
             return {Result::Kind::Back, {}};
         case RemoteKey::Up:
         case RemoteKey::Down:

@@ -464,3 +464,71 @@ TEST_CASE("Detail versions scroll cleanly past the 5th row and back up to Play")
           DetailScreen::Result::Kind::None);
     CHECK(screen.focusedId() == "detail-play");
 }
+
+TEST_CASE("Detail groups versions by quality tier, keeps overridden version in its own slot, and drills in on long press") {
+    constexpr std::int64_t kPosNs = 15LL * 60 * 1'000'000'000LL;
+    DetailModel model;
+    model.itemId = "avatar-grouped";
+    model.title = "Avatar";
+    model.checkpointNs = kPosNs;
+    model.resumeLabel = "Resume from 15:00";
+    model.preferredVersionId = "ether:av:override";
+    model.versions = {
+        version("ether:auto", "Auto · Best available quality"),
+        version("ether:av:override", "2160p HDR10 Remux\nAvatar.2009.REPACK.UHD.BluRay.2160p.HEVC.REMUX-FraMeSToR"),
+        version("ether:av:dv1", "2160p DV Remux\nAvatar.2009.2160p.UHD.Remux.HEVC.DoVi-playBD"),
+        version("ether:av:dv2", "2160p DV Remux\nAvatar.2009.2160p.UHD.BluRay.REMUX.DV.HDR-TRiToN"),
+        version("ether:av:hdr1", "2160p HDR10 Remux\nAvatar.2009.2160p.UHD.Blu-ray.REMUX.HDR-CiNEPHiLES"),
+        version("ether:av:hdr2", "2160p HDR10 Remux\nAvatar.2009.2160p.UHD.Blu-ray.REMUX.HDR-DENDA"),
+        version("ether:av:1080", "1080p BluRay\nAvatar.2009.1080p.BluRay-DON"),
+    };
+
+    DetailScreen screen(model, kNow);
+    // Standalone Auto + standalone overridden FraMeSToR slot stay visible at the top.
+    REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:auto")) != nullptr);
+    REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:override")) != nullptr);
+    // Remaining DV Remux & HDR10 Remux releases collapse into grouped slots; singleton 1080p stays direct.
+    const std::string dvGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|Dolby Vision|Remux");
+    const std::string hdrGroupRow = ui::VersionPicker::rowIdFor("version-group:2160p|HDR10|Remux");
+    REQUIRE(element(screen, dvGroupRow) != nullptr);
+    CHECK(element(screen, dvGroupRow)->text.find("2 options") != std::string::npos);
+    CHECK(element(screen, dvGroupRow)->text.find("playBD") != std::string::npos);
+    REQUIRE(element(screen, hdrGroupRow) != nullptr);
+    REQUIRE(element(screen, ui::VersionPicker::rowIdFor("ether:av:1080")) != nullptr);
+
+    // Down: Auto -> overridden FraMeSToR -> DV Remux group.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:auto"));
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:av:override"));
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == dvGroupRow);
+
+    // Normal Enter on DV Remux group plays best release (playBD) and resumes via StartAtChapter.
+    const auto quickPlay = press(screen, RemoteKey::Enter);
+    CHECK(quickPlay.kind == DetailScreen::Result::Kind::Play);
+    CHECK(quickPlay.versionId == "ether:av:dv1");
+    CHECK(quickPlay.intent == media::PlayIntent::StartAtChapter);
+    CHECK(quickPlay.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Long press on DV Remux group drills into the group (returns None, stays on Detail).
+    CHECK(press(screen, RemoteKey::LongPress).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:av:dv1"));
+    CHECK(element(screen, "detail-versions-title")->text.find("2160p · Dolby Vision · Remux") !=
+          std::string::npos);
+    CHECK(element(screen, "detail-versions-title")->text.find("Back for groups") !=
+          std::string::npos);
+    CHECK(element(screen, ui::VersionPicker::rowIdFor("ether:av:dv2")) != nullptr);
+
+    // Long press INSIDE the group opens VersionOptions (Resume / Play from beginning).
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:av:dv2"));
+    const auto opts = press(screen, RemoteKey::LongPress);
+    CHECK(opts.kind == DetailScreen::Result::Kind::VersionOptions);
+    CHECK(opts.versionId == "ether:av:dv2");
+    CHECK(opts.checkpointNs == std::optional<std::int64_t>(kPosNs));
+
+    // Back inside the group returns to the grouped category view focusing the DV Remux group row.
+    CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == dvGroupRow);
+}
