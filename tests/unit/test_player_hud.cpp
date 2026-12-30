@@ -1070,3 +1070,48 @@ TEST_CASE("PlayerHud: Next Episode pill appears when nextEpisodeLabel is set and
     focusControl(hud, "player-hud-next-ep");
     CHECK(press(hud, RemoteKey::Enter).kind == Kind::NextEpisode);
 }
+
+TEST_CASE("PlayerHud: focused seek bar thickens in place without solid-white lift or horizontal stretch") {
+    PlayerHud hud(playing("Avatar", 590 * kSecond, 9720 * kSecond), kStart);
+    focusControl(hud, "player-hud-track");
+    REQUIRE(hud.focusedId() == "player-hud-track");
+
+    const ui::FocusPose p = hud.pose("player-hud-track", frameAt(400));
+    CHECK(p.scale == doctest::Approx(1.0f));
+    CHECK(p.liftPx == doctest::Approx(0.0f));
+
+    const ui::Element* track = element(hud, "player-hud-track");
+    const ui::Element* playhead = element(hud, "player-hud-playhead");
+    REQUIRE(track != nullptr);
+    REQUIRE(playhead != nullptr);
+
+    ui::FramePainter painter;
+    painter.beginFrame();
+    ui::PoseSource poseFn = [&hud](std::string_view id) {
+        return hud.pose(id, frameAt(400));
+    };
+    ui::PaintContext ctx;
+    ctx.focusedId = "player-hud-track";
+    ctx.pose = &poseFn;
+    painter.append(hud.root(), ctx);
+    const ui::UiFrame frame = painter.finish();
+
+    bool foundTrackRect = false;
+    bool foundPlayheadRect = false;
+    for (const ui::PaintRect& r : frame.rectangles) {
+        if (r.rect.x == track->rect.x && r.rect.w == track->rect.w &&
+            r.rect.h == track->rect.h + 4) {
+            foundTrackRect = true;
+            // Must stay translucent so the solid-white elapsed progress bar stays visible.
+            CHECK(r.alpha < 180);
+            CHECK(r.rect.y == track->rect.y - 2);
+        }
+        if (r.rect.w == playhead->rect.w + 8 && r.rect.h == playhead->rect.h + 8) {
+            foundPlayheadRect = true;
+            CHECK(r.rect.x == playhead->rect.x - 4);
+            CHECK(r.rect.y == playhead->rect.y - 4);
+        }
+    }
+    CHECK(foundTrackRect);
+    CHECK(foundPlayheadRect);
+}

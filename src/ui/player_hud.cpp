@@ -215,6 +215,10 @@ FocusPose PlayerHud::pose(std::string_view id, FrameTime now) const {
     // While a sheet/menu/options layer is on top, the chrome underneath keeps
     // no lifted focus pose: exactly one visible focus indicator remains.
     if (hasTopLayer()) return FocusPose{};
+    // The full-width scrub rail never lifts or stretches horizontally past the
+    // timecode margins; ShellPainter thickens the rail and enlarges the
+    // playhead knob in place when focused.
+    if (id == kTrackId) return FocusPose{};
     return animator_.pose(id, now);
 }
 
@@ -475,7 +479,8 @@ void PlayerHud::build() {
                 tick.focusable = false;
                 tick.style.width = AxisSize{2};
                 tick.style.height = AxisSize{kTrackBarHeight};
-                tick.style.background = theme::kTextPrimary;
+                tick.style.background = Rgb{18, 20, 26};
+                tick.style.opacity = 150;
                 track.children.push_back(std::move(tick));
                 tickIds_.push_back(std::move(id));
             }

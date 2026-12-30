@@ -613,6 +613,29 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         isFocused = posed.focused;
         box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
+        // Full-width scrub bar: keep translucent rail contrast on focus instead
+        // of flooding the entire 1744px bar solid white, and thicken in place.
+        if (e.id == "player-hud-track") {
+            if (posed.focused) {
+                box.y -= 2;
+                box.h += 4;
+            }
+            PaintRect cmd;
+            cmd.rect = box;
+            cmd.color = e.style.background.value_or(Rgb{255, 255, 255});
+            cmd.alpha = posed.focused ? 112 : e.style.opacity;
+            cmd.radius = box.h / 2;
+            if (posed.focused) {
+                cmd.shadowSize = 10.0f;
+                cmd.shadowAlpha = 90;
+                cmd.shadowOffsetY = 2.0f;
+                cmd.borderColor = Rgb{255, 255, 255};
+                cmd.borderAlpha = 88;
+                cmd.borderWidth = 1.0f;
+            }
+            rectangles_.push_back(std::move(cmd));
+            background = cmd.color;
+        } else {
         const bool tab = kind == Decoration::Tab;
         const bool circle = kind == Decoration::Circle;
         const bool capsule = tab || kind == Decoration::Action || circle;
@@ -669,7 +692,21 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             }
             rectangles_.push_back(std::move(cmd));
         }
+        }
     } else if (e.style.background && kind != Decoration::Navigation) {
+        const bool trackFocused = context.focusedId == "player-hud-track";
+        if (trackFocused) {
+            if (e.id == "player-hud-progress" || e.id == "player-hud-scrub-marker" ||
+                e.id.rfind("player-hud-chapter-tick-", 0) == 0) {
+                box.y -= 2;
+                box.h += 4;
+            } else if (e.id == "player-hud-playhead") {
+                box.x -= 4;
+                box.y -= 4;
+                box.w += 8;
+                box.h += 8;
+            }
+        }
         const Rect fill = intersect(box, clip);
         if (fill.w <= 0 || fill.h <= 0) return;
         const bool isPanel = kind == Decoration::Panel || kind == Decoration::Glass;
@@ -677,8 +714,15 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         cmd.rect = fill;
         cmd.color = *e.style.background;
         cmd.alpha = e.style.opacity;
-        cmd.radius = e.style.radius >= 0 ? e.style.radius
-                     : (kind == Decoration::Panel ? 26 : (kind == Decoration::Glass ? 20 : 0));
+        cmd.radius = (trackFocused && (e.id == "player-hud-progress" || e.id == "player-hud-playhead"))
+                         ? fill.h / 2
+                         : (e.style.radius >= 0 ? e.style.radius
+                            : (kind == Decoration::Panel ? 26 : (kind == Decoration::Glass ? 20 : 0)));
+        if (e.id == "player-hud-playhead") {
+            cmd.shadowSize = trackFocused ? 14.0f : 8.0f;
+            cmd.shadowAlpha = trackFocused ? 185 : 120;
+            cmd.shadowOffsetY = trackFocused ? 3.0f : 2.0f;
+        }
         if (e.style.gradient != GradientDir::None && e.style.background2) {
             cmd.color2 = *e.style.background2;
             cmd.alpha2 = e.style.opacity2;
