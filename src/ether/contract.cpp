@@ -736,6 +736,7 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
             out.played = optBool(r, *data, "played");
             out.inProgress = optBool(r, *data, "is_in_progress");
             out.positionSeconds = optDouble(r, *data, "position_seconds");
+            out.lastFileId = optString(r, *data, "last_file_id");
         }
         const json* versions = member(r, doc, "versions");
         if (versions != nullptr) {

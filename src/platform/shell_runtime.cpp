@@ -2490,6 +2490,32 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     out.model.versions.push_back(std::move(liveRow));
                     out.etherFileIds.push_back({});
                 }
+                auto matchFileId = [&](const std::string& targetFileId) -> bool {
+                    if (targetFileId.empty()) return false;
+                    for (std::size_t i = 0; i < out.etherFileIds.size(); ++i) {
+                        if (out.etherFileIds[i] != targetFileId) continue;
+                        if (out.model.versions[i].row.available) {
+                            out.model.preferredVersionId = out.model.versions[i].row.id;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                auto applyDetailResumeFallback = [&]() {
+                    if (detail->inProgress && !detail->played && detail->positionSeconds > 0) {
+                        const std::int64_t posNs =
+                            static_cast<std::int64_t>(detail->positionSeconds * 1e9);
+                        out.model.resumeLabel =
+                            std::string(ui::strings::kResumeFromPrefix) + timestampLabel(posNs);
+                        out.model.resumePositionNs = posNs;
+                        out.model.checkpointNs = posNs;
+                        if (detail->runtimeMinutes > 0) {
+                            const double durSec = static_cast<double>(detail->runtimeMinutes) * 60.0;
+                            out.model.progressFraction = static_cast<float>(
+                                std::clamp(detail->positionSeconds / durSec, 0.0, 1.0));
+                        }
+                    }
+                };
                 if (pin.has_value() && pin->pinned()) {
                     // Prefer the exact pinned edition for Resume/Retry so a
                     // reranked offer list cannot substitute another release.
@@ -2503,16 +2529,11 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                             break;
                         }
                     }
-                    if (!matched) {
-                        for (std::size_t i = 0; i < out.etherFileIds.size(); ++i) {
-                            if (out.etherFileIds[i] != pin->fileId) continue;
-                            if (out.model.versions[i].row.available) {
-                                out.model.preferredVersionId = out.model.versions[i].row.id;
-                                matched = true;
-                                break;
-                            }
-                        }
-                    }
+                    if (!matched) matched = matchFileId(pin->fileId);
+                    // When an offer's numeric file_id rotates, Ether still matches
+                    // the exact previously played release by SHA-256 digest and
+                    // reports it in user_data.last_file_id.
+                    if (!matched) matched = matchFileId(detail->lastFileId);
                     if (!matched) {
                         // The pinned edition is no longer offered exactly: fail
                         // closed to the versions list, never substitute another.
@@ -2521,21 +2542,52 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                         out.model.resumePositionNs = 0;
                         out.model.checkpointNs.reset();
                         out.model.progressFraction.reset();
-                    } else if (library_) {
-                        if (const media::LibraryEntry* entry = library_->find(pin->identityKey())) {
-                            if (!entry->watched && entry->positionNs > 0) {
-                                out.model.resumeLabel =
-                                    std::string(ui::strings::kResumeFromPrefix) +
-                                    timestampLabel(entry->positionNs);
-                                out.model.resumePositionNs = entry->positionNs;
-                                out.model.checkpointNs = entry->positionNs;
-                                if (entry->durationNs > 0)
-                                    out.model.progressFraction =
-                                        static_cast<float>(entry->positionNs) /
-                                        static_cast<float>(entry->durationNs);
+                    } else {
+                        bool haveResume = false;
+                        if (library_) {
+                            if (const media::LibraryEntry* entry =
+                                    library_->find(pin->identityKey())) {
+                                if (!entry->watched && entry->positionNs > 0) {
+                                    out.model.resumeLabel =
+                                        std::string(ui::strings::kResumeFromPrefix) +
+                                        timestampLabel(entry->positionNs);
+                                    out.model.resumePositionNs = entry->positionNs;
+                                    out.model.checkpointNs = entry->positionNs;
+                                    if (entry->durationNs > 0)
+                                        out.model.progressFraction =
+                                            static_cast<float>(entry->positionNs) /
+                                            static_cast<float>(entry->durationNs);
+                                    haveResume = true;
+                                }
                             }
                         }
+                        if (!haveResume) applyDetailResumeFallback();
                     }
+                } else if (matchFileId(detail->lastFileId)) {
+                    // Server recognized the last-played release even without a
+                    // local pin (e.g. rotated offer ID or played on another device).
+                    bool haveResume = false;
+                    if (library_) {
+                        const std::string prefix =
+                            "ether-direct|" + scopeKey + "|" + itemId + "|";
+                        for (const media::LibraryEntry& entry : library_->entries()) {
+                            if (entry.id.rfind(prefix, 0) != 0 || entry.watched ||
+                                entry.positionNs <= 0)
+                                continue;
+                            out.model.resumeLabel =
+                                std::string(ui::strings::kResumeFromPrefix) +
+                                timestampLabel(entry.positionNs);
+                            out.model.resumePositionNs = entry.positionNs;
+                            out.model.checkpointNs = entry.positionNs;
+                            if (entry.durationNs > 0)
+                                out.model.progressFraction =
+                                    static_cast<float>(entry.positionNs) /
+                                    static_cast<float>(entry.durationNs);
+                            haveResume = true;
+                            break;
+                        }
+                    }
+                    if (!haveResume) applyDetailResumeFallback();
                 } else if (library_ && !pin.has_value()) {
                     // Progress for an Ether direct-play identity whose pinned
                     // selector is missing/expired: catalogue versions only, no

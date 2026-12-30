@@ -191,6 +191,7 @@ struct ItemDetail {
     bool played = false;
     bool inProgress = false;
     double positionSeconds = 0;
+    std::string lastFileId;
 };
 
 struct StreamEndpoint {
