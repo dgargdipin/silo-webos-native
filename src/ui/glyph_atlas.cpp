@@ -197,6 +197,8 @@ const GlyphCell* GlyphAtlas::insert(const GlyphKey& key, int w, int h, int beari
     return &entry.cell;
 }
 
+void GlyphAtlas::reserveFullSheet() { growSheet(kSheetWidth); }
+
 void GlyphAtlas::clear() {
     tinyCells_.clear();
     smallCells_.clear();

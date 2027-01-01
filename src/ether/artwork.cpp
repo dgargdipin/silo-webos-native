@@ -11,6 +11,9 @@
 #include <sstream>
 #include <utility>
 #include <vector>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 namespace ether {
 namespace {
@@ -389,6 +392,11 @@ void Artwork::pruneDiskIfNeeded() {
 }
 
 void Artwork::run() {
+#ifdef __linux__
+    // Background JPEG decode & TLS fetches must never preempt the 60 Hz UI
+    // thread or webOS Wayland compositor on a 4-core TV SoC.
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     for (;;) {
         Job job;
         uint64_t generation = 0;

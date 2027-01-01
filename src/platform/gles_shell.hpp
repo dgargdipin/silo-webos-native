@@ -30,8 +30,17 @@ private:
         std::weak_ptr<const ui::Image> owner;
         unsigned name;
     };
+    struct PendingUpload {
+        std::weak_ptr<const ui::Image> owner;
+        unsigned name = 0;
+        int nextRow = 0;
+        int width = 0;
+        int height = 0;
+        bool hasRgba = false;
+    };
     unsigned texture(const std::shared_ptr<const ui::Image>& image, int& uploadsLeft);
     std::vector<Texture> textures_;
+    std::vector<PendingUpload> pendingUploads_;
     std::vector<std::array<float, 25>> vertices_;
     // Lean Cover vertex (14 floats): pos(2), local(4), tex(2), shape(4), rgb(2? -> 3+1):
     // pos(2), color(4), local(4), shape(4) [r, hasTex, focusAmt, borderAlpha], tex(2) = 16 floats.

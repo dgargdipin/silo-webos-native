@@ -29,7 +29,7 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
 //   - Bounded 48 MiB / 192-entry RAM LRU cache for instant scroll-back
 class Artwork {
 public:
-    static constexpr std::size_t kWorkerCount = 6;
+    static constexpr std::size_t kWorkerCount = 3;
 
     Artwork();
     ~Artwork();

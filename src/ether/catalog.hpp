@@ -170,7 +170,10 @@ public:
     CatalogueScope scope() const;
     CatalogueStatus status() const;
     std::optional<HomePage> cachedHome() const;
+    std::shared_ptr<const HomePage> cachedHomeShared() const;
     std::optional<ItemDetail> cachedDetail(const std::string& contentId) const;
+    std::shared_ptr<const ItemDetail> cachedDetailShared(const std::string& contentId) const;
+    bool hasCachedDetail(const std::string& contentId) const;
     std::optional<std::vector<SeriesChild>> cachedSeasons(const std::string& seriesId) const;
     std::optional<std::vector<SeriesChild>> cachedEpisodes(const std::string& seriesId,
                                                            int seasonNumber) const;

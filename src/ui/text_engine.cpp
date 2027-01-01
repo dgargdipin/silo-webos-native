@@ -194,26 +194,47 @@ bool TextEngine::setFontFamilyInSearchPath(const std::vector<std::string>& searc
         }
     }
     resetCache();
-    // Prewarm the main UI sizes/weights once at startup so browsing Home &
-    // Detail triggers zero mid-navigation glyph rasterizations or atlas uploads.
-    // All <=32px sizes land in the 1,792-slot tiny zone; headings/titles share
-    // the 320-slot medium zone — zero evictions and zero hitching.
+    // Prewarm the main UI sizes/weights once at startup so browsing Home,
+    // Search & Detail triggers zero mid-navigation glyph rasterizations or
+    // atlas growth uploads. All <=32px sizes land in the 1,792-slot tiny zone;
+    // headings/titles share the 320-slot medium + 64-slot large zones.
     static constexpr std::string_view kFastAscii =
         " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
         "abcdefghijklmnopqrstuvwxyz\xC2\xB7\xE2\x80\x93\xE2\x80\xA6";
+    static constexpr std::string_view kCompactTitle =
+        " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:.-'&";
+    static constexpr std::string_view kUpperBadges = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.+:-";
+    prewarmWeightSize(kUpperBadges, 13, FontWeight::Bold);
     prewarmWeightSize(kFastAscii, 14, FontWeight::Regular);
     prewarmWeightSize(kFastAscii, 16, FontWeight::Bold);
     prewarmWeightSize(kFastAscii, 17, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 17, FontWeight::Medium);
+    prewarmWeightSize(kFastAscii, 18, FontWeight::Medium);
+    prewarmWeightSize(kFastAscii, 18, FontWeight::SemiBold);
+    prewarmWeightSize(kFastAscii, 19, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 19, FontWeight::SemiBold);
     prewarmWeightSize(kFastAscii, 20, FontWeight::Regular);
     prewarmWeightSize(kFastAscii, 20, FontWeight::Medium);
     prewarmWeightSize(kFastAscii, 20, FontWeight::SemiBold);
     prewarmWeightSize(kFastAscii, 21, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 21, FontWeight::Medium);
     prewarmWeightSize(kFastAscii, 21, FontWeight::SemiBold);
+    prewarmWeightSize(kFastAscii, 22, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 22, FontWeight::Medium);
+    prewarmWeightSize(kFastAscii, 22, FontWeight::SemiBold);
+    prewarmWeightSize("HomeLibrariesCollectionsSourcesEther ", 23, FontWeight::SemiBold);
     prewarmWeightSize(kFastAscii, 24, FontWeight::SemiBold);
-    prewarmWeightSize(kFastAscii, 26, FontWeight::Bold);
-    prewarmWeightSize(kFastAscii, 28, FontWeight::Bold);
-    prewarmWeightSize(kFastAscii, 48, FontWeight::ExtraBold);
-    prewarmWeightSize(kFastAscii, 54, FontWeight::ExtraBold);
+    prewarmWeightSize(kCompactTitle, 24, FontWeight::Bold);
+    prewarmWeightSize(kCompactTitle, 25, FontWeight::Medium);
+    prewarmWeightSize(kCompactTitle, 26, FontWeight::Bold);
+    prewarmWeightSize(kCompactTitle, 28, FontWeight::Bold);
+    prewarmWeightSize("SILO", 28, FontWeight::ExtraBold);
+    prewarmWeightSize(kCompactTitle, 48, FontWeight::ExtraBold);
+    prewarmWeightSize("Search", 52, FontWeight::ExtraBold);
+    prewarmWeightSize(kCompactTitle, 54, FontWeight::ExtraBold);
+    prewarmWeightSize(kCompactTitle, 62, FontWeight::ExtraBold);
+    prewarmWeightSize(kCompactTitle, 84, FontWeight::ExtraBold);
+    atlas_.reserveFullSheet();
     error_.clear();
     return true;
 }

@@ -443,6 +443,8 @@ private:
     void startEtherDeviceAuth(const ether::EtherSettings& settings, ui::FrameTime now);
     void resetEtherDeviceAuth();
     std::uint64_t lastCatalogueRevision_ = 0;
+    bool homeDirty_ = false;
+    bool searchDirty_ = false;
     // Root-only Skyline top bar state (P0-1). Focus lives either in the bar or
     // in the root's content; the screen retains its content bookmark.
     bool topBarFocused_ = false;

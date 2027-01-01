@@ -539,6 +539,7 @@ std::shared_ptr<const ui::Image> frostMap(const ui::Image* art) {
 
 GlesShellPainter::~GlesShellPainter() {
     for (auto& t : textures_) glDeleteTextures(1, &t.name);
+    for (auto& p : pendingUploads_) glDeleteTextures(1, &p.name);
     if (vbo_) glDeleteBuffers(1, &vbo_);
     if (program_) glDeleteProgram(program_);
     if (heroProgram_) glDeleteProgram(heroProgram_);
@@ -605,10 +606,60 @@ unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image
     const bool hasRgba = image->rgba.size() == pixels * 4;
     const bool hasRgb = !hasRgba && image->rgb.size() == pixels * 3;
     if (!hasRgba && !hasRgb) return 0;
-    // Budget large hero uploads (cost 2) vs small poster uploads (cost 1) so no
-    // single frame ever stalls uploading multiple megabytes of textures.
-    const int cost = pixels > 400'000 ? 2 : 1;
-    uploadsLeft = std::max(0, uploadsLeft - cost);
+    // Large hero backdrops (>400k pixels) upload in bounded 256-row stripes
+    // via glTexSubImage2D across 2-3 frames (~1.2 MB/frame ≈ 1.5 ms on Mali)
+    // so no single frame ever stalls on a synchronous multi-MB texture upload.
+    if (pixels > 400'000) {
+        constexpr int kStripeRows = 256;
+        uploadsLeft = std::max(0, uploadsLeft - 1);
+        auto it = std::find_if(pendingUploads_.begin(), pendingUploads_.end(),
+                               [&](const PendingUpload& p) { return p.owner.lock() == image; });
+        if (it == pendingUploads_.end()) {
+            unsigned name = 0;
+            glGenTextures(1, &name);
+            if (!name) return 0;
+            glBindTexture(GL_TEXTURE_2D, name);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            const GLenum fmt = hasRgba ? GL_RGBA : GL_RGB;
+            glPixelStorei(GL_UNPACK_ALIGNMENT, hasRgba ? 4 : 1);
+            glTexImage2D(GL_TEXTURE_2D, 0, fmt, image->width, image->height, 0, fmt,
+                         GL_UNSIGNED_BYTE, nullptr);
+            if (glGetError() != GL_NO_ERROR) {
+                glDeleteTextures(1, &name);
+                return 0;
+            }
+            pendingUploads_.push_back({image, name, 0, image->width, image->height, hasRgba});
+            it = std::prev(pendingUploads_.end());
+        }
+        const int y0 = it->nextRow;
+        const int rows = std::min(kStripeRows, it->height - y0);
+        if (rows > 0) {
+            glBindTexture(GL_TEXTURE_2D, it->name);
+            const GLenum fmt = it->hasRgba ? GL_RGBA : GL_RGB;
+            const size_t stride = size_t(it->width) * (it->hasRgba ? 4u : 3u);
+            const uint8_t* src = (it->hasRgba ? image->rgba.data() : image->rgb.data()) +
+                                 size_t(y0) * stride;
+            glPixelStorei(GL_UNPACK_ALIGNMENT, it->hasRgba ? 4 : 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, it->width, rows, fmt, GL_UNSIGNED_BYTE, src);
+            if (glGetError() != GL_NO_ERROR) {
+                glDeleteTextures(1, &it->name);
+                pendingUploads_.erase(it);
+                return 0;
+            }
+            it->nextRow = y0 + rows;
+        }
+        if (it->nextRow >= it->height) {
+            const unsigned ready = it->name;
+            textures_.push_back({image, ready});
+            pendingUploads_.erase(it);
+            return ready;
+        }
+        return 0; // still streaming stripes; caller holds current hero seamlessly
+    }
+    uploadsLeft = std::max(0, uploadsLeft - 1);
     unsigned name = 0;
     glGenTextures(1, &name);
     if (!name) return 0;
@@ -639,6 +690,11 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     std::erase_if(textures_, [](const Texture& t) {
         if (!t.owner.expired()) return false;
         glDeleteTextures(1, &t.name);
+        return true;
+    });
+    std::erase_if(pendingUploads_, [](const PendingUpload& p) {
+        if (!p.owner.expired()) return false;
+        glDeleteTextures(1, &p.name);
         return true;
     });
     glDisable(GL_SCISSOR_TEST);
@@ -815,12 +871,21 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             flushCovers();
             const auto now = std::chrono::steady_clock::now();
             constexpr float kHeroFadeMs = 300.0f;
-            // Hold the current hero backdrop seamlessly while the next card's
-            // backdrop is decoding/fetching so focus moves never flash dark.
+            // Stream large hero textures across 2-3 frames via striped
+            // glTexSubImage2D before switching currHeroImage_ so neither upload
+            // latency nor decode latency ever flashes dark or drops a frame.
+            unsigned incomingTex = 0;
+            bool incomingStreaming = false;
+            if (r.image && r.image != currHeroImage_) {
+                glActiveTexture(GL_TEXTURE0);
+                incomingTex = texture(r.image, uploadsLeft);
+                if (incomingTex == 0) incomingStreaming = true;
+            }
+            const bool holdCurrent =
+                hasHeroState_ && currHeroImage_ && (r.artworkPending || incomingStreaming);
             const std::shared_ptr<const ui::Image>& targetImage =
-                (r.artworkPending && hasHeroState_ && currHeroImage_) ? currHeroImage_ : r.image;
-            const ui::Rgb targetColor =
-                (r.artworkPending && hasHeroState_ && currHeroImage_) ? currHeroColor_ : r.color;
+                holdCurrent ? currHeroImage_ : r.image;
+            const ui::Rgb targetColor = holdCurrent ? currHeroColor_ : r.color;
             const bool heroChanged = !hasHeroState_ || targetImage != currHeroImage_ ||
                                      (!targetImage && !(targetColor == currHeroColor_));
             if (heroChanged) {
@@ -871,7 +936,9 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             glActiveTexture(GL_TEXTURE0);
             bindProg(ActiveProg::Surface);
             glUniform4f(glassUniform_, 1.f / width, 1.f / height, fadeAlpha, targetImage ? 1.f : 0.f);
-            const unsigned tex = texture(targetImage, uploadsLeft);
+            const unsigned tex =
+                (incomingTex && targetImage == r.image) ? incomingTex
+                                                        : texture(targetImage, uploadsLeft);
             glBindTexture(GL_TEXTURE_2D, tex);
             const float aspect = tex ? rw * float(targetImage->height) / (h * targetImage->width) : 1.0f;
             const float currAx = std::min(aspect, 1.0f);

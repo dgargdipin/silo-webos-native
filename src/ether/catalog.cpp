@@ -6,6 +6,9 @@
 #include <memory>
 #include <sstream>
 #include <utility>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
@@ -220,27 +223,42 @@ CatalogueStatus CatalogueService::status() const {
 }
 
 std::optional<HomePage> CatalogueService::cachedHome() const {
+    if (auto shared = cachedHomeShared()) return *shared;
+    return std::nullopt;
+}
+
+std::shared_ptr<const HomePage> CatalogueService::cachedHomeShared() const {
     std::shared_ptr<const ScopeCache> cache;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = caches_.find(scope_.key());
         if (it != caches_.end()) cache = it->second;
     }
-    if (!cache || !cache->haveHome) return std::nullopt;
-    return cache->home; // copied outside the lock
+    if (!cache || !cache->haveHome) return nullptr;
+    return std::shared_ptr<const HomePage>(cache, &cache->home);
 }
 
 std::optional<ItemDetail> CatalogueService::cachedDetail(const std::string& contentId) const {
+    if (auto shared = cachedDetailShared(contentId)) return *shared;
+    return std::nullopt;
+}
+
+std::shared_ptr<const ItemDetail> CatalogueService::cachedDetailShared(
+    const std::string& contentId) const {
     std::shared_ptr<const ScopeCache> cache;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = caches_.find(scope_.key());
         if (it != caches_.end()) cache = it->second;
     }
-    if (!cache) return std::nullopt;
+    if (!cache) return nullptr;
     const auto it = cache->details.find(contentId);
-    if (it == cache->details.end()) return std::nullopt;
-    return it->second; // copied outside the lock
+    if (it == cache->details.end()) return nullptr;
+    return std::shared_ptr<const ItemDetail>(cache, &it->second);
+}
+
+bool CatalogueService::hasCachedDetail(const std::string& contentId) const {
+    return cachedDetailShared(contentId) != nullptr;
 }
 
 std::optional<std::vector<SeriesChild>> CatalogueService::cachedSeasons(
@@ -1082,6 +1100,10 @@ CatalogueResult CatalogueService::classify(const Request& request, const HttpRes
 }
 
 void CatalogueService::run() {
+#ifdef __linux__
+    // Yield CPU priority to the 60 Hz UI render thread and Wayland compositor.
+    setpriority(PRIO_PROCESS, 0, 10);
+#endif
     // Worker-local capability negotiation fence: one playback/capabilities
     // exchange per applied session generation/scope, never on the frame thread.
     uint64_t negotiatedGeneration = 0;

@@ -725,7 +725,7 @@ void ShellRuntime::setProbeSummary(ProbeSummary summary) {
 
 ui::HomeModel ShellRuntime::homeModel() const {
     ui::HomeModel model;
-    const auto page = catalogue_ ? catalogue_->cachedHome() : std::nullopt;
+    const auto page = catalogue_ ? catalogue_->cachedHomeShared() : nullptr;
     const auto scope = etherProfileScope();
     // Continue Watching: unfinished entries with an observed position, most
     // recent first (the library already orders by its last update). A watched
@@ -735,7 +735,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
     // top rail (enriched below with any fresher local checkpoint). That avoids
     // stacking a duplicate local Continue Watching rail above Ether's rail.
     // When Ether is not connected, local library checkpoints drive the rail.
-    const bool etherConnected = catalogue_ && page.has_value();
+    const bool etherConnected = catalogue_ && static_cast<bool>(page);
     if (library_ && !etherConnected) {
         for (const media::LibraryEntry& entry : library_->recent(library_->entries().size())) {
             if (entry.watched || entry.positionNs <= 0) continue;
@@ -904,6 +904,7 @@ ui::HomeModel ShellRuntime::homeModel() const {
 }
 
 void ShellRuntime::refreshHome(ui::FrameTime now) {
+    homeDirty_ = false;
     if (!homeScreen_) return;
     if (route_ == "libraries" || route_ == "collections") {
         refreshActiveShelf(now);
@@ -1436,7 +1437,7 @@ void ShellRuntime::maybeAutoLoadLiveVersions(const std::string& itemId) {
     if (!autoLiveVersions_ || !catalogue_ || itemId.empty()) return;
     if (catalogue_->liveVersionsLoaded(itemId) || etherLiveVersionsLoadingId_ == itemId) return;
     if (etherAutoLiveAttempted_.count(itemId) > 0) return;
-    const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId);
+    const std::shared_ptr<const ether::ItemDetail> detail = catalogue_->cachedDetailShared(itemId);
     if (!detail) return;
     if (detail->type != "movie" && detail->type != "episode") return;
     for (const ether::MediaVersion& v : detail->versions) {
@@ -1718,7 +1719,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             }
             items.push_back(std::move(item));
         };
-        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+        if (const auto home = catalogue_->cachedHomeShared()) {
             for (const ether::HomeSection& section : home->sections) {
                 for (const ether::TitleCard& card : section.items) {
                     if (card.contentId.empty() || seenEther.count(card.contentId) != 0) continue;
@@ -1726,8 +1727,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
                     int year = card.year;
                     std::string type = card.type;
                     std::string poster = card.posterUrl;
-                    if (const std::optional<ether::ItemDetail> detail =
-                            catalogue_->cachedDetail(card.contentId)) {
+                    if (const auto detail = catalogue_->cachedDetailShared(card.contentId)) {
                         if (!detail->title.empty()) title = detail->title;
                         if (detail->year > 0) year = detail->year;
                         if (!detail->type.empty()) type = detail->type;
@@ -1738,8 +1738,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             }
         }
         if (!etherDetailContentId_.empty()) {
-            if (const std::optional<ether::ItemDetail> detail =
-                    catalogue_->cachedDetail(etherDetailContentId_)) {
+            if (const auto detail = catalogue_->cachedDetailShared(etherDetailContentId_)) {
                 addEther(detail->contentId.empty() ? etherDetailContentId_ : detail->contentId,
                          detail->title, detail->year, detail->type);
             }
@@ -1781,6 +1780,7 @@ void ShellRuntime::syncEtherSearch() {
 }
 
 void ShellRuntime::refreshSearch() {
+    searchDirty_ = false;
     if (!searchScreen_) return;
     searchScreen_->refresh(searchItems(), std::chrono::steady_clock::now());
 }
@@ -2055,11 +2055,10 @@ std::string ShellRuntime::etherEntryTitle(const media::LibraryEntry& entry) cons
             pin != nullptr && !pin->title.empty() && !isOpaqueEtherLabel(pin->title))
             return pin->title;
         if (catalogue_) {
-            if (const std::optional<ether::ItemDetail> detail =
-                    catalogue_->cachedDetail(selector->itemId))
+            if (const auto detail = catalogue_->cachedDetailShared(selector->itemId))
                 if (!detail->title.empty() && !isOpaqueEtherLabel(detail->title))
                     return detail->title;
-            if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+            if (const auto home = catalogue_->cachedHomeShared()) {
                 for (const ether::HomeSection& section : home->sections)
                     for (const ether::TitleCard& card : section.items)
                         if (card.contentId == selector->itemId && !card.title.empty() &&
@@ -2094,7 +2093,7 @@ std::optional<std::int64_t> ShellRuntime::resolveEtherResumeNs(const std::string
         return static_cast<std::int64_t>(epIt->second.positionSeconds * 1'000'000'000.0);
     }
     if (catalogue_) {
-        if (const auto home = catalogue_->cachedHome()) {
+        if (const auto home = catalogue_->cachedHomeShared()) {
             for (const auto& section : home->sections) {
                 for (const auto& card : section.items) {
                     if ((card.contentId == itemId || card.playContentId == itemId) &&
@@ -2120,8 +2119,7 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
     const bool hasCheckpoint = entry && resumeOfferable(*entry);
 
     if (catalogue_ && catalogue_->directPlaySupported()) {
-        if (const std::optional<ether::ItemDetail> detail =
-                catalogue_->cachedDetail(selector.itemId)) {
+        if (const auto detail = catalogue_->cachedDetailShared(selector.itemId)) {
             if (!out.model.title.empty() && isOpaqueEtherLabel(out.model.title) &&
                 !detail->title.empty())
                 out.model.title = detail->title;
@@ -2299,7 +2297,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     const std::string& itemId) const {
     DetailBuild out;
     auto attachArtwork = [&](const std::string& contentId) {
-        if (const auto home = catalogue_->cachedHome()) {
+        if (const auto home = catalogue_->cachedHomeShared()) {
             for (const auto& section : home->sections)
                 for (const auto& card : section.items)
                     if (card.contentId == contentId) {
@@ -2384,7 +2382,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (!isCatalogueItem(itemId)) return std::nullopt; // neither store knows this item
             out.model.itemId = itemId;
             attachArtwork(itemId);
-            if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+            if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
                 out.model.title = detail->title;
                 if (out.model.overview.empty()) out.model.overview = detail->overview;
                 std::string meta;
@@ -2419,7 +2417,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     out.model.backdropUrl = !ep.stillUrl.empty() ? ep.stillUrl : ep.posterUrl;
             }
             if (out.model.title.empty()) {
-                if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+                if (const auto home = catalogue_->cachedHomeShared()) {
                     for (const ether::HomeSection& section : home->sections) {
                         for (const ether::TitleCard& card : section.items) {
                             if (card.contentId != itemId) continue;
@@ -2503,7 +2501,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         // grants supported, concrete explicit offers become playable; legacy or
         // unknown capabilities stay catalogue-only (never fake Play, never
         // probe playback/start).
-        if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+        if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
             const bool isSeries = detail->type == "series" || detail->type == "show";
             if (isSeries) {
                 // Apple TV-style Series show page: horizontal season pill bar +
@@ -2923,8 +2921,8 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
     if (library_ && library_->find(itemId) != nullptr) return false;
     for (const media::MediaSource& source : sourcesModel_.sources())
         if (source.uri == itemId) return false;
-    if (catalogue_->cachedDetail(itemId).has_value()) return true;
-    if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+    if (catalogue_->hasCachedDetail(itemId)) return true;
+    if (const auto home = catalogue_->cachedHomeShared()) {
         for (const ether::HomeSection& section : home->sections)
             for (const ether::TitleCard& card : section.items)
                 if (card.contentId == itemId) return true;
@@ -2960,7 +2958,7 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
         etherGrantStatus_.clear();
         etherGrantReasonCode_.clear();
         etherDetailContentId_ = etherRoute ? etherRoute->itemId : itemId;
-        if (catalogue_->cachedDetail(etherDetailContentId_).has_value()) {
+        if (catalogue_->hasCachedDetail(etherDetailContentId_)) {
             etherDetailState_ = ether::CatalogueState::Loaded;
             etherDetailReasonCode_ = "loaded";
             etherDetailReason_.clear();
@@ -2983,7 +2981,7 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
-    if (etherDetail && !catalogue_->cachedDetail(etherDetailContentId_).has_value()) {
+    if (etherDetail && !catalogue_->hasCachedDetail(etherDetailContentId_)) {
         etherDetailRequestId_ = catalogue_->requestDetail(etherDetailContentId_);
         if (etherDetailRequestId_ == 0) {
             const ether::CatalogueStatus status = catalogue_->status();
@@ -3117,8 +3115,19 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
         changed = true;
     }
     if (changed) {
-        refreshHome(now);
-        refreshSearch();
+        // Avoid rebuilding off-screen Home (280+ cards) or Search (280+ items)
+        // on Detail/Seasons/Episodes/LiveVersions updates: mark them dirty and
+        // refresh lazily when returning to those routes.
+        if (isShelfRootRoute()) {
+            refreshHome(now);
+        } else {
+            homeDirty_ = true;
+        }
+        if (route_ == "search") {
+            refreshSearch();
+        } else {
+            searchDirty_ = true;
+        }
         if (route_ == "detail" && detailScreen_ && !etherDetailContentId_.empty())
             refreshDetail(now);
     }
@@ -3574,9 +3583,7 @@ bool ShellRuntime::requestEtherExactBinding(const media::DirectPlayBinding& prio
     pending.title = prior.displayTitle;
     pending.versionLabel = prior.versionLabel;
     if (pending.title.empty()) {
-        if (const std::optional<ether::ItemDetail> detail =
-                catalogue_->cachedDetail(prior.itemId);
-            detail.has_value())
+        if (const auto detail = catalogue_->cachedDetailShared(prior.itemId))
             pending.title = detail->title;
     }
     if (pending.versionLabel.empty()) {
@@ -3649,9 +3656,7 @@ bool ShellRuntime::requestEtherGrantRenewal(const media::DirectPlayBinding& bind
     pending.attempt = attempt;
     pending.oldGeneration = oldGeneration;
     pending.base = current;
-    if (const std::optional<ether::ItemDetail> detail =
-            catalogue_->cachedDetail(current.itemId);
-        detail.has_value()) {
+    if (const auto detail = catalogue_->cachedDetailShared(current.itemId)) {
         pending.title = detail->title;
     }
     for (std::size_t i = 0; i < detailVersions_.size() && i < detailEtherFileIds_.size(); ++i) {
@@ -4524,7 +4529,7 @@ std::string ShellRuntime::etherSeriesIdForItem(const std::string& itemId) const 
     if (const auto it = etherEpisodeSeriesId_.find(itemId); it != etherEpisodeSeriesId_.end())
         return it->second;
     if (catalogue_) {
-        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+        if (const auto home = catalogue_->cachedHomeShared()) {
             for (const ether::HomeSection& section : home->sections) {
                 for (const ether::TitleCard& card : section.items) {
                     if ((card.contentId == itemId || card.playContentId == itemId) &&
@@ -4557,7 +4562,7 @@ std::string ShellRuntime::etherDisplayTitleForItem(const std::string& itemId) co
         return !series.empty() ? series : sub;
     };
     if (catalogue_) {
-        if (const std::optional<ether::HomePage> home = catalogue_->cachedHome()) {
+        if (const auto home = catalogue_->cachedHomeShared()) {
             for (const ether::HomeSection& section : home->sections) {
                 for (const ether::TitleCard& card : section.items) {
                     if (card.contentId != itemId && card.playContentId != itemId) continue;
@@ -4580,15 +4585,14 @@ std::string ShellRuntime::etherDisplayTitleForItem(const std::string& itemId) co
         std::string seriesTitle;
         const std::string seriesId = etherSeriesIdForItem(itemId);
         if (catalogue_ && !seriesId.empty()) {
-            if (const std::optional<ether::ItemDetail> sDetail =
-                    catalogue_->cachedDetail(seriesId)) {
+            if (const auto sDetail = catalogue_->cachedDetailShared(seriesId)) {
                 seriesTitle = sDetail->title;
             }
         }
         return formatEpisode(seriesTitle, ep.seasonNumber, ep.episodeNumber, ep.title);
     }
     if (catalogue_) {
-        if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
+        if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
             if (!detail->title.empty()) {
                 return detail->year > 0
                            ? (detail->title + " (" + std::to_string(detail->year) + ")")
@@ -4796,6 +4800,9 @@ void ShellRuntime::enterRoute(std::string route) {
     if (route_ != "home" && route_ != "libraries" && route_ != "collections" &&
         route_ != "sources") {
         topBarFocused_ = false;
+    }
+    if (isShelfRootRoute() && homeDirty_) {
+        refreshHome(std::chrono::steady_clock::now());
     }
     chromeValid_ = false;
     ++routeGeneration_; // queued work for the old screen must not run here
@@ -5184,7 +5191,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                                     }
                                 }
                                 if (!localResumeNs && catalogue_) {
-                                    if (const auto home = catalogue_->cachedHome()) {
+                                    if (const auto home = catalogue_->cachedHomeShared()) {
                                         for (const auto& sec : home->sections) {
                                             for (const auto& card : sec.items) {
                                                 if ((card.contentId == cid ||

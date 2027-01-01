@@ -116,6 +116,10 @@ public:
     // draws it directly, so an oversized glyph is never silently clipped.
     const GlyphCell* insert(const GlyphKey& key, int w, int h, int bearingX, int bearingY,
                             int advance, const std::uint8_t* pixels, int pitch);
+    // Pre-allocates the full 2048x2048 sheet once at startup so subsequent
+    // glyph inserts always use incremental glTexSubImage2D instead of growing
+    // and re-uploading the entire sheet mid-navigation.
+    void reserveFullSheet();
     void clear();
 
 private:
