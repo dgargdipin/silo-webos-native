@@ -2995,7 +2995,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
         !ownsSurface && shell_->focusedId() != lastSnapshotShellFocus_;
     const bool focusDue =
         focusChanged && (snapshotThrottleMs_ <= 0 || lastSnapshotMs_ < 0 ||
-                         nowMs - lastSnapshotMs_ >= 80);
+                         nowMs - lastSnapshotMs_ >= 200);
     if (snapshotThrottleMs_ <= 0 || structuralChange || focusDue || lastSnapshotMs_ < 0 ||
         nowMs - lastSnapshotMs_ >= snapshotThrottleMs_) {
         refreshSnapshot();

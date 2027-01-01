@@ -4314,21 +4314,30 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
                 g.dest.y + g.dest.h <= tt.src.y + tt.src.h) {
                 const float cx = tt.src.x + tt.src.w * 0.5f;
                 const float cy = tt.src.y + tt.src.h * 0.5f;
-                const int gx = static_cast<int>(std::lround(cx + (g.dest.x - cx) * tt.scale + fdx));
-                const int gy = static_cast<int>(std::lround(cy + (g.dest.y - cy) * tt.scale + fdy - tt.liftPx));
+                const float fgx = cx + (float(g.dest.x) - cx) * tt.scale + fdx;
+                const float fgy = cy + (float(g.dest.y) - cy) * tt.scale + fdy - tt.liftPx;
+                const int gx = static_cast<int>(std::lround(fgx));
+                const int gy = static_cast<int>(std::lround(fgy));
                 const int ox = gx - g.dest.x;
                 const int oy = gy - g.dest.y;
                 g.dest.x += ox;
                 g.dest.y += oy;
                 g.clip.x += ox;
                 g.clip.y += oy;
+                g.offsetX += fgx - float(gx);
+                g.offsetY += fgy - float(gy);
                 insideTile = true;
                 break;
             }
         }
         if (!insideTile) {
+            const bool inRail = g.dest.y >= rail.rect.y;
+            const bool inStrip =
+                inRail && g.dest.y >= strip.rect.y && g.dest.y < rail.rect.y + rail.rect.h;
             shiftInt(g.dest);
             shiftInt(g.clip);
+            if (inStrip) g.offsetX += fdx - float(dx);
+            if (inRail) g.offsetY += fdy - float(dy);
         }
     }
 }
@@ -4358,7 +4367,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     hashStr(hash, focus);
     hashMix(hash, (std::uint64_t(clear.r) << 16) | (std::uint64_t(clear.g) << 8) | clear.b);
     hashMix(hash, reinterpret_cast<std::uintptr_t>(textEngine_));
-    hashMix(hash, textEngine_ ? std::uint64_t(textEngine_->atlas().revision()) : 0ULL);
+    hashMix(hash, textEngine_ ? std::uint64_t(textEngine_->atlas().evictionRevision()) : 0ULL);
     hashMix(hash, artwork_.revision());
     hashMix(hash, (ui::theme::largeText() ? 1ULL : 0ULL) |
                       (ui::theme::highContrast() ? 2ULL : 0ULL) |

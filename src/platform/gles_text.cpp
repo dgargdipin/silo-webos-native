@@ -89,8 +89,16 @@ bool GlesTextPainter::sync(const ui::GlyphAtlas& atlas) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, sheet.width, sheet.height, 0, GL_ALPHA,
-                 GL_UNSIGNED_BYTE, sheet.pixels.data());
+    int y0 = 0, y1 = 0;
+    if (uploaded_ && atlasWidth_ == sheet.width && atlasHeight_ == sheet.height &&
+        atlas.dirtyRowsSince(revision_, y0, y1)) {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, y0, sheet.width, y1 - y0, GL_ALPHA,
+                        GL_UNSIGNED_BYTE,
+                        sheet.pixels.data() + std::size_t(y0) * std::size_t(sheet.stride));
+    } else {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_ALPHA, sheet.width, sheet.height, 0, GL_ALPHA,
+                     GL_UNSIGNED_BYTE, sheet.pixels.data());
+    }
     if (glGetError() != GL_NO_ERROR) return false;
     revision_ = atlas.revision();
     atlasWidth_ = sheet.width;
@@ -160,10 +168,12 @@ void GlesTextPainter::draw(int width, int height, std::span<const ui::GlyphQuad>
             glScissor(clip.x, height - (clip.y + clip.h), clip.w, clip.h);
             scissorOn = true;
         }
-        const float x0 = -1.0f + quad.dest.x * invW;
-        const float x1 = -1.0f + (quad.dest.x + quad.dest.w) * invW;
-        const float yTop = 1.0f - quad.dest.y * invH;
-        const float yBot = 1.0f - (quad.dest.y + quad.dest.h) * invH;
+        const float gx = float(quad.dest.x) + quad.offsetX;
+        const float gy = float(quad.dest.y) + quad.offsetY;
+        const float x0 = -1.0f + gx * invW;
+        const float x1 = -1.0f + (gx + float(quad.dest.w)) * invW;
+        const float yTop = 1.0f - gy * invH;
+        const float yBot = 1.0f - (gy + float(quad.dest.h)) * invH;
         const float u0 = quad.source.x * invAtlasW;
         const float u1 = (quad.source.x + quad.source.w) * invAtlasW;
         const float v0 = quad.source.y * invAtlasH;

@@ -220,14 +220,15 @@ std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, R
     return rects;
 }
 
-int measureTextWidth(const TextEngine& engine, std::string_view text, int px) {
+int measureTextWidth(const TextEngine& engine, std::string_view text, int px, FontWeight weight) {
     int widest = 0;
     std::size_t start = 0;
     for (;;) {
         const std::size_t end = text.find('\n', start);
         int width = 0;
-        for (char32_t cp : decodeUtf8(text.substr(start, end - start)))
-            width += engine.glyphAdvance(cp, px);
+        std::size_t at = start;
+        const std::size_t stop = (end == std::string_view::npos) ? text.size() : end;
+        while (at < stop) width += engine.glyphAdvance(nextUtf8(text, at), px, weight);
         widest = std::max(widest, width);
         if (end == std::string_view::npos) return widest;
         start = end + 1;
@@ -235,14 +236,17 @@ int measureTextWidth(const TextEngine& engine, std::string_view text, int px) {
 }
 
 std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth,
-                                  int px) {
-    return wrapByAdvance(text, maxWidth,
-                         [&engine, px](char32_t cp) { return engine.glyphAdvance(cp, px); });
+                                  int px, FontWeight weight) {
+    return wrapByAdvance(text, maxWidth, [&engine, px, weight](char32_t cp) {
+        return engine.glyphAdvance(cp, px, weight);
+    });
 }
 
-std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth, int px) {
-    return ellipsizeByAdvance(
-        text, maxWidth, [&engine, px](char32_t cp) { return engine.glyphAdvance(cp, px); });
+std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth, int px,
+                          FontWeight weight) {
+    return ellipsizeByAdvance(text, maxWidth, [&engine, px, weight](char32_t cp) {
+        return engine.glyphAdvance(cp, px, weight);
+    });
 }
 
 } // namespace ui

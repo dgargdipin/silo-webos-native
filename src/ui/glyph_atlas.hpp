@@ -62,17 +62,27 @@ struct GlyphCell {
 class GlyphAtlas {
 public:
     static constexpr int kSheetWidth = 2048;
+    // 3-zone atlas inside one guaranteed GLES2-safe 2048x2048 texture (4 MiB max):
+    //   - Tiny zone:   32x32 cells (<= 32 px bitmaps: all body/caption/button text)
+    //   - Medium zone: 64x64 cells (33..64 px bitmaps: headings & wrapped titles)
+    //   - Large zone: 128x128 cells (65..128 px bitmaps: 68-84 px hero titles)
+    static constexpr int kTinyCellSize = 32;
+    static constexpr int kTinyColumns = kSheetWidth / kTinyCellSize;     // 64
+    static constexpr int kTinyRows = 28;                                 // 896 px high
+    static constexpr int kTinyCapacity = kTinyColumns * kTinyRows;       // 1792 cells
+
     static constexpr int kSmallCellSize = 64;
-    static constexpr int kSmallColumns = kSheetWidth / kSmallCellSize; // 32
-    static constexpr int kSmallRows = 20;                              // 1280 px high
-    static constexpr int kSmallCapacity = kSmallColumns * kSmallRows;  // 640 cells
+    static constexpr int kSmallColumns = kSheetWidth / kSmallCellSize;   // 32
+    static constexpr int kSmallRows = 10;                                // 640 px high
+    static constexpr int kSmallZoneY = kTinyRows * kTinyCellSize;        // 896
+    static constexpr int kSmallCapacity = kSmallColumns * kSmallRows;    // 320 cells
 
     static constexpr int kCellSize = 128;
-    static constexpr int kColumns = kSheetWidth / kCellSize;           // 16
-    static constexpr int kLargeRows = 6;                               // 768 px high
-    static constexpr int kLargeCapacity = kColumns * kLargeRows;       // 96 cells
-    static constexpr int kLargeZoneY = kSmallRows * kSmallCellSize;    // 1280
-    static constexpr int kCapacity = kSmallCapacity + kLargeCapacity;  // 736 cells
+    static constexpr int kColumns = kSheetWidth / kCellSize;             // 16
+    static constexpr int kLargeRows = 4;                                 // 512 px high
+    static constexpr int kLargeZoneY = kSmallZoneY + kSmallRows * kSmallCellSize; // 1536
+    static constexpr int kLargeCapacity = kColumns * kLargeRows;         // 64 cells
+    static constexpr int kCapacity = kTinyCapacity + kSmallCapacity + kLargeCapacity; // 2176 cells
 
     GlyphAtlas();
 
@@ -82,6 +92,12 @@ public:
     // Bumps whenever the sheet's pixels or size change, so an uploader
     // re-uploads only when this differs from the revision it holds.
     unsigned revision() const { return revision_; }
+    // Bumps ONLY when existing cell coordinates are invalidated (clear or LRU
+    // eviction). Pure additive inserts preserve all previously emitted cells.
+    unsigned evictionRevision() const { return evictionRevision_; }
+    // Row span [y0, y1) dirtied since `sinceRev`. Returns false if a full
+    // texture upload is required (first upload, height grew, or cleared).
+    bool dirtyRowsSince(unsigned sinceRev, int& y0, int& y1) const;
     std::size_t size() const { return index_.size(); }
     bool empty() const { return index_.empty(); }
 
@@ -103,26 +119,43 @@ public:
     void clear();
 
 private:
+    enum class Zone : std::uint8_t { Tiny = 0, Small = 1, Large = 2 };
     struct Entry {
         GlyphKey key;
         GlyphCell cell;
         std::uint64_t used = 0;
         std::uint64_t frame = 0;
-        bool large = false;
+        Zone zone = Zone::Tiny;
+    };
+    struct SlotRef {
+        Zone zone = Zone::Tiny;
+        int slot = 0;
     };
 
-    int acquireSlot(const GlyphKey& key, bool large);
-    int leastRecentlyUsed(bool large) const;
+    std::vector<Entry>& poolFor(Zone z);
+    const std::vector<Entry>& poolFor(Zone z) const;
+    static int capacityFor(Zone z);
+    int acquireSlot(const GlyphKey& key, Zone z);
+    int leastRecentlyUsed(Zone z) const;
     void growSheet(int minHeight);
 
+    std::vector<Entry> tinyCells_;
     std::vector<Entry> smallCells_;
     std::vector<Entry> largeCells_;
-    std::unordered_map<GlyphKey, int, GlyphKeyHash> index_; // >=0 small, <0 encoded -(slot+1) large
+    std::unordered_map<GlyphKey, SlotRef, GlyphKeyHash> index_;
     CoverageSurface sheet_;
     std::uint64_t tick_ = 0;
     std::uint64_t frame_ = 0;
     bool frameActive_ = false;
     unsigned revision_ = 0;
+    unsigned evictionRevision_ = 0;
+    struct DirtySpan {
+        unsigned rev = 0;
+        int y0 = 0;
+        int y1 = 0;
+        bool full = false;
+    };
+    std::vector<DirtySpan> dirtyHistory_;
 };
 
 } // namespace ui

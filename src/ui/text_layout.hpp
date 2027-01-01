@@ -43,10 +43,11 @@ std::vector<Rect> textRunRects(std::string_view text, int x, int y, int scale, R
 // Same layout rules over a real face: advances come from ui::TextEngine in
 // whole pixels, so a wrapped line never exceeds maxWidth (a single code point
 // wider than maxWidth gets its own line; clipping stays the painter's call).
-int measureTextWidth(const TextEngine& engine, std::string_view text, int px = 0);
+int measureTextWidth(const TextEngine& engine, std::string_view text, int px = 0,
+                     FontWeight weight = FontWeight::Regular);
 std::vector<std::string> wrapText(const TextEngine& engine, std::string_view text, int maxWidth,
-                                  int px = 0);
+                                  int px = 0, FontWeight weight = FontWeight::Regular);
 std::string ellipsizeText(const TextEngine& engine, std::string_view text, int maxWidth,
-                          int px = 0);
+                          int px = 0, FontWeight weight = FontWeight::Regular);
 
 } // namespace ui

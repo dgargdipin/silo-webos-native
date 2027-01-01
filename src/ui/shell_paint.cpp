@@ -123,10 +123,10 @@ std::vector<std::string> splitTextLines(std::string_view text) {
 
 std::vector<std::string> layoutTextLines(const TextEngine& engine, std::string_view content,
                                          int px, int maxWidth, bool wrap, bool ellipsis,
-                                         int maxLines) {
+                                         int maxLines, FontWeight weight = FontWeight::Regular) {
     if (content.empty()) return {};
     std::vector<std::string> lines =
-        (wrap && maxWidth > 0) ? wrapText(engine, content, maxWidth, px)
+        (wrap && maxWidth > 0) ? wrapText(engine, content, maxWidth, px, weight)
                                : splitTextLines(content);
     bool truncated = false;
     if (maxLines > 0 && (int)lines.size() > maxLines) {
@@ -137,7 +137,7 @@ std::vector<std::string> layoutTextLines(const TextEngine& engine, std::string_v
         for (std::size_t i = 0; i < lines.size(); ++i) {
             const bool needForce = truncated && i + 1 == lines.size();
             if (!needForce) {
-                lines[i] = ellipsizeText(engine, lines[i], maxWidth, px);
+                lines[i] = ellipsizeText(engine, lines[i], maxWidth, px, weight);
                 continue;
             }
             std::string trimmed = lines[i];
@@ -149,7 +149,7 @@ std::vector<std::string> layoutTextLines(const TextEngine& engine, std::string_v
             };
             stripTrailingPunct(trimmed);
             while (!trimmed.empty() &&
-                   measureTextWidth(engine, trimmed + "\xE2\x80\xA6", px) > maxWidth) {
+                   measureTextWidth(engine, trimmed + "\xE2\x80\xA6", px, weight) > maxWidth) {
                 const std::size_t sp = trimmed.rfind(' ');
                 if (sp != std::string::npos && sp > 0) {
                     trimmed.resize(sp);
@@ -361,7 +361,7 @@ struct ShapedCacheHash {
 // glyph is one quad and no coverage is expanded per pixel. Returns false when a
 // glyph cannot be drawn (the atlas refuses to fake one).
 bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, const Element& e,
-                      Rect box, Rect clip, Rgb color) {
+                      Rect box, Rect clip, Rgb color, float subX = 0.0f, float subY = 0.0f) {
     if (e.label().empty() || e.style.text.hidden) return true;
     const int px = resolvedTextPx(e);
     const FontWeight weight = resolvedTextWeight(e);
@@ -377,17 +377,17 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     const bool cacheable = e.id != "text-entry-value" && e.label().size() <= 512;
     thread_local std::unordered_map<ShapedCacheKey, std::vector<RelGlyph>, ShapedCacheHash> shapeCache;
     thread_local const TextEngine* cachedEngine = nullptr;
-    thread_local unsigned cachedAtlasRev = 0;
-    const unsigned curRev = engine.atlas().revision();
-    if (cachedEngine != &engine || cachedAtlasRev != curRev || shapeCache.size() > 512) {
+    thread_local unsigned cachedEvictRev = 0;
+    const unsigned curEvictRev = engine.atlas().evictionRevision();
+    if (cachedEngine != &engine || cachedEvictRev != curEvictRev || shapeCache.size() > 512) {
         shapeCache.clear();
         cachedEngine = &engine;
-        cachedAtlasRev = curRev;
+        cachedEvictRev = curEvictRev;
     }
     ShapedCacheKey cacheKey;
     if (cacheable) {
         cacheKey.engine = &engine;
-        cacheKey.atlasRev = curRev;
+        cacheKey.atlasRev = curEvictRev;
         cacheKey.px = px;
         cacheKey.weight = static_cast<int>(weight);
         cacheKey.maxWidth = maxWidth;
@@ -406,7 +406,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                 const Rect dest{box.x + rg.dx, box.y + rg.dy, rg.source.w, rg.source.h};
                 const Rect visible = intersect(dest, clip);
                 if (visible.w > 0 && visible.h > 0)
-                    quads.push_back(GlyphQuad{dest, clip, rg.source, color});
+                    quads.push_back(GlyphQuad{dest, clip, rg.source, color, 255, subX, subY});
             }
             return true;
         }
@@ -415,9 +415,9 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     std::vector<RelGlyph> shapedOut;
     auto recordCache = [&]() {
         if (!cacheable) return;
-        // Only cache when the atlas revision did not change during shaping
-        // (new glyphs rasterized will be cached on the very next hit).
-        if (engine.atlas().revision() != curRev) return;
+        // Additive atlas inserts never invalidate existing glyph cells; only
+        // skip caching if an LRU eviction happened mid-shaping.
+        if (engine.atlas().evictionRevision() != curEvictRev) return;
         shapeCache.emplace(std::move(cacheKey), std::move(shapedOut));
     };
     const auto measureLine = [&](std::string_view line) {
@@ -458,7 +458,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                                 cell->h};
                 const Rect visible = intersect(dest, clip);
                 if (visible.w > 0 && visible.h > 0)
-                    quads.push_back(GlyphQuad{dest, clip, src, color});
+                    quads.push_back(GlyphQuad{dest, clip, src, color, 255, subX, subY});
             }
             penX += cell->advance;
             prev = cp;
@@ -467,7 +467,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     };
     if (ts.wrap) {
         const std::vector<std::string> lines =
-            layoutTextLines(engine, e.label(), px, maxWidth, true, ts.ellipsis, ts.maxLines);
+            layoutTextLines(engine, e.label(), px, maxWidth, true, ts.ellipsis, ts.maxLines, weight);
         if (lines.empty()) return true;
         const int y = textOriginY(box.y, box.h, m.lineHeight, (int)lines.size());
         for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -572,7 +572,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
                                 ellipsis->w, ellipsis->h};
                 const Rect visible = intersect(dest, clip);
                 if (visible.w > 0 && visible.h > 0)
-                    quads.push_back(GlyphQuad{dest, clip, src, color});
+                    quads.push_back(GlyphQuad{dest, clip, src, color, 255, subX, subY});
             }
         }
         ++lineIndex;
@@ -687,8 +687,12 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
     if (clip.w <= 0 || clip.h <= 0) return;
 
     Rect box = e.rect;
-    if (totalOffsetX != 0.0f) box.x += (int)std::lround(totalOffsetX);
-    if (totalOffsetY != 0.0f) box.y += (int)std::lround(totalOffsetY);
+    const int offX = (int)std::lround(totalOffsetX);
+    const int offY = (int)std::lround(totalOffsetY);
+    const float subX = totalOffsetX - float(offX);
+    const float subY = totalOffsetY - float(offY);
+    if (offX != 0) box.x += offX;
+    if (offY != 0) box.y += offY;
     Rgb background = inheritedBackground;
     Rgb textColor = inheritedText;
     const auto kind = e.style.decoration;
@@ -712,6 +716,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         hero.color = tint();
         hero.decoration = Decoration::Hero;
         hero.image = art(true);
+        hero.artworkPending = !e.style.artwork.empty() && !hero.image;
         rectangles_.push_back(std::move(hero));
     } else if (kind == Decoration::Image) {
         const Rect fill = intersect(box, clip);
@@ -921,6 +926,13 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         const bool isPanel = kind == Decoration::Panel || kind == Decoration::Glass;
         PaintRect cmd;
         cmd.rect = fill;
+        if ((subX != 0.0f || subY != 0.0f) && fill == box) {
+            cmd.useFloatRect = true;
+            cmd.fx = float(fill.x) + subX;
+            cmd.fy = float(fill.y) + subY;
+            cmd.fw = float(fill.w);
+            cmd.fh = float(fill.h);
+        }
         cmd.color = *e.style.background;
         cmd.alpha = e.style.opacity;
         cmd.radius = (trackFocused && (e.id == "player-hud-progress" || e.id == "player-hud-playhead"))
@@ -974,6 +986,13 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         }
         PaintRect ic;
         ic.rect = {ix, iy, sz, sz};
+        if (subX != 0.0f || subY != 0.0f) {
+            ic.useFloatRect = true;
+            ic.fx = float(ix) + subX;
+            ic.fy = float(iy) + subY;
+            ic.fw = float(sz);
+            ic.fh = float(sz);
+        }
         ic.icon = e.style.icon;
         ic.iconColor = (isFocused && !focusedLightInk)
                            ? theme::kTextOnLight
@@ -999,7 +1018,8 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
                     pinnedEngine_ = context.engine;
                 }
                 const Rect ownClip = intersect(box, clip);
-                if (!appendGlyphQuads(glyphs_, *context.engine, e, box, ownClip, color)) {
+                if (!appendGlyphQuads(glyphs_, *context.engine, e, box, ownClip, color, subX,
+                                      subY)) {
                     textOk_ = false;
                     if (textError_.empty()) textError_ = "glyph rasterization failed";
                 }

@@ -647,6 +647,32 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     glEnable(GL_BLEND);
     glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
 
+    enum class ActiveProg { Surface, Cover, Icon, Hero };
+    ActiveProg activeProg = ActiveProg::Surface;
+    auto bindProg = [&](ActiveProg next) {
+        if (activeProg == next) return;
+        auto attribCount = [](ActiveProg p) {
+            switch (p) {
+                case ActiveProg::Surface: return 7;
+                case ActiveProg::Cover: return 5;
+                case ActiveProg::Icon: return 4;
+                case ActiveProg::Hero: return 2;
+            }
+            return 7;
+        };
+        const int curN = attribCount(activeProg);
+        const int nextN = attribCount(next);
+        for (int i = nextN; i < curN; ++i) glDisableVertexAttribArray(i);
+        for (int i = curN; i < nextN; ++i) glEnableVertexAttribArray(i);
+        switch (next) {
+            case ActiveProg::Surface: glUseProgram(program_); break;
+            case ActiveProg::Cover: glUseProgram(coverProgram_); break;
+            case ActiveProg::Icon: glUseProgram(iconProgram_); break;
+            case ActiveProg::Hero: glUseProgram(heroProgram_); break;
+        }
+        activeProg = next;
+    };
+
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
     glUniform4f(glassUniform_, 1.f/width, 1.f/height, 1.f, -1.f);
@@ -664,6 +690,8 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     auto flush = [&] {
         if (vertices_.empty()) return;
+        bindProg(ActiveProg::Surface);
+        glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, current);
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(vertices_.size() * sizeof(vertices_[0])),
@@ -685,8 +713,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     auto flushCovers = [&] {
         if (coverVertices_.empty()) return;
-        for (int i = 5; i < 7; ++i) glDisableVertexAttribArray(i);
-        glUseProgram(coverProgram_);
+        bindProg(ActiveProg::Cover);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, currentCover);
         glBufferData(GL_ARRAY_BUFFER,
@@ -703,8 +730,6 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         cattr(4, 2, 14);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(coverVertices_.size()));
         coverVertices_.clear();
-        glUseProgram(program_);
-        for (int i = 5; i < 7; ++i) glEnableVertexAttribArray(i);
     };
 
     const auto emitQuad = [&](float x, float y, float w, float h, float fullH,
@@ -730,8 +755,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     auto flushIcons = [&] {
         if (iconVertices_.empty()) return;
-        for (int i = 4; i < 7; ++i) glDisableVertexAttribArray(i);
-        glUseProgram(iconProgram_);
+        bindProg(ActiveProg::Icon);
         glBufferData(GL_ARRAY_BUFFER,
                      static_cast<GLsizeiptr>(iconVertices_.size() * sizeof(iconVertices_[0])),
                      iconVertices_.data(), GL_STREAM_DRAW);
@@ -745,9 +769,6 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         iattr(3, 2, 8);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(iconVertices_.size()));
         iconVertices_.clear();
-        glUseProgram(program_);
-        glActiveTexture(GL_TEXTURE0);
-        for (int i = 4; i < 7; ++i) glEnableVertexAttribArray(i);
     };
 
     for (const auto& r : paint) {
@@ -794,8 +815,14 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             flushCovers();
             const auto now = std::chrono::steady_clock::now();
             constexpr float kHeroFadeMs = 300.0f;
-            const bool heroChanged = !hasHeroState_ || r.image != currHeroImage_ ||
-                                     (!r.image && !(r.color == currHeroColor_));
+            // Hold the current hero backdrop seamlessly while the next card's
+            // backdrop is decoding/fetching so focus moves never flash dark.
+            const std::shared_ptr<const ui::Image>& targetImage =
+                (r.artworkPending && hasHeroState_ && currHeroImage_) ? currHeroImage_ : r.image;
+            const ui::Rgb targetColor =
+                (r.artworkPending && hasHeroState_ && currHeroImage_) ? currHeroColor_ : r.color;
+            const bool heroChanged = !hasHeroState_ || targetImage != currHeroImage_ ||
+                                     (!targetImage && !(targetColor == currHeroColor_));
             if (heroChanged) {
                 if (hasHeroState_ && !ui::theme::reducedMotion()) {
                     prevHeroImage_ = currHeroImage_;
@@ -805,9 +832,9 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                     prevHeroImage_.reset();
                 }
                 previousFrost_ = std::move(frost_);
-                frost_ = frostMap(r.image.get());
-                currHeroImage_ = r.image;
-                currHeroColor_ = r.color;
+                frost_ = frostMap(targetImage.get());
+                currHeroImage_ = targetImage;
+                currHeroColor_ = targetColor;
                 hasHeroState_ = true;
             }
             float fadeAlpha = 1.0f;
@@ -842,23 +869,23 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             glActiveTexture(GL_TEXTURE3);
             glBindTexture(GL_TEXTURE_2D, prevTex);
             glActiveTexture(GL_TEXTURE0);
-            glUniform4f(glassUniform_, 1.f / width, 1.f / height, fadeAlpha, r.image ? 1.f : 0.f);
-            const unsigned tex = texture(r.image, uploadsLeft);
+            bindProg(ActiveProg::Surface);
+            glUniform4f(glassUniform_, 1.f / width, 1.f / height, fadeAlpha, targetImage ? 1.f : 0.f);
+            const unsigned tex = texture(targetImage, uploadsLeft);
             glBindTexture(GL_TEXTURE_2D, tex);
-            const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
+            const float aspect = tex ? rw * float(targetImage->height) / (h * targetImage->width) : 1.0f;
             const float currAx = std::min(aspect, 1.0f);
             const float currAy = std::min(1.0f / aspect, 1.0f);
             const float vignetteOn =
                 (tex || (fadeAlpha < 0.995f && prevTex)) ? 1.0f : 0.0f;
 
             // Dedicated ultra-lean opaque Hero pass (4 floats/vert, zero SDF/glass branches).
-            for (int i = 2; i < 7; ++i) glDisableVertexAttribArray(i);
-            glUseProgram(heroProgram_);
+            bindProg(ActiveProg::Hero);
             if (heroCurrXformUniform_ >= 0) glUniform2f(heroCurrXformUniform_, currAx, currAy);
             if (heroPriorXformUniform_ >= 0) glUniform2f(heroPriorXformUniform_, prevAx, prevAy);
             if (heroCurrColorUniform_ >= 0)
-                glUniform3f(heroCurrColorUniform_, r.color.r / 255.0f, r.color.g / 255.0f,
-                            r.color.b / 255.0f);
+                glUniform3f(heroCurrColorUniform_, targetColor.r / 255.0f, targetColor.g / 255.0f,
+                            targetColor.b / 255.0f);
             if (heroPriorColorUniform_ >= 0)
                 glUniform3f(heroPriorColorUniform_, prevHeroColor_.r / 255.0f,
                             prevHeroColor_.g / 255.0f, prevHeroColor_.b / 255.0f);
@@ -883,8 +910,6 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                                   reinterpret_cast<const void*>(2 * sizeof(float)));
             glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glEnable(GL_BLEND);
-            glUseProgram(program_);
-            for (int i = 2; i < 7; ++i) glEnableVertexAttribArray(i);
             current = tex;
             continue;
         }

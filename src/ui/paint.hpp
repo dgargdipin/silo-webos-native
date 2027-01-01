@@ -35,6 +35,7 @@ struct PaintCommand {
     float fy = 0.0f;
     float fw = 0.0f;
     float fh = 0.0f;
+    bool artworkPending = false;
     bool operator==(const PaintCommand&) const = default;
 };
 

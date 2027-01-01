@@ -501,9 +501,9 @@ FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
     FocusPose pose = animator_.pose(id, now);
     constexpr float kAnimatorFocusScale = 1.07f;
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
-    pose.scale = 1.0f + std::min(t, 1.0f) * (theme::kFocusScale - 1.0f);
+    pose.scale = 1.0f + std::clamp(t, 0.0f, 1.15f) * (theme::kFocusScale - 1.0f);
     if (rowGlideActive_ && id == "home-rows") {
-        constexpr float kRowGlideMs = 220.0f;
+        constexpr float kRowGlideMs = 240.0f;
         const float elapsed =
             std::chrono::duration<float, std::milli>(now - rowGlideStart_).count();
         if (elapsed < kRowGlideMs) {
@@ -1031,6 +1031,17 @@ void HomeScreen::build() {
             if (i + 1 < count) neighbors.right = cardElementId(focusedRow, i + 1);
             graph_.neighbors[id] = std::move(neighbors);
         }
+        // Render one non-focusable right-edge peek card so horizontal shelf
+        // glides pull the incoming poster smoothly onto screen instead of popping.
+        if (end < count) {
+            Element peekCol = cardElement(focusedRow, end, row.cards[end]);
+            peekCol.id += "-edge-peek";
+            if (!peekCol.children.empty()) {
+                peekCol.children.front().id += "-edge-peek";
+                peekCol.children.front().focusable = false;
+            }
+            strip.children.push_back(std::move(peekCol));
+        }
         rowBox.children.push_back(std::move(strip));
         rows.children.push_back(std::move(rowBox));
 
@@ -1154,13 +1165,13 @@ HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
             if (rowGlideActive_) {
                 const float el =
                     std::chrono::duration<float, std::milli>(now - rowGlideStart_).count();
-                if (el < 220.0f) {
-                    const float u = 1.0f - std::clamp(el / 220.0f, 0.0f, 1.0f);
+                if (el < 240.0f) {
+                    const float u = 1.0f - std::clamp(el / 240.0f, 0.0f, 1.0f);
                     curY = rowGlideFromY_ * (u * u * u * u * u);
                 }
             }
-            const float stepY = to.row > oldRow ? 96.0f : -96.0f;
-            rowGlideFromY_ = std::clamp(curY + stepY, -220.0f, 220.0f);
+            const float stepY = to.row > oldRow ? 128.0f : -128.0f;
+            rowGlideFromY_ = std::clamp(curY + stepY, -280.0f, 280.0f);
             rowGlideStart_ = now;
             rowGlideActive_ = true;
             stripGlideActive_ = false;

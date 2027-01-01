@@ -78,17 +78,16 @@ TEST_CASE("glyph atlas: capacity is hard and the least recently used cell is reu
 
     // Touch glyph 0 so it is no longer the coldest, then overflow by one cell.
     REQUIRE(atlas.find(key(&face, 20, 0)) != nullptr);
-    REQUIRE(add(999) != nullptr);
+    const unsigned overflowId = (unsigned)ui::GlyphAtlas::kCapacity + 100u;
+    REQUIRE(add(overflowId) != nullptr);
     CHECK(atlas.size() == (std::size_t)ui::GlyphAtlas::kCapacity);
     CHECK(atlas.find(key(&face, 20, 0)) != nullptr);          // warm cell survived
     CHECK(atlas.find(key(&face, 20, 1)) == nullptr);          // coldest cell reused
-    CHECK(atlas.find(key(&face, 20, 999)) != nullptr);
+    CHECK(atlas.find(key(&face, 20, overflowId)) != nullptr);
 
-    // A full atlas never grows the sheet past its grid.
-    const int rows = (ui::GlyphAtlas::kCapacity + ui::GlyphAtlas::kColumns - 1) /
-                     ui::GlyphAtlas::kColumns;
-    CHECK(atlas.sheet().width == ui::GlyphAtlas::kColumns * ui::GlyphAtlas::kCellSize);
-    CHECK(atlas.sheet().height == rows * ui::GlyphAtlas::kCellSize);
+    // A full 3-zone atlas never grows past its GLES2-safe 2048x2048 sheet.
+    CHECK(atlas.sheet().width == ui::GlyphAtlas::kSheetWidth);
+    CHECK(atlas.sheet().height == ui::GlyphAtlas::kSheetWidth);
 }
 
 TEST_CASE("glyph atlas: a glyph larger than a cell is refused, never clipped") {

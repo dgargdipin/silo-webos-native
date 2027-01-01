@@ -2520,7 +2520,6 @@ int main(int argc, char** argv) {
         }
         return k;
     };
-    bool lastFrameFastNoVsync = false;
     for (;;) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
@@ -2549,7 +2548,7 @@ int main(int argc, char** argv) {
         if (spike.active) {
             surface.dispatchEvents(spike.nextWaitMs);
         } else {
-            surface.waitForVSync(lastFrameFastNoVsync ? 8 : 34);
+            surface.waitForVSync(34);
         }
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
                                       elapsedNs(dispatchStart));
@@ -2798,8 +2797,6 @@ int main(int argc, char** argv) {
         const std::uint64_t swapElapsedNs = elapsedNs(swapStart);
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Swap,
                                       swapElapsedNs);
-        lastFrameFastNoVsync =
-            (elapsedNs(frameStart) < 5'000'000ULL && swapElapsedNs < 3'000'000ULL);
         if (surface.displayLost())
             platformClose.requestClose(platform::CloseReason::FatalDisplayLoss);
         if (platformClose.state() == platform::CloseState::Closing) {

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "ui/element.hpp"
@@ -127,12 +128,24 @@ private:
     void unload();
     void resetCache();
     void prewarm(std::string_view text);
+    void prewarmWeightSize(std::string_view text, int px, FontWeight weight);
+    void populateFaceTables(std::size_t idx, FT_FaceRec_* face);
     GlyphLookup lookupGlyph(char32_t codepoint, int px, FontWeight weight) const;
 
     FT_LibraryRec_* library_ = nullptr;
     FT_FaceRec_* face_ = nullptr;
     std::array<FT_FaceRec_*, kWeightCount> weightFaces_{};
     mutable std::array<int, kWeightCount> activeSizes_{};
+    std::array<bool, kWeightCount> hasKerning_{};
+    // O(1) ASCII glyph-index table per loaded face (avoids FT_Get_Char_Index).
+    std::array<std::array<std::uint32_t, 128>, kWeightCount> asciiGlyphIndex_{};
+    // O(1) cached ASCII advances + TextMetrics per (face*, px).
+    struct SizeMetricsCache {
+        TextMetrics metrics;
+        std::array<std::int16_t, 128> asciiAdvance;
+        SizeMetricsCache() { asciiAdvance.fill(-1); }
+    };
+    mutable std::unordered_map<std::uint64_t, SizeMetricsCache> sizeCache_;
     bool hasFamily_ = false;
     int pixelSize_ = 20;
     mutable int activePixelSize_ = 0;

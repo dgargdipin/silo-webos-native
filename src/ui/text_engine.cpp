@@ -105,12 +105,25 @@ void TextEngine::unload() {
         f = nullptr;
     }
     activeSizes_.fill(0);
+    hasKerning_.fill(false);
+    for (auto& tbl : asciiGlyphIndex_) tbl.fill(0);
+    sizeCache_.clear();
     hasFamily_ = false;
     if (face_ != nullptr) FT_Done_Face(face_);
     face_ = nullptr;
     if (library_ != nullptr) FT_Done_FreeType(library_);
     library_ = nullptr;
     activePixelSize_ = 0;
+}
+
+void TextEngine::populateFaceTables(std::size_t idx, FT_FaceRec_* face) {
+    if (idx >= kWeightCount) return;
+    asciiGlyphIndex_[idx].fill(0);
+    hasKerning_[idx] = face != nullptr && FT_HAS_KERNING(face) != 0;
+    if (face == nullptr) return;
+    for (unsigned cp = 0x20; cp < 128; ++cp) {
+        asciiGlyphIndex_[idx][cp] = FT_Get_Char_Index(face, cp);
+    }
 }
 
 void TextEngine::fail(std::string message) { error_ = std::move(message); }
@@ -181,6 +194,26 @@ bool TextEngine::setFontFamilyInSearchPath(const std::vector<std::string>& searc
         }
     }
     resetCache();
+    // Prewarm the main UI sizes/weights once at startup so browsing Home &
+    // Detail triggers zero mid-navigation glyph rasterizations or atlas uploads.
+    // All <=32px sizes land in the 1,792-slot tiny zone; headings/titles share
+    // the 320-slot medium zone — zero evictions and zero hitching.
+    static constexpr std::string_view kFastAscii =
+        " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        "abcdefghijklmnopqrstuvwxyz\xC2\xB7\xE2\x80\x93\xE2\x80\xA6";
+    prewarmWeightSize(kFastAscii, 14, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 16, FontWeight::Bold);
+    prewarmWeightSize(kFastAscii, 17, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 20, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 20, FontWeight::Medium);
+    prewarmWeightSize(kFastAscii, 20, FontWeight::SemiBold);
+    prewarmWeightSize(kFastAscii, 21, FontWeight::Regular);
+    prewarmWeightSize(kFastAscii, 21, FontWeight::SemiBold);
+    prewarmWeightSize(kFastAscii, 24, FontWeight::SemiBold);
+    prewarmWeightSize(kFastAscii, 26, FontWeight::Bold);
+    prewarmWeightSize(kFastAscii, 28, FontWeight::Bold);
+    prewarmWeightSize(kFastAscii, 48, FontWeight::ExtraBold);
+    prewarmWeightSize(kFastAscii, 54, FontWeight::ExtraBold);
     error_.clear();
     return true;
 }
@@ -209,6 +242,7 @@ bool TextEngine::loadWeightFace(FontWeight weight, const std::string& path) {
         FT_Done_Face(weightFaces_[idx]);
     weightFaces_[idx] = face;
     activeSizes_[idx] = 0;
+    populateFaceTables(idx, face);
     applySize(face, pixelSize_);
     activeSizes_[idx] = pixelSize_;
     return true;
@@ -236,6 +270,7 @@ bool TextEngine::loadFace(const std::string& path) {
     activePixelSize_ = pixelSize_;
     weightFaces_[0] = face_;
     activeSizes_[0] = pixelSize_;
+    populateFaceTables(0, face_);
     resetCache();
     error_.clear();
     return true;
@@ -309,6 +344,7 @@ void TextEngine::setDpi(int dpi) {
 
 void TextEngine::resetCache() {
     atlas_.clear();
+    sizeCache_.clear();
     activePixelSize_ = 0;
     activeSizes_.fill(0);
     if (face_ != nullptr) {
@@ -324,21 +360,31 @@ void TextEngine::prewarm(std::string_view text) {
     for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint, 0, FontWeight::Regular);
 }
 
+void TextEngine::prewarmWeightSize(std::string_view text, int px, FontWeight weight) {
+    for (char32_t codepoint : decodeUtf8(text)) lookupGlyph(codepoint, px, weight);
+}
+
 TextEngine::GlyphLookup TextEngine::lookupGlyph(char32_t codepoint, int px,
                                                 FontWeight weight) const {
     GlyphLookup lookup;
     FT_FaceRec_* face = faceFor(weight);
     if (face == nullptr) return lookup;
     const int size = resolveSize(px);
-    if (!ensureSize(weight, size)) {
-        lookup.error = error_.empty() ? "cannot set font size" : error_;
-        return lookup;
+    std::size_t faceIdx = 0;
+    for (std::size_t i = 0; i < kWeightCount; ++i) {
+        if (weightFaces_[i] == face) { faceIdx = i; break; }
     }
-    const FT_UInt index = FT_Get_Char_Index(face, codepoint);
+    const FT_UInt index = (codepoint >= 0x20 && codepoint < 128)
+                              ? asciiGlyphIndex_[faceIdx][codepoint]
+                              : FT_Get_Char_Index(face, codepoint);
     lookup.missing = index == 0;
     const GlyphKey key{face, size, index};
     if (const GlyphCell* cached = atlas_.find(key)) {
         lookup.cell = cached;
+        return lookup;
+    }
+    if (!ensureSize(weight, size)) {
+        lookup.error = error_.empty() ? "cannot set font size" : error_;
         return lookup;
     }
     if (FT_Load_Char(face, codepoint, kLoadFlags) != 0) {
@@ -377,10 +423,30 @@ int TextEngine::glyphAdvance(char32_t codepoint, int px, FontWeight weight) cons
     FT_FaceRec_* face = faceFor(weight);
     if (face == nullptr) return 0;
     const int size = resolveSize(px);
-    if (!ensureSize(weight, size)) return 0;
+    std::size_t faceIdx = 0;
+    for (std::size_t i = 0; i < kWeightCount; ++i) {
+        if (weightFaces_[i] == face) { faceIdx = i; break; }
+    }
+    const std::uint64_t cacheKey = (std::uint64_t(faceIdx) << 32) | std::uint32_t(size);
+    if (codepoint >= 0x20 && codepoint < 128) {
+        auto& entry = sizeCache_[cacheKey];
+        const std::int16_t cachedAdv = entry.asciiAdvance[codepoint];
+        if (cachedAdv >= 0) return cachedAdv;
+        const FT_UInt index = asciiGlyphIndex_[faceIdx][codepoint];
+        if (const GlyphCell* cached = atlas_.find(GlyphKey{face, size, index})) {
+            entry.asciiAdvance[codepoint] = static_cast<std::int16_t>(cached->advance);
+            return cached->advance;
+        }
+        if (!ensureSize(weight, size)) return 0;
+        if (FT_Load_Char(face, codepoint, kLoadFlags) != 0) return 0;
+        const int adv = wholePixels(face->glyph->advance.x);
+        entry.asciiAdvance[codepoint] = static_cast<std::int16_t>(std::max(0, adv));
+        return adv;
+    }
     const FT_UInt index = FT_Get_Char_Index(face, codepoint);
     if (const GlyphCell* cached = atlas_.find(GlyphKey{face, size, index}))
         return cached->advance;
+    if (!ensureSize(weight, size)) return 0;
     if (FT_Load_Char(face, codepoint, kLoadFlags) != 0) return 0;
     return wholePixels(face->glyph->advance.x);
 }
@@ -388,11 +454,18 @@ int TextEngine::glyphAdvance(char32_t codepoint, int px, FontWeight weight) cons
 int TextEngine::kerning(char32_t prev, char32_t curr, int px, FontWeight weight) const {
     if (prev == 0 || curr == 0) return 0;
     FT_FaceRec_* face = faceFor(weight);
-    if (face == nullptr || !FT_HAS_KERNING(face)) return 0;
+    if (face == nullptr) return 0;
+    std::size_t faceIdx = 0;
+    for (std::size_t i = 0; i < kWeightCount; ++i) {
+        if (weightFaces_[i] == face) { faceIdx = i; break; }
+    }
+    if (!hasKerning_[faceIdx]) return 0;
     const int size = resolveSize(px);
     if (!ensureSize(weight, size)) return 0;
-    const FT_UInt left = FT_Get_Char_Index(face, prev);
-    const FT_UInt right = FT_Get_Char_Index(face, curr);
+    const FT_UInt left = (prev >= 0x20 && prev < 128) ? asciiGlyphIndex_[faceIdx][prev]
+                                                      : FT_Get_Char_Index(face, prev);
+    const FT_UInt right = (curr >= 0x20 && curr < 128) ? asciiGlyphIndex_[faceIdx][curr]
+                                                       : FT_Get_Char_Index(face, curr);
     if (left == 0 || right == 0) return 0;
     FT_Vector delta{0, 0};
     if (FT_Get_Kerning(face, left, right, FT_KERNING_DEFAULT, &delta) != 0) return 0;
@@ -400,14 +473,23 @@ int TextEngine::kerning(char32_t prev, char32_t curr, int px, FontWeight weight)
 }
 
 TextMetrics TextEngine::metrics(int px, FontWeight weight) const {
-    TextMetrics m;
     FT_FaceRec_* face = faceFor(weight);
-    if (face == nullptr || face->size == nullptr) return m;
-    if (!ensureSize(weight, px)) return m;
-    const FT_Size_Metrics& size = face->size->metrics;
-    m.ascent = roundUpPixels(size.ascender);
-    m.descent = roundUpPixels(-size.descender);
-    m.lineHeight = std::max(roundUpPixels(size.height), m.ascent + m.descent);
+    if (face == nullptr || face->size == nullptr) return {};
+    const int size = resolveSize(px);
+    std::size_t faceIdx = 0;
+    for (std::size_t i = 0; i < kWeightCount; ++i) {
+        if (weightFaces_[i] == face) { faceIdx = i; break; }
+    }
+    const std::uint64_t cacheKey = (std::uint64_t(faceIdx) << 32) | std::uint32_t(size);
+    auto& entry = sizeCache_[cacheKey];
+    if (entry.metrics.lineHeight > 0) return entry.metrics;
+    if (!ensureSize(weight, size)) return {};
+    const FT_Size_Metrics& sm = face->size->metrics;
+    TextMetrics m;
+    m.ascent = roundUpPixels(sm.ascender);
+    m.descent = roundUpPixels(-sm.descender);
+    m.lineHeight = std::max(roundUpPixels(sm.height), m.ascent + m.descent);
+    entry.metrics = m;
     return m;
 }
 

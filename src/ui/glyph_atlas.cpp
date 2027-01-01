@@ -19,12 +19,31 @@ std::size_t GlyphKeyHash::operator()(const GlyphKey& key) const {
 }
 
 GlyphAtlas::GlyphAtlas() {
-    smallCells_.reserve(kSmallCapacity);
+    tinyCells_.reserve(256);
+    smallCells_.reserve(128);
     largeCells_.reserve(kLargeCapacity);
-    index_.reserve(kCapacity);
+    index_.reserve(512);
     sheet_.width = kSheetWidth;
     sheet_.stride = kSheetWidth;
     sheet_.height = 0;
+}
+
+std::vector<GlyphAtlas::Entry>& GlyphAtlas::poolFor(Zone z) {
+    if (z == Zone::Tiny) return tinyCells_;
+    if (z == Zone::Small) return smallCells_;
+    return largeCells_;
+}
+
+const std::vector<GlyphAtlas::Entry>& GlyphAtlas::poolFor(Zone z) const {
+    if (z == Zone::Tiny) return tinyCells_;
+    if (z == Zone::Small) return smallCells_;
+    return largeCells_;
+}
+
+int GlyphAtlas::capacityFor(Zone z) {
+    if (z == Zone::Tiny) return kTinyCapacity;
+    if (z == Zone::Small) return kSmallCapacity;
+    return kLargeCapacity;
 }
 
 void GlyphAtlas::beginFrame() {
@@ -37,16 +56,14 @@ void GlyphAtlas::endFrame() { frameActive_ = false; }
 const GlyphCell* GlyphAtlas::find(const GlyphKey& key) {
     const auto it = index_.find(key);
     if (it == index_.end()) return nullptr;
-    const int encoded = it->second;
-    Entry& entry = encoded >= 0 ? smallCells_[(std::size_t)encoded]
-                                : largeCells_[(std::size_t)(-encoded - 1)];
+    Entry& entry = poolFor(it->second.zone)[(std::size_t)it->second.slot];
     entry.used = ++tick_;
     if (frameActive_) entry.frame = frame_;
     return &entry.cell;
 }
 
-int GlyphAtlas::leastRecentlyUsed(bool large) const {
-    const std::vector<Entry>& pool = large ? largeCells_ : smallCells_;
+int GlyphAtlas::leastRecentlyUsed(Zone z) const {
+    const std::vector<Entry>& pool = poolFor(z);
     int slot = -1;
     for (int i = 0; i < (int)pool.size(); ++i) {
         const Entry& entry = pool[(std::size_t)i];
@@ -61,15 +78,38 @@ void GlyphAtlas::growSheet(int minHeight) {
     sheet_.pixels.resize((std::size_t)sheet_.stride * (std::size_t)minHeight, 0);
     sheet_.height = minHeight;
     ++revision_;
+    dirtyHistory_.push_back(DirtySpan{revision_, 0, sheet_.height, true});
+    if (dirtyHistory_.size() > 128) dirtyHistory_.erase(dirtyHistory_.begin());
 }
 
-int GlyphAtlas::acquireSlot(const GlyphKey& key, bool large) {
-    std::vector<Entry>& pool = large ? largeCells_ : smallCells_;
-    const int cap = large ? kLargeCapacity : kSmallCapacity;
+bool GlyphAtlas::dirtyRowsSince(unsigned sinceRev, int& y0, int& y1) const {
+    if (sinceRev == revision_) {
+        y0 = y1 = 0;
+        return true;
+    }
+    if (dirtyHistory_.empty() || sinceRev < dirtyHistory_.front().rev - 1) return false;
+    int lo = sheet_.height;
+    int hi = 0;
+    bool any = false;
+    for (const DirtySpan& s : dirtyHistory_) {
+        if (s.rev <= sinceRev) continue;
+        if (s.full) return false;
+        lo = std::min(lo, s.y0);
+        hi = std::max(hi, s.y1);
+        any = true;
+    }
+    if (!any || hi <= lo) return false;
+    y0 = std::clamp(lo, 0, sheet_.height);
+    y1 = std::clamp(hi, y0, sheet_.height);
+    return y1 > y0;
+}
+
+int GlyphAtlas::acquireSlot(const GlyphKey& key, Zone z) {
+    std::vector<Entry>& pool = poolFor(z);
+    const int cap = capacityFor(z);
     const auto it = index_.find(key);
     if (it != index_.end()) {
-        const bool existingLarge = it->second < 0;
-        if (existingLarge == large) return existingLarge ? (-it->second - 1) : it->second;
+        if (it->second.zone == z) return it->second.slot;
         index_.erase(it);
     }
     int slot = 0;
@@ -77,19 +117,22 @@ int GlyphAtlas::acquireSlot(const GlyphKey& key, bool large) {
         slot = (int)pool.size();
         pool.push_back(Entry{});
     } else {
-        slot = leastRecentlyUsed(large);
+        slot = leastRecentlyUsed(z);
         if (slot < 0) return -1;
         index_.erase(pool[(std::size_t)slot].key);
+        ++evictionRevision_;
     }
     Entry& entry = pool[(std::size_t)slot];
     entry.key = key;
     entry.frame = frameActive_ ? frame_ : 0;
-    entry.large = large;
-    index_[key] = large ? -(slot + 1) : slot;
-    if (large) {
+    entry.zone = z;
+    index_[key] = SlotRef{z, slot};
+    if (z == Zone::Large) {
         growSheet(kLargeZoneY + (slot / kColumns + 1) * kCellSize);
+    } else if (z == Zone::Small) {
+        growSheet(kSmallZoneY + (slot / kSmallColumns + 1) * kSmallCellSize);
     } else {
-        growSheet((slot / kSmallColumns + 1) * kSmallCellSize);
+        growSheet((slot / kTinyColumns + 1) * kTinyCellSize);
     }
     return slot;
 }
@@ -99,27 +142,39 @@ const GlyphCell* GlyphAtlas::insert(const GlyphKey& key, int w, int h, int beari
     if (w < 0 || h < 0 || w > kCellSize || h > kCellSize) return nullptr;
     if (w > 0 && h > 0 && pixels == nullptr) return nullptr;
 
-    bool large = w > kSmallCellSize || h > kSmallCellSize;
-    if (!large && (int)smallCells_.size() >= kSmallCapacity &&
-        (int)largeCells_.size() < kLargeCapacity &&
-        index_.find(key) == index_.end()) {
-        // Fill unused large slots before evicting from the small zone so all
-        // kCapacity entries are usable for any glyph size.
-        large = true;
+    Zone z = (w > kSmallCellSize || h > kSmallCellSize)
+                 ? Zone::Large
+                 : ((w > kTinyCellSize || h > kTinyCellSize) ? Zone::Small : Zone::Tiny);
+    if (index_.find(key) == index_.end()) {
+        // Spill into the next larger zone before evicting if a smaller zone is full.
+        if (z == Zone::Tiny && (int)tinyCells_.size() >= kTinyCapacity) {
+            if ((int)smallCells_.size() < kSmallCapacity) z = Zone::Small;
+            else if ((int)largeCells_.size() < kLargeCapacity) z = Zone::Large;
+        } else if (z == Zone::Small && (int)smallCells_.size() >= kSmallCapacity &&
+                   (int)largeCells_.size() < kLargeCapacity) {
+            z = Zone::Large;
+        }
     }
-    int slot = acquireSlot(key, large);
-    if (slot < 0 && !large) {
-        large = true;
-        slot = acquireSlot(key, true);
+    int slot = acquireSlot(key, z);
+    if (slot < 0 && z == Zone::Tiny) {
+        z = Zone::Small;
+        slot = acquireSlot(key, z);
+    }
+    if (slot < 0 && z == Zone::Small) {
+        z = Zone::Large;
+        slot = acquireSlot(key, z);
     }
     if (slot < 0) return nullptr;
-    std::vector<Entry>& pool = large ? largeCells_ : smallCells_;
-    Entry& entry = pool[(std::size_t)slot];
-    const int cellX = large ? (slot % kColumns) * kCellSize
-                            : (slot % kSmallColumns) * kSmallCellSize;
-    const int cellY = large ? kLargeZoneY + (slot / kColumns) * kCellSize
-                            : (slot / kSmallColumns) * kSmallCellSize;
-    const int cellDim = large ? kCellSize : kSmallCellSize;
+    Entry& entry = poolFor(z)[(std::size_t)slot];
+    const int cellX = (z == Zone::Large)   ? (slot % kColumns) * kCellSize
+                      : (z == Zone::Small) ? (slot % kSmallColumns) * kSmallCellSize
+                                           : (slot % kTinyColumns) * kTinyCellSize;
+    const int cellY = (z == Zone::Large)   ? kLargeZoneY + (slot / kColumns) * kCellSize
+                      : (z == Zone::Small) ? kSmallZoneY + (slot / kSmallColumns) * kSmallCellSize
+                                           : (slot / kTinyColumns) * kTinyCellSize;
+    const int cellDim = (z == Zone::Large) ? kCellSize
+                        : (z == Zone::Small) ? kSmallCellSize
+                                             : kTinyCellSize;
     // Clear stale pixels if reusing an evicted slot.
     for (int row = 0; row < cellDim && cellY + row < sheet_.height; ++row) {
         std::uint8_t* dst = sheet_.pixels.data() +
@@ -137,10 +192,13 @@ const GlyphCell* GlyphAtlas::insert(const GlyphKey& key, int w, int h, int beari
     entry.used = ++tick_;
     if (frameActive_) entry.frame = frame_;
     ++revision_;
+    dirtyHistory_.push_back(DirtySpan{revision_, cellY, std::min(sheet_.height, cellY + cellDim), false});
+    if (dirtyHistory_.size() > 128) dirtyHistory_.erase(dirtyHistory_.begin());
     return &entry.cell;
 }
 
 void GlyphAtlas::clear() {
+    tinyCells_.clear();
     smallCells_.clear();
     largeCells_.clear();
     index_.clear();
@@ -149,6 +207,8 @@ void GlyphAtlas::clear() {
     tick_ = 0;
     frameActive_ = false;
     ++revision_;
+    ++evictionRevision_;
+    dirtyHistory_.clear();
 }
 
 } // namespace ui
