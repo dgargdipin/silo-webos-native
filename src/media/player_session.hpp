@@ -110,6 +110,8 @@ struct SessionConfig {
     // Adaptive two-lane Auto transport (default Auto; Single override). The
     // RangeAvio strict identity guard still keeps legacy/manual links single.
     player::TransportMode transportMode = player::TransportMode::Auto;
+    // Per-session feed scheduler overrides (defaults match FeedSchedulerConfig).
+    player::FeedSchedulerConfig feed;
 };
 
 struct SessionSnapshot {

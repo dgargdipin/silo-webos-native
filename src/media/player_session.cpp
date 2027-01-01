@@ -599,7 +599,9 @@ void PlayerSession::pumpOpen(int64_t nowNs) {
 
 bool PlayerSession::startCore(int audioStreamIndex, int64_t startNs, std::string& error) {
     snapshot_.phase = SessionPhase::Preparing;
-    core_ = std::make_unique<player::PlaybackCore>(io_, key_, inventory_, *pipeline_);
+    player::CoreConfig coreCfg;
+    coreCfg.feed = cfg_.feed;
+    core_ = std::make_unique<player::PlaybackCore>(io_, key_, inventory_, *pipeline_, coreCfg);
     player::PlaybackCore::StartSpec spec;
     spec.startNs = startNs;
     spec.windowId = request_.windowId;

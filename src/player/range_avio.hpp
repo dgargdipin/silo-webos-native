@@ -98,6 +98,7 @@ public:
         TransportMode mode = TransportMode::Auto;
         int64_t sharedCacheCeilingBytes = kAdaptiveSharedCacheCeilingBytes;
         int64_t lowWaterBytes = kAdaptiveLowWaterBytes;
+        int lookaheadWindows = 4;
         double estimatedForwardDemandBytesPerSecond = 0.0;
         std::shared_ptr<PlaybackTransportControl> control;
         std::function<int64_t()> clockNs; // injectable monotonic clock (tests)

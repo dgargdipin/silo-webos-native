@@ -872,7 +872,11 @@ int main(int argc, char** argv) {
     // The only media I/O owner: one thread, one demuxer, per attempt.
     const player::TransportMode configuredMode = configuredTransportMode();
     player::MediaIoWorker::Config mediaIoConfig;
+    mediaIoConfig.limits.maxPackets = 1024;
+    mediaIoConfig.limits.maxBytes = 32u * 1024u * 1024u;
     mediaIoConfig.transport.mode = configuredMode;
+    // 12 x 2 MiB = 24 MiB prefetch ring so 90-120 Mbps 4K remuxes stay ahead.
+    mediaIoConfig.transport.lookaheadWindows = 12;
     player::MediaIoWorker mediaIo(std::move(mediaIoConfig));
     std::string sessionUri;
     // Safe display title for the current attempt (Ether title from the
@@ -1335,6 +1339,11 @@ int main(int argc, char** argv) {
                              std::string& error) -> platform::PlayerBinding::OpenState {
             platform::crash::breadcrumb("main:beginOpen");
             media::SessionConfig sessionConfig;
+            // Production TV feed pacing: 3 s horizon + 6 ms/48-attempt budget
+            // keeps Starfish topped up across 4K DV FEL + DTS/TrueHD peaks.
+            sessionConfig.feed.maxFeedAheadNs = 3000LL * 1000 * 1000;
+            sessionConfig.feed.maxAttemptsPerWake = 48;
+            sessionConfig.feed.maxWorkNs = 6LL * 1000 * 1000;
             // The attempt identity is allocated here, once per open.
             sessionConfig.attemptId = nextPlaybackAttempt++;
             if (directPlay != nullptr) {

@@ -2108,7 +2108,11 @@ static void refreshPolicyStatsLocked(RangeImpl* im,
 // The parallel scheduler's bounded lookahead counts already-validated ahead
 // windows, validated out-of-order completions and in-flight reservations. The
 // single-lane ready successor will become one ahead window on transition.
-static constexpr int kAdaptiveMaxLookaheadWindows = 4;
+static int effectiveLookaheadWindows(const RangeImpl* im) {
+    return (im && im->transportConfig.lookaheadWindows >= 2)
+               ? im->transportConfig.lookaheadWindows
+               : 4;
+}
 
 static int lookaheadWindowsLocked(RangeImpl* im) {
     int count = static_cast<int>(im->ahead.size() + im->pendingWindows.size() +
@@ -2173,7 +2177,8 @@ static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
         const int64_t len = im->size >= 0
                                 ? std::min<int64_t>(kWindow, im->size - target)
                                 : kWindow;
-        if (len > 0 && lookahead < kAdaptiveMaxLookaheadWindows &&
+        const int maxLookahead = effectiveLookaheadWindows(im);
+        if (len > 0 && lookahead < maxLookahead &&
             (lookahead == 0 || used + static_cast<uint64_t>(len) <= ceiling))
             schedulableWork = true;
     }
@@ -2181,15 +2186,16 @@ static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
     const bool wantsDualOpen =
         im->policy.state() == AdaptiveTransportPolicy::State::Parked ||
         im->policy.state() == AdaptiveTransportPolicy::State::Backoff;
+    const int maxLookahead = effectiveLookaheadWindows(im);
     const bool dualHeadroom =
         im->parallelQueue
             ? (wantsDualOpen
                    ? (schedulableWork &&
-                      lookahead < kAdaptiveMaxLookaheadWindows &&
+                      lookahead < maxLookahead &&
                       im->policy.cacheRoomFor(used, 1))
                    : (workLive && used <= ceiling &&
-                      lookahead <= kAdaptiveMaxLookaheadWindows))
-            : (lookahead + 2 <= kAdaptiveMaxLookaheadWindows &&
+                      lookahead <= maxLookahead))
+            : (lookahead + 2 <= maxLookahead &&
                im->policy.cacheRoomFor(used, 2));
     const bool phaseAllowed = act.readDemandActive && !act.paused && !act.seeking &&
                               !nearEof && !renewing && !cacheOver;
@@ -2209,7 +2215,7 @@ static void adaptiveTickLocked(RangeImpl* im, int64_t now) {
     ctx.cacheFull = cacheOver;
     ctx.singleWidthSchedulable = singleSchedulable;
     ctx.dualWidthHeadroom = dualHeadroom;
-    ctx.lookaheadDepthWindows = kAdaptiveMaxLookaheadWindows;
+    ctx.lookaheadDepthWindows = maxLookahead;
     ctx.runwayBytes = runwayLocked(im);
 
     if (im->policyLastNowNs == 0) {
@@ -2491,7 +2497,7 @@ static int serviceLiveRenewal(RangeImpl* im, std::stop_token stop) {
 // (primary lane + auxiliary lane), bounded lookahead and shared RAM cache
 // accounting; contiguous validated bytes only are published in order.
 static void parallelPrefetchStep(RangeImpl* im, std::stop_token stop) {
-    constexpr int kMaxLookaheadWindows = 4;
+    const int kMaxLookaheadWindows = effectiveLookaheadWindows(im);
     int64_t pStart = -1, pEnd = -1;
     uint64_t pJobId = 0, pToken = 0, pEpoch = 0;
     bool launchAux = false;

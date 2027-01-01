@@ -626,6 +626,8 @@ public:
             stats_.playingObserved = false;
             stats_.hasPresentationPts = false;
             stats_.presentationPtsNs = -1;
+            stats_.hasLastFedVideoPts = false;
+            stats_.lastFedVideoPtsNs = 0;
             playOk_ = false;
             playFailed_ = false;
             stats_.startupFailed = false;
@@ -972,7 +974,9 @@ public:
                 if (packet.kind == StreamKind::Video) {
                     stats_.fedVideoPackets++;
                     stats_.fedVideoBytes += packet.size();
-                    stats_.lastFedVideoPtsNs = packet.feedPtsNs();
+                    const int64_t fedPts = packet.feedPtsNs();
+                    if (!stats_.hasLastFedVideoPts || fedPts > stats_.lastFedVideoPtsNs)
+                        stats_.lastFedVideoPtsNs = fedPts;
                     stats_.hasLastFedVideoPts = true;
                 }
                 if (packet.kind == StreamKind::Audio) {
@@ -1136,6 +1140,8 @@ public:
             // would otherwise look fresh after the seek.
             stats_.hasPresentationPts = false;
             stats_.presentationPtsNs = -1;
+            stats_.hasLastFedVideoPts = false;
+            stats_.lastFedVideoPtsNs = 0;
             eos_.reset(stats_.generation);
             syncEosStats();
         }

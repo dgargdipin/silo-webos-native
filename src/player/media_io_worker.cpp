@@ -309,6 +309,8 @@ struct MediaIoWorker::Impl {
         if (transport.sharedCacheCeilingBytes <= 0)
             transport.sharedCacheCeilingBytes = cfg.transport.sharedCacheCeilingBytes;
         if (transport.lowWaterBytes < 0) transport.lowWaterBytes = cfg.transport.lowWaterBytes;
+        if (cfg.transport.lookaheadWindows > transport.lookaheadWindows)
+            transport.lookaheadWindows = cfg.transport.lookaheadWindows;
         if (!transport.clockNs && cfg.transport.clockNs) transport.clockNs = cfg.transport.clockNs;
         if (transport.estimatedForwardDemandBytesPerSecond <= 0.0)
             transport.estimatedForwardDemandBytesPerSecond =

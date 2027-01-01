@@ -48,10 +48,10 @@ struct QueueLimits {
 // and one retained 16 MiB pending packet the whole attempt stays under the
 // ~120 MB budget. Each lane is bounded independently, so a full lane never
 // stalls the other.
-inline constexpr size_t kHoldVideoQueueMaxPackets = 256;
-inline constexpr size_t kHoldVideoQueueTargetBytes = 48u * 1024u * 1024u;
+inline constexpr size_t kHoldVideoQueueMaxPackets = 512;
+inline constexpr size_t kHoldVideoQueueTargetBytes = 24u * 1024u * 1024u;
 inline constexpr size_t kHoldVideoQueueCapBytes = 64u * 1024u * 1024u;
-inline constexpr size_t kHoldAudioQueueMaxPackets = 256;
+inline constexpr size_t kHoldAudioQueueMaxPackets = 2048;
 inline constexpr size_t kHoldAudioQueueCapBytes = 8u * 1024u * 1024u;
 
 inline QueueLimits defaultVideoQueueLimits() {
@@ -111,9 +111,11 @@ struct FeedSchedulerConfig {
     // being fed until maxFeedAheadNs.
     int64_t videoLeadTargetNs = 500LL * 1000 * 1000;
     int64_t audioLeadTargetNs = 500LL * 1000 * 1000;
-    // Kodi MAX_FEED_AHEAD_TIME upper horizon on accepted timestamps.
+    // Kodi MAX_FEED_AHEAD_TIME upper horizon on accepted timestamps. Production
+    // TV sessions widen this via SessionConfig::feed to keep Starfish topped up.
     int64_t maxFeedAheadNs = 1600LL * 1000 * 1000;
-    // Bounded work per wake.
+    // Bounded work per wake. Production TV sessions widen these via
+    // SessionConfig::feed for 4K DV P7 FEL + DTS/TrueHD throughput.
     int maxAttemptsPerWake = 16;
     int64_t maxWorkNs = 2LL * 1000 * 1000;
     // A refused stream is retried no earlier than this; the other stream

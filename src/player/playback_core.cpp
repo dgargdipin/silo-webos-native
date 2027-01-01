@@ -1183,13 +1183,18 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     }
 
     // None: enter Refilling only after a cushion was established and only once
-    // it is genuinely exhausted (at or below the 1/8 target low-water mark),
-    // never for a brief dip that still has cushion left or a verified tail.
-    const bool leadStarved = leadKnown && leadMs <= cfg_.starvedLeadMs;
-    const bool queueStarved = !leadKnown && target > 0 && videoQ_.bytes() <= lowWater;
+    // the local video queue is genuinely exhausted (at or below the 1/8 target
+    // low-water mark). On high-bitrate 4K remuxes Starfish's fixed hardware ES
+    // buffer can fill at ~500 ms and return BufferFull while videoQ_ still holds
+    // tens of MiB ready to feed; pausing the decoder when videoQ_ is full is a
+    // self-inflicted stall, not network starvation.
+    const bool queueStarved =
+        target > 0 ? (videoQ_.bytes() <= lowWater) : videoQ_.empty();
+    const bool leadStarved = leadKnown && leadMs <= cfg_.starvedLeadMs && queueStarved;
+    const bool shouldRefill = leadKnown ? leadStarved : queueStarved;
     if (snap_.state == CoreState::Playing && snap_.firstFrameSeen &&
         !audioSwitch_.active && !awaitingLanding_ && cushionEstablished_ &&
-        !mediaEndIngested() && (leadStarved || queueStarved)) {
+        !mediaEndIngested() && shouldRefill) {
         enterHold(HoldReason::Refilling, nowNs);
         ++snap_.underruns;
         holdGoalBaseBytes_ = videoQ_.bytes();

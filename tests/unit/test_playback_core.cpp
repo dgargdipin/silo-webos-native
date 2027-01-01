@@ -2499,10 +2499,10 @@ TEST_CASE("PlayerHud: buffering notice is informational, never focusable, and sh
 // what the pipeline accepts. The cushion that actually runs out is the
 // firmware's own lead (last fed PTS minus presented PTS). This is the signal a
 // starving 2160p remux shows: lead 0.0-0.4 s with 4-12 dropped frames/s.
-TEST_CASE("hold: a collapsing firmware lead enters refilling and recovers on a restored lead") {
+TEST_CASE("hold: a collapsing firmware lead enters refilling when videoQ is starved and recovers on a restored lead") {
     HoldHarness h;
-    // A stream with no end: an ingested end retires the refill goal by design.
-    scriptPackets(h.io, 400);
+    // Start with cushion, then stop producer supply so videoQ drains dry before
+    // firmware lead collapses (real network starvation).
     startPlayingWithCushion(h);
     REQUIRE(h.core->snapshot().holdReason == player::HoldReason::None);
     REQUIRE(h.adapter.pauses == 0);
@@ -2514,10 +2514,11 @@ TEST_CASE("hold: a collapsing firmware lead enters refilling and recovers on a r
     h.adapter.st.lastFedVideoPtsNs = 10'000'000'000LL;
     h.adapter.st.hasPresentationPts = true;
     h.adapter.st.presentationPtsNs = 8'000'000'000LL;
-    h.tick();
+    for (int i = 0; i < 20; ++i) h.tick(); // drain videoQ into adapter
+    REQUIRE(h.core->snapshot().bufferedVideoBytes <= kHoldTargetBytes / 8);
     CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
 
-    // The lead collapses to 200 ms: the decoder is about to run dry.
+    // The lead collapses to 200 ms with videoQ empty: genuine starvation.
     h.adapter.st.lastFedVideoPtsNs = 8'200'000'000LL;
     h.tick();
     CHECK(h.core->snapshot().holdReason == player::HoldReason::Refilling);
@@ -2544,6 +2545,25 @@ TEST_CASE("hold: a collapsing firmware lead enters refilling and recovers on a r
     CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
 }
 
+TEST_CASE("hold: high-bitrate low firmware lead does NOT pause while videoQ still holds buffered cushion") {
+    HoldHarness h;
+    scriptPackets(h.io, 400);
+    startPlayingWithCushion(h);
+    h.adapter.publishFrames = false;
+    // Simulate Starfish ES BufferFull on a high-bitrate peak: videoQ is full,
+    // while firmware lead sits at 300 ms (below starvedLeadMs).
+    h.adapter.refuseAfterAccepted = 0;
+    h.adapter.st.hasLastFedVideoPts = true;
+    h.adapter.st.lastFedVideoPtsNs = 8'300'000'000LL;
+    h.adapter.st.hasPresentationPts = true;
+    h.adapter.st.presentationPtsNs = 8'000'000'000LL;
+    for (int i = 0; i < 10; ++i) h.tick();
+    CHECK(h.core->snapshot().bufferedVideoBytes > kHoldTargetBytes / 8);
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    CHECK(h.core->snapshot().underruns == 0);
+    CHECK(h.adapter.pauses == 0);
+}
+
 TEST_CASE("hold: a lead that was never healthy does not pause a healthy start") {
     HoldHarness h;
     scriptPackets(h.io, 400);
@@ -2568,7 +2588,6 @@ TEST_CASE("hold: a lead that was never healthy does not pause a healthy start") 
 // "established". A lead that once reached a modest mark is enough.
 TEST_CASE("hold: a source that is slow from the start still holds when it collapses") {
     HoldHarness h;
-    scriptPackets(h.io, 400);
     startPlayingWithCushion(h);
     h.adapter.publishFrames = false;
 
@@ -2577,7 +2596,8 @@ TEST_CASE("hold: a source that is slow from the start still holds when it collap
     h.adapter.st.lastFedVideoPtsNs = 8'800'000'000LL;
     h.adapter.st.hasPresentationPts = true;
     h.adapter.st.presentationPtsNs = 8'000'000'000LL; // 800 ms
-    h.tick();
+    for (int i = 0; i < 20; ++i) h.tick(); // drain videoQ so producer is truly dry
+    REQUIRE(h.core->snapshot().bufferedVideoBytes <= kHoldTargetBytes / 8);
     CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
 
     // Now it collapses: this is starvation even though it was never healthy.
