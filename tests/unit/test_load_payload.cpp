@@ -473,27 +473,29 @@ TEST_CASE("audio route builder: options describe the wire codec the route emits"
     CHECK(opus.route.optInfoJson.empty());
 }
 
-TEST_CASE("audio route builder: no Starfish codec is refused, never substituted") {
-    // TrueHD and FLAC are lossless with no wire name in the Starfish map: the
-    // only honest outcome is a refusal naming the track.
-    for (const char* codec : {"truehd", "flac"}) {
+TEST_CASE("audio route builder: FLAC/PCM/ALAC/Vorbis route via AC3 software transcode, unknown codecs refused") {
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+    for (const char* codec : {"flac", "alac", "vorbis", "pcm_s16le", "pcm_s24le"}) {
         CAPTURE(codec);
         const player::AudioRouteResult r =
-            player::buildNativeAudioRoute(audioStreamAt(7, codec, 0, 8, 48000));
-        CHECK_FALSE(r.supported);
-        CHECK(r.reason.find(codec) != std::string::npos);
-        // The refusal still names the track it refused ...
+            player::buildNativeAudioRoute(audioStreamAt(7, codec, 0, 2, 48000));
+        REQUIRE(r.supported);
         CHECK(r.route.streamIndex == 7);
         CHECK(r.route.sourceCodec == codec);
-        // ... and never invents a lossy wire codec for it.
-        CHECK(r.route.wireCodec.empty());
-        CHECK_FALSE(r.route.softwareOutput);
-        CHECK_FALSE(r.route.attached());
+        CHECK(r.route.wireCodec == "AC3");
+        CHECK(r.route.softwareOutput);
+        CHECK(r.route.attached());
     }
+#endif
     const player::AudioRouteResult unknown =
         player::buildNativeAudioRoute(audioStreamAt(8, "wmapro", 0, 2, 48000));
     CHECK_FALSE(unknown.supported);
     CHECK(unknown.reason.find("wmapro") != std::string::npos);
+    CHECK(unknown.route.streamIndex == 8);
+    CHECK(unknown.route.sourceCodec == "wmapro");
+    CHECK(unknown.route.wireCodec.empty());
+    CHECK_FALSE(unknown.route.softwareOutput);
+    CHECK_FALSE(unknown.route.attached());
 }
 
 TEST_CASE("audio route builder: a refusal states its own cause") {

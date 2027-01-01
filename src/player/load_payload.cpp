@@ -126,6 +126,11 @@ bool isTrueHdAtmosStream(const StreamInfo& stream) {
            (stream.profile == kTrueHdProfileAtmos || titleMentionsAtmos(stream.title));
 }
 
+bool isSoftwareTranscodeAudioCodec(const std::string& codecName) {
+    return codecName == "flac" || codecName == "alac" || codecName == "vorbis" ||
+           codecName.rfind("pcm_", 0) == 0;
+}
+
 // Kodi ranks profiles, not codec names: DTS-HD MA and DTS:X are demuxed as
 // plain "dts", so the demuxed name alone would rank them as core DTS.
 std::string rankName(const StreamInfo& stream) {
@@ -141,6 +146,14 @@ std::string rankName(const StreamInfo& stream) {
         return isTrueHdAtmosStream(stream) ? "truehd_atmos" : "truehd";
 #endif
     }
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+    if (isSoftwareTranscodeAudioCodec(stream.codecName)) {
+        // Software fallback decodes FLAC/ALAC/Vorbis/PCM -> AC3 (448 kbps 2.0 /
+        // 640 kbps 5.1): native surround tracks (DD+ Atmos/EAC3/DTS) still win
+        // when present, while FLAC/PCM beats AAC and plays seamlessly.
+        return "ac3";
+    }
+#endif
     if (stream.codecName == "eac3" && stream.profile == kEac3ProfileDdpAtmos)
         return "eac3_ddp_atmos";
     if (stream.codecName != "dts") return stream.codecName;
@@ -222,6 +235,27 @@ AudioRouteResult buildNativeAudioRoute(const StreamInfo& stream) {
         return result;
 #endif
     }
+#if defined(SILO_HAVE_FFMPEG) && defined(SILO_HAVE_SWRESAMPLE)
+    if (isSoftwareTranscodeAudioCodec(stream.codecName)) {
+        if (stream.channels <= 0 || stream.sampleRate <= 0) {
+            result.reason = "audio stream reports no channels or frequency";
+            return result;
+        }
+        const int outRate =
+            (stream.sampleRate == 32000 || stream.sampleRate == 44100 || stream.sampleRate == 48000)
+                ? stream.sampleRate
+                : 48000;
+        const int outChannels =
+            stream.channels >= 6 ? 6 : (stream.channels > 0 ? stream.channels : 2);
+        result.route = makeAudioRoute(stream.index, stream.codecName,
+                                      audioOptInfoJson("AC3", outChannels, outRate, -1, false),
+                                      "AC3");
+        result.route.immersiveAtmos = false;
+        result.reason = audioRouteError(result.route);
+        result.supported = result.reason.empty();
+        return result;
+    }
+#endif
     const std::string wire = nativeWireCodec(stream);
     if (wire.empty()) {
         // No conversion happens here; another original track is the only

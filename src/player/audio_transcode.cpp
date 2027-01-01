@@ -83,7 +83,7 @@ bool AudioTranscoder::open(const std::string& sourceCodecName, int sampleRate, i
     av_channel_layout_default(&layout, outChannels);
     impl_->enc->sample_rate = impl_->outRate;
     impl_->enc->ch_layout = layout;
-    impl_->enc->bit_rate = outChannels > 2 ? 640000 : 256000;
+    impl_->enc->bit_rate = outChannels > 2 ? 640000 : 448000;
     impl_->enc->time_base = AVRational{1, impl_->outRate};
     impl_->enc->sample_fmt = AV_SAMPLE_FMT_FLTP; // native ac3 is float-only
     std::fprintf(stderr, "tc: enc pre-open src=%s nb=%d order=%d mask=%lu fmt=%d rate=%d br=%lld\n",

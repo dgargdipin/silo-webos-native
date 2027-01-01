@@ -121,7 +121,7 @@ DEPS_PREFIX="$REPO/third_party/deps$SUFFIX"
 JOBS=$(nproc 2>/dev/null || echo 4)
 FFMPEG_VER=8.1.2
 LIBASS_VER=0.17.3
-SUB_DECODERS=hevc,h264,aac,ac3,eac3,mp3,opus,dca,truehd,ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
+SUB_DECODERS=hevc,h264,aac,ac3,eac3,mp3,opus,dca,truehd,flac,alac,vorbis,pcm_s16le,pcm_s16be,pcm_s24le,pcm_s24be,pcm_s32le,pcm_f32le,ass,ssa,srt,subrip,microdvd,movtext,webvtt,dvdsub,dvbsub,pgssub,xsub,text,ccaption,jacosub,realtext,stl,subviewer,subviewer1,vplayer
 # Phase 3 transcode fallback: AC3 encode + swr resample (Kodi transcodes
 # unsupported audio to AC3 within the same Load). Native encoders only
 # (ac3/eac3 are LGPL, no GPL components pulled in).
