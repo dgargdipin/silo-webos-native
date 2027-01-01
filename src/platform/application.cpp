@@ -2987,12 +2987,16 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                              phase_ == Phase::Recovering;
     snapshot_.playerOwnsSurface = ownsSurface;
     const std::int64_t nowMs = frameTimeMs(now);
-    const bool stateChanged =
+    const bool structuralChange =
         phase_ != lastSnapshotPhase_ ||
         presentedOverlay_.revision != lastSnapshotOverlayRev_ ||
-        (!ownsSurface && (shell_->route() != lastSnapshotShellRoute_ ||
-                          shell_->focusedId() != lastSnapshotShellFocus_));
-    if (snapshotThrottleMs_ <= 0 || stateChanged || lastSnapshotMs_ < 0 ||
+        (!ownsSurface && shell_->route() != lastSnapshotShellRoute_);
+    const bool focusChanged =
+        !ownsSurface && shell_->focusedId() != lastSnapshotShellFocus_;
+    const bool focusDue =
+        focusChanged && (snapshotThrottleMs_ <= 0 || lastSnapshotMs_ < 0 ||
+                         nowMs - lastSnapshotMs_ >= 80);
+    if (snapshotThrottleMs_ <= 0 || structuralChange || focusDue || lastSnapshotMs_ < 0 ||
         nowMs - lastSnapshotMs_ >= snapshotThrottleMs_) {
         refreshSnapshot();
         lastSnapshotMs_ = nowMs;

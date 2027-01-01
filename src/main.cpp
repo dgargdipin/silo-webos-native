@@ -2549,7 +2549,7 @@ int main(int argc, char** argv) {
         if (spike.active) {
             surface.dispatchEvents(spike.nextWaitMs);
         } else {
-            surface.waitForVSync(lastFrameFastNoVsync ? 8 : 20);
+            surface.waitForVSync(lastFrameFastNoVsync ? 8 : 34);
         }
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
                                       elapsedNs(dispatchStart));

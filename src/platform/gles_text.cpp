@@ -37,11 +37,17 @@ constexpr const char* kFrag =
 } // namespace
 
 GlesTextPainter::~GlesTextPainter() {
+    if (vbo_) glDeleteBuffers(1, &vbo_);
     if (texture_) glDeleteTextures(1, &texture_);
     if (program_) glDeleteProgram(program_);
 }
 
 bool GlesTextPainter::init() {
+    if (program_ && vbo_) return true;
+    if (!vbo_) {
+        glGenBuffers(1, &vbo_);
+        if (!vbo_) return false;
+    }
     if (program_) return true;
     program_ = glCreateProgram();
     glAttachShader(program_, buildShader(GL_VERTEX_SHADER, kVert));
@@ -95,11 +101,14 @@ bool GlesTextPainter::sync(const ui::GlyphAtlas& atlas) {
 
 void GlesTextPainter::flush() {
     if (vertices_.empty()) return;
-    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kFloatsPerStride, vertices_.data());
+    glBufferData(GL_ARRAY_BUFFER,
+                 static_cast<GLsizeiptr>(vertices_.size() * sizeof(float)),
+                 vertices_.data(), GL_STREAM_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kFloatsPerStride, nullptr);
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, kFloatsPerStride,
-                          reinterpret_cast<const void*>(vertices_.data() + 2));
+                          reinterpret_cast<const void*>(2 * sizeof(float)));
     glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, kFloatsPerStride,
-                          reinterpret_cast<const void*>(vertices_.data() + 4));
+                          reinterpret_cast<const void*>(4 * sizeof(float)));
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(vertices_.size() / kFloatsPerVertex));
     vertices_.clear();
 }
@@ -117,46 +126,65 @@ void GlesTextPainter::draw(int width, int height, std::span<const ui::GlyphQuad>
     glBindTexture(GL_TEXTURE_2D, texture_);
     glUseProgram(program_);
     if (sampler_ >= 0) glUniform1i(sampler_, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     glEnableVertexAttribArray(0);
     glEnableVertexAttribArray(1);
     glEnableVertexAttribArray(2);
 
     vertices_.reserve(vertices_.size() + glyphs.size() * 6 * kFloatsPerVertex);
-    // One scissor per clip run: the quads arrive in tree order, so a clip
-    // usually holds for a whole text run.
+    // Batch all glyphs that fit inside their clip rect into ONE draw call
+    // (scissor disabled), only switching scissor for glyphs that truly clip.
+    bool scissorOn = false;
     ui::Rect clip{0, 0, -1, -1};
+    glDisable(GL_SCISSOR_TEST);
+    const float invW = 2.0f / float(width);
+    const float invH = 2.0f / float(height);
+    const float invAtlasW = 1.0f / float(atlasWidth_);
+    const float invAtlasH = 1.0f / float(atlasHeight_);
     for (const ui::GlyphQuad& quad : glyphs) {
         if (quad.dest.w <= 0 || quad.dest.h <= 0) continue;
-        if (!(quad.clip == clip)) {
+        const bool needsClip =
+            quad.dest.x < quad.clip.x || quad.dest.y < quad.clip.y ||
+            quad.dest.x + quad.dest.w > quad.clip.x + quad.clip.w ||
+            quad.dest.y + quad.dest.h > quad.clip.y + quad.clip.h;
+        if (!needsClip) {
+            if (scissorOn) {
+                flush();
+                glDisable(GL_SCISSOR_TEST);
+                scissorOn = false;
+            }
+        } else if (!scissorOn || !(quad.clip == clip)) {
             flush();
             clip = quad.clip;
             glEnable(GL_SCISSOR_TEST);
-            // Logical rects are top-down; GL scissor origin is bottom-left.
             glScissor(clip.x, height - (clip.y + clip.h), clip.w, clip.h);
+            scissorOn = true;
         }
-        const float x0 = -1.0f + 2.0f * quad.dest.x / width;
-        const float x1 = -1.0f + 2.0f * (quad.dest.x + quad.dest.w) / width;
-        const float yTop = 1.0f - 2.0f * quad.dest.y / height;
-        const float yBot = 1.0f - 2.0f * (quad.dest.y + quad.dest.h) / height;
-        const float u0 = (float)quad.source.x / (float)atlasWidth_;
-        const float u1 = (float)(quad.source.x + quad.source.w) / (float)atlasWidth_;
-        const float v0 = (float)quad.source.y / (float)atlasHeight_;
-        const float v1 = (float)(quad.source.y + quad.source.h) / (float)atlasHeight_;
-        const float r = quad.color.r / 255.0f;
-        const float g = quad.color.g / 255.0f;
-        const float b = quad.color.b / 255.0f;
-        const auto push = [&](float x, float y, float u, float v) {
-            vertices_.insert(vertices_.end(), {x, y, u, v, r, g, b, quad.alpha / 255.0f});
+        const float x0 = -1.0f + quad.dest.x * invW;
+        const float x1 = -1.0f + (quad.dest.x + quad.dest.w) * invW;
+        const float yTop = 1.0f - quad.dest.y * invH;
+        const float yBot = 1.0f - (quad.dest.y + quad.dest.h) * invH;
+        const float u0 = quad.source.x * invAtlasW;
+        const float u1 = (quad.source.x + quad.source.w) * invAtlasW;
+        const float v0 = quad.source.y * invAtlasH;
+        const float v1 = (quad.source.y + quad.source.h) * invAtlasH;
+        const float r = quad.color.r * (1.0f / 255.0f);
+        const float g = quad.color.g * (1.0f / 255.0f);
+        const float b = quad.color.b * (1.0f / 255.0f);
+        const float a = quad.alpha * (1.0f / 255.0f);
+        const float qv[6 * kFloatsPerVertex] = {
+            x0, yTop, u0, v0, r, g, b, a,
+            x1, yTop, u1, v0, r, g, b, a,
+            x0, yBot, u0, v1, r, g, b, a,
+            x1, yTop, u1, v0, r, g, b, a,
+            x1, yBot, u1, v1, r, g, b, a,
+            x0, yBot, u0, v1, r, g, b, a,
         };
-        push(x0, yTop, u0, v0);
-        push(x1, yTop, u1, v0);
-        push(x0, yBot, u0, v1);
-        push(x1, yTop, u1, v0);
-        push(x1, yBot, u1, v1);
-        push(x0, yBot, u0, v1);
+        vertices_.insert(vertices_.end(), qv, qv + 6 * kFloatsPerVertex);
     }
     flush();
     glDisable(GL_SCISSOR_TEST);
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     glDisableVertexAttribArray(0);
     glDisableVertexAttribArray(1);
     glDisableVertexAttribArray(2);

@@ -850,6 +850,9 @@ bool Surface::init(const std::string& versionText) {
         close();
         return false;
     }
+    // Wayland wl_surface_frame() is the sole authoritative 60 Hz vsync pacemaker;
+    // swapInterval(0) prevents EGL from double-blocking inside eglSwapBuffers().
+    eglSwapInterval(edisp, 0);
 
     // Text texture + quad program.
     int tw, th;
@@ -1246,10 +1249,8 @@ bool Surface::renderFrame(std::span<const ui::PaintRect> paint,
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
     frameSource_ = FrameSource::Shell;
-    lastPaint_.assign(paint.begin(), paint.end());
-    lastGlyphs_.assign(glyphs.begin(), glyphs.end());
     // Use the tile clear for a plain, opaque canvas. Playback still uses
-    // its own transparent surface and the retained redraw list is unchanged.
+    // its own transparent surface.
     if (!paint.empty() && paint.front().rect == ui::Rect{0, 0, width_, height_} &&
         paint.front().alpha == 255 && paint.front().decoration == ui::Decoration::Plain &&
         paint.front().radius == 0 && paint.front().gradient == ui::GradientDir::None &&
@@ -1293,9 +1294,14 @@ void Surface::presentFrame() {
     }
     using Clock = std::chrono::steady_clock;
     const auto swapStart = Clock::now();
-    // Arm a Wayland frame callback right before swap so the next loop iteration
-    // wakes up right on vsync instead of stalling inside glClear().
-    if (wlSurface_ && !framePending_) {
+    // Arm a fresh Wayland frame callback right before swap so the next loop
+    // iteration wakes up cleanly on the very next vsync.
+    if (wlSurface_) {
+        if (frameCallback_) {
+            wl_callback_destroy((wl_callback*)frameCallback_);
+            frameCallback_ = nullptr;
+        }
+        framePending_ = false;
         wl_callback* cb = wl_surface_frame((wl_surface*)wlSurface_);
         if (cb) {
             wl_callback_add_listener(cb, &kFrameCallbackListener, this);
@@ -1464,15 +1470,10 @@ void Surface::drawSubtitleQuad() {
 
 bool Surface::captureFramePNG(std::string& pngOut) {
     if (!eglDisplay_ || renderingStopped_.load() || closed_) return false;
-    // Playback is read from the frame already in the back buffer: main captures
-    // between render and present. Redrawing here would put the shell paint or
-    // the version texture back over the video plane.
-    const CaptureRedraw redraw = captureRedraw(frameSource_, lastPaint_, lastGlyphs_);
-    if (redraw.versionText) {
-        render();
-    } else if (!redraw.paint.empty() && !renderFrame(redraw.paint, redraw.glyphs)) {
-        return false;
-    }
+    // main.cpp services /screenshot immediately after renderFrame() and before
+    // presentFrame(), so the back buffer already holds the live Shell or
+    // Playback frame without needing a redundant re-render.
+    if (frameSource_ == FrameSource::Hello) render();
     return readGlesFramePng(width_, height_, pngOut);
 }
 

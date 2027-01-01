@@ -37,6 +37,7 @@ private:
 
     unsigned int program_ = 0;
     unsigned int texture_ = 0;
+    unsigned int vbo_ = 0;
     int sampler_ = -1;
     unsigned int revision_ = 0;
     int atlasWidth_ = 0;

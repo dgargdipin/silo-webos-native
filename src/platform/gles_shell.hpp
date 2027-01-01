@@ -33,14 +33,26 @@ private:
     unsigned texture(const std::shared_ptr<const ui::Image>& image, int& uploadsLeft);
     std::vector<Texture> textures_;
     std::vector<std::array<float, 25>> vertices_;
+    // Lean Cover vertex (14 floats): pos(2), local(4), tex(2), shape(4), rgb(2? -> 3+1):
+    // pos(2), color(4), local(4), shape(4) [r, hasTex, focusAmt, borderAlpha], tex(2) = 16 floats.
+    std::vector<std::array<float, 16>> coverVertices_;
     // Icon vertex (11 floats): pos (2), uv (2), color (4), iconId (1), minDim (1), pad (1)
     std::vector<std::array<float, 11>> iconVertices_;
     unsigned int program_ = 0;
+    unsigned int heroProgram_ = 0;
+    unsigned int coverProgram_ = 0;
     unsigned int iconProgram_ = 0;
+    unsigned int vbo_ = 0;
     int coverUniform_ = -1;
     int glassUniform_ = -1;
+    int heroCurrTexUniform_ = -1;
+    int heroPriorTexUniform_ = -1;
+    int heroCurrXformUniform_ = -1;
+    int heroPriorXformUniform_ = -1;
+    int heroCurrColorUniform_ = -1;
     int heroPriorColorUniform_ = -1;
-    int heroXformUniform_ = -1;
+    int heroFlagsUniform_ = -1;
+    int coverTexUniform_ = -1;
     std::shared_ptr<const ui::Image> frost_, previousFrost_;
     // Smooth GPU hero backdrop crossfade state (340 ms cubic ease-out).
     std::shared_ptr<const ui::Image> prevHeroImage_;

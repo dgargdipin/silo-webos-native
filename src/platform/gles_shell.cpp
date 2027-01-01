@@ -51,7 +51,137 @@ unsigned linkProgram(const char* vsSrc, const char* fsSrc,
     return p;
 }
 
-// Fast branch-light surface shader (mediump for embedded LG C4 / Mali GPU throughput).
+// Dedicated ultra-lean full-screen Hero program (runs on all 2.07M pixels:
+// 4 floats/vertex, ZERO sdRoundBox, ZERO glass/cover/shadow branches).
+constexpr const char* kHeroVert = R"(
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vUv = aUv;
+}
+)";
+
+constexpr const char* kHeroFrag = R"(
+precision mediump float;
+uniform sampler2D uCurrHero;
+uniform sampler2D uPriorHero;
+uniform vec2 uCurrAspect;
+uniform vec2 uPriorAspect;
+uniform vec3 uCurrColor;
+uniform vec3 uPriorColor;
+// x=currHasTex, y=priorHasTex, z=fadeAlpha, w=vignetteOn
+uniform vec4 uHeroFlags;
+varying vec2 vUv;
+
+void main() {
+    vec2 p = vUv;
+    vec3 baseBg = vec3(0.0431, 0.0471, 0.0627);
+    vec3 currRgb;
+    if (uHeroFlags.x > 0.5) {
+        vec2 uv = (p - 0.5) * uCurrAspect + 0.5;
+        currRgb = texture2D(uCurrHero, clamp(uv, 0.0, 1.0)).rgb;
+    } else {
+        vec2 a = (p - vec2(0.72, 0.26)) * vec2(1.7, 1.4);
+        vec2 b = (p - vec2(0.34, 0.58)) * vec2(1.8, 1.6);
+        vec2 c = (p - vec2(0.96, 0.64)) * vec2(2.4, 1.8);
+        float da = max(0.0, 1.0 - dot(a, a));
+        float db = max(0.0, 1.0 - dot(b, b));
+        float dc = max(0.0, 1.0 - dot(c, c));
+        currRgb = baseBg + vec3(0.12, 0.22, 0.31) * (da * da * da)
+                         + vec3(0.16, 0.09, 0.18) * (db * db * db)
+                         + vec3(0.06, 0.07, 0.16) * (dc * dc * dc);
+    }
+    vec3 rgb = currRgb;
+    if (uHeroFlags.z < 0.995) {
+        vec3 priorRgb = uPriorColor;
+        if (uHeroFlags.y > 0.5) {
+            vec2 puv = (p - 0.5) * uPriorAspect + 0.5;
+            priorRgb = texture2D(uPriorHero, clamp(puv, 0.0, 1.0)).rgb;
+        }
+        rgb = mix(priorRgb, currRgb, uHeroFlags.z);
+    }
+    if (uHeroFlags.w > 0.5) {
+        float sx = smoothstep(0.30, 0.69, p.x);
+        float leftKeep = mix(0.06, 1.0, sx * sx * (3.0 - 2.0 * sx));
+        float sy = 1.0 - smoothstep(0.39, 1.0, p.y);
+        float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
+        float topKeep = mix(0.63, 1.0, smoothstep(0.0, 0.25, p.y));
+        rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
+    }
+    gl_FragColor = vec4(rgb, 1.0);
+}
+)";
+
+// Dedicated lean Cover program (posters & episode cards: zero hero/glass/shadow branches).
+constexpr const char* kCoverVert = R"(
+attribute vec2 aPos;
+attribute vec4 aColor;
+attribute vec4 aLocal;
+attribute vec4 aShape;
+attribute vec2 aTex;
+varying vec4 vColor;
+varying vec4 vLocal;
+varying vec4 vShape;
+varying vec2 vTex;
+void main() {
+    gl_Position = vec4(aPos, 0.0, 1.0);
+    vColor = aColor;
+    vLocal = aLocal;
+    vShape = aShape;
+    vTex = aTex;
+}
+)";
+
+constexpr const char* kCoverFrag = R"(
+precision mediump float;
+uniform sampler2D uCover;
+varying vec4 vColor;
+varying vec4 vLocal;
+varying vec4 vShape;
+varying vec2 vTex;
+
+float sdRoundBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + r;
+    return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+
+void main() {
+    vec2 p = vLocal.xy;
+    vec2 size = vLocal.zw;
+    float focusAmt = vShape.z;
+    vec3 rgb;
+    if (vShape.y > 0.5) {
+        rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
+    } else {
+        vec2 d = (p - vec2(0.75, 0.25)) * vec2(1.3, 1.0);
+        float glow = max(0.0, 1.0 - 1.15 * length(d));
+        rgb = mix(vColor.rgb * 0.34, vColor.rgb * 0.95 + vec3(0.10, 0.11, 0.14), glow * glow);
+        rgb *= mix(1.08, 0.52, p.y);
+    }
+    rgb *= mix(0.88, 1.03, focusAmt);
+    rgb *= (1.0 - 0.32 * smoothstep(0.68, 1.0, p.y));
+    float tl = (1.0 - smoothstep(0.0, 0.48, p.x)) * (1.0 - smoothstep(0.0, 0.34, p.y));
+    rgb *= (1.0 - 0.22 * tl);
+    float topSheen = 1.0 - smoothstep(0.0, 0.18, p.y);
+    rgb += vec3(0.07, 0.075, 0.09) * topSheen * (0.45 + 0.95 * focusAmt);
+
+    float dist = sdRoundBox((p - 0.5) * size, 0.5 * size, vShape.x);
+    float alpha = vColor.a * clamp(0.5 - dist, 0.0, 1.0);
+    if (focusAmt > 0.005) {
+        float rimW = mix(1.0, 2.0, focusAmt);
+        float ring = smoothstep(-rimW - 0.6, -rimW + 0.4, dist);
+        rgb = mix(rgb, vec3(0.95, 0.97, 1.0), ring * focusAmt * 0.88 * mix(1.0, 0.52, p.y));
+    } else if (vShape.w > 0.001) {
+        float band = smoothstep(-1.6, -0.6, dist);
+        rgb = mix(rgb, vec3(1.0), band * vShape.w);
+    }
+    gl_FragColor = vec4(rgb, alpha);
+}
+)";
+
+// Fast branch-light surface shader for Glass, Shadow, Plain, and Image quads.
 constexpr const char* kVert = R"(
 attribute vec2 aPos;
 attribute vec4 aColor;
@@ -409,12 +539,19 @@ std::shared_ptr<const ui::Image> frostMap(const ui::Image* art) {
 
 GlesShellPainter::~GlesShellPainter() {
     for (auto& t : textures_) glDeleteTextures(1, &t.name);
+    if (vbo_) glDeleteBuffers(1, &vbo_);
     if (program_) glDeleteProgram(program_);
+    if (heroProgram_) glDeleteProgram(heroProgram_);
+    if (coverProgram_) glDeleteProgram(coverProgram_);
     if (iconProgram_) glDeleteProgram(iconProgram_);
 }
 
 bool GlesShellPainter::init() {
-    if (program_ && iconProgram_) return true;
+    if (program_ && heroProgram_ && coverProgram_ && iconProgram_ && vbo_) return true;
+    if (!vbo_) {
+        glGenBuffers(1, &vbo_);
+        if (!vbo_) return false;
+    }
     if (!program_) {
         program_ = linkProgram(kVert, kFrag, {
             {0, "aPos"}, {1, "aColor"}, {2, "aColor2"},
@@ -425,10 +562,30 @@ bool GlesShellPainter::init() {
         glUseProgram(program_);
         glUniform1i(glGetUniformLocation(program_, "uFrost"), 1);
         glUniform1i(glGetUniformLocation(program_, "uPrior"), 2);
-        glUniform1i(glGetUniformLocation(program_, "uPriorHero"), 3);
         glassUniform_ = glGetUniformLocation(program_, "uGlass");
-        heroXformUniform_ = glGetUniformLocation(program_, "uHeroXform");
-        heroPriorColorUniform_ = glGetUniformLocation(program_, "uPriorHeroColor");
+    }
+    if (!heroProgram_) {
+        heroProgram_ = linkProgram(kHeroVert, kHeroFrag, {{0, "aPos"}, {1, "aUv"}});
+        if (!heroProgram_) return false;
+        glUseProgram(heroProgram_);
+        heroCurrTexUniform_ = glGetUniformLocation(heroProgram_, "uCurrHero");
+        heroPriorTexUniform_ = glGetUniformLocation(heroProgram_, "uPriorHero");
+        heroCurrXformUniform_ = glGetUniformLocation(heroProgram_, "uCurrAspect");
+        heroPriorXformUniform_ = glGetUniformLocation(heroProgram_, "uPriorAspect");
+        heroCurrColorUniform_ = glGetUniformLocation(heroProgram_, "uCurrColor");
+        heroPriorColorUniform_ = glGetUniformLocation(heroProgram_, "uPriorColor");
+        heroFlagsUniform_ = glGetUniformLocation(heroProgram_, "uHeroFlags");
+        if (heroCurrTexUniform_ >= 0) glUniform1i(heroCurrTexUniform_, 0);
+        if (heroPriorTexUniform_ >= 0) glUniform1i(heroPriorTexUniform_, 3);
+    }
+    if (!coverProgram_) {
+        coverProgram_ = linkProgram(kCoverVert, kCoverFrag, {
+            {0, "aPos"}, {1, "aColor"}, {2, "aLocal"}, {3, "aShape"}, {4, "aTex"},
+        });
+        if (!coverProgram_) return false;
+        glUseProgram(coverProgram_);
+        coverTexUniform_ = glGetUniformLocation(coverProgram_, "uCover");
+        if (coverTexUniform_ >= 0) glUniform1i(coverTexUniform_, 0);
     }
     if (!iconProgram_) {
         iconProgram_ = linkProgram(kIconVert, kIconFrag, {
@@ -494,19 +651,26 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     glActiveTexture(GL_TEXTURE0);
     glUniform4f(glassUniform_, 1.f/width, 1.f/height, 1.f, -1.f);
     if (coverUniform_ >= 0) glUniform1i(coverUniform_, 0);
+    glBindBuffer(GL_ARRAY_BUFFER, vbo_);
     for (int i = 0; i < 7; ++i) glEnableVertexAttribArray(i);
     vertices_.clear();
     vertices_.reserve(paint.size() * 12);
+    coverVertices_.clear();
+    coverVertices_.reserve(paint.size() * 6);
     iconVertices_.clear();
     unsigned current = 0;
+    unsigned currentCover = 0;
     int uploadsLeft = 2; // 1 hero backdrop OR 2 small posters per frame (zero hitching)
 
     auto flush = [&] {
         if (vertices_.empty()) return;
         glBindTexture(GL_TEXTURE_2D, current);
-        const auto attr = [&](int slot, int count, int offset) {
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(vertices_.size() * sizeof(vertices_[0])),
+                     vertices_.data(), GL_STREAM_DRAW);
+        const auto attr = [&](int slot, int count, std::size_t offsetFloats) {
             glVertexAttribPointer(slot, count, GL_FLOAT, GL_FALSE, sizeof(vertices_[0]),
-                                  vertices_.front().data() + offset);
+                                  reinterpret_cast<const void*>(offsetFloats * sizeof(float)));
         };
         attr(0, 2, 0);
         attr(1, 4, 2);
@@ -517,6 +681,30 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         attr(6, 3, 22);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(vertices_.size()));
         vertices_.clear();
+    };
+
+    auto flushCovers = [&] {
+        if (coverVertices_.empty()) return;
+        for (int i = 5; i < 7; ++i) glDisableVertexAttribArray(i);
+        glUseProgram(coverProgram_);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, currentCover);
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(coverVertices_.size() * sizeof(coverVertices_[0])),
+                     coverVertices_.data(), GL_STREAM_DRAW);
+        const auto cattr = [&](int slot, int count, std::size_t offsetFloats) {
+            glVertexAttribPointer(slot, count, GL_FLOAT, GL_FALSE, sizeof(coverVertices_[0]),
+                                  reinterpret_cast<const void*>(offsetFloats * sizeof(float)));
+        };
+        cattr(0, 2, 0);
+        cattr(1, 4, 2);
+        cattr(2, 4, 6);
+        cattr(3, 4, 10);
+        cattr(4, 2, 14);
+        glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(coverVertices_.size()));
+        coverVertices_.clear();
+        glUseProgram(program_);
+        for (int i = 5; i < 7; ++i) glEnableVertexAttribArray(i);
     };
 
     const auto emitQuad = [&](float x, float y, float w, float h, float fullH,
@@ -542,23 +730,24 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     auto flushIcons = [&] {
         if (iconVertices_.empty()) return;
-        for (int i = 0; i < 7; ++i) glDisableVertexAttribArray(i);
+        for (int i = 4; i < 7; ++i) glDisableVertexAttribArray(i);
         glUseProgram(iconProgram_);
-        for (int i = 0; i < 4; ++i) glEnableVertexAttribArray(i);
-        const auto iattr = [&](int slot, int count, int offset) {
+        glBufferData(GL_ARRAY_BUFFER,
+                     static_cast<GLsizeiptr>(iconVertices_.size() * sizeof(iconVertices_[0])),
+                     iconVertices_.data(), GL_STREAM_DRAW);
+        const auto iattr = [&](int slot, int count, std::size_t offsetFloats) {
             glVertexAttribPointer(slot, count, GL_FLOAT, GL_FALSE, sizeof(iconVertices_[0]),
-                                  iconVertices_.front().data() + offset);
+                                  reinterpret_cast<const void*>(offsetFloats * sizeof(float)));
         };
         iattr(0, 2, 0);
         iattr(1, 2, 2);
         iattr(2, 4, 4);
         iattr(3, 2, 8);
         glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(iconVertices_.size()));
-        for (int i = 0; i < 4; ++i) glDisableVertexAttribArray(i);
         iconVertices_.clear();
         glUseProgram(program_);
         glActiveTexture(GL_TEXTURE0);
-        for (int i = 0; i < 7; ++i) glEnableVertexAttribArray(i);
+        for (int i = 4; i < 7; ++i) glEnableVertexAttribArray(i);
     };
 
     for (const auto& r : paint) {
@@ -570,9 +759,8 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         if (rw <= 0.0f || rh <= 0.0f) continue;
 
         if (r.icon != ui::IconKind::None) {
-            // Preserve exact painter's order: flush pending surfaces before
-            // switching to the dedicated icon program.
             flush();
+            flushCovers();
             const float x = rx, y = ry, w = rw, h = rh;
             const float id = float(static_cast<int>(r.icon));
             const float md = std::min(rw, rh);
@@ -592,6 +780,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         if (!iconVertices_.empty()) flushIcons();
 
         if (r.shadowSize > 0.0f && r.shadowAlpha > 0) {
+            flushCovers();
             if (current != 0) { flush(); current = 0; }
             const float pad = r.shadowSize;
             const std::array<float, 4> sc{0.0f, 0.0f, 0.0f, r.shadowAlpha / 255.0f};
@@ -601,6 +790,8 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         }
 
         if (r.decoration == ui::Decoration::Hero) {
+            flush();
+            flushCovers();
             const auto now = std::chrono::steady_clock::now();
             constexpr float kHeroFadeMs = 300.0f;
             const bool heroChanged = !hasHeroState_ || r.image != currHeroImage_ ||
@@ -652,42 +843,101 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             glBindTexture(GL_TEXTURE_2D, prevTex);
             glActiveTexture(GL_TEXTURE0);
             glUniform4f(glassUniform_, 1.f / width, 1.f / height, fadeAlpha, r.image ? 1.f : 0.f);
-            if (heroXformUniform_ >= 0)
-                glUniform4f(heroXformUniform_, prevAx, prevAy, prevTex ? 1.0f : 0.0f, fadeAlpha);
+            const unsigned tex = texture(r.image, uploadsLeft);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
+            const float currAx = std::min(aspect, 1.0f);
+            const float currAy = std::min(1.0f / aspect, 1.0f);
+            const float vignetteOn =
+                (tex || (fadeAlpha < 0.995f && prevTex)) ? 1.0f : 0.0f;
+
+            // Dedicated ultra-lean opaque Hero pass (4 floats/vert, zero SDF/glass branches).
+            for (int i = 2; i < 7; ++i) glDisableVertexAttribArray(i);
+            glUseProgram(heroProgram_);
+            if (heroCurrXformUniform_ >= 0) glUniform2f(heroCurrXformUniform_, currAx, currAy);
+            if (heroPriorXformUniform_ >= 0) glUniform2f(heroPriorXformUniform_, prevAx, prevAy);
+            if (heroCurrColorUniform_ >= 0)
+                glUniform3f(heroCurrColorUniform_, r.color.r / 255.0f, r.color.g / 255.0f,
+                            r.color.b / 255.0f);
             if (heroPriorColorUniform_ >= 0)
                 glUniform3f(heroPriorColorUniform_, prevHeroColor_.r / 255.0f,
                             prevHeroColor_.g / 255.0f, prevHeroColor_.b / 255.0f);
-            // Single-pass opaque hero draw (GL_BLEND disabled) avoids reading back
-            // 2.07M framebuffer pixels and doubles Mali memory efficiency.
-            flush();
-            const unsigned tex = texture(r.image, uploadsLeft);
-            current = tex;
-            const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
-            const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
-                                          r.color.b / 255.0f, 1.0f};
+            if (heroFlagsUniform_ >= 0)
+                glUniform4f(heroFlagsUniform_, tex ? 1.0f : 0.0f, prevTex ? 1.0f : 0.0f,
+                            fadeAlpha, vignetteOn);
+            const float x0 = -1.0f + 2.0f * rx / width;
+            const float x1 = -1.0f + 2.0f * (rx + rw) / width;
+            const float y0 = 1.0f - 2.0f * ry / height;
+            const float y1 = 1.0f - 2.0f * (ry + rh) / height;
+            const float v1 = rh / h;
+            const float hverts[16] = {
+                x0, y0, 0.0f, 0.0f,
+                x1, y0, 1.0f, 0.0f,
+                x0, y1, 0.0f, v1,
+                x1, y1, 1.0f, v1,
+            };
             glDisable(GL_BLEND);
-            emitQuad(rx, ry, rw, rh, h, c1, c1, 0.0f, 1.0f, tex ? 1.0f : 0.0f, 0.0f,
-                     {0, 0, 0, 0}, 0.0f, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
-            flush();
+            glBufferData(GL_ARRAY_BUFFER, sizeof(hverts), hverts, GL_STREAM_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), nullptr);
+            glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float),
+                                  reinterpret_cast<const void*>(2 * sizeof(float)));
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             glEnable(GL_BLEND);
+            glUseProgram(program_);
+            for (int i = 2; i < 7; ++i) glEnableVertexAttribArray(i);
+            current = tex;
             continue;
         }
 
+        if (r.decoration == ui::Decoration::Cover) {
+            flush();
+            const unsigned tex = texture(r.image, uploadsLeft);
+            if (tex != currentCover) {
+                flushCovers();
+                currentCover = tex;
+            }
+            const float h = std::max(rh, float(r.fullHeight));
+            const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
+            const float ax = std::min(aspect, 1.0f);
+            const float ay = std::min(1.0f / aspect, 1.0f);
+            const float focusAmt =
+                std::clamp(r.focusAmount > 0.0f ? r.focusAmount : (r.stroke > 0 ? 1.0f : 0.0f),
+                           0.0f, 1.0f);
+            const float cr = r.color.r / 255.0f, cg = r.color.g / 255.0f,
+                        cb = r.color.b / 255.0f, ca = r.alpha / 255.0f;
+            const float ba = r.borderAlpha / 255.0f;
+            const float rad = float(r.radius);
+            const float hasT = tex ? 1.0f : 0.0f;
+            const auto cpush = [&](float u, float v) {
+                const float lv = v * rh / h;
+                coverVertices_.push_back({
+                    -1.0f + 2.0f * (rx + u * rw) / width,
+                    1.0f - 2.0f * (ry + v * rh) / height,
+                    cr, cg, cb, ca,
+                    u, lv, rw, h,
+                    rad, hasT, focusAmt, ba,
+                    (u - 0.5f) * ax + 0.5f, (lv - 0.5f) * ay + 0.5f,
+                });
+            };
+            cpush(0, 0); cpush(1, 0); cpush(0, 1);
+            cpush(1, 0); cpush(1, 1); cpush(0, 1);
+            continue;
+        }
+
+        flushCovers();
         const unsigned tex = texture(r.image, uploadsLeft);
         if (tex != current) { flush(); current = tex; }
         const float h = std::max(rh, float(r.fullHeight));
         const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
-        const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
-                           : r.decoration == ui::Decoration::Cover ? 2.0f
-                           : r.decoration == ui::Decoration::Glass && !ui::theme::highContrast() ? 3.0f
+        const float mode = r.decoration == ui::Decoration::Glass && !ui::theme::highContrast() ? 3.0f
                            : r.decoration == ui::Decoration::Image ? 5.0f
                                                                    : 0.0f;
         float sub = 0.0f;
-        if ((mode > 0.5f && mode < 2.5f) || mode > 4.5f) sub = tex ? 1.0f : 0.0f;
+        if (mode > 4.5f) sub = tex ? 1.0f : 0.0f;
         else sub = r.gradient == ui::GradientDir::Vertical     ? 1.0f
                    : r.gradient == ui::GradientDir::Horizontal ? 2.0f
                                                                : 0.0f;
-        const float shapeW = (r.decoration == ui::Decoration::Cover || r.decoration == ui::Decoration::Glass)
+        const float shapeW = r.decoration == ui::Decoration::Glass
                                  ? (r.focusAmount > 0.0f ? r.focusAmount : (r.stroke > 0 ? 1.0f : 0.0f))
                                  : float(r.stroke);
         const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
@@ -701,7 +951,9 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                  border, r.borderWidth, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
     }
     flush();
+    flushCovers();
     if (!iconVertices_.empty()) flushIcons();
+    glBindBuffer(GL_ARRAY_BUFFER, 0);
     for (int i = 0; i < 7; ++i) glDisableVertexAttribArray(i);
 }
 
