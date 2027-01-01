@@ -22,6 +22,7 @@ struct SearchItem {
     std::string detail;    // source/version/unavailable distinction when known
     std::string subtitle;  // compact card caption (e.g. "2025 · Movie")
     std::string posterUrl; // artwork URL for poster-grid cards
+    bool isEpisode = false;
 };
 
 // Search route: a compact D-pad keyboard on the left and up to a screenful of
@@ -61,6 +62,7 @@ public:
     const Element& root() const { return root_; }
     const FocusGraph& graph() const { return graph_; }
     const std::string& focusedId() const { return focus_.focusedId(); }
+    FocusPose pose(std::string_view id, FrameTime now) const;
     const std::string& query() const { return entry_.value(); }
     const std::vector<std::string>& recentSearches() const { return recent_; }
     const std::string& error() const { return error_; }
@@ -117,6 +119,7 @@ private:
     Element root_;
     FocusGraph graph_;
     FocusController focus_;
+    FocusAnimator animator_;
 };
 
 } // namespace ui

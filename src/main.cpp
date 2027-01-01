@@ -2209,7 +2209,7 @@ int main(int argc, char** argv) {
         if (liveShell) {
             liveShell->setNativeImeAvailable(surface.imeAvailable());
             liveShell->setVoiceInputHandler([&surface, liveShell]() {
-                if (!surface.showImePanel(liveShell->searchQuery())) {
+                if (!surface.showImePanel(liveShell->activeImeText())) {
                     liveShell->setSearchStatus("Voice / TV keyboard unavailable on this firmware");
                 }
             });
@@ -2520,6 +2520,7 @@ int main(int argc, char** argv) {
         }
         return k;
     };
+    bool lastFrameFastNoVsync = false;
     for (;;) {
         // Frame order (M2 Task 5): pump input, render once, service a
         // waiting capture for THIS frame, then present, then spike work
@@ -2541,7 +2542,13 @@ int main(int argc, char** argv) {
         hasPreviousFrameStart = true;
         platform::recorder().frameHeartbeat(platform::FramePhase::Input, frameIndex);
         const auto dispatchStart = std::chrono::steady_clock::now();
-        surface.dispatchEvents(spike.nextWaitMs);
+        // eglSwapBuffers paces the frame loop to the TV's 60 Hz vsync (16.67 ms).
+        // Blocking for 16 ms in poll() before swap doubled frame intervals to
+        // 33.3 ms (30 fps). Drain Wayland events non-blockingly when vsync-paced;
+        // only fall back to an 8 ms wait on non-vsync headless surfaces.
+        const int dispatchWaitMs =
+            spike.active ? spike.nextWaitMs : (lastFrameFastNoVsync ? 8 : 0);
+        surface.dispatchEvents(dispatchWaitMs);
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
                                       elapsedNs(dispatchStart));
         if (surface.displayLost())
@@ -2786,8 +2793,11 @@ int main(int argc, char** argv) {
         platform::recorder().frameHeartbeat(platform::FramePhase::Swap, frameIndex);
         const auto swapStart = std::chrono::steady_clock::now();
         surface.presentFrame();
+        const std::uint64_t swapElapsedNs = elapsedNs(swapStart);
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::Swap,
-                                      elapsedNs(swapStart));
+                                      swapElapsedNs);
+        lastFrameFastNoVsync =
+            (elapsedNs(frameStart) < 5'000'000ULL && swapElapsedNs < 3'000'000ULL);
         if (surface.displayLost())
             platformClose.requestClose(platform::CloseReason::FatalDisplayLoss);
         if (platformClose.state() == platform::CloseState::Closing) {
@@ -3696,12 +3706,14 @@ int main(int argc, char** argv) {
             scene = platform::FrameScene::Spike;
         } else if (application) {
             const debugapi::State& st = application->snapshot().state;
-            static bool wasInSearch = false;
-            const bool inSearch = (st.route == "search" && !application->snapshot().playerOwnsSurface);
-            if (wasInSearch && !inSearch) {
+            static bool wasInImeRoute = false;
+            const bool inImeRoute =
+                ((st.route == "search" || st.route == "ether-settings") &&
+                 !application->snapshot().playerOwnsSurface);
+            if (wasInImeRoute && !inImeRoute) {
                 surface.deactivateIme();
             }
-            wasInSearch = inSearch;
+            wasInImeRoute = inImeRoute;
             if (st.route == "home") {
                 scene = st.rails.empty() ? platform::FrameScene::EmptyHome
                                          : platform::FrameScene::Rail;

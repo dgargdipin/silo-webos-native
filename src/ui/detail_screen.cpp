@@ -478,56 +478,83 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     root_.text = model_.title;
     root_.style.text.hidden = true;
 
-    Element heading = label("detail-title", model_.title, 68, TextRole::Title, true, 2, 152);
-    heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 68, true, 2);
+    const bool longTitle = model_.title.size() > 26;
+    Element heading = label("detail-title", model_.title, longTitle ? 56 : 68, TextRole::Title,
+                            true, longTitle ? 2 : 1, longTitle ? 140 : 82);
+    heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold,
+                                              longTitle ? 56 : 68, true, longTitle ? 2 : 1);
     heading.style.text.color = theme::kTextPrimary;
     heading.style.width = AxisSize{1040};
     root_.children.push_back(std::move(heading));
+
+    if (!model_.metadataLine.empty()) {
+        Element meta = label("detail-metadata", model_.metadataLine, 21, TextRole::Caption,
+                             false, 1, 28);
+        meta.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
+        meta.style.text.color = Rgb{198, 208, 226};
+        meta.style.width = AxisSize{1040};
+        root_.children.push_back(std::move(meta));
+    }
+
     if (!model_.overview.empty() && !model_.probe) {
-        auto summary = label("detail-overview", model_.overview, 22, TextRole::Body, true, 2, 62);
-        summary.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 22, true, 2);
-        summary.style.width = AxisSize{800};
-        summary.style.text.color = Rgb{198, 204, 218};
+        auto summary = label("detail-overview", model_.overview, 21, TextRole::Body, true, 2, 60);
+        summary.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 21, true, 2);
+        summary.style.width = AxisSize{820};
+        summary.style.text.color = Rgb{196, 202, 216};
         root_.children.push_back(std::move(summary));
     }
 
-    Element progress;
-    progress.id = "detail-progress-line";
-    progress.style.flow = Flow::Column;
-    progress.style.gap = 8;
+    const bool isDevStatusJargon =
+        model_.resumeLabel == "Ether catalogue" || model_.resumeLabel == "Ether direct play" ||
+        model_.resumeLabel == "Ether edition";
     const std::string resumeText =
         !model_.linkProblem.empty()
             ? model_.linkProblem
-            : model_.resumeLabel.empty()
-                  ? (checkpointPosition() ? std::string(strings::kResumePrefix) +
+            : (!model_.resumeLabel.empty() && !isDevStatusJargon)
+                  ? model_.resumeLabel
+                  : (checkpointPosition() ? std::string(strings::kResumePrefix) +
                                                 hmsLabel(*checkpointPosition())
-                                          : std::string(strings::kNoResumePoint))
-                  : model_.resumeLabel;
-    Element resLabel = label("detail-resume", resumeText, 20, TextRole::Caption, false, 1, 28);
-    resLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
-    resLabel.style.text.color = !model_.linkProblem.empty() ? theme::kDanger : Rgb{192, 206, 228};
-    progress.children.push_back(std::move(resLabel));
-    if (model_.progressFraction && *model_.progressFraction > 0.0f) {
-        const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
-        Element track;
-        track.id = "detail-progress-track";
-        track.style.width = AxisSize{360};
-        track.style.height = AxisSize{5};
-        track.style.radius = 3;
-        track.style.background = Rgb{255, 255, 255};
-        track.style.opacity = 64;
-        track.style.flow = Flow::Row;
-        Element bar;
-        bar.id = "detail-progress";
-        bar.style.width = AxisSize{std::max(6, static_cast<int>(fraction * 360.0f))};
-        bar.style.height = AxisSize{5};
-        bar.style.radius = 3;
-        bar.style.background = theme::progress();
-        track.children.push_back(std::move(bar));
-        progress.children.push_back(std::move(track));
+                                          : (model_.metadataLine.empty()
+                                                 ? std::string(strings::kNoResumePoint)
+                                                 : std::string()));
+    const bool showProgressBlock =
+        !resumeText.empty() || (model_.progressFraction && *model_.progressFraction > 0.0f);
+    if (showProgressBlock) {
+        Element progress;
+        progress.id = "detail-progress-line";
+        progress.style.flow = Flow::Column;
+        progress.style.gap = 8;
+        if (!resumeText.empty()) {
+            Element resLabel = label("detail-resume", resumeText, 20, TextRole::Caption, false, 1, 28);
+            resLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
+            resLabel.style.text.color =
+                !model_.linkProblem.empty() ? theme::kDanger : Rgb{192, 206, 228};
+            progress.children.push_back(std::move(resLabel));
+        }
+        if (model_.progressFraction && *model_.progressFraction > 0.0f) {
+            const float fraction = std::clamp(*model_.progressFraction, 0.0f, 1.0f);
+            Element track;
+            track.id = "detail-progress-track";
+            track.style.width = AxisSize{360};
+            track.style.height = AxisSize{5};
+            track.style.radius = 3;
+            track.style.background = Rgb{255, 255, 255};
+            track.style.opacity = 64;
+            track.style.flow = Flow::Row;
+            Element bar;
+            bar.id = "detail-progress";
+            bar.style.width = AxisSize{std::max(6, static_cast<int>(fraction * 360.0f))};
+            bar.style.height = AxisSize{5};
+            bar.style.radius = 3;
+            bar.style.background = theme::progress();
+            track.children.push_back(std::move(bar));
+            progress.children.push_back(std::move(track));
+        }
+        progress.style.height = AxisSize{
+            (!resumeText.empty() ? theme::typeScale(28) : 0) +
+            ((model_.progressFraction && *model_.progressFraction > 0.0f) ? 14 : 0)};
+        root_.children.push_back(std::move(progress));
     }
-    progress.style.height = AxisSize{theme::typeScale(28) + 18};
-    root_.children.push_back(std::move(progress));
 
     graph_ = FocusGraph{};
     Element actions;
@@ -549,11 +576,11 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         play.style.iconSize = 22;
         play.style.radius = kActionHeight / 2;
         play.style.background = Rgb{255, 255, 255};
-        play.style.opacity = 44;
+        play.style.opacity = 62;
         play.style.borderColor = Rgb{255, 255, 255};
-        play.style.borderAlpha = 56;
+        play.style.borderAlpha = 96;
         play.style.borderWidth = 1;
-        play.style.width = AxisSize{offerResume ? theme::typeScale(324) : 210};
+        play.style.width = AxisSize{offerResume ? theme::typeScale(324) : 216};
         play.style.height = AxisSize{kActionHeight};
         play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         actions.children.push_back(std::move(play));
@@ -613,11 +640,13 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         root_.children.push_back(std::move(section));
     }
 
+    // Constrain Versions to a refined left-aligned column (~1040 px) so the
+    // cinematic hero artwork breathes cleanly across the right half of the OLED.
     Element versions;
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
     versions.style.gap = 10;
-    versions.style.width = AxisSize{1920 - 2 * kSafeX};
+    versions.style.width = AxisSize{1040};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));

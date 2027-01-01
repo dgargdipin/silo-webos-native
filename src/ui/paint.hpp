@@ -7,11 +7,6 @@
 
 namespace ui {
 
-struct Image {
-    int width = 0, height = 0;
-    std::vector<std::uint8_t> rgb;
-};
-
 // A solid, rounded, gradient, shadowed, icon or textured surface in logical canvas coordinates.
 struct PaintCommand {
     Rect rect;
@@ -20,6 +15,7 @@ struct PaintCommand {
     Decoration decoration = Decoration::Plain;
     std::shared_ptr<const Image> image{};
     int stroke = 0;
+    float focusAmount = 0.0f; // 0..1 eased focus intensity for specular rim/sheen
     int fullHeight = 0; // original cover height for a cropped shelf peek
     uint8_t alpha = 255;
     Rgb color2{};

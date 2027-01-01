@@ -2,12 +2,18 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace ui {
+
+struct Image {
+    int width = 0, height = 0;
+    std::vector<std::uint8_t> rgb;
+};
 
 // Integer logical geometry on the 1920x1080 UI canvas.
 struct Rect {
@@ -94,10 +100,13 @@ struct TextStyle {
     bool operator==(const TextStyle&) const = default;
 };
 
-enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel, Glass, Scrim, Circle };
+enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel, Glass, Scrim, Circle, Image };
+enum class FocusStyle { SolidPill, LuminousGlass };
 struct Style {
     Decoration decoration = Decoration::Plain;
+    FocusStyle focusStyle = FocusStyle::SolidPill;
     std::string artwork; // private Ether image ticket, excluded from debug projections
+    std::shared_ptr<const Image> inlineImage; // optional direct CPU RGB image (e.g. QR code)
     bool centered = false;
     bool alignRight = false;
     Flow flow = Flow::Column;

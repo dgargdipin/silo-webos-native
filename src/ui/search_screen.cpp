@@ -211,6 +211,18 @@ SearchScreen::SearchScreen(std::vector<SearchItem> items, FrameTime now, bool na
     indexing(std::move(items));
     recomputeMatches();
     rebuild({});
+    animator_.reset(focus_.focusedId());
+}
+
+FocusPose SearchScreen::pose(std::string_view id, FrameTime now) const {
+    if (theme::reducedMotion()) return FocusPose{};
+    FocusPose p = animator_.pose(id, now);
+    if (id == kInputKeyId) {
+        // Keep the wide search capsule steady with a refined micro-scale.
+        p.scale = 1.0f + (p.scale - 1.0f) * 0.15f;
+        p.liftPx = 0.0f;
+    }
+    return p;
 }
 
 void SearchScreen::setNativeImeMode(bool on) {
@@ -325,7 +337,9 @@ SearchScreen::Result SearchScreen::handleKey(RemoteKey key, FrameTime now) {
                                                                   : Direction::Right;
             const std::string before = focus_.focusedId();
             const bool moved = focus_.move(root_, graph_, direction);
-            if (!moved && (direction == Direction::Down || direction == Direction::Up) &&
+            if (moved) {
+                animator_.retarget(focus_.focusedId(), now);
+            } else if ((direction == Direction::Down || direction == Direction::Up) &&
                 before.rfind(kResultPrefix, 0) == 0) {
                 const int slot = parseIdNumber(before, kResultPrefix);
                 const int pos = matchPositionForSlot(slot);
@@ -336,15 +350,18 @@ SearchScreen::Result SearchScreen::handleKey(RemoteKey key, FrameTime now) {
                     if (direction == Direction::Down && row + 1 < totalRows) {
                         const int nextPos = std::min(pos + kGridCols, matchCount - 1);
                         rebuild(resultId(items_[matches_[nextPos].index].slot));
+                        animator_.retarget(focus_.focusedId(), now);
                     } else if (direction == Direction::Up && row > 0) {
                         const int nextPos = pos - kGridCols;
                         rebuild(resultId(items_[matches_[nextPos].index].slot));
+                        animator_.retarget(focus_.focusedId(), now);
                     }
                 } else {
                     // Scroll the results window past the 8th item instead of clamping (F108).
                     const int nextPos = pos + (direction == Direction::Down ? 1 : -1);
                     if (pos >= 0 && nextPos >= 0 && nextPos < matchCount) {
                         rebuild(resultId(items_[matches_[nextPos].index].slot));
+                        animator_.retarget(focus_.focusedId(), now);
                     }
                 }
             }
@@ -829,28 +846,31 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
         windowStart_ = 0;
     }
 
-    constexpr int kInnerW = 1920 - 2 * theme::kSafeMargin; // 1760 px
+    constexpr int kInnerW = 1920 - 2 * theme::kSafeMargin; // 1744 px
     constexpr int kTopGap = 14;
-    constexpr int kBarH = 70;
-    constexpr int kClearW = 136;
-    const int kInputW = empty ? kInnerW : (kInnerW - kClearW - kTopGap);
-    constexpr int kCardGapX = 24;
-    constexpr int kCardW = (kInnerW - (kGridCols - 1) * kCardGapX) / kGridCols; // 273 px
-    constexpr int kPosterH = 296;
-    constexpr int kCardCaptionH = 62;
-    constexpr int kCardH = kPosterH + kCardCaptionH; // 358 px
+    constexpr int kBarH = 66;
+    constexpr int kClearW = 132;
+    constexpr int kCapsuleGroupW = 940;
+    const int kInputW = empty ? kCapsuleGroupW : (kCapsuleGroupW - kClearW - kTopGap);
+    const int kCapsulePadL = (kInnerW - kCapsuleGroupW) / 2;
+    constexpr int kCardGapX = 28;
+    constexpr int kCardW = (kInnerW - (kGridCols - 1) * kCardGapX) / kGridCols;
+    constexpr int kPosterH = 312;
+    constexpr int kCardCaptionH = 60;
+    constexpr int kCardH = kPosterH + kCardCaptionH;
 
     root_ = Element{};
     root_.id = "search-root";
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{theme::kSafeMargin, 44, theme::kSafeMargin, 32};
-    root_.style.gap = 16;
+    root_.style.padding = Insets{theme::kSafeMargin, 48, theme::kSafeMargin, 32};
+    root_.style.gap = 18;
     graph_ = FocusGraph{};
 
-    // Top row: single full-width Liquid Glass Search capsule (+ Clear when non-empty).
+    // Top row: sleek centered 940px frosted Liquid Glass search capsule (+ Clear).
     Element topRow;
     topRow.id = "search-top-row";
     topRow.style.flow = Flow::Row;
+    topRow.style.padding = Insets{kCapsulePadL, 0, 0, 0};
     topRow.style.gap = kTopGap;
     topRow.style.width = AxisSize{kInnerW};
     topRow.style.height = AxisSize{kBarH};
@@ -862,18 +882,19 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     inputBtn.focusable = true;
     inputBtn.style.padding = Insets{28, 0, 28, 0};
     inputBtn.style.decoration = Decoration::Glass;
-    inputBtn.style.background = Rgb{26, 30, 42};
-    inputBtn.style.opacity = 225;
+    inputBtn.style.focusStyle = FocusStyle::LuminousGlass;
+    inputBtn.style.background = Rgb{24, 28, 40};
+    inputBtn.style.opacity = 215;
     inputBtn.style.radius = kBarH / 2;
     inputBtn.style.borderColor = Rgb{255, 255, 255};
-    inputBtn.style.borderAlpha = 48;
+    inputBtn.style.borderAlpha = 44;
     inputBtn.style.borderWidth = 1;
     inputBtn.style.width = AxisSize{kInputW};
     inputBtn.style.height = AxisSize{kBarH};
     inputBtn.style.icon = IconKind::Search;
-    inputBtn.style.iconSize = 24;
+    inputBtn.style.iconSize = 22;
     inputBtn.style.iconColor = empty ? Rgb{164, 174, 196} : Rgb{240, 244, 252};
-    inputBtn.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 28);
+    inputBtn.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Medium, 25);
     if (empty) inputBtn.style.text.color = theme::textMuted();
     topRow.children.push_back(std::move(inputBtn));
     graph_.landingOrder.push_back(std::string(kInputKeyId));
@@ -1063,11 +1084,17 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
             gridRows.push_back(std::move(rowIds));
         }
 
-        // Populate a lush Apple TV-style "Explore" poster grid from cached items.
+        // Populate a lush Apple TV-style "Explore" 2:3 poster grid from cached
+        // movies & series (exclude 16:9 TV episode stills so posters never crop faces).
         std::vector<int> explore;
         explore.reserve(items_.size());
         for (int i = 0; i < static_cast<int>(items_.size()); ++i)
-            if (!items_[i].item.posterUrl.empty()) explore.push_back(i);
+            if (!items_[i].item.posterUrl.empty() && !items_[i].item.isEpisode)
+                explore.push_back(i);
+        if (explore.empty()) {
+            for (int i = 0; i < static_cast<int>(items_.size()); ++i)
+                if (!items_[i].item.posterUrl.empty()) explore.push_back(i);
+        }
         if (explore.empty()) {
             for (int i = 0; i < static_cast<int>(items_.size()); ++i) explore.push_back(i);
         }

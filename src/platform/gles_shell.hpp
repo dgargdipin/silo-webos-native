@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <chrono>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -29,10 +31,6 @@ private:
         unsigned name;
     };
     unsigned texture(const std::shared_ptr<const ui::Image>& image, int& uploadsLeft);
-    // Surface vertex (24 floats):
-    //  0: pos (2)      2: color (4)     6: color2 (4)
-    // 10: local (4)   14: shape (4)    18: border (4)   22: crop (2)
-    // Wait: borderWidth rides in crop? No, 25 floats keeps everything explicit & clean!
     std::vector<Texture> textures_;
     std::vector<std::array<float, 25>> vertices_;
     // Icon vertex (11 floats): pos (2), uv (2), color (4), iconId (1), minDim (1), pad (1)
@@ -40,6 +38,13 @@ private:
     unsigned int program_ = 0;
     unsigned int iconProgram_ = 0;
     int coverUniform_ = -1;
+    // Smooth GPU hero backdrop crossfade state (340 ms cubic ease-out).
+    std::shared_ptr<const ui::Image> prevHeroImage_;
+    ui::Rgb prevHeroColor_{44, 78, 108};
+    std::shared_ptr<const ui::Image> currHeroImage_;
+    ui::Rgb currHeroColor_{44, 78, 108};
+    bool hasHeroState_ = false;
+    std::chrono::steady_clock::time_point heroFadeStart_{};
 };
 
 bool readGlesFramePng(int width, int height, std::string& pngOut);

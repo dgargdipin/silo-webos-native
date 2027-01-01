@@ -508,6 +508,7 @@ void ShellRuntime::setEtherSession(ether::EtherSession session) {
     etherSettings_ = session.settings();
     artworkTransport_ = session.transport();
     artwork_.configure(etherSettings_, artworkTransport_);
+    authFlow_ = std::make_unique<ether::AuthFlowService>(artworkTransport_);
     catalogue_->applySession(std::move(session));
     // A new session generation fences every old-scope/credential Detail result
     // and clears the stale Detail tracking (never leave old-scope metadata on
@@ -1163,8 +1164,178 @@ void ShellRuntime::openEtherSettings() {
     etherSettingsReturnRoute_ = route_;
     etherSettingsReturnViaBar_ = topBarFocused_;
     etherSettingsBarFocusId_ = topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarEtherId);
-    etherSettingsScreen_ = std::make_unique<ui::EtherSettingsScreen>(etherSettings_);
+    resetEtherDeviceAuth();
+    etherSettingsScreen_ =
+        std::make_unique<ui::EtherSettingsScreen>(etherSettings_, nativeImeAvailable_);
     enterRoute("ether-settings");
+    if (etherSettingsScreen_->isQrModeActive() &&
+        ether::checkSettings(etherSettings_).ok) {
+        startEtherDeviceAuth(etherSettings_, std::chrono::steady_clock::now());
+    }
+}
+
+void ShellRuntime::resetEtherDeviceAuth() {
+    activeAuthStartId_ = 0;
+    activeAuthPollId_ = 0;
+    activeAuthPasswordId_ = 0;
+    activeDeviceAuth_ = {};
+    deviceAuthActive_ = false;
+    deviceAuthLastShownSec_ = -1;
+}
+
+void ShellRuntime::startEtherDeviceAuth(const ether::EtherSettings& settings, ui::FrameTime now) {
+    resetEtherDeviceAuth();
+    if (!authFlow_ && artworkTransport_) {
+        authFlow_ = std::make_unique<ether::AuthFlowService>(artworkTransport_);
+    }
+    if (!authFlow_) {
+        if (etherSettingsScreen_) {
+            ui::EtherSettingsScreen::QrPairingView v;
+            v.errorText = "Network transport unavailable";
+            etherSettingsScreen_->setQrState(std::move(v));
+        }
+        return;
+    }
+    activeAuthStartId_ = authFlow_->requestDeviceStart(settings);
+    if (etherSettingsScreen_) {
+        ui::EtherSettingsScreen::QrPairingView v;
+        v.loading = true;
+        v.statusText = "Requesting pairing code\xE2\x80\xA6";
+        etherSettingsScreen_->setQrState(std::move(v));
+    }
+    (void)now;
+}
+
+void ShellRuntime::applyAuthFlowUpdates(ui::FrameTime now) {
+    if (!authFlow_) return;
+    auto completeSignIn = [&](const ether::AuthTokens& tok) {
+        resetEtherDeviceAuth();
+        ether::EtherSettings next = etherSettings_;
+        next.baseUrl = tok.baseUrl;
+        next.token = tok.accessToken;
+        next.refreshToken = tok.refreshToken;
+        next.username = tok.username;
+        if (!tok.profileId.empty()) next.profileId = tok.profileId;
+        if (etherSettingsScreen_) {
+            const ui::theme::DisplaySettings disp = etherSettingsScreen_->display();
+            ui::theme::setDisplaySettings(disp);
+            if (!displaySettingsPath_.empty()) {
+                std::string displayError;
+                (void)ui::display_store::save(displaySettingsPath_, disp, displayError);
+            }
+            etherSettingsScreen_.reset();
+        }
+        applyEtherSettings(next);
+        enterRoute("home");
+        topBarFocused_ = false;
+        refreshHome(now);
+        refreshSearch();
+        invalidateChrome();
+    };
+
+    while (std::optional<ether::AuthEvent> ev = authFlow_->poll()) {
+        switch (ev->kind) {
+            case ether::AuthEvent::Kind::DeviceStarted:
+                if (ev->requestId != activeAuthStartId_) break;
+                activeAuthStartId_ = 0;
+                activeDeviceAuth_ = ev->device;
+                deviceAuthActive_ = true;
+                deviceAuthExpiresAt_ =
+                    now + std::chrono::seconds(std::max(30, ev->device.expiresInSeconds));
+                deviceAuthNextPollAt_ =
+                    now + std::chrono::seconds(std::max(2, ev->device.pollIntervalSeconds));
+                deviceAuthLastShownSec_ = ev->device.expiresInSeconds;
+                if (etherSettingsScreen_) {
+                    ui::EtherSettingsScreen::QrPairingView v;
+                    v.active = true;
+                    v.userCode = ev->device.userCode;
+                    v.verificationUri = ev->device.verificationUri;
+                    v.verificationUriComplete = ev->device.verificationUriComplete;
+                    v.statusText = "Waiting for approval";
+                    v.remainingSeconds = ev->device.expiresInSeconds;
+                    etherSettingsScreen_->setQrState(std::move(v));
+                }
+                break;
+            case ether::AuthEvent::Kind::DeviceStartFailed:
+                if (ev->requestId != activeAuthStartId_) break;
+                activeAuthStartId_ = 0;
+                if (etherSettingsScreen_) {
+                    ui::EtherSettingsScreen::QrPairingView v;
+                    v.errorText = ev->error.empty() ? "Could not start pairing" : ev->error;
+                    etherSettingsScreen_->setQrState(std::move(v));
+                }
+                break;
+            case ether::AuthEvent::Kind::DevicePending:
+                if (ev->requestId != activeAuthPollId_) break;
+                activeAuthPollId_ = 0;
+                deviceAuthNextPollAt_ =
+                    now + std::chrono::seconds(std::max(2, ev->pollAfterSeconds));
+                break;
+            case ether::AuthEvent::Kind::DevicePollError:
+                if (ev->requestId != activeAuthPollId_) break;
+                activeAuthPollId_ = 0;
+                deviceAuthNextPollAt_ = now + std::chrono::seconds(5);
+                break;
+            case ether::AuthEvent::Kind::DeviceExpired:
+                if (ev->requestId != activeAuthPollId_) break;
+                resetEtherDeviceAuth();
+                if (etherSettingsScreen_) {
+                    ui::EtherSettingsScreen::QrPairingView v;
+                    v.errorText =
+                        ev->error.empty() ? "Pairing code expired — press Generate Code" : ev->error;
+                    etherSettingsScreen_->setQrState(std::move(v));
+                }
+                break;
+            case ether::AuthEvent::Kind::DeviceApproved:
+                if (ev->requestId != activeAuthPollId_) break;
+                completeSignIn(ev->tokens);
+                break;
+            case ether::AuthEvent::Kind::PasswordSucceeded:
+                if (ev->requestId != activeAuthPasswordId_) break;
+                completeSignIn(ev->tokens);
+                break;
+            case ether::AuthEvent::Kind::PasswordFailed:
+                if (ev->requestId != activeAuthPasswordId_) break;
+                activeAuthPasswordId_ = 0;
+                if (etherSettingsScreen_)
+                    etherSettingsScreen_->setAuthError(
+                        ev->error.empty() ? "Sign-in failed" : ev->error);
+                break;
+            case ether::AuthEvent::Kind::LogoutCompleted:
+                break;
+        }
+    }
+
+    // Drive countdown ticker and periodic poll while QR pairing is on screen.
+    if (deviceAuthActive_ && route_ == "ether-settings" && etherSettingsScreen_ &&
+        etherSettingsScreen_->isQrModeActive()) {
+        const int remSec = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::seconds>(deviceAuthExpiresAt_ - now).count());
+        if (remSec <= 0) {
+            resetEtherDeviceAuth();
+            ui::EtherSettingsScreen::QrPairingView v;
+            v.errorText = "Code expired — press Generate Code";
+            etherSettingsScreen_->setQrState(std::move(v));
+            return;
+        }
+        if (remSec != deviceAuthLastShownSec_) {
+            deviceAuthLastShownSec_ = remSec;
+            ui::EtherSettingsScreen::QrPairingView v;
+            v.active = true;
+            v.userCode = activeDeviceAuth_.userCode;
+            v.verificationUri = activeDeviceAuth_.verificationUri;
+            v.verificationUriComplete = activeDeviceAuth_.verificationUriComplete;
+            v.statusText = "Waiting for approval";
+            v.remainingSeconds = remSec;
+            etherSettingsScreen_->setQrState(std::move(v));
+        }
+        if (activeAuthPollId_ == 0 && now >= deviceAuthNextPollAt_) {
+            ether::EtherSettings pollSettings = etherSettings_;
+            pollSettings.baseUrl = activeDeviceAuth_.baseUrl;
+            activeAuthPollId_ =
+                authFlow_->requestDevicePoll(pollSettings, activeDeviceAuth_.deviceCode);
+        }
+    }
 }
 
 void ShellRuntime::applyEtherSettings(const ether::EtherSettings& submitted) {
@@ -1172,7 +1343,14 @@ void ShellRuntime::applyEtherSettings(const ether::EtherSettings& submitted) {
     const ether::SettingsCheck previousCheck = ether::checkSettings(next);
     next.baseUrl = submitted.baseUrl;
     next.token = submitted.token;
-    if (submitted.baseUrl.empty()) next.token.clear();
+    next.refreshToken = submitted.refreshToken;
+    next.username = submitted.username;
+    if (!submitted.profileId.empty()) next.profileId = submitted.profileId;
+    if (submitted.baseUrl.empty()) {
+        next.token.clear();
+        next.refreshToken.clear();
+        next.username.clear();
+    }
     const ether::SettingsCheck nextCheck = ether::checkSettings(next);
     if (previousCheck.ok && nextCheck.ok &&
         previousCheck.normalizedBaseUrl != nextCheck.normalizedBaseUrl) {
@@ -1512,6 +1690,7 @@ std::vector<ui::SearchItem> ShellRuntime::searchItems() const {
             item.key = "ether:" + contentId;
             item.title = title.empty() ? contentId : title;
             item.posterUrl = posterUrl;
+            item.isEpisode = (type == "episode" || episode > 0);
             item.detail = std::string(ui::strings::kRemoteScope);
             if (year > 0) item.detail += " - " + std::to_string(year);
             if (!type.empty()) item.detail += " - " + type;
@@ -1708,6 +1887,12 @@ bool ShellRuntime::openVersionsForSource(const std::string& sourceId, const std:
 }
 
 bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
+    if (route_ == "ether-settings" && etherSettingsScreen_ &&
+        etherSettingsScreen_->editingWithIme()) {
+        if (etherSettingsScreen_->commitImeText(text)) return true;
+        error = "invalid text";
+        return false;
+    }
     if (!searchScreen_ || route_ != "search") {
         error = std::string(ui::strings::kSearchNotOpen);
         return false;
@@ -1718,6 +1903,10 @@ bool ShellRuntime::commitSearchText(std::string_view text, std::string& error) {
 }
 
 bool ShellRuntime::eraseSearchBackward() {
+    if (route_ == "ether-settings" && etherSettingsScreen_ &&
+        etherSettingsScreen_->editingWithIme()) {
+        return etherSettingsScreen_->eraseImeBackward();
+    }
     if (!searchScreen_ || route_ != "search") return false;
     const bool ok = searchScreen_->eraseBackward();
     if (ok) syncEtherSearch();
@@ -1726,6 +1915,10 @@ bool ShellRuntime::eraseSearchBackward() {
 
 void ShellRuntime::submitSearchFromIme() {
     imePanelRequested_ = false;
+    if (route_ == "ether-settings" && etherSettingsScreen_) {
+        etherSettingsScreen_->finishImeEditing();
+        return;
+    }
     if (!searchScreen_ || route_ != "search") return;
     syncEtherSearch();
     searchScreen_->focusResults();
@@ -1733,6 +1926,10 @@ void ShellRuntime::submitSearchFromIme() {
 
 void ShellRuntime::onImePanelHidden() {
     imePanelRequested_ = false;
+    if (route_ == "ether-settings" && etherSettingsScreen_) {
+        etherSettingsScreen_->finishImeEditing();
+        return;
+    }
     if (!searchScreen_ || route_ != "search") return;
     searchScreen_->focusResults();
 }
@@ -1740,11 +1937,18 @@ void ShellRuntime::onImePanelHidden() {
 void ShellRuntime::setNativeImeAvailable(bool available) {
     nativeImeAvailable_ = available;
     if (searchScreen_) searchScreen_->setNativeImeMode(available);
+    if (etherSettingsScreen_) etherSettingsScreen_->setNativeImeMode(available);
 }
 
 std::string ShellRuntime::searchQuery() const {
     if (!searchScreen_ || route_ != "search") return {};
     return searchScreen_->query();
+}
+
+std::string ShellRuntime::activeImeText() const {
+    if (route_ == "ether-settings" && etherSettingsScreen_)
+        return etherSettingsScreen_->activeImeText();
+    return searchQuery();
 }
 
 void ShellRuntime::setSearchStatus(const std::string& text) {
@@ -1914,6 +2118,27 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
             if (!out.model.title.empty() && isOpaqueEtherLabel(out.model.title) &&
                 !detail->title.empty())
                 out.model.title = detail->title;
+            if (out.model.overview.empty()) out.model.overview = detail->overview;
+            if (out.model.metadataLine.empty()) {
+                std::string meta;
+                auto addMeta = [&meta](const std::string& part) {
+                    if (part.empty()) return;
+                    if (!meta.empty()) meta += "  \xC2\xB7  ";
+                    meta += part;
+                };
+                if (detail->year > 0) addMeta(std::to_string(detail->year));
+                if (detail->runtimeMinutes > 0) {
+                    const int h = detail->runtimeMinutes / 60;
+                    const int m = detail->runtimeMinutes % 60;
+                    if (h > 0 && m > 0) addMeta(std::to_string(h) + "h " + std::to_string(m) + "m");
+                    else if (h > 0) addMeta(std::to_string(h) + "h");
+                    else addMeta(std::to_string(m) + "m");
+                }
+                for (std::size_t gi = 0; gi < detail->genres.size() && gi < 2; ++gi)
+                    addMeta(detail->genres[gi]);
+                if (!detail->contentRating.empty()) addMeta(detail->contentRating);
+                out.model.metadataLine = std::move(meta);
+            }
             int availableExplicit = 0;
             bool hasAutoRow = false;
             for (const ether::MediaVersion& v : detail->versions) {
@@ -2155,6 +2380,24 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (const std::optional<ether::ItemDetail> detail = catalogue_->cachedDetail(itemId)) {
                 out.model.title = detail->title;
                 if (out.model.overview.empty()) out.model.overview = detail->overview;
+                std::string meta;
+                auto addMeta = [&meta](const std::string& part) {
+                    if (part.empty()) return;
+                    if (!meta.empty()) meta += "  \xC2\xB7  ";
+                    meta += part;
+                };
+                if (detail->year > 0) addMeta(std::to_string(detail->year));
+                if (detail->runtimeMinutes > 0) {
+                    const int h = detail->runtimeMinutes / 60;
+                    const int m = detail->runtimeMinutes % 60;
+                    if (h > 0 && m > 0) addMeta(std::to_string(h) + "h " + std::to_string(m) + "m");
+                    else if (h > 0) addMeta(std::to_string(h) + "h");
+                    else addMeta(std::to_string(m) + "m");
+                }
+                for (std::size_t gi = 0; gi < detail->genres.size() && gi < 2; ++gi)
+                    addMeta(detail->genres[gi]);
+                if (!detail->contentRating.empty()) addMeta(detail->contentRating);
+                out.model.metadataLine = std::move(meta);
             }
             if (const auto epIt = etherEpisodeMeta_.find(itemId); epIt != etherEpisodeMeta_.end()) {
                 const ether::SeriesChild& ep = epIt->second;
@@ -3771,8 +4014,10 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
     if (route_ == "detail")
         return [this, now](std::string_view id) { return detailScreen_->pose(id, now); };
     if (route_ == "add-source") return [](std::string_view) { return ui::FocusPose{}; };
-    if (route_ == "search") return [](std::string_view) { return ui::FocusPose{}; };
-    if (route_ == "ether-settings") return [](std::string_view) { return ui::FocusPose{}; };
+    if (route_ == "search" && searchScreen_)
+        return [this, now](std::string_view id) { return searchScreen_->pose(id, now); };
+    if (route_ == "ether-settings" && etherSettingsScreen_)
+        return [this, now](std::string_view id) { return etherSettingsScreen_->pose(id, now); };
     return [this, now](std::string_view id) { return sourcesScreen_->pose(id, now); };
 }
 
@@ -3836,6 +4081,8 @@ void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSourc
     hashMix(h, std::uint64_t(std::uint32_t(e.clip.w)) | (std::uint64_t(std::uint32_t(e.clip.h)) << 32));
     const ui::Style& s = e.style;
     hashMix(h, static_cast<std::uint64_t>(s.decoration));
+    hashMix(h, static_cast<std::uint64_t>(s.focusStyle));
+    hashMix(h, reinterpret_cast<std::uintptr_t>(s.inlineImage.get()));
     hashMix(h, static_cast<std::uint64_t>(s.gradient));
     hashMix(h, static_cast<std::uint64_t>(s.icon));
     hashMix(h, (s.centered ? 1ULL : 0ULL) | (s.alignRight ? 2ULL : 0ULL) |
@@ -3856,15 +4103,17 @@ void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSourc
                    (std::uint64_t(std::uint32_t(s.text.letterSpacingPx)) << 32));
     hashOptRgb(h, s.text.color);
     const ui::FocusPose pose = poseFor(e.id);
-    std::uint32_t bits[4]{};
+    std::uint32_t bits[5]{};
     std::memcpy(&bits[0], &pose.scale, sizeof(float));
     std::memcpy(&bits[1], &pose.liftPx, sizeof(float));
     std::memcpy(&bits[2], &pose.shadowOffsetPx, sizeof(float));
-    std::memcpy(&bits[3], &pose.offsetY, sizeof(float));
+    std::memcpy(&bits[3], &pose.offsetX, sizeof(float));
+    std::memcpy(&bits[4], &pose.offsetY, sizeof(float));
     hashMix(h, bits[0]);
     hashMix(h, bits[1]);
     hashMix(h, bits[2]);
     hashMix(h, bits[3]);
+    hashMix(h, bits[4]);
     hashMix(h, e.children.size());
     for (const ui::Element& child : e.children) hashElementTree(h, child, poseFor);
 }
@@ -3889,7 +4138,25 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
                       (ui::theme::reducedMotion() ? 4ULL : 0ULL));
     hashElementTree(hash, tree, pose);
 
-    if (hasCachedPaintFrame_ && hash == cachedPaintHash_ && cachedPaintAge_ < 30) {
+    uint8_t routeVeilAlpha = 0;
+    if (routeTransitionActive_ && !ui::theme::reducedMotion()) {
+        constexpr float kRouteFadeMs = 180.0f;
+        const float elapsed =
+            std::chrono::duration<float, std::milli>(now - routeTransitionStart_).count();
+        if (elapsed >= 0.0f && elapsed < kRouteFadeMs) {
+            const float u = 1.0f - std::clamp(elapsed / kRouteFadeMs, 0.0f, 1.0f);
+            routeVeilAlpha = static_cast<uint8_t>(std::lround(145.0f * u * u));
+        } else {
+            routeTransitionActive_ = false;
+        }
+    } else {
+        routeTransitionActive_ = false;
+    }
+
+    hashMix(hash, routeVeilAlpha);
+
+    if (hasCachedPaintFrame_ && hash == cachedPaintHash_ && cachedPaintAge_ < 30 &&
+        routeVeilAlpha == 0) {
         ++cachedPaintAge_;
         return cachedPaintFrame_;
     }
@@ -3915,6 +4182,13 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     artwork_.endFrame();
     frame.rectangles.insert(frame.rectangles.end(), painted.rectangles.begin(),
                             painted.rectangles.end());
+    if (routeVeilAlpha > 0) {
+        ui::PaintRect veil;
+        veil.rect = {0, 0, ui::theme::kCanvasWidth, ui::theme::kCanvasHeight};
+        veil.color = clear;
+        veil.alpha = routeVeilAlpha;
+        frame.rectangles.push_back(std::move(veil));
+    }
     frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
     frame.textOk = painter_.textOk();
     frame.textError = painter_.textError();
@@ -4104,17 +4378,20 @@ void ShellRuntime::requestNetworkStop() {
     closing_.store(true);
     artwork_.stop();
     if (catalogue_) catalogue_->requestStop();
+    if (authFlow_) authFlow_->requestStop();
     if (settingsWriter_) settingsWriter_->requestStop();
 }
 
 bool ShellRuntime::shutdownSettled() const {
     return artwork_.stopped() && (!catalogue_ || catalogue_->stopped()) &&
+           (!authFlow_ || authFlow_->stopped()) &&
            (!settingsWriter_ || settingsWriter_->stopped());
 }
 
 bool ShellRuntime::joinShutdownIfStopped() {
     bool done = artwork_.stopped();
     if (catalogue_ && !catalogue_->joinIfStopped()) done = false;
+    if (authFlow_ && !authFlow_->joinIfStopped()) done = false;
     if (settingsWriter_ && !settingsWriter_->joinIfStopped()) done = false;
     return done;
 }
@@ -4270,6 +4547,10 @@ void ShellRuntime::enterRoute(std::string route) {
             topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarHomeId);
     }
     route_ = std::move(route);
+    if (!ui::theme::reducedMotion()) {
+        routeTransitionStart_ = std::chrono::steady_clock::now();
+        routeTransitionActive_ = true;
+    }
     if (route_ == "home" &&
         (homeStatus_.rfind("Resuming", 0) == 0 || homeStatus_.rfind("Resolving", 0) == 0)) {
         homeStatus_.clear();
@@ -4447,6 +4728,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                 const ui::EtherSettingsScreen::Result r =
                     etherSettingsScreen_->handleKey(cmd.key, now);
                 if (r.kind == ui::EtherSettingsScreen::Result::Kind::Submit) {
+                    resetEtherDeviceAuth();
                     etherSettingsScreen_.reset();
                     ui::theme::setDisplaySettings(r.display);
                     if (!displaySettingsPath_.empty()) {
@@ -4468,7 +4750,35 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                     refreshSearch();
                     if (detailScreen_) refreshDetail(displayNow);
                     invalidateChrome();
+                } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::StartDeviceAuth) {
+                    startEtherDeviceAuth(r.settings, now);
+                } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::SubmitPasswordLogin) {
+                    resetEtherDeviceAuth();
+                    if (!authFlow_ && artworkTransport_)
+                        authFlow_ = std::make_unique<ether::AuthFlowService>(artworkTransport_);
+                    if (authFlow_) {
+                        activeAuthPasswordId_ = authFlow_->requestPasswordLogin(
+                            r.settings, r.username, r.password);
+                    } else {
+                        etherSettingsScreen_->setAuthError("Network transport unavailable");
+                    }
+                } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::SignOut) {
+                    resetEtherDeviceAuth();
+                    if (authFlow_ && !etherSettings_.token.empty())
+                        (void)authFlow_->requestLogout(etherSettings_);
+                    ether::EtherSettings cleared = etherSettings_;
+                    cleared.token.clear();
+                    cleared.refreshToken.clear();
+                    cleared.username.clear();
+                    applyEtherSettings(cleared);
+                    etherSettingsScreen_->markSignedOut();
+                    if (ether::checkSettings(cleared).ok)
+                        startEtherDeviceAuth(cleared, now);
+                } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::OpenIme) {
+                    imePanelRequested_ = true;
+                    if (voiceInputHandler_) voiceInputHandler_();
                 } else if (r.kind == ui::EtherSettingsScreen::Result::Kind::Cancel) {
+                    resetEtherDeviceAuth();
                     etherSettingsScreen_.reset();
                     enterRoute(etherSettingsReturnRoute_);
                     if (isRootRoute() && etherSettingsReturnViaBar_) {
@@ -4917,6 +5227,7 @@ void ShellRuntime::step(ui::FrameTime now) {
     // whatever the worker committed before this frame's commands run.
     adoptSourceCommits(now);
     applyEtherSettingsSaveUpdates(now);
+    applyAuthFlowUpdates(now);
     applyCatalogueUpdates(now);
     // Bounded per-frame work. Each command leaves the queue under the mutex and
     // is applied without it (callbacks may call back into the runtime); work

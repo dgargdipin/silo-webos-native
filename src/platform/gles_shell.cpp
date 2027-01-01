@@ -9,6 +9,7 @@
 #include <GLES2/gl2.h>
 
 #include "platform/frame_png.hpp"
+#include "ui/theme.hpp"
 
 namespace platform {
 namespace {
@@ -100,7 +101,7 @@ void main() {
     float mode = vShape.y;
 
     // Mode 4: soft analytical drop shadow
-    if (mode > 3.5) {
+    if (mode > 3.5 && mode < 4.5) {
         float blur = max(vShape.z, 1.0);
         float d = sdRoundBox((p - 0.5) * size, 0.5 * size - blur, vShape.x);
         float s = 1.0 - smoothstep(-blur * 0.15, blur, d);
@@ -111,7 +112,13 @@ void main() {
     vec3 rgb = vColor.rgb;
     float alpha = vColor.a;
 
-    if (mode < 0.5) {
+    if (mode > 4.5) {
+        // Mode 5: crisp flat rounded image (e.g. QR code — zero vignette/darkening)
+        if (vShape.z > 0.5) {
+            rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
+        }
+        alpha = vColor.a;
+    } else if (mode < 0.5) {
         if (vShape.z > 0.5) {
             float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
             vec4 g = mix(vColor, vColor2, t);
@@ -129,14 +136,14 @@ void main() {
             rgb = baseBg + vColor.rgb * (0.28 + 0.65 * glow * glow) +
                   vec3(0.14, 0.18, 0.28) * glow2 * 0.45;
         }
-        // Stronger left + top scrim so bright backdrops (e.g. The Office) keep >7:1 ink contrast.
-        float sx = smoothstep(0.24, 0.72, p.x);
-        float leftKeep = mix(0.03, 1.0, sx * sx * (3.0 - 2.0 * sx));
-        float sy = 1.0 - smoothstep(0.46, 0.98, p.y);
+        // Silky OLED vignette: generous dark text stage on left/bottom, lush artwork upper-right.
+        float sx = smoothstep(0.22, 0.70, p.x);
+        float leftKeep = mix(0.02, 1.0, sx * sx * (3.0 - 2.0 * sx));
+        float sy = 1.0 - smoothstep(0.44, 0.96, p.y);
         float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
-        float topKeep = mix(0.30, 1.0, smoothstep(0.0, 0.26, p.y));
+        float topKeep = mix(0.32, 1.0, smoothstep(0.0, 0.24, p.y));
         rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
-        alpha = 1.0;
+        alpha = vColor.a;
     } else if (mode > 2.5) {
         // Mode 3: Apple TV Liquid Glass surface (top specular sheen + directional rim)
         if (vShape.z > 0.5) {
@@ -145,10 +152,12 @@ void main() {
             rgb = g.rgb;
             alpha = g.a;
         }
-        float sheen = 1.0 - smoothstep(0.0, 0.56, p.y);
-        rgb += vec3(0.085, 0.090, 0.105) * sheen * sheen;
-        rgb *= mix(1.03, 0.86, p.y);
+        float sheen = 1.0 - smoothstep(0.0, 0.52, p.y);
+        rgb += vec3(0.09, 0.095, 0.115) * sheen * sheen;
+        rgb *= mix(1.03, 0.88, p.y);
     } else {
+        // Mode 2: Cover artwork with gentle unfocused calm + Apple TV focus sheen
+        float focusAmt = clamp(vShape.w, 0.0, 1.0);
         if (vShape.z > 0.5) {
             rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
         } else {
@@ -157,19 +166,28 @@ void main() {
             rgb = mix(vColor.rgb * 0.34, vColor.rgb * 0.95 + vec3(0.10, 0.11, 0.14), glow * glow);
             rgb *= mix(1.08, 0.52, p.y);
         }
-        rgb *= (1.0 - 0.52 * smoothstep(0.58, 1.0, p.y));
+        // Subtle 12% ambient dim at rest so the focused card naturally commands attention.
+        rgb *= mix(0.88, 1.03, focusAmt);
+        // Bottom gradient scrim for crisp Continue Watching progress bar readability.
+        rgb *= (1.0 - 0.56 * smoothstep(0.56, 1.0, p.y));
         float tl = (1.0 - smoothstep(0.0, 0.48, p.x)) * (1.0 - smoothstep(0.0, 0.34, p.y));
-        rgb *= (1.0 - 0.24 * tl);
-        rgb += vec3((1.0 - smoothstep(0.0, 0.10, p.y)) * 0.08);
+        rgb *= (1.0 - 0.22 * tl);
+        // Subtle Apple TV top-edge specular sheen on focus.
+        float topSheen = 1.0 - smoothstep(0.0, 0.18, p.y);
+        rgb += vec3(0.07, 0.075, 0.09) * topSheen * (0.45 + 0.95 * focusAmt);
         alpha = 1.0;
     }
 
     if (vShape.x > 0.0 || vShape.w > 0.0 || vBorder.a > 0.001) {
         float dist = sdRoundBox((p - 0.5) * size, 0.5 * size, max(vShape.x, 0.0));
         alpha *= clamp(0.5 - dist, 0.0, 1.0);
-        if (mode > 1.5 && mode < 2.5 && vShape.w > 0.0) {
-            float ring = smoothstep(-vShape.w - 0.6, -vShape.w + 0.4, dist);
-            rgb = mix(rgb, vec3(0.97, 0.97, 0.99), ring * 0.94);
+        if (mode > 1.5 && mode < 2.5 && vShape.w > 0.005) {
+            // Refined 2.0px directional specular luminous rim (replaces harsh 3px solid box).
+            float focusAmt = clamp(vShape.w, 0.0, 1.0);
+            float rimW = mix(1.0, 2.0, focusAmt);
+            float ring = smoothstep(-rimW - 0.6, -rimW + 0.4, dist);
+            float rimLight = mix(1.0, 0.52, p.y);
+            rgb = mix(rgb, vec3(0.95, 0.97, 1.0), ring * focusAmt * 0.88 * rimLight);
         }
         if (vBorder.a > 0.001 && vBorderW > 0.0) {
             float band = smoothstep(-vBorderW - 0.6, -vBorderW + 0.4, dist);
@@ -468,6 +486,59 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                      {0, 0, 0, 0}, 0.0f, 1.0f, 1.0f);
         }
 
+        if (r.decoration == ui::Decoration::Hero) {
+            const auto now = std::chrono::steady_clock::now();
+            constexpr float kHeroFadeMs = 340.0f;
+            const bool heroChanged = !hasHeroState_ || r.image != currHeroImage_ ||
+                                     (!r.image && !(r.color == currHeroColor_));
+            if (heroChanged) {
+                if (hasHeroState_ && !ui::theme::reducedMotion()) {
+                    prevHeroImage_ = currHeroImage_;
+                    prevHeroColor_ = currHeroColor_;
+                    heroFadeStart_ = now;
+                } else {
+                    prevHeroImage_.reset();
+                }
+                currHeroImage_ = r.image;
+                currHeroColor_ = r.color;
+                hasHeroState_ = true;
+            }
+            float fadeAlpha = 1.0f;
+            if (!ui::theme::reducedMotion() && (prevHeroImage_ || heroFadeStart_.time_since_epoch().count() > 0)) {
+                const float elapsedMs = std::chrono::duration<float, std::milli>(now - heroFadeStart_).count();
+                if (elapsedMs < kHeroFadeMs) {
+                    const float t = std::clamp(elapsedMs / kHeroFadeMs, 0.0f, 1.0f);
+                    const float u = 1.0f - t;
+                    fadeAlpha = 1.0f - u * u * u;
+                } else {
+                    prevHeroImage_.reset();
+                    heroFadeStart_ = {};
+                }
+            }
+            const float h = float(std::max(b.h, r.fullHeight));
+            if (fadeAlpha < 0.995f) {
+                const unsigned prevTex = texture(prevHeroImage_, uploadsLeft);
+                if (prevTex != current) { flush(); current = prevTex; }
+                const float prevAspect =
+                    prevTex ? b.w * float(prevHeroImage_->height) / (h * prevHeroImage_->width) : 1.0f;
+                const std::array<float, 4> pc{prevHeroColor_.r / 255.0f, prevHeroColor_.g / 255.0f,
+                                              prevHeroColor_.b / 255.0f, 1.0f};
+                emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
+                         pc, pc, 0.0f, 1.0f, prevTex ? 1.0f : 0.0f, 0.0f,
+                         {0, 0, 0, 0}, 0.0f, std::min(prevAspect, 1.0f),
+                         std::min(1.0f / prevAspect, 1.0f));
+            }
+            const unsigned tex = texture(r.image, uploadsLeft);
+            if (tex != current) { flush(); current = tex; }
+            const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
+            const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
+                                          r.color.b / 255.0f, fadeAlpha};
+            emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
+                     c1, c1, 0.0f, 1.0f, tex ? 1.0f : 0.0f, 0.0f,
+                     {0, 0, 0, 0}, 0.0f, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
+            continue;
+        }
+
         const unsigned tex = texture(r.image, uploadsLeft);
         if (tex != current) { flush(); current = tex; }
         const float h = float(std::max(b.h, r.fullHeight));
@@ -475,12 +546,16 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
                            : r.decoration == ui::Decoration::Cover ? 2.0f
                            : r.decoration == ui::Decoration::Glass ? 3.0f
+                           : r.decoration == ui::Decoration::Image ? 5.0f
                                                                    : 0.0f;
         float sub = 0.0f;
-        if (mode > 0.5f && mode < 2.5f) sub = tex ? 1.0f : 0.0f;
+        if ((mode > 0.5f && mode < 2.5f) || mode > 4.5f) sub = tex ? 1.0f : 0.0f;
         else sub = r.gradient == ui::GradientDir::Vertical     ? 1.0f
                    : r.gradient == ui::GradientDir::Horizontal ? 2.0f
                                                                : 0.0f;
+        const float shapeW = (r.decoration == ui::Decoration::Cover)
+                                 ? (r.focusAmount > 0.0f ? r.focusAmount : (r.stroke > 0 ? 1.0f : 0.0f))
+                                 : float(r.stroke);
         const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
                                       r.color.b / 255.0f, r.alpha / 255.0f};
         const std::array<float, 4> c2{r.color2.r / 255.0f, r.color2.g / 255.0f,
@@ -488,7 +563,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         const std::array<float, 4> border{r.borderColor.r / 255.0f, r.borderColor.g / 255.0f,
                                           r.borderColor.b / 255.0f, r.borderAlpha / 255.0f};
         emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
-                 c1, c2, float(r.radius), mode, sub, float(r.stroke),
+                 c1, c2, float(r.radius), mode, sub, shapeW,
                  border, r.borderWidth, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
     }
     flush();

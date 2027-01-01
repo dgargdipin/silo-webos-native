@@ -34,23 +34,36 @@ struct PosedBox {
     Rect shadow;
     bool hasShadow = false;
     bool focused = false;
+    float focusAmount = 0.0f;
+    float poseOffsetX = 0.0f;
+    float poseOffsetY = 0.0f;
 };
 
-PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& poseFor) {
+PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& poseFor,
+                float inheritedOffsetX = 0.0f, float inheritedOffsetY = 0.0f) {
     const FocusPose pose = poseFor(e.id);
     Rect r = e.rect;
     const int cx = r.x + r.w / 2;
     const int cy = r.y + r.h / 2;
     r.w = (int)std::lround(r.w * pose.scale);
     r.h = (int)std::lround(r.h * pose.scale);
-    r.x = cx - r.w / 2;
-    r.y = cy - r.h / 2 - (int)std::lround(pose.liftPx) + (int)std::lround(pose.offsetY);
+    r.x = cx - r.w / 2 + (int)std::lround(inheritedOffsetX + pose.offsetX);
+    r.y = cy - r.h / 2 - (int)std::lround(pose.liftPx) +
+          (int)std::lround(inheritedOffsetY + pose.offsetY);
     const int shadow = (int)std::lround(pose.shadowOffsetPx);
     PosedBox box;
     box.box = r;
     box.shadow = Rect{r.x, r.y + shadow, r.w, r.h};
     box.hasShadow = shadow > 0;
     box.focused = e.id == focusedId;
+    box.poseOffsetX = pose.offsetX;
+    box.poseOffsetY = pose.offsetY;
+    if (theme::reducedMotion()) {
+        box.focusAmount = box.focused ? 1.0f : 0.0f;
+    } else {
+        box.focusAmount = std::clamp((pose.scale - 1.0f) / 0.05f, 0.0f, 1.0f);
+        if (box.focused && box.focusAmount < 0.01f) box.focusAmount = 1.0f;
+    }
     return box;
 }
 
@@ -531,21 +544,26 @@ void FramePainter::beginFrame() {
 }
 
 void FramePainter::appendNode(const Element& e, const PaintContext& context, Rect inheritedClip,
-                              Rgb inheritedBackground, Rgb inheritedText) {
+                              Rgb inheritedBackground, Rgb inheritedText,
+                              float inheritedOffsetX, float inheritedOffsetY) {
     const PoseSource neutral = [](std::string_view) { return FocusPose{}; };
     const PoseSource& poseFor = context.pose != nullptr ? *context.pose : neutral;
     if (!e.style.visible) return;
-    const float nodeOffsetY = poseFor(e.id).offsetY;
-    if (!e.visible && nodeOffsetY == 0.0f) return;
+    const FocusPose nodePose = poseFor(e.id);
+    const float totalOffsetX = inheritedOffsetX + nodePose.offsetX;
+    const float totalOffsetY = inheritedOffsetY + nodePose.offsetY;
+    if (!e.visible && totalOffsetX == 0.0f && totalOffsetY == 0.0f) return;
     const Rect clip = intersect(e.clip, inheritedClip);
     if (clip.w <= 0 || clip.h <= 0) return;
 
     Rect box = e.rect;
-    if (nodeOffsetY != 0.0f) box.y += (int)std::lround(nodeOffsetY);
+    if (totalOffsetX != 0.0f) box.x += (int)std::lround(totalOffsetX);
+    if (totalOffsetY != 0.0f) box.y += (int)std::lround(totalOffsetY);
     Rgb background = inheritedBackground;
     Rgb textColor = inheritedText;
     const auto kind = e.style.decoration;
-    const auto art = [&](bool hero) {
+    const auto art = [&](bool hero) -> std::shared_ptr<const Image> {
+        if (e.style.inlineImage) return e.style.inlineImage;
         return context.artwork && !e.style.artwork.empty()
             ? context.artwork(e.style.artwork, hero) : nullptr;
     };
@@ -557,13 +575,26 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         return palette[hash % std::size(palette)];
     };
     bool isFocused = false;
+    bool focusedLightInk = false;
     if (kind == Decoration::Hero && !theme::highContrast()) {
         PaintRect hero;
-        hero.rect = {0, 0, theme::kCanvasWidth, 820};
+        hero.rect = {0, 0, theme::kCanvasWidth, 860};
         hero.color = tint();
         hero.decoration = Decoration::Hero;
         hero.image = art(true);
         rectangles_.push_back(std::move(hero));
+    } else if (kind == Decoration::Image) {
+        const Rect fill = intersect(box, clip);
+        if (fill.w <= 0 || fill.h <= 0) return;
+        PaintRect cmd;
+        cmd.rect = fill;
+        cmd.color = e.style.background.value_or(Rgb{255, 255, 255});
+        cmd.alpha = e.style.opacity;
+        cmd.radius = e.style.radius >= 0 ? e.style.radius : 16;
+        cmd.decoration = Decoration::Image;
+        cmd.image = art(false);
+        cmd.fullHeight = fill.h;
+        rectangles_.push_back(std::move(cmd));
     } else if (kind == Decoration::Scrim) {
         const Rect fill = intersect(box, clip);
         if (fill.w <= 0 || fill.h <= 0) return;
@@ -577,7 +608,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         cmd.radius = e.style.radius >= 0 ? e.style.radius : 0;
         rectangles_.push_back(std::move(cmd));
     } else if (kind == Decoration::Cover) {
-        const auto posed = poseOf(e, context.focusedId, poseFor);
+        const auto posed = poseOf(e, context.focusedId, poseFor, inheritedOffsetX, inheritedOffsetY);
         isFocused = posed.focused;
         box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
@@ -588,28 +619,30 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         cmd.radius = radius;
         cmd.decoration = Decoration::Cover;
         cmd.image = art(false);
-        cmd.stroke = posed.focused ? 3 : 0;
+        cmd.stroke = 0;
+        cmd.focusAmount = posed.focusAmount;
         cmd.fullHeight = posed.box.h;
-        // Subtle inner glass hairline at rest; elevated ambient shadow on focus.
+        // High contrast uses an outer yellow ring; normal mode uses Apple TV's
+        // directional specular rim (driven by focusAmount) + deep elevation shadow.
         if (posed.focused && theme::highContrast()) {
             PaintRect ring;
             ring.rect = {box.x - 6, box.y - 6, box.w + 12, box.h + 12};
             ring.color = theme::buttonFocused();
             ring.radius = radius + 6;
             rectangles_.push_back(std::move(ring));
-        } else if (posed.focused) {
-            cmd.shadowSize = 26.0f;
-            cmd.shadowAlpha = 185;
-            cmd.shadowOffsetY = 14.0f;
+        } else if (posed.focusAmount > 0.02f) {
+            cmd.shadowSize = 30.0f * posed.focusAmount;
+            cmd.shadowAlpha = static_cast<uint8_t>(std::lround(205.0f * posed.focusAmount));
+            cmd.shadowOffsetY = 15.0f * posed.focusAmount;
         } else {
-            // Skip per-card shadow overdraw on unfocused cards for locked 60fps on LG TV.
+            // Quiet hairline rim at rest, zero shadow overdraw on unfocused cards.
             cmd.borderColor = Rgb{255, 255, 255};
             cmd.borderAlpha = 26;
             cmd.borderWidth = 1.0f;
         }
         rectangles_.push_back(std::move(cmd));
     } else if (e.focusable) {
-        const PosedBox posed = poseOf(e, context.focusedId, poseFor);
+        const PosedBox posed = poseOf(e, context.focusedId, poseFor, inheritedOffsetX, inheritedOffsetY);
         isFocused = posed.focused;
         box = intersect(posed.box, clip);
         if (box.w <= 0 || box.h <= 0) return;
@@ -635,6 +668,30 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             }
             rectangles_.push_back(std::move(cmd));
             background = cmd.color;
+        } else if (posed.focused && e.style.focusStyle == FocusStyle::LuminousGlass &&
+                   !theme::highContrast()) {
+            // Wide rows, search capsules, and settings inputs use a refined
+            // luminous frosted-glass highlight instead of a blinding white slab.
+            const int radius = e.style.radius >= 0 ? e.style.radius : std::min(16, box.h / 2);
+            PaintRect cmd;
+            cmd.rect = box;
+            cmd.decoration = Decoration::Glass;
+            cmd.color = Rgb{54, 64, 86};
+            cmd.alpha = 242;
+            cmd.color2 = Rgb{38, 45, 62};
+            cmd.alpha2 = 242;
+            cmd.gradient = GradientDir::Vertical;
+            cmd.radius = radius;
+            cmd.shadowSize = 22.0f;
+            cmd.shadowAlpha = 165;
+            cmd.shadowOffsetY = 10.0f;
+            cmd.borderColor = Rgb{236, 243, 255};
+            cmd.borderAlpha = 220;
+            cmd.borderWidth = 2.0f;
+            rectangles_.push_back(std::move(cmd));
+            background = Rgb{46, 54, 74};
+            textColor = theme::kTextOnDark;
+            focusedLightInk = true;
         } else {
         const bool tab = kind == Decoration::Tab;
         const bool circle = kind == Decoration::Circle;
@@ -766,14 +823,19 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         PaintRect ic;
         ic.rect = {ix, iy, sz, sz};
         ic.icon = e.style.icon;
-        ic.iconColor = isFocused ? theme::kTextOnLight
-                                 : e.style.iconColor.value_or(resolvedTextColor(e, textColor, background));
+        ic.iconColor = (isFocused && !focusedLightInk)
+                           ? theme::kTextOnLight
+                           : (focusedLightInk
+                                  ? theme::kTextOnDark
+                                  : e.style.iconColor.value_or(
+                                        resolvedTextColor(e, textColor, background)));
         ic.iconAlpha = 255;
         rectangles_.push_back(std::move(ic));
     }
 
     if (!e.text.empty() && !e.style.text.hidden) {
-        const Rgb color = resolvedTextColor(e, textColor, background);
+        const Rgb color =
+            focusedLightInk ? theme::kTextOnDark : resolvedTextColor(e, textColor, background);
         if (context.engine == nullptr) {
             const int x = box.x + kTextInset;
             const int y = box.y + kTextInset;
@@ -793,7 +855,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         }
     }
     for (const Element& child : e.children)
-        appendNode(child, context, clip, background, textColor);
+        appendNode(child, context, clip, background, textColor, totalOffsetX, totalOffsetY);
 }
 
 void FramePainter::append(const Element& element, const PaintContext& context) {

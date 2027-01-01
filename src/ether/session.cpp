@@ -104,6 +104,8 @@ nlohmann::json settingsToJson(const EtherSettings& settings) {
     return nlohmann::json{
         {"base_url", settings.baseUrl},
         {"token", settings.token},
+        {"refresh_token", settings.refreshToken},
+        {"username", settings.username},
         {"profile_id", settings.profileId},
         {"server_id", settings.serverId},
         {"account_id", settings.accountId},
@@ -124,6 +126,8 @@ SettingsLoad settingsFromJson(const nlohmann::json& document) {
     static const Field fields[] = {
         {"base_url", &EtherSettings::baseUrl},
         {"token", &EtherSettings::token},
+        {"refresh_token", &EtherSettings::refreshToken},
+        {"username", &EtherSettings::username},
         {"profile_id", &EtherSettings::profileId},
         {"server_id", &EtherSettings::serverId},
         {"account_id", &EtherSettings::accountId},
@@ -380,6 +384,32 @@ bool EtherSession::refreshCapabilities(std::stop_token cancel) {
     return true;
 }
 
+bool EtherSession::tryRefreshToken(std::stop_token cancel) {
+    if (base_.empty() || !transport_ || settings_.refreshToken.empty()) return false;
+    HttpRequest req;
+    req.method = "POST";
+    req.url = base_ + "/api/v2/auth/refresh";
+    req.identity = identity();
+    req.identity.bearerToken.clear();
+    req.body = nlohmann::json{{"refresh_token", settings_.refreshToken}}.dump();
+    req.extraHeaders["Content-Type"] = "application/json";
+    req.cancel = cancel;
+    const HttpResponse resp = transport_(req);
+    if (resp.error != HttpError::Ok || resp.status != 200) return false;
+    const nlohmann::json doc = nlohmann::json::parse(resp.body, nullptr, false);
+    if (doc.is_discarded() || !doc.is_object()) return false;
+    const auto accessIt = doc.find("access_token");
+    if (accessIt == doc.end() || !accessIt->is_string() || accessIt->get<std::string>().empty())
+        return false;
+    settings_.token = accessIt->get<std::string>();
+    if (const auto refreshIt = doc.find("refresh_token");
+        refreshIt != doc.end() && refreshIt->is_string() && !refreshIt->get<std::string>().empty()) {
+        settings_.refreshToken = refreshIt->get<std::string>();
+    }
+    if (onTokensRefreshed_) onTokensRefreshed_(settings_);
+    return true;
+}
+
 HttpResponse EtherSession::getJson(const std::string& path,
                                    const std::map<std::string, std::string>& headers,
                                    std::stop_token cancel) {
@@ -406,6 +436,10 @@ HttpResponse EtherSession::getJson(const std::string& path,
     request.extraHeaders = headers; // validated by the transport (no CRLF injection)
     request.cancel = cancel;
     HttpResponse response = transport_(request);
+    if (response.status == 401 && !settings_.refreshToken.empty() && tryRefreshToken(cancel)) {
+        request.identity = identity();
+        response = transport_(request);
+    }
     // A dead credential is session state whichever error shape and route
     // reported it (§8).
     if (response.status == 401) {
@@ -446,6 +480,10 @@ HttpResponse EtherSession::sendJson(const std::string& method, const std::string
     if (!jsonBody.empty()) request.extraHeaders["Content-Type"] = "application/json";
     request.cancel = cancel;
     HttpResponse response = transport_(request);
+    if (response.status == 401 && !settings_.refreshToken.empty() && tryRefreshToken(cancel)) {
+        request.identity = identity();
+        response = transport_(request);
+    }
     if (response.status == 401) {
         setStatus(SessionState::Expired, "HTTP 401 from " + redacted(path) + ": credential rejected");
     }
@@ -458,14 +496,13 @@ HttpResponse EtherSession::sendJson(const std::string& method, const std::string
 std::string EtherSession::redacted(std::string_view text) const {
     std::string out(text);
     // Advance past each replacement so a short token cannot match inside "***".
-    std::size_t at = 0;
-    while (!settings_.token.empty()) {
-        at = out.find(settings_.token, at);
-        if (at == std::string::npos) {
-            break;
+    for (const std::string* secret : {&settings_.token, &settings_.refreshToken}) {
+        if (secret->empty()) continue;
+        std::size_t at = 0;
+        while ((at = out.find(*secret, at)) != std::string::npos) {
+            out.replace(at, secret->size(), "***");
+            at += 3;
         }
-        out.replace(at, settings_.token.size(), "***");
-        at += 3;
     }
     // ?token= is the one place §2 lets a credential travel in the URL.
     for (std::size_t at = out.find("token="); at != std::string::npos;

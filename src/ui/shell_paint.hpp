@@ -129,7 +129,8 @@ public:
 
 private:
     void appendNode(const Element& element, const PaintContext& context, Rect inheritedClip,
-                    Rgb inheritedBackground, Rgb inheritedText);
+                    Rgb inheritedBackground, Rgb inheritedText,
+                    float inheritedOffsetX = 0.0f, float inheritedOffsetY = 0.0f);
 
     std::vector<PaintRect> rectangles_;
     std::vector<GlyphQuad> glyphs_;

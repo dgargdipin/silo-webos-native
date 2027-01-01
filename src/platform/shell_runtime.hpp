@@ -16,6 +16,7 @@
 
 #include "ether/catalog.hpp"
 #include "ether/artwork.hpp"
+#include "ether/auth_flow.hpp"
 #include "media/play_intent.hpp"
 #include "platform/debug_server.hpp"
 #include "player/pipeline_adapter.hpp"
@@ -329,6 +330,7 @@ public:
     void onImePanelHidden();
     void setNativeImeAvailable(bool available);
     std::string searchQuery() const;
+    std::string activeImeText() const;
     void setSearchStatus(const std::string& text);
     void setVoiceInputHandler(std::function<void()> handler);
     // Home Exit flow: Back on the landing route opens the native confirmation.
@@ -418,6 +420,19 @@ private:
     std::string etherSettingsReturnRoute_ = "home";
     bool etherSettingsReturnViaBar_ = true;
     std::string etherSettingsBarFocusId_ = std::string(ui::kTopBarEtherId);
+    // Off-frame auth worker for QR device pairing, password login, and logout.
+    std::unique_ptr<ether::AuthFlowService> authFlow_;
+    std::uint64_t activeAuthStartId_ = 0;
+    std::uint64_t activeAuthPollId_ = 0;
+    std::uint64_t activeAuthPasswordId_ = 0;
+    ether::DeviceAuthSession activeDeviceAuth_;
+    bool deviceAuthActive_ = false;
+    ui::FrameTime deviceAuthExpiresAt_{};
+    ui::FrameTime deviceAuthNextPollAt_{};
+    int deviceAuthLastShownSec_ = -1;
+    void applyAuthFlowUpdates(ui::FrameTime now);
+    void startEtherDeviceAuth(const ether::EtherSettings& settings, ui::FrameTime now);
+    void resetEtherDeviceAuth();
     std::uint64_t lastCatalogueRevision_ = 0;
     // Root-only Skyline top bar state (P0-1). Focus lives either in the bar or
     // in the root's content; the screen retains its content bookmark.
@@ -713,6 +728,9 @@ private:
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
     const ui::TextEngine* textEngine_ = nullptr;
+    // Smooth 180 ms route crossfade veil timestamp.
+    ui::FrameTime routeTransitionStart_{};
+    bool routeTransitionActive_ = false;
     // Retained frame buffers: a warm frame allocates nothing.
     ui::FramePainter painter_;
 };

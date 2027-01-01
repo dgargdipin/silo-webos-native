@@ -172,6 +172,14 @@ private:
     bool hasPreview_ = false;
     std::string previewRowId_;
     std::string previewCardId_;
+    // Smooth 60fps shelf glides (vertical row change + horizontal window slide).
+    float rowGlideFromY_ = 0.0f;
+    FrameTime rowGlideStart_{};
+    bool rowGlideActive_ = false;
+    std::string stripGlideId_;
+    float stripGlideFromX_ = 0.0f;
+    FrameTime stripGlideStart_{};
+    bool stripGlideActive_ = false;
 };
 
 } // namespace ui

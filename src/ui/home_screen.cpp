@@ -48,11 +48,28 @@ std::string railTitle(HomeRowKind kind) {
     return std::string(strings::kEtherCatalogueFallback);
 }
 
+std::string formatDurationMinutes(int totalMinutes) {
+    if (totalMinutes <= 0) return {};
+    const int hours = totalMinutes / 60;
+    const int mins = totalMinutes % 60;
+    if (hours > 0 && mins > 0) return std::to_string(hours) + "h " + std::to_string(mins) + "m";
+    if (hours > 0) return std::to_string(hours) + "h";
+    return std::to_string(mins) + "m";
+}
+
+std::string prettyContentType(std::string_view type) {
+    if (type.empty()) return {};
+    std::string out(type);
+    out[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(out[0])));
+    if (out == "Show") return "Series";
+    return out;
+}
+
 std::string resumeCaption(const HomeCard& card) {
     if (card.positionSeconds > 0 && card.durationSeconds > card.positionSeconds) {
         const int remaining = card.durationSeconds - card.positionSeconds;
         const int minutes = std::max(1, (remaining + 59) / 60);
-        return std::to_string(minutes) + "m left";
+        return formatDurationMinutes(minutes) + " left";
     }
     if (card.progressFraction) {
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
@@ -72,11 +89,10 @@ std::string marqueeMeta(const HomeCard& card, const std::string& second) {
     // card.badge is already rendered as the leading glass badge chip in
     // home-marquee-meta-row; do not duplicate it in the trailing metadata line.
     if (card.year > 0 && card.badge != std::to_string(card.year)) parts.push_back(std::to_string(card.year));
-    if (!card.contentType.empty()) parts.push_back(card.contentType);
-    if (card.runtimeMinutes > 0) parts.push_back(std::to_string(card.runtimeMinutes) + "m");
+    if (!card.contentType.empty()) parts.push_back(prettyContentType(card.contentType));
+    if (card.runtimeMinutes > 0) parts.push_back(formatDurationMinutes(card.runtimeMinutes));
     if (!card.seriesLabel.empty()) parts.push_back(card.seriesLabel);
     if (card.positionSeconds > 0 && card.durationSeconds > 0) {
-        if (card.positionSeconds >= 10) parts.push_back("Resume");
         const std::string caption = resumeCaption(card);
         if (!caption.empty()) parts.push_back(caption);
     } else if (!second.empty() && second != card.badge &&
@@ -486,6 +502,24 @@ FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
     constexpr float kAnimatorFocusScale = 1.06f;
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
     pose.scale = 1.0f + t * (theme::kFocusScale - 1.0f);
+    if (rowGlideActive_ && id == "home-rows") {
+        constexpr float kRowGlideMs = 240.0f;
+        const float elapsed =
+            std::chrono::duration<float, std::milli>(now - rowGlideStart_).count();
+        if (elapsed < kRowGlideMs) {
+            const float u = 1.0f - std::clamp(elapsed / kRowGlideMs, 0.0f, 1.0f);
+            pose.offsetY += rowGlideFromY_ * (u * u * u * u);
+        }
+    }
+    if (stripGlideActive_ && id == stripGlideId_) {
+        constexpr float kStripGlideMs = 220.0f;
+        const float elapsed =
+            std::chrono::duration<float, std::milli>(now - stripGlideStart_).count();
+        if (elapsed < kStripGlideMs) {
+            const float u = 1.0f - std::clamp(elapsed / kStripGlideMs, 0.0f, 1.0f);
+            pose.offsetX += stripGlideFromX_ * (u * u * u * u);
+        }
+    }
     return pose;
 }
 
@@ -839,21 +873,25 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
         slot.children.push_back(std::move(spacer));
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
         const int usable = std::max(0, width - 2 * kProgressInsetX);
-        // Subtle dark capsule track + crisp warm-white filled progress pill
+        // High-contrast floating glass capsule track + crisp warm-white filled pill
+        constexpr int kProgH = 5;
         Element track;
         track.id = id + "-progress-track";
         track.style.width = AxisSize{usable};
-        track.style.height = AxisSize{theme::kHomeProgressHeight};
-        track.style.radius = theme::kHomeProgressHeight / 2;
-        track.style.background = Rgb{255, 255, 255};
-        track.style.opacity = 72;
+        track.style.height = AxisSize{kProgH};
+        track.style.radius = 3;
+        track.style.background = Rgb{10, 12, 18};
+        track.style.opacity = 185;
+        track.style.borderColor = Rgb{255, 255, 255};
+        track.style.borderAlpha = 48;
+        track.style.borderWidth = 1;
         track.style.flow = Flow::Row;
         Element bar;
         bar.id = id + "-progress";
         const int barWidth = static_cast<int>(std::lround(fraction * usable));
-        bar.style.width = AxisSize{fraction > 0.0f ? std::max(4, barWidth) : 0};
-        bar.style.height = AxisSize{theme::kHomeProgressHeight};
-        bar.style.radius = theme::kHomeProgressHeight / 2;
+        bar.style.width = AxisSize{fraction > 0.0f ? std::max(5, barWidth) : 0};
+        bar.style.height = AxisSize{kProgH};
+        bar.style.radius = 3;
         bar.style.background = theme::progress();
         track.children.push_back(std::move(bar));
         slot.children.push_back(std::move(track));
@@ -867,6 +905,8 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     column.style.height = AxisSize{stripHeightFor(row.thumbnail)};
     column.children.push_back(std::move(slot));
 
+    const bool isFocusedCard =
+        !focusAdd_ && rowIndex == focusedRowIndex_ && cardIndex == focusedCardIndex_;
     Element caption;
     caption.id = id + "-caption";
     caption.style.flow = Flow::Column;
@@ -876,14 +916,14 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
     Element capTitle = label(id + "-title", card.title, 21, TextRole::Caption, false, 1,
                              theme::kHomeCaptionTitleSize);
     capTitle.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
-    capTitle.style.text.color = theme::kTextPrimary;
+    capTitle.style.text.color = isFocusedCard ? theme::kTextPrimary : Rgb{188, 194, 208};
     caption.children.push_back(std::move(capTitle));
     const std::string second = cardSecondLine(card);
     if (!second.empty()) {
         Element sub = label(id + "-subtitle", second, 17, TextRole::Caption, false, 1,
                             theme::kHomeCaptionSubtitleSize);
         sub.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Regular, 17);
-        sub.style.text.color = theme::textMuted();
+        sub.style.text.color = isFocusedCard ? Rgb{186, 194, 210} : theme::textMuted();
         caption.children.push_back(std::move(sub));
     }
     column.children.push_back(std::move(caption));
@@ -959,15 +999,6 @@ void HomeScreen::build() {
                               TextRole::Heading, false, 1, theme::kHomeHeaderHeight);
         title.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 28);
         title.style.text.color = theme::kTextPrimary;
-        if (row.kind == HomeRowKind::ContinueWatching) {
-            title.style.icon = IconKind::Play;
-            title.style.iconSize = 20;
-            title.style.iconColor = Rgb{240, 242, 248};
-        } else if (row.kind == HomeRowKind::Ether || row.kind == HomeRowKind::RecentlyAdded) {
-            title.style.icon = IconKind::Film;
-            title.style.iconSize = 20;
-            title.style.iconColor = Rgb{188, 196, 212};
-        }
         rowBox.children.push_back(std::move(title));
 
         Element strip;
@@ -1099,8 +1130,26 @@ HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
     const Position from = position();
     const Position to = step(from, key);
     if (to == from) return {};
+    const int oldRow = focusedRowIndex_;
+    const int oldWindow =
+        (oldRow >= 0 && oldRow < (int)windowStart_.size()) ? windowStart_[oldRow] : 0;
     applyPosition(to);
     build();
+    if (!theme::reducedMotion() && oldRow >= 0 && to.row >= 0) {
+        if (to.row != oldRow) {
+            rowGlideFromY_ = to.row > oldRow ? 96.0f : -96.0f;
+            rowGlideStart_ = now;
+            rowGlideActive_ = true;
+            stripGlideActive_ = false;
+        } else if (to.row < (int)windowStart_.size() && windowStart_[to.row] != oldWindow) {
+            const int delta = windowStart_[to.row] - oldWindow;
+            const int pitch = cardWidthFor(rows_[to.row].thumbnail) + theme::kHomeCardGap;
+            stripGlideId_ = cardsId(to.row);
+            stripGlideFromX_ = float(delta * pitch);
+            stripGlideStart_ = now;
+            stripGlideActive_ = true;
+        }
+    }
     if (theme::reducedMotion()) {
         animator_.reset(focusedElementId_);
     } else {

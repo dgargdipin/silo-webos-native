@@ -28,8 +28,10 @@ struct EtherSettings {
     // Origin plus the deployment's optional path prefix, e.g.
     // "https://nas:8090/silo". Never a compiled-in host (§1).
     std::string baseUrl;
-    std::string token;     // bearer credential; "Bearer <token>" on the wire
-    std::string profileId; // X-Profile-Id, optional
+    std::string token;        // bearer credential; "Bearer <token>" on the wire
+    std::string refreshToken; // refresh token for silent renewal on 401 (never logged)
+    std::string username;     // display name of signed-in Ether user (optional)
+    std::string profileId;    // X-Profile-Id, optional
     // Stable scope ids, persisted when known. The catalogue cache is keyed by
     // {serverId, accountId, profileId}; local-only sources have their own scope.
     std::string serverId;
@@ -152,6 +154,9 @@ public:
     // Re-validates and drops the capabilities of the previous settings.
     void applySettings(const EtherSettings& settings);
     const EtherSettings& settings() const { return settings_; }
+    void setTokenRefreshHandler(std::function<void(const EtherSettings&)> handler) {
+        onTokensRefreshed_ = std::move(handler);
+    }
 
     const SessionStatus& status() const { return status_; }
     void expire() { setStatus(SessionState::Expired, "Credential rejected"); }
@@ -190,12 +195,14 @@ public:
     std::string description() const;
 
 private:
+    bool tryRefreshToken(std::stop_token cancel);
     void setStatus(SessionState state, std::string reason = {});
     std::map<std::string, std::string> documentedHeaders() const;
     ClientIdentity identity() const;
 
     Transport transport_;
     EtherSettings settings_;
+    std::function<void(const EtherSettings&)> onTokensRefreshed_;
     std::string base_; // normalized base URL; empty when unconfigured
     SessionStatus status_;
     PlaybackCapabilities capabilities_;

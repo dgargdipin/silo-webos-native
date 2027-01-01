@@ -38,6 +38,7 @@ struct FocusPose {
     float scale = 1.0f;
     float liftPx = 0.0f;
     float shadowOffsetPx = 0.0f;
+    float offsetX = 0.0f;
     float offsetY = 0.0f;
 };
 
