@@ -109,6 +109,11 @@ public:
     // Shared with the debug server /screenshot (Task 5 skeleton, Task 6).
     bool captureFramePNG(std::string& pngOut);
     void dispatchEvents(int timeoutMs); // pump Wayland events up to timeout
+    // Wait until the compositor's wl_surface_frame callback signals the next
+    // vsync (bounded by maxWaitMs), draining input events while waiting so each
+    // frame starts right at vsync with 1-frame latency and zero glClear stall.
+    void waitForVSync(int maxWaitMs);
+    void onFrameDone(void* callback);
     // Wayland keyboard -> semantic keys (evdev codes, OK hold timing).
     void setRemoteKeyHandler(std::function<void(ui::RemoteKey)> handler);
     void onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId = 0);
@@ -260,6 +265,8 @@ private:
     void* eglContext_ = nullptr;
     void* eglWindow_ = nullptr;
     void* wlSurface_ = nullptr;
+    void* frameCallback_ = nullptr;
+    bool framePending_ = false;
     void* compositor_ = nullptr;
     void* webosShell_ = nullptr;
     void* webosShellSurface_ = nullptr;

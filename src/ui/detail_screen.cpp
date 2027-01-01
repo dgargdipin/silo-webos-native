@@ -261,6 +261,7 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
     if (itemChanged) {
         activeVersionGroupKey_.clear();
         versionStart_ = 0;
+        episodeGlideActive_ = false;
         keep.clear();
     }
     if (model_.isSeriesView && !initialSeriesFocusDone_ && !model_.primaryEpisodeId.empty()) {
@@ -277,8 +278,9 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
 
 float DetailScreen::versionTrackY(FrameTime now) const {
     if (!versionScrollActive_ || theme::reducedMotion()) return versionScrollTo_;
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - versionScrollStart_);
-    const float t = std::clamp(float(elapsed.count()) / float(kVersionScrollDuration.count()), 0.0f, 1.0f);
+    const float elapsedMs =
+        std::chrono::duration<float, std::milli>(now - versionScrollStart_).count();
+    const float t = std::clamp(elapsedMs / float(kVersionScrollDuration.count()), 0.0f, 1.0f);
     // Quintic ease-out matches FocusAnimator's settle curve for silky tvOS scrolling.
     const float u = 1.0f - t;
     const float eased = 1.0f - u * u * u * u * u;
@@ -294,6 +296,15 @@ float DetailScreen::versionScrollOffsetPx(FrameTime now) const {
 
 FocusPose DetailScreen::pose(std::string_view id, FrameTime now) const {
     FocusPose p = animator_.pose(id, now);
+    if (episodeGlideActive_ && id == "detail-episodes-shelf" && !theme::reducedMotion()) {
+        constexpr float kEpGlideMs = 200.0f;
+        const float el =
+            std::chrono::duration<float, std::milli>(now - episodeGlideStart_).count();
+        if (el < kEpGlideMs) {
+            const float u = 1.0f - std::clamp(el / kEpGlideMs, 0.0f, 1.0f);
+            p.offsetX += episodeGlideFromX_ * (u * u * u * u * u);
+        }
+    }
     if (id.rfind(VersionPicker::kRowPrefix, 0) == 0) {
         // Wide full-width list rows should highlight with a restrained micro-scale
         // and soft shadow (not the 1.08x poster zoom that blows out horizontal
@@ -1491,7 +1502,27 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                                     : direction == Direction::Left  ? link->second.left
                                                                     : link->second.right;
                 if (!target.empty() && !findElement(root_, target)) {
+                    const int oldEpOffset = episodeOffset_;
                     build(target, !model_.isSeriesView, now);
+                    if (model_.isSeriesView && !theme::reducedMotion() &&
+                        episodeOffset_ != oldEpOffset) {
+                        float curX = 0.0f;
+                        if (episodeGlideActive_) {
+                            const float el = std::chrono::duration<float, std::milli>(
+                                                 now - episodeGlideStart_)
+                                                 .count();
+                            if (el < 200.0f) {
+                                const float u = 1.0f - std::clamp(el / 200.0f, 0.0f, 1.0f);
+                                curX = episodeGlideFromX_ * (u * u * u * u * u);
+                            }
+                        }
+                        const float pitch = float(kEpisodeCardWidth + kEpisodeCardGap);
+                        episodeGlideFromX_ = std::clamp(
+                            curX + float(episodeOffset_ - oldEpOffset) * pitch,
+                            -pitch * 3.0f, pitch * 3.0f);
+                        episodeGlideStart_ = now;
+                        episodeGlideActive_ = true;
+                    }
                     animator_.retarget(focus_.focusedId(), now);
                     if (model_.isSeriesView &&
                         focus_.focusedId().rfind("detail-season:", 0) == 0) {

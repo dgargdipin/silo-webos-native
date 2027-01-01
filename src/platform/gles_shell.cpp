@@ -84,8 +84,12 @@ precision mediump float;
 uniform sampler2D uCover;
 uniform sampler2D uFrost;
 uniform sampler2D uPrior;
+uniform sampler2D uPriorHero;
 // Inverse viewport, fade fraction, artwork presence.
 uniform vec4 uGlass;
+// Single-pass opaque hero crossfade: prior aspect scale (xy), prior has tex (z), fade (w).
+uniform vec4 uHeroXform;
+uniform vec3 uPriorHeroColor;
 varying vec4 vColor;
 varying vec4 vColor2;
 varying vec4 vBox;
@@ -131,27 +135,39 @@ void main() {
         }
     } else if (mode < 1.5) {
         vec3 baseBg = vec3(0.0431, 0.0471, 0.0627);
+        vec3 currRgb = baseBg;
         if (vShape.z > 0.5) {
-            rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
+            currRgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
         } else {
             // Diffuse ambient illumination for screens without artwork.
             vec2 a = (p - vec2(0.72, 0.26)) * vec2(1.7, 1.4);
             vec2 b = (p - vec2(0.34, 0.58)) * vec2(1.8, 1.6);
             vec2 c = (p - vec2(0.96, 0.64)) * vec2(2.4, 1.8);
-            rgb = baseBg + vec3(0.12,0.22,0.31) * pow(max(0.0,1.0-dot(a,a)),3.0)
-                         + vec3(0.16,0.09,0.18) * pow(max(0.0,1.0-dot(b,b)),3.0)
-                         + vec3(0.06,0.07,0.16) * pow(max(0.0,1.0-dot(c,c)),3.0);
-            gl_FragColor = vec4(rgb,vColor.a);
-            return;
+            currRgb = baseBg + vec3(0.12,0.22,0.31) * pow(max(0.0,1.0-dot(a,a)),3.0)
+                             + vec3(0.16,0.09,0.18) * pow(max(0.0,1.0-dot(b,b)),3.0)
+                             + vec3(0.06,0.07,0.16) * pow(max(0.0,1.0-dot(c,c)),3.0);
         }
-        // Silky OLED vignette: generous dark text stage on left/bottom, lush artwork upper-right.
-        float sx = smoothstep(0.30, 0.69, p.x);
-        float leftKeep = mix(0.06, 1.0, sx * sx * (3.0 - 2.0 * sx));
-        float sy = 1.0 - smoothstep(0.39, 1.0, p.y);
-        float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
-        float topKeep = mix(0.63, 1.0, smoothstep(0.0, 0.25, p.y));
-        rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
-        alpha = vColor.a;
+        if (uHeroXform.w < 0.995) {
+            vec3 priorRgb = uPriorHeroColor;
+            if (uHeroXform.z > 0.5) {
+                vec2 priorTex = (p - 0.5) * uHeroXform.xy + 0.5;
+                priorRgb = texture2D(uPriorHero, clamp(priorTex, 0.0, 1.0)).rgb;
+            }
+            rgb = mix(priorRgb, currRgb, uHeroXform.w);
+        } else {
+            rgb = currRgb;
+        }
+        if (vShape.z > 0.5 || (uHeroXform.w < 0.995 && uHeroXform.z > 0.5)) {
+            // Silky OLED vignette computed ONCE even during hero crossfades.
+            float sx = smoothstep(0.30, 0.69, p.x);
+            float leftKeep = mix(0.06, 1.0, sx * sx * (3.0 - 2.0 * sx));
+            float sy = 1.0 - smoothstep(0.39, 1.0, p.y);
+            float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
+            float topKeep = mix(0.63, 1.0, smoothstep(0.0, 0.25, p.y));
+            rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
+        }
+        gl_FragColor = vec4(rgb, 1.0);
+        return;
     } else if (mode > 2.5) {
         // A thin refractive edge, soft transmitted colour and a neutral veil.
         float d = sdRoundBox((p - 0.5) * size, 0.5 * size, vShape.x);
@@ -343,23 +359,32 @@ void main() {
 }
 )";
 
-// A small low-pass copy per artwork change keeps glass independent of framebuffer
-// readback. The GPU interpolates the two copies with the backdrop's fade.
+// Fallback low-pass copy when an image did not precompute its frost map on the
+// background decode worker thread.
 std::shared_ptr<const ui::Image> frostMap(const ui::Image* art) {
+    if (art && art->frost) return art->frost;
     constexpr int w = 48, h = 27;
     auto image = std::make_shared<ui::Image>();
     image->width = w;
     image->height = h;
-    image->rgb.resize(w * h * 3);
-    if (!art || art->width <= 0 || art->height <= 0 ||
-        art->rgb.size() != size_t(art->width) * art->height * 3) return image;
+    image->rgba.resize(size_t(w) * h * 4, 255);
+    const bool hasRgba =
+        art && art->width > 0 && art->height > 0 &&
+        art->rgba.size() == size_t(art->width) * art->height * 4;
+    const bool hasRgb =
+        !hasRgba && art && art->width > 0 && art->height > 0 &&
+        art->rgb.size() == size_t(art->width) * art->height * 3;
+    if (!hasRgba && !hasRgb) return image;
+    const uint8_t* src = hasRgba ? art->rgba.data() : art->rgb.data();
+    const int stride = hasRgba ? 4 : 3;
     std::array<int, w * h * 3> samples{};
-    for (int y = 0; y < 4*h; ++y) {
-        const int iy = (2*y+1) * art->height / (8*h);
-        for (int x = 0; x < 4*w; ++x) {
-            const int ix = (2*x+1) * art->width / (8*w);
+    for (int y = 0; y < 4 * h; ++y) {
+        const int iy = (2 * y + 1) * art->height / (8 * h);
+        for (int x = 0; x < 4 * w; ++x) {
+            const int ix = (2 * x + 1) * art->width / (8 * w);
+            const size_t srcIdx = (size_t(iy) * art->width + ix) * stride;
             for (int c = 0; c < 3; ++c)
-                samples[3*(y/4*w+x/4)+c] += art->rgb[3*(iy*art->width+ix)+c];
+                samples[3 * (y / 4 * w + x / 4) + c] += src[srcIdx + c];
         }
     }
     for (int y = 0; y < h; ++y) {
@@ -367,13 +392,14 @@ std::shared_ptr<const ui::Image> frostMap(const ui::Image* art) {
             for (int c = 0; c < 3; ++c) {
                 int sum = 0;
                 for (int j = -1; j <= 1; ++j) {
-                    const int row = std::clamp(y+j, 0, h-1)*w;
+                    const int row = std::clamp(y + j, 0, h - 1) * w;
                     for (int i = -1; i <= 1; ++i)
-                        sum += samples[3*(row+std::clamp(x+i, 0, w-1))+c] *
+                        sum += samples[3 * (row + std::clamp(x + i, 0, w - 1)) + c] *
                                (i == 0 ? 2 : 1) * (j == 0 ? 2 : 1);
                 }
-                image->rgb[3*(y*w+x)+c] = static_cast<uint8_t>(sum / 256);
+                image->rgba[(size_t(y) * w + x) * 4 + c] = static_cast<uint8_t>(sum / 256);
             }
+            image->rgba[(size_t(y) * w + x) * 4 + 3] = 255;
         }
     }
     return image;
@@ -399,7 +425,10 @@ bool GlesShellPainter::init() {
         glUseProgram(program_);
         glUniform1i(glGetUniformLocation(program_, "uFrost"), 1);
         glUniform1i(glGetUniformLocation(program_, "uPrior"), 2);
+        glUniform1i(glGetUniformLocation(program_, "uPriorHero"), 3);
         glassUniform_ = glGetUniformLocation(program_, "uGlass");
+        heroXformUniform_ = glGetUniformLocation(program_, "uHeroXform");
+        heroPriorColorUniform_ = glGetUniformLocation(program_, "uPriorHeroColor");
     }
     if (!iconProgram_) {
         iconProgram_ = linkProgram(kIconVert, kIconFrag, {
@@ -414,10 +443,15 @@ unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image
     if (!image) return 0;
     for (const auto& t : textures_)
         if (t.owner.lock() == image) return t.name;
-    if (uploadsLeft <= 0 || image->width <= 0 || image->height <= 0 ||
-        image->rgb.size() != size_t(image->width) * image->height * 3)
-        return 0;
-    --uploadsLeft;
+    if (uploadsLeft <= 0 || image->width <= 0 || image->height <= 0) return 0;
+    const size_t pixels = size_t(image->width) * size_t(image->height);
+    const bool hasRgba = image->rgba.size() == pixels * 4;
+    const bool hasRgb = !hasRgba && image->rgb.size() == pixels * 3;
+    if (!hasRgba && !hasRgb) return 0;
+    // Budget large hero uploads (cost 2) vs small poster uploads (cost 1) so no
+    // single frame ever stalls uploading multiple megabytes of textures.
+    const int cost = pixels > 400'000 ? 2 : 1;
+    uploadsLeft = std::max(0, uploadsLeft - cost);
     unsigned name = 0;
     glGenTextures(1, &name);
     if (!name) return 0;
@@ -426,9 +460,15 @@ unsigned GlesShellPainter::texture(const std::shared_ptr<const ui::Image>& image
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, image->width, image->height, 0, GL_RGB,
-                 GL_UNSIGNED_BYTE, image->rgb.data());
+    if (hasRgba) {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, image->width, image->height, 0, GL_RGBA,
+                     GL_UNSIGNED_BYTE, image->rgba.data());
+    } else {
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, image->width, image->height, 0, GL_RGB,
+                     GL_UNSIGNED_BYTE, image->rgb.data());
+    }
     if (glGetError() != GL_NO_ERROR) {
         glDeleteTextures(1, &name);
         return 0;
@@ -459,7 +499,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
     vertices_.reserve(paint.size() * 12);
     iconVertices_.clear();
     unsigned current = 0;
-    int uploadsLeft = 4; // allow up to 4 textures/frame so a full shelf pops in together
+    int uploadsLeft = 2; // 1 hero backdrop OR 2 small posters per frame (zero hitching)
 
     auto flush = [&] {
         if (vertices_.empty()) return;
@@ -523,15 +563,19 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     for (const auto& r : paint) {
         const auto& b = r.rect;
-        if (b.w <= 0 || b.h <= 0) continue;
+        const float rx = r.useFloatRect ? r.fx : float(b.x);
+        const float ry = r.useFloatRect ? r.fy : float(b.y);
+        const float rw = r.useFloatRect ? r.fw : float(b.w);
+        const float rh = r.useFloatRect ? r.fh : float(b.h);
+        if (rw <= 0.0f || rh <= 0.0f) continue;
 
         if (r.icon != ui::IconKind::None) {
             // Preserve exact painter's order: flush pending surfaces before
             // switching to the dedicated icon program.
             flush();
-            const float x = float(b.x), y = float(b.y), w = float(b.w), h = float(b.h);
+            const float x = rx, y = ry, w = rw, h = rh;
             const float id = float(static_cast<int>(r.icon));
-            const float md = float(std::min(b.w, b.h));
+            const float md = std::min(rw, rh);
             const float cr = r.iconColor.r / 255.0f, cg = r.iconColor.g / 255.0f,
                         cb = r.iconColor.b / 255.0f, ca = r.iconAlpha / 255.0f;
             const auto ipush = [&](float u, float v) {
@@ -551,14 +595,14 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             if (current != 0) { flush(); current = 0; }
             const float pad = r.shadowSize;
             const std::array<float, 4> sc{0.0f, 0.0f, 0.0f, r.shadowAlpha / 255.0f};
-            emitQuad(b.x - pad, b.y - pad + r.shadowOffsetY, b.w + 2.0f * pad, b.h + 2.0f * pad,
-                     b.h + 2.0f * pad, sc, sc, float(r.radius), 4.0f, pad, 0.0f,
+            emitQuad(rx - pad, ry - pad + r.shadowOffsetY, rw + 2.0f * pad, rh + 2.0f * pad,
+                     rh + 2.0f * pad, sc, sc, float(r.radius), 4.0f, pad, 0.0f,
                      {0, 0, 0, 0}, 0.0f, 1.0f, 1.0f);
         }
 
         if (r.decoration == ui::Decoration::Hero) {
             const auto now = std::chrono::steady_clock::now();
-            constexpr float kHeroFadeMs = 340.0f;
+            constexpr float kHeroFadeMs = 300.0f;
             const bool heroChanged = !hasHeroState_ || r.image != currHeroImage_ ||
                                      (!r.image && !(r.color == currHeroColor_));
             if (heroChanged) {
@@ -587,7 +631,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                     heroFadeStart_ = {};
                 }
             }
-            const float h = float(std::max(b.h, r.fullHeight));
+            const float h = std::max(rh, float(r.fullHeight));
             if (fadeAlpha >= 0.995f) previousFrost_.reset();
             int mapsLeft = 2;
             glActiveTexture(GL_TEXTURE1);
@@ -595,35 +639,44 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
             glBindTexture(GL_TEXTURE_2D, map);
             glActiveTexture(GL_TEXTURE2);
             glBindTexture(GL_TEXTURE_2D, previousFrost_ ? texture(previousFrost_, mapsLeft) : map);
-            glActiveTexture(GL_TEXTURE0);
-            glUniform4f(glassUniform_, 1.f/width, 1.f/height, fadeAlpha, r.image ? 1.f : 0.f);
+            unsigned prevTex = 0;
+            float prevAx = 1.0f, prevAy = 1.0f;
             if (fadeAlpha < 0.995f) {
-                const unsigned prevTex = texture(prevHeroImage_, uploadsLeft);
-                if (prevTex != current) { flush(); current = prevTex; }
+                prevTex = texture(prevHeroImage_, uploadsLeft);
                 const float prevAspect =
-                    prevTex ? b.w * float(prevHeroImage_->height) / (h * prevHeroImage_->width) : 1.0f;
-                const std::array<float, 4> pc{prevHeroColor_.r / 255.0f, prevHeroColor_.g / 255.0f,
-                                              prevHeroColor_.b / 255.0f, 1.0f};
-                emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
-                         pc, pc, 0.0f, 1.0f, prevTex ? 1.0f : 0.0f, 0.0f,
-                         {0, 0, 0, 0}, 0.0f, std::min(prevAspect, 1.0f),
-                         std::min(1.0f / prevAspect, 1.0f));
+                    prevTex ? rw * float(prevHeroImage_->height) / (h * prevHeroImage_->width) : 1.0f;
+                prevAx = std::min(prevAspect, 1.0f);
+                prevAy = std::min(1.0f / prevAspect, 1.0f);
             }
+            glActiveTexture(GL_TEXTURE3);
+            glBindTexture(GL_TEXTURE_2D, prevTex);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform4f(glassUniform_, 1.f / width, 1.f / height, fadeAlpha, r.image ? 1.f : 0.f);
+            if (heroXformUniform_ >= 0)
+                glUniform4f(heroXformUniform_, prevAx, prevAy, prevTex ? 1.0f : 0.0f, fadeAlpha);
+            if (heroPriorColorUniform_ >= 0)
+                glUniform3f(heroPriorColorUniform_, prevHeroColor_.r / 255.0f,
+                            prevHeroColor_.g / 255.0f, prevHeroColor_.b / 255.0f);
+            // Single-pass opaque hero draw (GL_BLEND disabled) avoids reading back
+            // 2.07M framebuffer pixels and doubles Mali memory efficiency.
+            flush();
             const unsigned tex = texture(r.image, uploadsLeft);
-            if (tex != current) { flush(); current = tex; }
-            const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
+            current = tex;
+            const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
             const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,
-                                          r.color.b / 255.0f, fadeAlpha};
-            emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
-                     c1, c1, 0.0f, 1.0f, tex ? 1.0f : 0.0f, 0.0f,
+                                          r.color.b / 255.0f, 1.0f};
+            glDisable(GL_BLEND);
+            emitQuad(rx, ry, rw, rh, h, c1, c1, 0.0f, 1.0f, tex ? 1.0f : 0.0f, 0.0f,
                      {0, 0, 0, 0}, 0.0f, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
+            flush();
+            glEnable(GL_BLEND);
             continue;
         }
 
         const unsigned tex = texture(r.image, uploadsLeft);
         if (tex != current) { flush(); current = tex; }
-        const float h = float(std::max(b.h, r.fullHeight));
-        const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
+        const float h = std::max(rh, float(r.fullHeight));
+        const float aspect = tex ? rw * float(r.image->height) / (h * r.image->width) : 1.0f;
         const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
                            : r.decoration == ui::Decoration::Cover ? 2.0f
                            : r.decoration == ui::Decoration::Glass && !ui::theme::highContrast() ? 3.0f
@@ -643,7 +696,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                                       r.color2.b / 255.0f, r.alpha2 / 255.0f};
         const std::array<float, 4> border{r.borderColor.r / 255.0f, r.borderColor.g / 255.0f,
                                           r.borderColor.b / 255.0f, r.borderAlpha / 255.0f};
-        emitQuad(float(b.x), float(b.y), float(b.w), float(b.h), h,
+        emitQuad(rx, ry, rw, rh, h,
                  c1, c2, float(r.radius), mode, sub, shapeW,
                  border, r.borderWidth, std::min(aspect, 1.0f), std::min(1.0f / aspect, 1.0f));
     }

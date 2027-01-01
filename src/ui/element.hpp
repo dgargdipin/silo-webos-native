@@ -13,6 +13,12 @@ namespace ui {
 struct Image {
     int width = 0, height = 0;
     std::vector<std::uint8_t> rgb;
+    // Optional 4-byte-aligned RGBA pixel buffer for zero-swizzle Mali GLES2
+    // uploads; when populated, GPU renderers prefer rgba over rgb.
+    std::vector<std::uint8_t> rgba;
+    // Optional precomputed 48x27 low-pass frost map built on the decode worker
+    // thread so hero transitions never run a CPU blur loop on the frame thread.
+    std::shared_ptr<const Image> frost;
 };
 
 // Integer logical geometry on the 1920x1080 UI canvas.

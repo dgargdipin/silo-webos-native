@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 
 #include "ui/layout.hpp"
 
@@ -31,6 +32,11 @@ struct TextPainter {
 // to the caller, which knows the clip it paints into.
 struct PosedBox {
     Rect box;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    float fw = 0.0f;
+    float fh = 0.0f;
+    bool hasSubpixel = false;
     Rect shadow;
     bool hasShadow = false;
     bool focused = false;
@@ -47,17 +53,27 @@ PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& 
         pose.scale = std::min(pose.scale, 1.01f);
         pose.liftPx = 0;
     }
-    Rect r = e.rect;
-    const int cx = r.x + r.w / 2;
-    const int cy = r.y + r.h / 2;
-    r.w = (int)std::lround(r.w * pose.scale);
-    r.h = (int)std::lround(r.h * pose.scale);
-    r.x = cx - r.w / 2 + (int)std::lround(inheritedOffsetX + pose.offsetX);
-    r.y = cy - r.h / 2 - (int)std::lround(pose.liftPx) +
-          (int)std::lround(inheritedOffsetY + pose.offsetY);
+    const float cx = float(e.rect.x) + float(e.rect.w) * 0.5f;
+    const float cy = float(e.rect.y) + float(e.rect.h) * 0.5f;
+    const float fw = float(e.rect.w) * pose.scale;
+    const float fh = float(e.rect.h) * pose.scale;
+    const float fx = cx - fw * 0.5f + inheritedOffsetX + pose.offsetX;
+    const float fy = cy - fh * 0.5f - pose.liftPx + inheritedOffsetY + pose.offsetY;
+    Rect r;
+    r.w = (int)std::lround(fw);
+    r.h = (int)std::lround(fh);
+    r.x = (int)std::lround(fx);
+    r.y = (int)std::lround(fy);
     const int shadow = (int)std::lround(pose.shadowOffsetPx);
     PosedBox box;
     box.box = r;
+    box.fx = fx;
+    box.fy = fy;
+    box.fw = fw;
+    box.fh = fh;
+    box.hasSubpixel = (pose.scale != 1.0f || pose.liftPx != 0.0f ||
+                       inheritedOffsetX != 0.0f || inheritedOffsetY != 0.0f ||
+                       pose.offsetX != 0.0f || pose.offsetY != 0.0f);
     box.shadow = Rect{r.x, r.y + shadow, r.w, r.h};
     box.hasShadow = shadow > 0;
     box.focused = e.id == focusedId;
@@ -304,6 +320,43 @@ void appendScreenPaint(std::vector<PaintRect>& paint, TextPainter& text, const E
                           theme::surface(), theme::textPrimary());
 }
 
+// Compact shaped-glyph cache so animating screens (Detail version scroll,
+// Search, TopBar, Settings, HUD) never re-run FreeType shaping every frame.
+struct RelGlyph {
+    int dx = 0;
+    int dy = 0;
+    Rect source;
+};
+struct ShapedCacheKey {
+    const TextEngine* engine = nullptr;
+    unsigned atlasRev = 0;
+    int px = 0;
+    int weight = 0;
+    int maxWidth = 0;
+    int boxW = 0;
+    int boxH = 0;
+    int flags = 0; // wrap, ellipsis, centered, alignRight, hasIcon
+    int maxLines = 0;
+    int spacing = 0;
+    int iconReserve = 0;
+    int pad = 0;
+    std::string text;
+    bool operator==(const ShapedCacheKey&) const = default;
+};
+struct ShapedCacheHash {
+    std::size_t operator()(const ShapedCacheKey& k) const noexcept {
+        std::size_t h = std::hash<const void*>{}(k.engine);
+        auto mix = [&](std::size_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(k.atlasRev);
+        mix(std::size_t(k.px) | (std::size_t(k.weight) << 16));
+        mix(std::size_t(k.maxWidth) | (std::size_t(k.boxW) << 16));
+        mix(std::size_t(k.boxH) | (std::size_t(k.flags) << 16));
+        mix(std::size_t(k.maxLines) | (std::size_t(k.spacing) << 8) | (std::size_t(k.iconReserve) << 16));
+        mix(std::hash<std::string>{}(k.text));
+        return h;
+    }
+};
+
 // One text run as atlas quads: the pen walks the cached advances, so each
 // glyph is one quad and no coverage is expanded per pixel. Returns false when a
 // glyph cannot be drawn (the atlas refuses to fake one).
@@ -320,6 +373,53 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     const int iconReserve = hasIcon ? iconSize + iconGap : 0;
     const int pad = e.focusable && box.w > 220 && !e.style.centered ? 24 : kTextInset;
     const int maxWidth = std::max(0, box.w - 2 * pad - iconReserve);
+
+    const bool cacheable = e.id != "text-entry-value" && e.label().size() <= 512;
+    thread_local std::unordered_map<ShapedCacheKey, std::vector<RelGlyph>, ShapedCacheHash> shapeCache;
+    thread_local const TextEngine* cachedEngine = nullptr;
+    thread_local unsigned cachedAtlasRev = 0;
+    const unsigned curRev = engine.atlas().revision();
+    if (cachedEngine != &engine || cachedAtlasRev != curRev || shapeCache.size() > 512) {
+        shapeCache.clear();
+        cachedEngine = &engine;
+        cachedAtlasRev = curRev;
+    }
+    ShapedCacheKey cacheKey;
+    if (cacheable) {
+        cacheKey.engine = &engine;
+        cacheKey.atlasRev = curRev;
+        cacheKey.px = px;
+        cacheKey.weight = static_cast<int>(weight);
+        cacheKey.maxWidth = maxWidth;
+        cacheKey.boxW = box.w;
+        cacheKey.boxH = box.h;
+        cacheKey.flags = (ts.wrap ? 1 : 0) | (ts.ellipsis ? 2 : 0) |
+                         (e.style.centered ? 4 : 0) | (e.style.alignRight ? 8 : 0) |
+                         (hasIcon ? 16 : 0);
+        cacheKey.maxLines = ts.maxLines;
+        cacheKey.spacing = spacing;
+        cacheKey.iconReserve = iconReserve;
+        cacheKey.pad = pad;
+        cacheKey.text.assign(e.label());
+        if (const auto it = shapeCache.find(cacheKey); it != shapeCache.end()) {
+            for (const RelGlyph& rg : it->second) {
+                const Rect dest{box.x + rg.dx, box.y + rg.dy, rg.source.w, rg.source.h};
+                const Rect visible = intersect(dest, clip);
+                if (visible.w > 0 && visible.h > 0)
+                    quads.push_back(GlyphQuad{dest, clip, rg.source, color});
+            }
+            return true;
+        }
+    }
+    const std::size_t beforeCount = quads.size();
+    std::vector<RelGlyph> shapedOut;
+    auto recordCache = [&]() {
+        if (!cacheable) return;
+        // Only cache when the atlas revision did not change during shaping
+        // (new glyphs rasterized will be cached on the very next hit).
+        if (engine.atlas().revision() != curRev) return;
+        shapeCache.emplace(std::move(cacheKey), std::move(shapedOut));
+    };
     const auto measureLine = [&](std::string_view line) {
         int w = 0;
         std::size_t at = 0;
@@ -351,12 +451,14 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
             const GlyphCell* cell = engine.glyph(cp, px, weight);
             if (cell == nullptr) return false;
             if (cell->w > 0 && cell->h > 0) {
+                const Rect src{cell->x, cell->y, cell->w, cell->h};
+                if (cacheable) shapedOut.push_back(RelGlyph{penX + cell->bearingX - box.x,
+                                                            baseline - cell->bearingY - box.y, src});
                 const Rect dest{penX + cell->bearingX, baseline - cell->bearingY, cell->w,
                                 cell->h};
                 const Rect visible = intersect(dest, clip);
                 if (visible.w > 0 && visible.h > 0)
-                    quads.push_back(GlyphQuad{dest, clip, Rect{cell->x, cell->y, cell->w, cell->h},
-                                              color});
+                    quads.push_back(GlyphQuad{dest, clip, src, color});
             }
             penX += cell->advance;
             prev = cp;
@@ -372,6 +474,8 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
             const int baseline = y + (int)i * m.lineHeight + m.ascent;
             if (!pushLine(lines[i], baseline)) return false;
         }
+        (void)beforeCount;
+        recordCache();
         return true;
     }
     std::string_view content = e.label();
@@ -461,20 +565,22 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
             if (ellipsis == nullptr) return false;
             int pen = x + measureLine(content.substr(lineStart, prefixEnd - lineStart));
             if (ellipsis->w > 0 && ellipsis->h > 0) {
+                const Rect src{ellipsis->x, ellipsis->y, ellipsis->w, ellipsis->h};
+                if (cacheable) shapedOut.push_back(RelGlyph{pen + ellipsis->bearingX - box.x,
+                                                            baseline - ellipsis->bearingY - box.y, src});
                 const Rect dest{pen + ellipsis->bearingX, baseline - ellipsis->bearingY,
                                 ellipsis->w, ellipsis->h};
                 const Rect visible = intersect(dest, clip);
                 if (visible.w > 0 && visible.h > 0)
-                    quads.push_back(GlyphQuad{dest, clip,
-                                              Rect{ellipsis->x, ellipsis->y, ellipsis->w,
-                                                   ellipsis->h},
-                                              color});
+                    quads.push_back(GlyphQuad{dest, clip, src, color});
             }
         }
         ++lineIndex;
         if (newline == std::string_view::npos) break;
         lineStart = newline + 1;
     }
+    (void)beforeCount;
+    recordCache();
     return true;
 }
 
@@ -639,6 +745,13 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         const int radius = e.style.radius >= 0 ? e.style.radius : (box.w > 240 ? 18 : 14);
         PaintRect cmd;
         cmd.rect = box;
+        if (posed.hasSubpixel && box == posed.box) {
+            cmd.useFloatRect = true;
+            cmd.fx = posed.fx;
+            cmd.fy = posed.fy;
+            cmd.fw = posed.fw;
+            cmd.fh = posed.fh;
+        }
         cmd.color = tint();
         cmd.radius = radius;
         cmd.decoration = Decoration::Cover;
@@ -699,6 +812,13 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             const int radius = e.style.radius >= 0 ? e.style.radius : std::min(16, box.h / 2);
             PaintRect cmd;
             cmd.rect = box;
+            if (posed.hasSubpixel && box == posed.box) {
+                cmd.useFloatRect = true;
+                cmd.fx = posed.fx;
+                cmd.fy = posed.fy;
+                cmd.fw = posed.fw;
+                cmd.fh = posed.fh;
+            }
             cmd.decoration = Decoration::Glass;
             cmd.focusAmount = 1.0f;
             cmd.color = Rgb{70, 81, 102};
@@ -744,6 +864,13 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         if (drawFill) {
             PaintRect cmd;
             cmd.rect = box;
+            if (posed.hasSubpixel && box == posed.box) {
+                cmd.useFloatRect = true;
+                cmd.fx = posed.fx;
+                cmd.fy = posed.fy;
+                cmd.fw = posed.fw;
+                cmd.fh = posed.fh;
+            }
             cmd.color = posed.focused ? theme::topBarFocused()
                                       : e.style.background.value_or(theme::surfaceRaised());
             cmd.alpha = posed.focused ? 255 : e.style.opacity;

@@ -503,21 +503,21 @@ FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
     pose.scale = 1.0f + std::min(t, 1.0f) * (theme::kFocusScale - 1.0f);
     if (rowGlideActive_ && id == "home-rows") {
-        constexpr float kRowGlideMs = 240.0f;
+        constexpr float kRowGlideMs = 220.0f;
         const float elapsed =
             std::chrono::duration<float, std::milli>(now - rowGlideStart_).count();
         if (elapsed < kRowGlideMs) {
             const float u = 1.0f - std::clamp(elapsed / kRowGlideMs, 0.0f, 1.0f);
-            pose.offsetY += rowGlideFromY_ * (u * u * u * u);
+            pose.offsetY += rowGlideFromY_ * (u * u * u * u * u);
         }
     }
     if (stripGlideActive_ && id == stripGlideId_) {
-        constexpr float kStripGlideMs = 220.0f;
+        constexpr float kStripGlideMs = 200.0f;
         const float elapsed =
             std::chrono::duration<float, std::milli>(now - stripGlideStart_).count();
         if (elapsed < kStripGlideMs) {
             const float u = 1.0f - std::clamp(elapsed / kStripGlideMs, 0.0f, 1.0f);
-            pose.offsetX += stripGlideFromX_ * (u * u * u * u);
+            pose.offsetX += stripGlideFromX_ * (u * u * u * u * u);
         }
     }
     return pose;
@@ -1150,15 +1150,36 @@ HomeScreen::Result HomeScreen::handleKey(RemoteKey key, FrameTime now) {
     build();
     if (!theme::reducedMotion() && oldRow >= 0 && to.row >= 0) {
         if (to.row != oldRow) {
-            rowGlideFromY_ = to.row > oldRow ? 96.0f : -96.0f;
+            float curY = 0.0f;
+            if (rowGlideActive_) {
+                const float el =
+                    std::chrono::duration<float, std::milli>(now - rowGlideStart_).count();
+                if (el < 220.0f) {
+                    const float u = 1.0f - std::clamp(el / 220.0f, 0.0f, 1.0f);
+                    curY = rowGlideFromY_ * (u * u * u * u * u);
+                }
+            }
+            const float stepY = to.row > oldRow ? 96.0f : -96.0f;
+            rowGlideFromY_ = std::clamp(curY + stepY, -220.0f, 220.0f);
             rowGlideStart_ = now;
             rowGlideActive_ = true;
             stripGlideActive_ = false;
         } else if (to.row < (int)windowStart_.size() && windowStart_[to.row] != oldWindow) {
+            const std::string targetStrip = cardsId(to.row);
+            float curX = 0.0f;
+            if (stripGlideActive_ && stripGlideId_ == targetStrip) {
+                const float el =
+                    std::chrono::duration<float, std::milli>(now - stripGlideStart_).count();
+                if (el < 200.0f) {
+                    const float u = 1.0f - std::clamp(el / 200.0f, 0.0f, 1.0f);
+                    curX = stripGlideFromX_ * (u * u * u * u * u);
+                }
+            }
             const int delta = windowStart_[to.row] - oldWindow;
             const int pitch = cardWidthFor(rows_[to.row].thumbnail) + theme::kHomeCardGap;
-            stripGlideId_ = cardsId(to.row);
-            stripGlideFromX_ = float(delta * pitch);
+            stripGlideId_ = targetStrip;
+            stripGlideFromX_ = std::clamp(curX + float(delta * pitch), -float(pitch * 3),
+                                          float(pitch * 3));
             stripGlideStart_ = now;
             stripGlideActive_ = true;
         }

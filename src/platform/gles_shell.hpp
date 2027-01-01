@@ -39,6 +39,8 @@ private:
     unsigned int iconProgram_ = 0;
     int coverUniform_ = -1;
     int glassUniform_ = -1;
+    int heroPriorColorUniform_ = -1;
+    int heroXformUniform_ = -1;
     std::shared_ptr<const ui::Image> frost_, previousFrost_;
     // Smooth GPU hero backdrop crossfade state (340 ms cubic ease-out).
     std::shared_ptr<const ui::Image> prevHeroImage_;

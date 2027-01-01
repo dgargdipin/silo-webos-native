@@ -241,6 +241,12 @@ void onWindowIdAssigned(void* data, wl_webos_exported*, const char* window_id, u
     if (data) static_cast<Surface*>(data)->onExportedWindowId(window_id, exported_type);
 }
 
+void onFrameCallbackDone(void* data, wl_callback* cb, uint32_t) {
+    if (data) static_cast<Surface*>(data)->onFrameDone(cb);
+    else if (cb) wl_callback_destroy(cb);
+}
+const wl_callback_listener kFrameCallbackListener{onFrameCallbackDone};
+
 // Runtime ABI-safe lookup for text_model requests: LG webOS versions shift
 // opcodes in libwayland-webos-client.so relative to the buildroot SDK header,
 // so we look up each method by exact name + signature in the TV's own
@@ -1021,6 +1027,11 @@ void Surface::destroyWaylandObjects() {
         wl_egl_window_destroy((wl_egl_window*)eglWindow_);
         eglWindow_ = nullptr;
     }
+    if (frameCallback_) {
+        wl_callback_destroy((wl_callback*)frameCallback_);
+        frameCallback_ = nullptr;
+    }
+    framePending_ = false;
     if (wlSurface_) {
         wl_surface_destroy((wl_surface*)wlSurface_);
         wlSurface_ = nullptr;
@@ -1282,6 +1293,16 @@ void Surface::presentFrame() {
     }
     using Clock = std::chrono::steady_clock;
     const auto swapStart = Clock::now();
+    // Arm a Wayland frame callback right before swap so the next loop iteration
+    // wakes up right on vsync instead of stalling inside glClear().
+    if (wlSurface_ && !framePending_) {
+        wl_callback* cb = wl_surface_frame((wl_surface*)wlSurface_);
+        if (cb) {
+            wl_callback_add_listener(cb, &kFrameCallbackListener, this);
+            frameCallback_ = cb;
+            framePending_ = true;
+        }
+    }
     bool ok = false;
     EGLint eglError = EGL_SUCCESS;
     if (eglSwapBuffers((EGLDisplay)eglDisplay_, (EGLSurface)eglSurface_)) {
@@ -1375,10 +1396,10 @@ void Surface::drawSubtitleQuad() {
         ox = subtitleX_;
         oy = subtitleY_;
         if (subtitleLiftActive_) {
-            const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                std::chrono::steady_clock::now() - subtitleLiftStart_)
-                                .count();
-            const float t = std::clamp(float(ms) / 180.0f, 0.0f, 1.0f);
+            const float ms = std::chrono::duration<float, std::milli>(
+                                 std::chrono::steady_clock::now() - subtitleLiftStart_)
+                                 .count();
+            const float t = std::clamp(ms / 180.0f, 0.0f, 1.0f);
             const float u = 1.0f - t;
             liftPx = subtitleLiftFrom_ + (subtitleLiftTo_ - subtitleLiftFrom_) * (1.0f - u * u * u * u * u);
             if (t >= 1.0f) subtitleLiftActive_ = false;
@@ -1514,6 +1535,33 @@ void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, ui
 }
 
 void Surface::resetRemoteInput() { remoteInput_.reset(); }
+
+void Surface::onFrameDone(void* callback) {
+    if (callback == frameCallback_) {
+        frameCallback_ = nullptr;
+        framePending_ = false;
+    }
+    if (callback) wl_callback_destroy((wl_callback*)callback);
+}
+
+void Surface::waitForVSync(int maxWaitMs) {
+    if (renderingStopped_.load() || closed_ || displayLost_.load()) return;
+    if (!framePending_) {
+        dispatchEvents(0);
+        return;
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(maxWaitMs);
+    while (framePending_ && !renderingStopped_.load() && !closed_ && !displayLost_.load()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) break;
+        const int remMs = std::max(
+            1, static_cast<int>(
+                   std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count()));
+        dispatchEvents(remMs);
+    }
+    // Drain any remaining queued input events non-blockingly.
+    if (!renderingStopped_.load() && !closed_ && !displayLost_.load()) dispatchEvents(0);
+}
 
 void Surface::dispatchEvents(int timeoutMs) {
     if (renderingStopped_.load() || closed_) return;

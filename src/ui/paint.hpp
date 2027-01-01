@@ -30,6 +30,11 @@ struct PaintCommand {
     IconKind icon = IconKind::None;
     Rgb iconColor{255, 255, 255};
     uint8_t iconAlpha = 255;
+    bool useFloatRect = false;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    float fw = 0.0f;
+    float fh = 0.0f;
     bool operator==(const PaintCommand&) const = default;
 };
 

@@ -4157,6 +4157,7 @@ void ShellRuntime::SceneTransition::apply(RouteFrame& frame, std::string_view ne
     const int lift = static_cast<int>(std::lround(16 * (1 - incoming)));
     auto fade = [](ui::PaintRect& r, float opacity, int dy) {
         r.rect.y += dy;
+        if (r.useFloatRect) r.fy += float(dy);
         r.alpha *= opacity;
         r.alpha2 *= opacity;
         r.borderAlpha *= opacity;
@@ -4206,17 +4207,34 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
     if (rows.children.empty() || rows.children.front().children.empty()) return;
     const auto& rail = rows.children.front();
     const auto& strip = rail.children.back();
-    const int dx = std::lround(pose(strip.id).offsetX);
-    const int dy = std::lround(pose(rows.id).offsetY);
-    const auto shift = [&](ui::Rect& box) {
+    const float fdx = pose(strip.id).offsetX;
+    const float fdy = pose(rows.id).offsetY;
+    const int dx = static_cast<int>(std::lround(fdx));
+    const int dy = static_cast<int>(std::lround(fdy));
+    const auto shiftInt = [&](ui::Rect& box) {
         if (box.y < rail.rect.y) return;
         if (box.y >= strip.rect.y && box.y < rail.rect.y + rail.rect.h) box.x += dx;
         box.y += dy;
     };
+    const auto shiftRect = [&](ui::PaintRect& r) {
+        if (r.rect.y < rail.rect.y) return;
+        const bool inStrip = r.rect.y >= strip.rect.y && r.rect.y < rail.rect.y + rail.rect.h;
+        const float ox = inStrip ? fdx : 0.0f;
+        const float oy = fdy;
+        if (ox != 0.0f || oy != 0.0f) {
+            r.useFloatRect = true;
+            r.fx = float(r.rect.x) + ox;
+            r.fy = float(r.rect.y) + oy;
+            r.fw = float(r.rect.w);
+            r.fh = float(r.rect.h);
+        }
+        r.rect.x += inStrip ? dx : 0;
+        r.rect.y += dy;
+    };
     struct TileTransform {
         ui::Rect src;
         float scale = 1.0f;
-        int liftPx = 0;
+        float liftPx = 0.0f;
     };
     std::vector<TileTransform> tileTransforms;
     tileTransforms.reserve(strip.children.size());
@@ -4227,34 +4245,40 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
                 if (column.children.empty() || column.rect.x != r.rect.x) continue;
                 const auto& tile = column.children.front();
                 auto p = pose(tile.id);
-                if (tile.id == focus && p.scale == 1.0f && p.liftPx == 0) {
+                if (tile.id == focus && p.scale == 1.0f && p.liftPx == 0.0f) {
                     // Initial landing and focus restoration have no in-flight spring.
                     p.scale = ui::theme::kFocusScale;
-                    p.liftPx = 5;
+                    p.liftPx = 5.0f;
                 }
                 const float amount =
-                    std::clamp((p.scale - 1) / (ui::theme::kFocusScale - 1), 0.f, 1.f);
+                    std::clamp((p.scale - 1.0f) / (ui::theme::kFocusScale - 1.0f), 0.0f, 1.0f);
                 const ui::Rect src = r.rect;
-                const int lift = std::lround(p.liftPx);
-                if (p.scale != 1.0f || lift != 0)
-                    tileTransforms.push_back(TileTransform{src, p.scale, lift});
-                const int w = std::lround(src.w * p.scale);
-                const int h = std::lround(src.h * p.scale);
-                r.rect.x = src.x + dx + (src.w - w) / 2;
-                r.rect.y = src.y + dy + (src.h - h) / 2 - lift;
-                r.rect.w = w;
-                r.fullHeight = r.rect.h = h;
+                if (p.scale != 1.0f || p.liftPx != 0.0f)
+                    tileTransforms.push_back(TileTransform{src, p.scale, p.liftPx});
+                const float fw = float(src.w) * p.scale;
+                const float fh = float(src.h) * p.scale;
+                const float fx = float(src.x) + fdx + (float(src.w) - fw) * 0.5f;
+                const float fy = float(src.y) + fdy + (float(src.h) - fh) * 0.5f - p.liftPx;
+                r.useFloatRect = true;
+                r.fx = fx;
+                r.fy = fy;
+                r.fw = fw;
+                r.fh = fh;
+                r.rect.x = static_cast<int>(std::lround(fx));
+                r.rect.y = static_cast<int>(std::lround(fy));
+                r.rect.w = static_cast<int>(std::lround(fw));
+                r.fullHeight = r.rect.h = static_cast<int>(std::lround(fh));
                 r.focusAmount = amount;
-                r.shadowSize = 30 * amount;
-                r.shadowAlpha = std::lround(205 * amount);
-                r.shadowOffsetY = 15 * amount;
+                r.shadowSize = 30.0f * amount;
+                r.shadowAlpha = static_cast<uint8_t>(std::lround(205.0f * amount));
+                r.shadowOffsetY = 15.0f * amount;
                 matched = true;
                 break;
             }
             if (matched) continue;
         }
         // Keep badges and Continue Watching progress pills locked inside their
-        // parent tile as it scales and lifts at 60 fps.
+        // parent tile with sub-pixel precision as it scales and lifts at 60 fps.
         bool insideTile = false;
         for (const auto& tt : tileTransforms) {
             if (r.rect.x >= tt.src.x && r.rect.y >= tt.src.y &&
@@ -4262,18 +4286,26 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
                 r.rect.y + r.rect.h <= tt.src.y + tt.src.h) {
                 const float cx = tt.src.x + tt.src.w * 0.5f;
                 const float cy = tt.src.y + tt.src.h * 0.5f;
-                const int nx = std::lround(cx + (r.rect.x - cx) * tt.scale) + dx;
-                const int ny = std::lround(cy + (r.rect.y - cy) * tt.scale) + dy - tt.liftPx;
-                const int nw = std::max(1, static_cast<int>(std::lround(r.rect.w * tt.scale)));
-                const int nh = std::max(1, static_cast<int>(std::lround(r.rect.h * tt.scale)));
-                r.rect = ui::Rect{nx, ny, nw, nh};
+                const float fx = cx + (float(r.rect.x) - cx) * tt.scale + fdx;
+                const float fy = cy + (float(r.rect.y) - cy) * tt.scale + fdy - tt.liftPx;
+                const float fw = std::max(1.0f, float(r.rect.w) * tt.scale);
+                const float fh = std::max(1.0f, float(r.rect.h) * tt.scale);
+                r.useFloatRect = true;
+                r.fx = fx;
+                r.fy = fy;
+                r.fw = fw;
+                r.fh = fh;
+                r.rect = ui::Rect{static_cast<int>(std::lround(fx)),
+                                  static_cast<int>(std::lround(fy)),
+                                  static_cast<int>(std::lround(fw)),
+                                  static_cast<int>(std::lround(fh))};
                 insideTile = true;
                 break;
             }
         }
-        if (!insideTile) shift(r.rect);
+        if (!insideTile) shiftRect(r);
     }
-    if (!dx && !dy && tileTransforms.empty()) return;
+    if (fdx == 0.0f && fdy == 0.0f && tileTransforms.empty()) return;
     for (auto& g : frame.glyphs) {
         bool insideTile = false;
         for (const auto& tt : tileTransforms) {
@@ -4282,8 +4314,8 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
                 g.dest.y + g.dest.h <= tt.src.y + tt.src.h) {
                 const float cx = tt.src.x + tt.src.w * 0.5f;
                 const float cy = tt.src.y + tt.src.h * 0.5f;
-                const int gx = std::lround(cx + (g.dest.x - cx) * tt.scale) + dx;
-                const int gy = std::lround(cy + (g.dest.y - cy) * tt.scale) + dy - tt.liftPx;
+                const int gx = static_cast<int>(std::lround(cx + (g.dest.x - cx) * tt.scale + fdx));
+                const int gy = static_cast<int>(std::lround(cy + (g.dest.y - cy) * tt.scale + fdy - tt.liftPx));
                 const int ox = gx - g.dest.x;
                 const int oy = gy - g.dest.y;
                 g.dest.x += ox;
@@ -4295,8 +4327,8 @@ void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
             }
         }
         if (!insideTile) {
-            shift(g.dest);
-            shift(g.clip);
+            shiftInt(g.dest);
+            shiftInt(g.clip);
         }
     }
 }
@@ -4343,7 +4375,11 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
         // Sample inside the first millisecond of a retarget so the neutral
         // start of a spring is distinct from an unanimated landing.
         if (transform) poseShelf(result, *rows, poseFor(now + std::chrono::milliseconds(1)), focus);
-        const auto& scene = shelf ? rows->children.front().id : tree.id;
+        // Home shelves already have their own smooth vertical row glide; keep
+        // SceneTransition for true route transitions so it never ghosts or
+        // doubles GPU draw work while scrolling rows on Home.
+        const std::string_view scene =
+            shelf ? std::string_view("home-shelves") : std::string_view(tree.id);
         routeTransition_.apply(result, scene, now, false, changed);
         if (rows) {
             if (const auto* label = ui::findElement(tree, "home-marquee-synopsis");

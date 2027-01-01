@@ -168,6 +168,9 @@ private:
     bool versionScrollActive_ = false;
     int seasonOffset_ = 0;
     int episodeOffset_ = 0;
+    float episodeGlideFromX_ = 0.0f;
+    FrameTime episodeGlideStart_{};
+    bool episodeGlideActive_ = false;
     bool initialSeriesFocusDone_ = false;
     Element root_;
     FocusGraph graph_;

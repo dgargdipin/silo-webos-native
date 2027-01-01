@@ -72,8 +72,9 @@ FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
     const auto it = transitions_.find(id);
     if (it == transitions_.end()) return kNeutral;
     const Transition& tr = it->second;
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.start);
-    const float t = std::clamp(float(elapsed.count()) / float(kDuration.count()), 0.0f, 1.0f);
+    const float elapsedMs =
+        std::chrono::duration<float, std::milli>(now - tr.start).count();
+    const float t = std::clamp(elapsedMs / float(kDuration.count()), 0.0f, 1.0f);
     // Apple TV-style silky settle: subtle spring overshoot when expanding onto
     // a card, clean quintic ease-out when shrinking back to rest.
     float eased = 0.0f;

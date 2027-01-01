@@ -1,6 +1,7 @@
 #include "ether/artwork.hpp"
 
 #include <algorithm>
+#include <array>
 #include <csetjmp>
 #include <cstdio>
 #include <filesystem>
@@ -46,6 +47,51 @@ struct Jpeg {
     ~Jpeg() { jpeg_destroy_decompress(&decoder); }
 };
 
+std::shared_ptr<const ui::Image> buildHeroFrost(const ui::Image& art) {
+    constexpr int w = 48, h = 27;
+    auto image = std::make_shared<ui::Image>();
+    image->width = w;
+    image->height = h;
+    image->rgba.resize(size_t(w) * h * 4, 255);
+    const bool hasRgba =
+        art.width > 0 && art.height > 0 && art.rgba.size() == size_t(art.width) * art.height * 4;
+    const bool hasRgb =
+        !hasRgba && art.width > 0 && art.height > 0 &&
+        art.rgb.size() == size_t(art.width) * art.height * 3;
+    if (!hasRgba && !hasRgb) return image;
+    const uint8_t* src = hasRgba ? art.rgba.data() : art.rgb.data();
+    const int stride = hasRgba ? 4 : 3;
+    std::array<int, w * h * 3> samples{};
+    for (int y = 0; y < 4 * h; ++y) {
+        const int iy = (2 * y + 1) * art.height / (8 * h);
+        for (int x = 0; x < 4 * w; ++x) {
+            const int ix = (2 * x + 1) * art.width / (8 * w);
+            const size_t srcIdx = (size_t(iy) * art.width + ix) * stride;
+            const size_t dstIdx = 3 * size_t((y / 4) * w + (x / 4));
+            samples[dstIdx + 0] += src[srcIdx + 0];
+            samples[dstIdx + 1] += src[srcIdx + 1];
+            samples[dstIdx + 2] += src[srcIdx + 2];
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const size_t outIdx = (size_t(y) * w + x) * 4;
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int j = -1; j <= 1; ++j) {
+                    const int row = std::clamp(y + j, 0, h - 1) * w;
+                    for (int i = -1; i <= 1; ++i)
+                        sum += samples[3 * (row + std::clamp(x + i, 0, w - 1)) + c] *
+                               (i == 0 ? 2 : 1) * (j == 0 ? 2 : 1);
+                }
+                image->rgba[outIdx + c] = static_cast<uint8_t>(sum / 256);
+            }
+            image->rgba[outIdx + 3] = 255;
+        }
+    }
+    return image;
+}
+
 bool readJpeg(Jpeg& state, std::string_view bytes, int limit, ui::Image& out) {
     auto& d = state.decoder;
     d.err = jpeg_std_error(&state.errors);
@@ -59,18 +105,41 @@ bool readJpeg(Jpeg& state, std::string_view bytes, int limit, ui::Image& out) {
     jpeg_mem_src(&d, reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size());
     if (jpeg_read_header(&d, TRUE) != JPEG_HEADER_OK || !sane(d.image_width, d.image_height))
         return false;
+#ifdef JCS_EXT_RGBA
+    d.out_color_space = JCS_EXT_RGBA;
+#else
     d.out_color_space = JCS_RGB;
+#endif
     d.scale_num = 1;
     d.scale_denom = 1;
     while (d.scale_denom < 8 && std::max(d.image_width, d.image_height) > limit * d.scale_denom)
         d.scale_denom *= 2;
-    if (!jpeg_start_decompress(&d) || d.output_components != 3) return false;
+    if (!jpeg_start_decompress(&d)) return false;
     out.width = d.output_width;
     out.height = d.output_height;
-    out.rgb.resize(out.width * out.height * 3);
-    while (d.output_scanline < d.output_height) {
-        JSAMPROW row = out.rgb.data() + d.output_scanline * out.width * 3;
-        if (jpeg_read_scanlines(&d, &row, 1) != 1) return false;
+    if (d.output_components == 4) {
+        out.rgba.resize(size_t(out.width) * out.height * 4);
+        while (d.output_scanline < d.output_height) {
+            JSAMPROW row = out.rgba.data() + size_t(d.output_scanline) * out.width * 4;
+            if (jpeg_read_scanlines(&d, &row, 1) != 1) return false;
+        }
+    } else if (d.output_components == 3) {
+        std::vector<uint8_t> rowBuf(size_t(out.width) * 3);
+        out.rgba.resize(size_t(out.width) * out.height * 4);
+        while (d.output_scanline < d.output_height) {
+            const size_t y = d.output_scanline;
+            JSAMPROW row = rowBuf.data();
+            if (jpeg_read_scanlines(&d, &row, 1) != 1) return false;
+            uint8_t* dst = out.rgba.data() + y * out.width * 4;
+            for (int x = 0; x < out.width; ++x) {
+                dst[x * 4 + 0] = rowBuf[x * 3 + 0];
+                dst[x * 4 + 1] = rowBuf[x * 3 + 1];
+                dst[x * 4 + 2] = rowBuf[x * 3 + 2];
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    } else {
+        return false;
     }
     return jpeg_finish_decompress(&d) && state.errors.num_warnings == 0;
 }
@@ -121,13 +190,14 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
             png_image_free(&p);
             return {};
         }
-        p.format = PNG_FORMAT_RGB;
+        p.format = PNG_FORMAT_RGBA;
         out->width = p.width;
         out->height = p.height;
-        out->rgb.assign(PNG_IMAGE_SIZE(p), 0);
+        out->rgba.assign(PNG_IMAGE_SIZE(p), 0);
         const png_color background{11, 12, 16};
-        if (!png_image_finish_read(&p, &background, out->rgb.data(), 0, nullptr)) return {};
+        if (!png_image_finish_read(&p, &background, out->rgba.data(), 0, nullptr)) return {};
     }
+    if (hero) out->frost = buildHeroFrost(*out);
     return out;
 }
 
@@ -226,7 +296,8 @@ void Artwork::evict() {
         const auto victim = std::min_element(
             cache_.begin(), cache_.end(),
             [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
-        if (victim->second.image) bytes_ -= victim->second.image->rgb.size();
+        if (victim->second.image)
+            bytes_ -= victim->second.image->rgba.size() + victim->second.image->rgb.size();
         cache_.erase(victim);
     }
 }
@@ -360,7 +431,7 @@ void Artwork::run() {
         std::lock_guard lock(mutex_);
         inFlight_.erase(job.path);
         if (generation != generation_ || cancelGen_.load() != myCancel) continue;
-        if (image) bytes_ += image->rgb.size();
+        if (image) bytes_ += image->rgba.size() + image->rgb.size();
         cache_[job.path] = {std::move(image), frame_,
                             std::chrono::steady_clock::now() + std::chrono::seconds(30)};
         evict();

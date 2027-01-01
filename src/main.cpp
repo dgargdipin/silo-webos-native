@@ -2542,13 +2542,15 @@ int main(int argc, char** argv) {
         hasPreviousFrameStart = true;
         platform::recorder().frameHeartbeat(platform::FramePhase::Input, frameIndex);
         const auto dispatchStart = std::chrono::steady_clock::now();
-        // eglSwapBuffers paces the frame loop to the TV's 60 Hz vsync (16.67 ms).
-        // Blocking for 16 ms in poll() before swap doubled frame intervals to
-        // 33.3 ms (30 fps). Drain Wayland events non-blockingly when vsync-paced;
-        // only fall back to an 8 ms wait on non-vsync headless surfaces.
-        const int dispatchWaitMs =
-            spike.active ? spike.nextWaitMs : (lastFrameFastNoVsync ? 8 : 0);
-        surface.dispatchEvents(dispatchWaitMs);
+        // Wait for the Wayland compositor's wl_surface_frame vsync callback
+        // (bounded to 20 ms) while draining remote input events. That starts
+        // every frame right at vsync: rock-steady 16.67 ms animation steps,
+        // 1-frame input-to-photon latency, and zero 16 ms stall inside glClear().
+        if (spike.active) {
+            surface.dispatchEvents(spike.nextWaitMs);
+        } else {
+            surface.waitForVSync(lastFrameFastNoVsync ? 8 : 20);
+        }
         platform::frameSampleAddPhase(frameSample, platform::FramePhaseMetric::DispatchWait,
                                       elapsedNs(dispatchStart));
         if (surface.displayLost())
