@@ -72,7 +72,8 @@ struct CatalogueStatus {
     // False for legacy/missing/unknown grant capabilities: catalogue only.
     bool capabilitiesKnown = false;
     bool directPlaySupported = false;
-    std::string directPlayFeature; // reserved, redacted diagnostics only
+    std::string capabilitiesReason; // redacted diagnostics for capability negotiation
+    std::string directPlayFeature;  // reserved, redacted diagnostics only
 };
 
 enum class CatalogueRequestKind {

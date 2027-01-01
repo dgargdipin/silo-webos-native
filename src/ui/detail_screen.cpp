@@ -23,7 +23,7 @@ constexpr int kActionHeight = 64;
 constexpr int kVersionRowHeight = 76;
 constexpr int kVersionRowGap = 10;
 constexpr int kVersionRowPitch = kVersionRowHeight + kVersionRowGap;
-constexpr int kVersionViewportPadY = 8;
+constexpr int kVersionViewportPadY = 10;
 constexpr std::chrono::milliseconds kVersionScrollDuration{220};
 constexpr std::string_view kVersionTitleId = "detail-versions-title";
 
@@ -461,7 +461,8 @@ const DetailScreen::DisplayVersionGroup* DetailScreen::versionGroupForRow(
     return nullptr;
 }
 
-// Keep the full release name and group action on the focused row.
+// Keep unfocused rows crisp and scannable (single line), and reveal the full
+// release preview + group action on the focused row.
 static void updateVersionLabels(Element& root, std::string_view focused) {
     auto* viewport = findElement(root, "detail-versions-viewport");
     if (!viewport) return;
@@ -470,12 +471,13 @@ static void updateVersionLabels(Element& root, std::string_view focused) {
         const auto newline = row.text.find('\n');
         if (newline == std::string::npos) continue;
         const bool group = row.text.compare(newline, 7, "\nBest: ") == 0;
-        row.displayText = row.text.substr(0, group || row.id != focused ? newline : std::string::npos);
-        if (group && row.id != focused) {
-            const auto hint = row.displayText.find("   ·   Hold OK");
+        const bool isFocused = row.id == focused;
+        row.displayText = row.text.substr(0, isFocused ? std::string::npos : newline);
+        if (group && !isFocused) {
+            const auto hint = row.displayText.find("   \xC2\xB7   Hold OK");
             if (hint != std::string::npos) row.displayText.resize(hint);
         }
-        if (row.displayText.starts_with("Auto · "))
+        if (row.displayText.starts_with("Auto \xC2\xB7 "))
             row.displayText.replace(0, 4, "Automatic");
     }
 }
@@ -666,7 +668,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
     versions.style.gap = 10;
-    versions.style.width = AxisSize{theme::largeText() ? 1040 : 920};
+    versions.style.width = AxisSize{1040};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
@@ -747,18 +749,18 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
             if (hasDirectPlayable && (!activeVersionGroupKey_.empty() || !hasGroupRow))
                 versions.children.front().text += "   \xC2\xB7   Hold OK for Start Over";
         }
-        auto& header = versions.children.front();
-        if (const auto hint = header.text.find("   ·   "); hint != std::string::npos)
-            header.displayText = header.text.substr(0, hint);
         Element viewport;
         viewport.id = "detail-versions-viewport";
         viewport.style.flow = Flow::Column;
         viewport.style.gap = kVersionRowGap;
         viewport.style.padding = Insets{10, kVersionViewportPadY, 10, kVersionViewportPadY};
         viewport.style.decoration = Decoration::Glass;
-        viewport.style.background = Rgb{28, 29, 33};
-        viewport.style.opacity = 223;
-        viewport.style.radius = 36;
+        viewport.style.background = Rgb{20, 23, 30};
+        viewport.style.opacity = 188;
+        viewport.style.borderColor = Rgb{255, 255, 255};
+        viewport.style.borderAlpha = 32;
+        viewport.style.borderWidth = 1;
+        viewport.style.radius = 26;
         viewport.style.height = AxisSize{visible * kVersionRowPitch - kVersionRowGap + 2 * kVersionViewportPadY};
         viewport.style.clipChildren = true;
         for (int i = renderStart; i < renderEnd; ++i) {

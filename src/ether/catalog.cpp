@@ -173,6 +173,7 @@ void CatalogueService::applySession(EtherSession session) {
         scope_ = nextScope;
         status_.capabilitiesKnown = false;
         status_.directPlaySupported = false;
+        status_.capabilitiesReason.clear();
         // A same-scope settings change (e.g. a new token) discards what the old
         // credential fetched; switching away leaves the old scope's bucket
         // intact under its own key.
@@ -1249,13 +1250,29 @@ void CatalogueService::run() {
         };
 
         // Capability negotiation: one bounded GET /api/v2/playback/capabilities
-        // per applied session generation/scope. Failure (legacy server, 404,
-        // missing/unknown grant revision, transport error) leaves the session
-        // catalogue-only and never probes playback/start.
+        // per applied session generation/scope. A definitive server refusal
+        // (legacy server, 404, 401, missing/unknown grant revision) latches
+        // catalogue-only; a transient transport/5xx error retries once now and
+        // stays unlatched so a cold-boot hiccup cannot disable playback forever.
         if (negotiatedGeneration != request.generation ||
             negotiatedScope != request.scopeKey) {
-            const bool ok = session.refreshCapabilities(cancel);
+            bool ok = session.refreshCapabilities(cancel);
+            if (!ok && session.capabilitiesTransientFailure() && !cancel.stop_requested() &&
+                !isStale()) {
+                for (int slice = 0; slice < 8 && !cancel.stop_requested() && !isStale(); ++slice) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                }
+                if (!cancel.stop_requested() && !isStale()) {
+                    ok = session.refreshCapabilities(cancel);
+                }
+            }
             if (isStale()) continue;
+            const bool transient = !ok && session.capabilitiesTransientFailure();
+            const bool supported = ok && session.capabilities().supportsDirectPlayGrants();
+            std::string capReason = session.redacted(session.status().reason);
+            if (ok && !supported) {
+                capReason = "direct_play_grants_not_advertised";
+            }
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 if (!shuttingDown_ && request.generation == generation_ &&
@@ -1263,15 +1280,17 @@ void CatalogueService::run() {
                     session_ = session;
                     capabilities_ =
                         std::make_shared<const PlaybackCapabilities>(session.capabilities());
-                    capabilitiesKnown_ = true;
-                    status_.capabilitiesKnown = true;
-                    status_.directPlaySupported =
-                        ok && session.capabilities().supportsDirectPlayGrants();
+                    capabilitiesKnown_ = !transient;
+                    status_.capabilitiesKnown = !transient;
+                    status_.directPlaySupported = supported;
+                    status_.capabilitiesReason = std::move(capReason);
                     revision_.fetch_add(1);
                 }
             }
-            negotiatedGeneration = request.generation;
-            negotiatedScope = request.scopeKey;
+            if (!transient) {
+                negotiatedGeneration = request.generation;
+                negotiatedScope = request.scopeKey;
+            }
         }
 
         if (request.kind == CatalogueRequestKind::DirectPlay) {

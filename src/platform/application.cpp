@@ -3062,6 +3062,18 @@ void Application::refreshSnapshot() {
                         parsed.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
                 }
             }
+            if (shellIncludePlayer && !snapshot_.state.player.empty()) {
+                nlohmann::json shellPlayer =
+                    nlohmann::json::parse(snapshot_.state.player, nullptr, false);
+                nlohmann::json merged = nlohmann::json::parse(playerJson, nullptr, false);
+                if (!shellPlayer.is_discarded() && shellPlayer.is_object() &&
+                    shellPlayer.contains("catalogue") && !merged.is_discarded() &&
+                    merged.is_object()) {
+                    merged["catalogue"] = shellPlayer["catalogue"];
+                    playerJson =
+                        merged.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+                }
+            }
             snapshot_.state.player = std::move(playerJson);
         }
     }

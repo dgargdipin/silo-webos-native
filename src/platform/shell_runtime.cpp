@@ -5510,7 +5510,8 @@ debugapi::State ShellRuntime::snapshot(std::uint64_t frames, std::uint64_t prese
             node["settingsSave"] = {{"state", saveState}, {"error", settingsSaveError_}};
             node["capabilities"] = {
                 {"known", catalogue_->capabilitiesKnown()},
-                {"directPlaySupported", catalogue_->directPlaySupported()}};
+                {"directPlaySupported", catalogue_->directPlaySupported()},
+                {"reason", status.capabilitiesReason}};
             if (!etherDetailContentId_.empty()) {
                 node["detail"] = {{"contentId", etherDetailContentId_},
                                   {"state", ether::catalogueStateName(etherDetailState_)},

@@ -167,6 +167,8 @@ public:
     // `cancel` aborts the in-flight transfer when the owning worker stops.
     bool refreshCapabilities(std::stop_token cancel = {});
     const PlaybackCapabilities& capabilities() const { return capabilities_; }
+    bool capabilitiesTransientFailure() const { return capabilitiesTransientFailure_; }
+    int lastCapabilitiesHttpStatus() const { return lastCapabilitiesHttpStatus_; }
 
     // One documented GET through the injected transport. The path must be
     // server-relative so the base URL cannot be bypassed. A 401 answer turns
@@ -206,6 +208,8 @@ private:
     std::string base_; // normalized base URL; empty when unconfigured
     SessionStatus status_;
     PlaybackCapabilities capabilities_;
+    bool capabilitiesTransientFailure_ = false;
+    int lastCapabilitiesHttpStatus_ = 0;
 };
 
 } // namespace ether

@@ -320,6 +320,8 @@ void EtherSession::applySettings(const EtherSettings& settings) {
     settings_ = settings;
     base_.clear();
     capabilities_ = {};
+    capabilitiesTransientFailure_ = false;
+    lastCapabilitiesHttpStatus_ = 0;
     const SettingsCheck check = checkSettings(settings);
     if (!check.ok) {
         setStatus(SessionState::Unconfigured, check.reason);
@@ -331,6 +333,8 @@ void EtherSession::applySettings(const EtherSettings& settings) {
 
 bool EtherSession::refreshCapabilities(std::stop_token cancel) {
     capabilities_ = {};
+    capabilitiesTransientFailure_ = false;
+    lastCapabilitiesHttpStatus_ = 0;
     if (base_.empty()) {
         // Keep the settings refusal as the reason; it is the actual cause.
         setStatus(SessionState::Unconfigured, status_.reason);
@@ -342,6 +346,7 @@ bool EtherSession::refreshCapabilities(std::stop_token cancel) {
         return false;
     }
     const HttpResponse response = getJson(kCapabilitiesPath, {}, cancel);
+    lastCapabilitiesHttpStatus_ = response.status;
     // Astra 2026-12-13 P1: the real client reports a non-2xx as
     // HttpError::Status with the status still set, so 401 has to be classified
     // before the generic transport branch or Expired is missed.
@@ -352,16 +357,23 @@ bool EtherSession::refreshCapabilities(std::stop_token cancel) {
         return false;
     }
     if (response.error == HttpError::Cancelled) {
+        capabilitiesTransientFailure_ = true;
         setStatus(SessionState::Failed, "capabilities request cancelled");
         return false;
     }
     if (response.error != HttpError::Ok) {
+        if (response.status == 0 || response.status >= 500 || response.status == 429) {
+            capabilitiesTransientFailure_ = true;
+        }
         setStatus(SessionState::Failed,
                   std::string("capabilities request failed: ") + httpErrorName(response.error) +
                       (response.detail.empty() ? std::string() : ": " + response.detail));
         return false;
     }
     if (response.status != 200) {
+        if (response.status >= 500 || response.status == 429) {
+            capabilitiesTransientFailure_ = true;
+        }
         setStatus(SessionState::Failed,
                   "capabilities answered HTTP " + std::to_string(response.status) +
                       refusalSuffix(response));

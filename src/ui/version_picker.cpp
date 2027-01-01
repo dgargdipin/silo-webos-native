@@ -14,27 +14,23 @@ Element VersionPicker::rowElement(int index) const {
     Element e;
     e.id = rowIdFor(row.id);
     e.text = row.label;
-    // Keep individual release names for disambiguation inside a group.
-    // The group itself needs only the quality, option count and action.
     if (row.available) {
-        const auto best = row.label.find("\nBest: ");
-        if (best != std::string::npos) e.displayText = row.label.substr(0, best);
-        if (row.label.starts_with("Auto · ")) e.displayText = "Automatic  ·  Best available quality";
-        if (row.label.starts_with("Find all versions · ")) e.displayText = "Browse all versions";
+        if (row.label.starts_with("Auto \xC2\xB7 ")) e.displayText = "Automatic  \xC2\xB7  Best available quality";
+        if (row.label.starts_with("Find all versions \xC2\xB7 ")) e.displayText = "Browse all versions";
     }
     e.style.height = AxisSize{kRowHeight};
     e.style.radius = 16;
     e.style.decoration = Decoration::Glass;
     e.style.focusStyle = FocusStyle::LuminousGlass;
-    e.style.opacity = row.available ? 0 : 175;
+    e.style.opacity = row.available ? 14 : 132;
     e.style.borderColor = Rgb{255, 255, 255};
-    e.style.borderAlpha = row.available ? 30 : 18;
+    e.style.borderAlpha = row.available ? 22 : 20;
     e.style.borderWidth = 1;
-    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 21, true, 2);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 20, true, 2);
     if (row.available) {
         e.type = ElementType::Button;
         e.focusable = true;
-        e.style.background = Rgb{22, 26, 36};
+        e.style.background = Rgb{255, 255, 255};
     } else if (row.reason == "loading" || row.reason == "ether_catalogue_no_versions") {
         // Compact frosted status pill rather than a dead full-width bar.
         e.type = ElementType::Label;
@@ -49,7 +45,15 @@ Element VersionPicker::rowElement(int index) const {
             row.reason == "loading" ? Rgb{202, 212, 232} : Rgb{166, 174, 190};
     } else {
         e.type = ElementType::Label;
-        e.style.background = theme::refusedRow();
+        e.style.background = Rgb{30, 34, 44};
+        e.style.text.color = Rgb{182, 190, 204};
+        const std::string friendlyReason =
+            row.reason == "ether_playback_requires_session"
+                ? std::string("Direct play unavailable \xE2\x80\x94 sign in or reconnect Ether")
+                : (row.reason.empty() ? std::string("Unavailable") : row.reason);
+        const std::size_t nl = row.label.find('\n');
+        const std::string head = nl == std::string::npos ? row.label : row.label.substr(0, nl);
+        e.displayText = head + "\n" + friendlyReason;
         e.text += " - ";
         e.text += row.reason.empty() ? "unavailable" : row.reason;
     }
