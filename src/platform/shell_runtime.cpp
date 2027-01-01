@@ -344,6 +344,68 @@ std::uint64_t detailInteractionSignature(const ui::DetailModel& model) {
     return h;
 }
 
+std::vector<ui::RatingChip> buildRatingChips(const std::vector<ether::RatingBadge>& badges,
+                                             double ratingImdb, double ratingTmdb,
+                                             int ratingRtCritic, int ratingRtAudience,
+                                             double ratingMal, int ratingAnilist) {
+    auto fmtOneDecimal = [](double v) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "%.1f", v);
+        return std::string(buf);
+    };
+    auto findSource = [&](std::string_view src) -> const ether::RatingBadge* {
+        for (const auto& b : badges) {
+            if (b.source == src && !b.display.empty()) return &b;
+        }
+        return nullptr;
+    };
+    std::vector<ui::RatingChip> out;
+    auto push = [&](std::string src, std::string lbl, int score) {
+        if (out.size() < 3) out.push_back(ui::RatingChip{std::move(src), std::move(lbl), score});
+    };
+
+    // 1. IMDb (gold)
+    if (const auto* b = findSource("imdb")) {
+        push("imdb", "IMDb " + b->display, static_cast<int>(b->score));
+    } else if (ratingImdb > 0.05) {
+        push("imdb", "IMDb " + fmtOneDecimal(ratingImdb), static_cast<int>(ratingImdb * 10.0));
+    }
+    // 2. Rotten Tomatoes Critics (tomato red / green)
+    if (const auto* b = findSource("rt_critic")) {
+        push("rt_critic", "RT " + b->display, static_cast<int>(b->score));
+    } else if (ratingRtCritic > 0) {
+        push("rt_critic", "RT " + std::to_string(ratingRtCritic) + "%", ratingRtCritic);
+    }
+    // 3. Anime score: MyAnimeList or AniList (azure)
+    if (const auto* b = findSource("mal")) {
+        push("mal", "MAL " + b->display, static_cast<int>(b->score));
+    } else if (ratingMal > 0.05) {
+        push("mal", "MAL " + fmtOneDecimal(ratingMal), static_cast<int>(ratingMal * 10.0));
+    } else if (const auto* b = findSource("anilist")) {
+        push("anilist", "AniList " + b->display, static_cast<int>(b->score));
+    } else if (ratingAnilist > 0) {
+        push("anilist", "AniList " + std::to_string(ratingAnilist) + "%", ratingAnilist);
+    }
+    // 4. Rotten Tomatoes Audience (if room for a 3rd pill)
+    if (out.size() < 3) {
+        if (const auto* b = findSource("rt_audience")) {
+            push("rt_audience", "Audience " + b->display, static_cast<int>(b->score));
+        } else if (ratingRtAudience > 0) {
+            push("rt_audience", "Audience " + std::to_string(ratingRtAudience) + "%",
+                 ratingRtAudience);
+        }
+    }
+    // 5. TMDB fallback when no external provider ratings are cached yet
+    if (out.empty()) {
+        if (const auto* b = findSource("tmdb")) {
+            push("tmdb", "TMDB " + b->display, static_cast<int>(b->score));
+        } else if (ratingTmdb > 0.05) {
+            push("tmdb", "TMDB " + fmtOneDecimal(ratingTmdb), static_cast<int>(ratingTmdb * 10.0));
+        }
+    }
+    return out;
+}
+
 bool isOpaqueEtherLabel(std::string_view label) {
     if (label.empty()) return true;
     if (label == "Ether direct play" || label == "Ether catalogue" || label == "Ether edition" ||
@@ -814,6 +876,9 @@ ui::HomeModel ShellRuntime::homeModel() const {
                 card.backdropUrl = item.backdropUrl;
                 card.logoUrl = item.logoUrl;
                 card.stillUrl = item.stillUrl;
+                card.ratings = buildRatingChips(item.ratings, item.ratingImdb, item.ratingTmdb,
+                                                item.ratingRtCritic, item.ratingRtAudience,
+                                                item.ratingMal, item.ratingAnilist);
                 if (!item.seriesTitle.empty()) card.seriesLabel = item.seriesTitle;
                 if (item.seasonNumber > 0 && item.episodeNumber > 0) {
                     if (!card.seriesLabel.empty()) card.seriesLabel += " ";
@@ -915,8 +980,17 @@ void ShellRuntime::refreshHome(ui::FrameTime now) {
     const bool topologyChanged = signature != homeInteractionSignature_;
     homeInteractionSignature_ = signature;
     homeScreen_->refresh(model, now);
+    prefetchHomeArtwork();
     invalidateChrome();
     publishPresentedInteraction(topologyChanged);
+}
+
+void ShellRuntime::prefetchHomeArtwork() {
+    if (!homeScreen_) return;
+    artwork_.clearPrefetch();
+    for (const auto& t : homeScreen_->prefetchTargets()) {
+        artwork_.prefetch(t.url, t.hero);
+    }
 }
 
 ui::HomeModel ShellRuntime::librariesModel() const {
@@ -963,6 +1037,9 @@ ui::HomeModel ShellRuntime::librariesModel() const {
                 card.backdropUrl = item.backdropUrl;
                 card.logoUrl = item.logoUrl;
                 card.stillUrl = item.stillUrl;
+                card.ratings = buildRatingChips(item.ratings, item.ratingImdb, item.ratingTmdb,
+                                                item.ratingRtCritic, item.ratingRtAudience,
+                                                item.ratingMal, item.ratingAnilist);
                 if (item.year > 0) card.subtitle = std::to_string(item.year);
                 else if (!item.type.empty()) card.subtitle = item.type;
                 row.cards.push_back(std::move(card));
@@ -1069,6 +1146,7 @@ void ShellRuntime::refreshActiveShelf(ui::FrameTime now) {
     const bool topologyChanged = signature != homeInteractionSignature_;
     homeInteractionSignature_ = signature;
     homeScreen_->refresh(model, now);
+    prefetchHomeArtwork();
     invalidateChrome();
     publishPresentedInteraction(topologyChanged);
 }
@@ -2143,6 +2221,11 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                     addMeta(detail->genres[gi]);
                 if (!detail->contentRating.empty()) addMeta(detail->contentRating);
                 out.model.metadataLine = std::move(meta);
+                auto detailRatings = buildRatingChips(
+                    detail->ratings, detail->ratingImdb, detail->ratingTmdb,
+                    detail->ratingRtCritic, detail->ratingRtAudience,
+                    detail->ratingMal, detail->ratingAnilist);
+                if (!detailRatings.empty()) out.model.ratings = std::move(detailRatings);
             }
             int availableExplicit = 0;
             bool hasAutoRow = false;
@@ -2303,6 +2386,12 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     if (card.contentId == contentId) {
                         out.model.overview = card.overview;
                         out.model.backdropUrl = card.backdropUrl.empty() ? card.stillUrl : card.backdropUrl;
+                        if (out.model.ratings.empty()) {
+                            out.model.ratings = buildRatingChips(
+                                card.ratings, card.ratingImdb, card.ratingTmdb,
+                                card.ratingRtCritic, card.ratingRtAudience,
+                                card.ratingMal, card.ratingAnilist);
+                        }
                         if (!out.model.backdropUrl.empty()) return;
                     }
         }
@@ -2403,6 +2492,11 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     addMeta(detail->genres[gi]);
                 if (!detail->contentRating.empty()) addMeta(detail->contentRating);
                 out.model.metadataLine = std::move(meta);
+                auto detailRatings = buildRatingChips(
+                    detail->ratings, detail->ratingImdb, detail->ratingTmdb,
+                    detail->ratingRtCritic, detail->ratingRtAudience,
+                    detail->ratingMal, detail->ratingAnilist);
+                if (!detailRatings.empty()) out.model.ratings = std::move(detailRatings);
             }
             if (const auto epIt = etherEpisodeMeta_.find(itemId); epIt != etherEpisodeMeta_.end()) {
                 const ether::SeriesChild& ep = epIt->second;
@@ -2945,6 +3039,38 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
     return itemId == etherDetailContentId_ || etherEpisodeMeta_.contains(itemId);
 }
 
+bool ShellRuntime::isKnownSeriesItem(const std::string& itemId) const {
+    if (!catalogue_ || itemId.empty()) return false;
+    auto isShowType = [](std::string_view t) { return t == "series" || t == "show"; };
+    if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
+        return isShowType(detail->type);
+    }
+    if (const auto home = catalogue_->cachedHomeShared()) {
+        for (const ether::HomeSection& section : home->sections)
+            for (const ether::TitleCard& card : section.items)
+                if (card.contentId == itemId) return isShowType(card.type);
+    }
+    for (const ether::SeriesChild& c : etherSearchResults_) {
+        if (c.contentId == itemId) return isShowType(c.type);
+    }
+    if (const auto libs = catalogue_->cachedLibraries()) {
+        for (const ether::UserLibrary& lib : *libs) {
+            if (const auto page = catalogue_->cachedLibrarySections(lib.id)) {
+                for (const ether::HomeSection& section : page->sections)
+                    for (const ether::TitleCard& card : section.items)
+                        if (card.contentId == itemId) return isShowType(card.type);
+            }
+        }
+    }
+    if (!activeCollectionId_.empty()) {
+        if (const auto items = catalogue_->cachedCollectionItems(activeCollectionId_)) {
+            for (const ether::TitleCard& card : *items)
+                if (card.contentId == itemId) return isShowType(card.type);
+        }
+    }
+    return false;
+}
+
 bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     if (!catalogue_) return false;
     detailVersionMenu_.reset();
@@ -2980,6 +3106,9 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
     detailInteractionSignature_ = detailInteractionSignature(built->model);
     detailReturnRoute_ = route_; // Home or Search: Back returns there
     detailScreen_ = std::make_unique<ui::DetailScreen>(built->model, now);
+    for (std::size_t ei = 0; ei < built->model.episodes.size() && ei < 12; ++ei) {
+        artwork_.prefetch(built->model.episodes[ei].artworkUrl, false);
+    }
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
     if (etherDetail && !catalogue_->hasCachedDetail(etherDetailContentId_)) {
         etherDetailRequestId_ = catalogue_->requestDetail(etherDetailContentId_);
@@ -2992,6 +3121,19 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
                                            : ether::CatalogueState::Offline);
             etherDetailReasonCode_ = status.reasonCode.empty() ? "offline" : status.reasonCode;
             etherDetailReason_ = status.reason;
+        }
+    }
+    // Eliminate the Detail -> Seasons -> Episodes waterfall on TV series: when
+    // we already know the clicked card is a series (from Search/Home/Library),
+    // queue Seasons and speculative Season 1 Episodes immediately alongside Detail.
+    if (etherDetail && isKnownSeriesItem(etherDetailContentId_)) {
+        if (!catalogue_->cachedSeasons(etherDetailContentId_) &&
+            etherSeasonsRequestedId_ != etherDetailContentId_) {
+            catalogue_->requestSeasons(etherDetailContentId_);
+            etherSeasonsRequestedId_ = etherDetailContentId_;
+        }
+        if (!catalogue_->cachedEpisodes(etherDetailContentId_, 1)) {
+            catalogue_->requestEpisodes(etherDetailContentId_, 1);
         }
     }
     enterRoute("detail");
@@ -3019,8 +3161,19 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
             etherDetailState_ = result->state;
             etherDetailReasonCode_ = result->reasonCode;
             etherDetailReason_ = result->reason;
-            if (result->state == ether::CatalogueState::Loaded)
+            if (result->state == ether::CatalogueState::Loaded) {
                 maybeAutoLoadLiveVersions(etherDetailContentId_);
+                if (result->detail.type == "series" || result->detail.type == "show") {
+                    if (!catalogue_->cachedSeasons(etherDetailContentId_) &&
+                        etherSeasonsRequestedId_ != etherDetailContentId_) {
+                        catalogue_->requestSeasons(etherDetailContentId_);
+                        etherSeasonsRequestedId_ = etherDetailContentId_;
+                    }
+                    if (!catalogue_->cachedEpisodes(etherDetailContentId_, 1)) {
+                        catalogue_->requestEpisodes(etherDetailContentId_, 1);
+                    }
+                }
+            }
             changed = true;
         } else if (result->kind == ether::CatalogueRequestKind::DirectPlay) {
             handleEtherGrantResult(*result, now, changed);
@@ -3163,6 +3316,19 @@ void ShellRuntime::refreshDetail(ui::FrameTime now) {
     const bool topologyChanged = signature != detailInteractionSignature_;
     detailInteractionSignature_ = signature;
     detailScreen_->refresh(std::move(built->model), now);
+    if (detailScreen_) {
+        // Prefetch episode stills for Series view so horizontal episode glides are instant.
+        if (const auto eps = catalogue_ && etherSeriesSeason_
+                                 ? catalogue_->cachedEpisodes(detailItemId_, *etherSeriesSeason_)
+                                 : std::nullopt) {
+            for (std::size_t ei = 0; ei < eps->size() && ei < 12; ++ei) {
+                const auto& ep = (*eps)[ei];
+                const std::string& url =
+                    !ep.stillUrl.empty() ? ep.stillUrl : (!ep.backdropUrl.empty() ? ep.backdropUrl : ep.posterUrl);
+                artwork_.prefetch(url, false);
+            }
+        }
+    }
     if (!etherGrantStatus_.empty()) detailScreen_->setStatus(etherGrantStatus_);
     if (route_ == "detail") publishPresentedInteraction(topologyChanged);
 }
@@ -5297,6 +5463,7 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         }
                         break;
                     case ui::HomeScreen::Result::Kind::None:
+                        prefetchHomeArtwork();
                         break;
                 }
                 invalidateChrome();

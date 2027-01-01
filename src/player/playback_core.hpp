@@ -166,6 +166,11 @@ struct CoreConfig {
     // Wall-clock budget a cushion refill may consume before the attempt stops
     // with a named reason instead of buffering forever.
     int64_t holdBudgetNs = 20LL * 1000 * 1000 * 1000;
+    // Duration-based refill target & starvation guard: a fixed 24 MiB target is
+    // ~2 s on a 90 Mbit/s remux, but 13-24 s on a 10-15 Mbit/s WEB-DL — which
+    // would blow past the 20 s hold budget even when plenty of media is queued.
+    int64_t refillTargetDurationNs = 4LL * 1000 * 1000 * 1000;
+    int64_t starvedDurationNs = 1500LL * 1000 * 1000;
     // Firmware lead marks, in milliseconds. A lead of 1.5 s is data the decoder
     // can still spend; at 0.5 s it is about to run dry and the firmware starts
     // dropping frames. Measured on the 2160p remux: healthy runs held 1.5-1.6 s,

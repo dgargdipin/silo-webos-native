@@ -2305,6 +2305,25 @@ TEST_CASE("hold: the refill deadline is anchored to the episode and fires at >= 
     }
 }
 
+TEST_CASE("hold: low-bitrate stream resumes once 4s duration cushion refills below 24 MiB target") {
+    HoldHarness h;
+    startPlayingWithCushion(h);
+    enterRefilling(h);
+    REQUIRE(h.adapter.pauses == 1);
+    REQUIRE(h.adapter.plays == 0);
+
+    // Only 5 small packets (well below kHoldTargetBytes = 10 * kHoldPacketBytes),
+    // spanning 4.8 seconds of media PTS: must resume without waiting for 24 MiB.
+    for (int i = 0; i < 5; ++i)
+        h.io.pushVideo(0, 2'000'000'000LL + i * 1'200'000'000LL, kHoldPacketBytes);
+    h.tick();
+    CHECK(h.core->snapshot().bufferedVideoBytes < kHoldTargetBytes);
+    CHECK(h.adapter.plays == 1);
+    h.tick();
+    CHECK(h.core->snapshot().holdReason == player::HoldReason::None);
+    CHECK(h.core->snapshot().state == player::CoreState::Playing);
+}
+
 TEST_CASE("hold: renewal at 19.9 s with no advancing playback still times out") {
     HoldHarness h;
     startPlayingWithCushion(h);

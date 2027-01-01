@@ -572,6 +572,7 @@ private:
     void refreshCatalogueViews(ui::FrameTime now);
     std::string catalogueStatusText() const;
     bool isCatalogueItem(const std::string& itemId) const;
+    bool isKnownSeriesItem(const std::string& itemId) const;
     bool isRootRoute() const {
         return route_ == "home" || route_ == "libraries" || route_ == "collections" ||
                route_ == "sources";
@@ -620,6 +621,7 @@ private:
 
     ui::HomeModel homeModel() const;
     void refreshHome(ui::FrameTime now);
+    void prefetchHomeArtwork();
     std::vector<ui::SearchItem> searchItems() const;
     void refreshSearch();
     bool openSearchResult(const std::string& key, ui::FrameTime now);

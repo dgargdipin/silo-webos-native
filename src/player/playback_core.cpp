@@ -1098,9 +1098,19 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
     snap_.bufferedAudioBytes = audioQ_.bytes();
 
     const size_t target = videoQ_.limits().targetBytes;
-    // The packet cap may bind long before the byte goal for low-bitrate video.
+    const int64_t videoDurNs = videoQ_.bufferedDurationNs();
+    // The packet cap or a healthy duration cushion (4 s) may bind long before
+    // the 24 MiB remux byte goal on 10-20 Mbit/s WEB-DLs. Also escape if the
+    // audio lane fills up while paused so IoHandoff's single demux thread can
+    // never deadlock waiting on audioQ_.
+    const bool durationReady =
+        cfg_.refillTargetDurationNs > 0 && videoDurNs >= cfg_.refillTargetDurationNs;
+    const bool audioBlockedEscape =
+        holdPausedFirmware_ && !laneHasRoom(audioQ_) && !videoQ_.empty() &&
+        videoQ_.bytes() > holdGoalBaseBytes_;
     const bool ready = !videoQ_.empty() &&
-        (!laneHasRoom(videoQ_) || (target && videoQ_.bytes() >= target));
+        (!laneHasRoom(videoQ_) || (target && videoQ_.bytes() >= target) ||
+         durationReady || audioBlockedEscape);
     const size_t lowWater = videoLowWaterBytes();
     if (target > 0 && videoQ_.bytes() >= lowWater) cushionEstablished_ = true;
     // The same fact measured where it actually degrades: a lead that reached
@@ -1171,7 +1181,8 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
             resumeFromHold(nowNs);
             return;
         }
-        if (ready && (!laneHasRoom(videoQ_) || videoQ_.bytes() > holdGoalBaseBytes_)) {
+        if (ready && (!laneHasRoom(videoQ_) || !laneHasRoom(audioQ_) ||
+                      videoQ_.bytes() > holdGoalBaseBytes_)) {
             resumeFromHold(nowNs);
             return;
         }
@@ -1184,12 +1195,14 @@ void PlaybackCore::serviceHold(int64_t nowNs) {
 
     // None: enter Refilling only after a cushion was established and only once
     // the local video queue is genuinely exhausted (at or below the 1/8 target
-    // low-water mark). On high-bitrate 4K remuxes Starfish's fixed hardware ES
-    // buffer can fill at ~500 ms and return BufferFull while videoQ_ still holds
-    // tens of MiB ready to feed; pausing the decoder when videoQ_ is full is a
-    // self-inflicted stall, not network starvation.
+    // low-water mark AND below starvedDurationNs when PTS are present). On
+    // 10-20 Mbit/s WEB-DLs 3 MiB is still 1.5-2.5 s of playable video, so
+    // pausing while videoQ_ holds >= 1.5 s is a self-inflicted stall.
+    const bool queueDurationHealthy =
+        cfg_.starvedDurationNs > 0 && videoDurNs >= cfg_.starvedDurationNs;
     const bool queueStarved =
-        target > 0 ? (videoQ_.bytes() <= lowWater) : videoQ_.empty();
+        !queueDurationHealthy &&
+        (target > 0 ? (videoQ_.bytes() <= lowWater) : videoQ_.empty());
     const bool leadStarved = leadKnown && leadMs <= cfg_.starvedLeadMs && queueStarved;
     const bool shouldRefill = leadKnown ? leadStarved : queueStarved;
     if (snap_.state == CoreState::Playing && snap_.firstFrameSeen &&

@@ -18,11 +18,11 @@
 namespace ether {
 namespace {
 
-constexpr size_t kBudget = 48 * 1024 * 1024;
-constexpr size_t kMaxEntries = 192;
+constexpr size_t kBudget = 64 * 1024 * 1024;
+constexpr size_t kMaxEntries = 320;
 constexpr size_t kMaxEncoded = 4 * 1024 * 1024;
-constexpr uint64_t kDiskBudgetBytes = 64ULL * 1024 * 1024;
-constexpr size_t kDiskMaxFiles = 512;
+constexpr uint64_t kDiskBudgetBytes = 128ULL * 1024 * 1024;
+constexpr size_t kDiskMaxFiles = 1500;
 
 bool sane(unsigned w, unsigned h) {
     return w && h && w <= 4096 && h <= 4096 && uint64_t(w) * h <= 9'000'000;
@@ -256,6 +256,7 @@ void Artwork::configure(EtherSettings settings, Transport transport) {
         oldCancel = std::exchange(cancelSource_, std::make_shared<std::stop_source>());
         cache_.clear();
         queue_.clear();
+        prefetchQueue_.clear();
         visible_.clear();
         inFlight_.clear();
         bytes_ = 0;
@@ -285,6 +286,28 @@ std::shared_ptr<const ui::Image> Artwork::lookup(std::string_view ticket, bool h
     if (visible_.size() < 32 && std::find(visible_.begin(), visible_.end(), job) == visible_.end())
         visible_.push_back(std::move(job));
     return {};
+}
+
+void Artwork::prefetch(std::string_view ticket, bool hero) {
+    if (ticket.empty()) return;
+    std::lock_guard lock(mutex_);
+    if (closing_ || !transport_ || settings_.token.empty()) return;
+    if (prefetchQueue_.size() >= kMaxPrefetch) return;
+    Job job{artworkPath(settings_, ticket, hero), hero};
+    if (job.path.empty()) return;
+    if (inFlight_.contains(job.path)) return;
+    if (const auto it = cache_.find(job.path); it != cache_.end()) {
+        if (it->second.image || std::chrono::steady_clock::now() < it->second.retry) return;
+    }
+    if (std::find(queue_.begin(), queue_.end(), job) != queue_.end()) return;
+    if (std::find(prefetchQueue_.begin(), prefetchQueue_.end(), job) != prefetchQueue_.end()) return;
+    prefetchQueue_.push_back(std::move(job));
+    cv_.notify_one();
+}
+
+void Artwork::clearPrefetch() {
+    std::lock_guard lock(mutex_);
+    prefetchQueue_.clear();
 }
 
 void Artwork::endFrame() {
@@ -407,10 +430,17 @@ void Artwork::run() {
         std::string diskFile;
         {
             std::unique_lock lock(mutex_);
-            cv_.wait(lock, [this] { return closing_ || !queue_.empty(); });
+            cv_.wait(lock, [this] {
+                return closing_ || !queue_.empty() || !prefetchQueue_.empty();
+            });
             if (closing_) break;
-            job = std::move(queue_.front());
-            queue_.pop_front();
+            if (!queue_.empty()) {
+                job = std::move(queue_.front());
+                queue_.pop_front();
+            } else {
+                job = std::move(prefetchQueue_.front());
+                prefetchQueue_.pop_front();
+            }
             if (inFlight_.contains(job.path)) continue;
             inFlight_.insert(job.path);
             generation = generation_;

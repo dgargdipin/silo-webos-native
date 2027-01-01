@@ -3714,7 +3714,11 @@ int main(int argc, char** argv) {
             const bool inImeRoute =
                 ((st.route == "search" || st.route == "ether-settings") &&
                  !application->snapshot().playerOwnsSurface);
-            if (wasInImeRoute && !inImeRoute) {
+            if (!wasInImeRoute && inImeRoute && st.route == "search" && liveShell) {
+                // Arm Wayland text_model (without popping VKB) so Magic Remote
+                // voice dictation works immediately on Search.
+                surface.syncImeState(true, false, liveShell->activeImeText());
+            } else if (wasInImeRoute && !inImeRoute) {
                 surface.deactivateIme();
             }
             wasInImeRoute = inImeRoute;

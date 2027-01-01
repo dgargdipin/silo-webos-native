@@ -628,3 +628,64 @@ TEST_CASE("ether contract parses season pack version metadata and next-episode c
     CHECK(parsedNext.value.seasonNumber == 3);
     CHECK(parsedNext.value.episodeNumber == 20);
 }
+
+TEST_CASE("ether contract parses IMDb, Rotten Tomatoes, MAL, and AniList ratings on cards and details") {
+    const std::string cardJson = R"({
+        "content_id": "movie:spir-away",
+        "title": "Spirited Away",
+        "type": "movie",
+        "year": 2001,
+        "rating_tmdb": 8.5,
+        "rating_imdb": 8.6,
+        "rating_rt_critic": 96,
+        "rating_rt_audience": 96,
+        "rating_mal": 8.8,
+        "rating_anilist": 86,
+        "ratings": [
+            {"source": "imdb", "label": "IMDb", "score": 86, "display": "8.6", "scale": 10},
+            {"source": "rt_critic", "label": "RT", "score": 96, "display": "96%", "scale": 100},
+            {"source": "mal", "label": "MAL", "score": 88, "display": "8.8", "scale": 10}
+        ]
+    })";
+    const auto parsedCard = ether::parseTitleCard(cardJson);
+    REQUIRE(parsedCard.ok());
+    CHECK(parsedCard.value.ratingTmdb == doctest::Approx(8.5));
+    CHECK(parsedCard.value.ratingImdb == doctest::Approx(8.6));
+    CHECK(parsedCard.value.ratingRtCritic == 96);
+    CHECK(parsedCard.value.ratingRtAudience == 96);
+    CHECK(parsedCard.value.ratingMal == doctest::Approx(8.8));
+    CHECK(parsedCard.value.ratingAnilist == 86);
+    REQUIRE(parsedCard.value.ratings.size() == 3);
+    CHECK(parsedCard.value.ratings[0].source == "imdb");
+    CHECK(parsedCard.value.ratings[0].display == "8.6");
+    CHECK(parsedCard.value.ratings[1].source == "rt_critic");
+    CHECK(parsedCard.value.ratings[1].score == 96);
+    CHECK(parsedCard.value.ratings[2].source == "mal");
+    CHECK(parsedCard.value.ratings[2].display == "8.8");
+
+    const std::string detailJson = R"({
+        "content_id": "movie:spir-away",
+        "title": "Spirited Away",
+        "type": "movie",
+        "year": 2001,
+        "rating_tmdb": 8.5,
+        "rating_imdb": 8.6,
+        "rating_rt_critic": 96,
+        "rating_rt_audience": 96,
+        "rating_mal": 8.8,
+        "versions": [],
+        "ratings": [
+            {"source": "imdb", "label": "IMDb", "score": 86, "display": "8.6", "scale": 10},
+            {"source": "rt_critic", "label": "RT", "score": 96, "display": "96%", "scale": 100},
+            {"source": "mal", "label": "MAL", "score": 88, "display": "8.8", "scale": 10}
+        ]
+    })";
+    const auto parsedDetail = ether::parseItemDetail(detailJson);
+    REQUIRE(parsedDetail.ok());
+    CHECK(parsedDetail.value.ratingImdb == doctest::Approx(8.6));
+    CHECK(parsedDetail.value.ratingRtCritic == 96);
+    CHECK(parsedDetail.value.ratingRtAudience == 96);
+    CHECK(parsedDetail.value.ratingMal == doctest::Approx(8.8));
+    REQUIRE(parsedDetail.value.ratings.size() == 3);
+    CHECK(parsedDetail.value.ratings[2].source == "mal");
+}

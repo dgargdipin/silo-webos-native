@@ -512,7 +512,12 @@ void Surface::onImeCommit(const char* text) {
     }
     if (!cleaned.empty() && onCommit) onCommit(std::move(cleaned));
     if (sawNewline) {
-        deactivateIme();
+        if (imePanelVisible_ && textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
+            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
+                             static_cast<uint32_t>(textModelOps().hideInputPanel));
+            imePanelVisible_ = false;
+            wl_display_flush((wl_display*)display_);
+        }
         if (onSubmit) onSubmit();
     }
 }
@@ -539,7 +544,12 @@ void Surface::onImeKeysym(uint32_t sym, uint32_t state) {
         }
         if (onBackspace) onBackspace();
     } else if (sym == 0xff0du || sym == 0xff8du) { // XKB_KEY_Return / KP_Enter
-        deactivateIme();
+        if (imePanelVisible_ && textModel_ && display_ && textModelOps().hideInputPanel >= 0) {
+            wl_proxy_marshal(static_cast<wl_proxy*>(textModel_),
+                             static_cast<uint32_t>(textModelOps().hideInputPanel));
+            imePanelVisible_ = false;
+            wl_display_flush((wl_display*)display_);
+        }
         std::function<void()> onSubmit;
         {
             std::lock_guard<std::mutex> lock(keyMutex_);
@@ -558,11 +568,11 @@ void Surface::onImePanelState(uint32_t state) {
         imePanelVisible_ = true;
         return;
     }
-    // Panel already dismissed by the compositor: clear visibility first so
-    // deactivateIme() does not send a redundant hide_input_panel(), and mark
-    // the text_model to be cleanly recreated before the next show request.
+    // Panel hidden by the compositor (e.g. user closed VKB OR switched from
+    // VKB to the Magic Remote Voice Recognition overlay!). Keep text_model
+    // active until leaving the IME route so voice dictation can deliver
+    // commit_string without being dropped on the floor.
     imePanelVisible_ = false;
-    deactivateIme();
     if (wasVisible) {
         std::function<void()> onHidden;
         {
@@ -1508,7 +1518,6 @@ std::vector<uint32_t> Surface::recentRawCodes() const {
 }
 
 void Surface::onEvdevKey(uint32_t evdevCode, bool pressed, ui::FrameTime now, uint32_t seatId) {
-    if (imeActive_ && !imePanelVisible_) deactivateIme();
     rawKeyEvents_++;
     {
         std::lock_guard<std::mutex> lock(codeMutex_);

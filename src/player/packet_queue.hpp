@@ -84,6 +84,14 @@ public:
     bool empty() const { return queue_.empty(); }
     size_t size() const { return queue_.size(); }
     size_t bytes() const { return bytes_; }
+    int64_t bufferedDurationNs() const {
+        if (queue_.size() < 2) return 0;
+        const Packet& first = queue_.front();
+        const Packet& last = queue_.back();
+        if ((!first.hasPts && !first.hasDts) || (!last.hasPts && !last.hasDts)) return 0;
+        const int64_t d = last.feedPtsNs() - first.feedPtsNs();
+        return d > 0 ? d : 0;
+    }
     const QueueLimits& limits() const { return limits_; }
 
     uint64_t pushed() const { return pushed_; }

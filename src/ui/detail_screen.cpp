@@ -519,13 +519,68 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     heading.style.width = AxisSize{1040};
     root_.children.push_back(std::move(heading));
 
-    if (!model_.metadataLine.empty()) {
-        Element meta = label("detail-metadata", model_.metadataLine, 21, TextRole::Caption,
-                             false, 1, 28);
-        meta.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
-        meta.style.text.color = Rgb{198, 208, 226};
-        meta.style.width = AxisSize{1040};
-        root_.children.push_back(std::move(meta));
+    if (!model_.metadataLine.empty() || !model_.ratings.empty()) {
+        Element metaRow;
+        metaRow.id = "detail-metadata-row";
+        metaRow.style.flow = Flow::Row;
+        metaRow.style.gap = 10;
+        metaRow.style.height = AxisSize{theme::typeScale(34)};
+        metaRow.style.padding = Insets{0, 2, 0, 2};
+        int pillsW = 0;
+        const std::size_t n = std::min<std::size_t>(model_.ratings.size(), 3);
+        for (std::size_t ri = 0; ri < n; ++ri) {
+            const RatingChip& rc = model_.ratings[ri];
+            Element pill;
+            pill.id = "detail-rating-" + std::to_string(ri);
+            pill.type = ElementType::Label;
+            pill.text = rc.label;
+            pill.style.centered = true;
+            const int pw = std::max(72, int(rc.label.size()) * 9 + 24);
+            pill.style.width = AxisSize{pw};
+            pill.style.height = AxisSize{theme::typeScale(28)};
+            pill.style.radius = 7;
+            pill.style.opacity = 228;
+            pill.style.borderWidth = 1;
+            pill.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 14);
+            if (rc.source == "imdb") {
+                pill.style.background = Rgb{46, 38, 18};
+                pill.style.borderColor = Rgb{245, 197, 24};
+                pill.style.borderAlpha = 130;
+                pill.style.text.color = Rgb{252, 216, 78};
+            } else if (rc.source == "rt_critic") {
+                const bool fresh = rc.score >= 60;
+                pill.style.background = fresh ? Rgb{52, 22, 24} : Rgb{38, 42, 34};
+                pill.style.borderColor = fresh ? Rgb{242, 78, 78} : Rgb{156, 178, 132};
+                pill.style.borderAlpha = 128;
+                pill.style.text.color = fresh ? Rgb{255, 152, 146} : Rgb{198, 216, 176};
+            } else if (rc.source == "mal" || rc.source == "anilist") {
+                pill.style.background = Rgb{20, 34, 56};
+                pill.style.borderColor = Rgb{96, 165, 250};
+                pill.style.borderAlpha = 128;
+                pill.style.text.color = Rgb{164, 212, 255};
+            } else if (rc.source == "rt_audience") {
+                pill.style.background = Rgb{46, 34, 20};
+                pill.style.borderColor = Rgb{251, 191, 36};
+                pill.style.borderAlpha = 104;
+                pill.style.text.color = Rgb{252, 218, 134};
+            } else {
+                pill.style.background = Rgb{28, 34, 46};
+                pill.style.borderColor = Rgb{148, 163, 184};
+                pill.style.borderAlpha = 92;
+                pill.style.text.color = Rgb{220, 228, 242};
+            }
+            metaRow.children.push_back(std::move(pill));
+            pillsW += pw + 10;
+        }
+        if (!model_.metadataLine.empty()) {
+            Element meta = label("detail-metadata", model_.metadataLine, 21, TextRole::Caption,
+                                 false, 1, 28);
+            meta.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
+            meta.style.text.color = Rgb{198, 208, 226};
+            meta.style.width = AxisSize{std::max(240, 1040 - pillsW)};
+            metaRow.children.push_back(std::move(meta));
+        }
+        root_.children.push_back(std::move(metaRow));
     }
 
     if (!model_.overview.empty() && !model_.probe) {
@@ -933,14 +988,66 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
     root_.children.push_back(std::move(heading));
     addSpacer(root_, "detail-gap-meta", 6);
 
+    Element metaRow;
+    metaRow.id = "detail-series-meta-row";
+    metaRow.style.flow = Flow::Row;
+    metaRow.style.gap = 10;
+    metaRow.style.height = AxisSize{theme::typeScale(32)};
+    int seriesPillsW = 0;
+    const std::size_t nRatings = std::min<std::size_t>(model_.ratings.size(), 3);
+    for (std::size_t ri = 0; ri < nRatings; ++ri) {
+        const RatingChip& rc = model_.ratings[ri];
+        Element pill;
+        pill.id = "detail-rating-" + std::to_string(ri);
+        pill.type = ElementType::Label;
+        pill.text = rc.label;
+        pill.style.centered = true;
+        const int pw = std::max(72, int(rc.label.size()) * 9 + 24);
+        pill.style.width = AxisSize{pw};
+        pill.style.height = AxisSize{theme::typeScale(28)};
+        pill.style.radius = 7;
+        pill.style.opacity = 228;
+        pill.style.borderWidth = 1;
+        pill.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 14);
+        if (rc.source == "imdb") {
+            pill.style.background = Rgb{46, 38, 18};
+            pill.style.borderColor = Rgb{245, 197, 24};
+            pill.style.borderAlpha = 130;
+            pill.style.text.color = Rgb{252, 216, 78};
+        } else if (rc.source == "rt_critic") {
+            const bool fresh = rc.score >= 60;
+            pill.style.background = fresh ? Rgb{52, 22, 24} : Rgb{38, 42, 34};
+            pill.style.borderColor = fresh ? Rgb{242, 78, 78} : Rgb{156, 178, 132};
+            pill.style.borderAlpha = 128;
+            pill.style.text.color = fresh ? Rgb{255, 152, 146} : Rgb{198, 216, 176};
+        } else if (rc.source == "mal" || rc.source == "anilist") {
+            pill.style.background = Rgb{20, 34, 56};
+            pill.style.borderColor = Rgb{96, 165, 250};
+            pill.style.borderAlpha = 128;
+            pill.style.text.color = Rgb{164, 212, 255};
+        } else if (rc.source == "rt_audience") {
+            pill.style.background = Rgb{46, 34, 20};
+            pill.style.borderColor = Rgb{251, 191, 36};
+            pill.style.borderAlpha = 104;
+            pill.style.text.color = Rgb{252, 218, 134};
+        } else {
+            pill.style.background = Rgb{28, 34, 46};
+            pill.style.borderColor = Rgb{148, 163, 184};
+            pill.style.borderAlpha = 92;
+            pill.style.text.color = Rgb{220, 228, 242};
+        }
+        metaRow.children.push_back(std::move(pill));
+        seriesPillsW += pw + 10;
+    }
     Element resLabel = label("detail-resume",
                              model_.resumeLabel.empty() ? std::string("TV Series")
                                                         : model_.resumeLabel,
                              20, TextRole::Caption, false, 1, 28);
     resLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 20);
     resLabel.style.text.color = Rgb{196, 206, 226};
-    resLabel.style.width = AxisSize{1100};
-    root_.children.push_back(std::move(resLabel));
+    resLabel.style.width = AxisSize{std::max(240, 1100 - seriesPillsW)};
+    metaRow.children.push_back(std::move(resLabel));
+    root_.children.push_back(std::move(metaRow));
 
     if (!model_.overview.empty()) {
         addSpacer(root_, "detail-gap-ov", 10);

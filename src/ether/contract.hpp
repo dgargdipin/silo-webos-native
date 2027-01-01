@@ -81,6 +81,15 @@ struct PlaybackCapabilities {
     bool supportsDirectPlayGrants() const;
 };
 
+// One external or catalogue rating badge from Ether ("imdb", "rt_critic",
+// "rt_audience", "mal", "anilist", "tmdb", "metacritic", "letterboxd").
+struct RatingBadge {
+    std::string source;
+    std::string name;
+    std::string display;
+    double score = 0; // 0..100 normalized
+};
+
 // One card of a Home or library row.
 struct TitleCard {
     std::string contentId;
@@ -104,6 +113,11 @@ struct TitleCard {
     std::string contentRating;
     double ratingImdb = 0;
     double ratingTmdb = 0;
+    int ratingRtCritic = 0;
+    int ratingRtAudience = 0;
+    double ratingMal = 0;
+    int ratingAnilist = 0;
+    std::vector<RatingBadge> ratings;
     std::string itemSource;
     std::vector<std::string> overlaySummary;
     std::string progressUpdatedAt;
@@ -187,6 +201,13 @@ struct ItemDetail {
     std::vector<std::string> genres;
     std::string contentRating;
     std::string releaseDate;
+    double ratingImdb = 0;
+    double ratingTmdb = 0;
+    int ratingRtCritic = 0;
+    int ratingRtAudience = 0;
+    double ratingMal = 0;
+    int ratingAnilist = 0;
+    std::vector<RatingBadge> ratings;
     std::vector<MediaVersion> versions;
     bool played = false;
     bool inProgress = false;

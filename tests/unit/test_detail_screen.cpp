@@ -543,3 +543,54 @@ TEST_CASE("Detail groups versions by quality tier, keeps overridden version in i
     CHECK(press(screen, RemoteKey::Back).kind == DetailScreen::Result::Kind::None);
     CHECK(screen.focusedId() == dvGroupRow);
 }
+
+TEST_CASE("detail screen renders IMDb, Rotten Tomatoes, and MAL rating chips on movies and series") {
+    {
+        DetailModel movie;
+        movie.itemId = "movie:1";
+        movie.title = "Spirited Away";
+        movie.metadataLine = "2001 · 2h 5m · Animation · PG";
+        movie.ratings = {
+            {"imdb", "IMDb 8.6", 86},
+            {"rt_critic", "RT 96%", 96},
+            {"mal", "MAL 8.8", 88},
+        };
+        DetailScreen screen(movie, kNow);
+        const auto* r0 = element(screen, "detail-rating-0");
+        const auto* r1 = element(screen, "detail-rating-1");
+        const auto* r2 = element(screen, "detail-rating-2");
+        REQUIRE(r0 != nullptr);
+        REQUIRE(r1 != nullptr);
+        REQUIRE(r2 != nullptr);
+        CHECK(r0->text == "IMDb 8.6");
+        CHECK(r1->text == "RT 96%");
+        CHECK(r2->text == "MAL 8.8");
+    }
+
+    {
+        DetailModel series;
+        series.itemId = "series:1";
+        series.title = "Frieren";
+        series.isSeriesView = true;
+        series.metadataLine = "2023 · Animation";
+        series.selectedSeasonNumber = 1;
+        series.seasons = {{1, "Season 1", 1}};
+        ui::DetailEpisodeCard ep;
+        ep.id = "ether-episode:e1";
+        ep.seasonNumber = 1;
+        ep.episodeNumber = 1;
+        ep.title = "The Journey's End";
+        series.episodes = {ep};
+        series.ratings = {
+            {"imdb", "IMDb 8.9", 89},
+            {"mal", "MAL 9.3", 93},
+        };
+        DetailScreen screen(series, kNow);
+        const auto* r0 = element(screen, "detail-rating-0");
+        const auto* r1 = element(screen, "detail-rating-1");
+        REQUIRE(r0 != nullptr);
+        REQUIRE(r1 != nullptr);
+        CHECK(r0->text == "IMDb 8.9");
+        CHECK(r1->text == "MAL 9.3");
+    }
+}

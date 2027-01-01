@@ -29,7 +29,8 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
 //   - Bounded 48 MiB / 192-entry RAM LRU cache for instant scroll-back
 class Artwork {
 public:
-    static constexpr std::size_t kWorkerCount = 3;
+    static constexpr std::size_t kWorkerCount = 4;
+    static constexpr std::size_t kMaxPrefetch = 64;
 
     Artwork();
     ~Artwork();
@@ -37,6 +38,10 @@ public:
     void setCacheDirectory(std::string dir);
     void beginFrame();
     std::shared_ptr<const ui::Image> lookup(std::string_view ticket, bool hero);
+    // Low-priority background prefetch for off-screen cards & adjacent heroes.
+    // Never preempts visible on-screen artwork in `queue_`.
+    void prefetch(std::string_view ticket, bool hero);
+    void clearPrefetch();
     void endFrame();
     void stop();
     bool stopped() const { return activeWorkers_.load() == 0; }
@@ -69,6 +74,7 @@ private:
     std::map<std::string, Entry, std::less<>> cache_;
     std::deque<Job> visible_;
     std::deque<Job> queue_;
+    std::deque<Job> prefetchQueue_;
     std::set<std::string> inFlight_;
     std::mutex mutex_;
     std::condition_variable cv_;

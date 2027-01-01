@@ -590,3 +590,76 @@ TEST_CASE("Living room: all six portrait slots stay navigable through a full she
     CHECK(screen.focusedId() == "home-ra-0");
     checkFocus(screen);
 }
+
+TEST_CASE("home screen renders marquee rating chips and builds prioritized prefetch targets") {
+    HomeModel model;
+    model.etherStatus = "Connected";
+
+    HomeRow shelf0;
+    shelf0.kind = HomeRowKind::Ether;
+    shelf0.sectionId = "recently-added";
+    shelf0.title = "Recently Added";
+    for (int i = 0; i < 12; ++i) {
+        HomeCard c;
+        c.id = "m-" + std::to_string(i);
+        c.title = "Movie " + std::to_string(i);
+        c.year = 2024;
+        c.posterUrl = "/art/poster-" + std::to_string(i);
+        c.backdropUrl = "/art/hero-" + std::to_string(i);
+        if (i == 0) {
+            c.ratings = {
+                {"imdb", "IMDb 8.6", 86},
+                {"rt_critic", "RT 96%", 96},
+                {"mal", "MAL 8.8", 88},
+                {"tmdb", "TMDB 8.5", 85},
+            };
+        }
+        shelf0.cards.push_back(std::move(c));
+    }
+
+    HomeRow shelf1;
+    shelf1.kind = HomeRowKind::Ether;
+    shelf1.sectionId = "anime";
+    shelf1.title = "Anime";
+    for (int i = 0; i < 5; ++i) {
+        HomeCard c;
+        c.id = "a-" + std::to_string(i);
+        c.title = "Anime " + std::to_string(i);
+        c.posterUrl = "/art/anime-poster-" + std::to_string(i);
+        c.backdropUrl = "/art/anime-hero-" + std::to_string(i);
+        shelf1.cards.push_back(std::move(c));
+    }
+
+    model.etherSections.push_back(std::move(shelf0));
+    model.etherSections.push_back(std::move(shelf1));
+
+    HomeScreen screen(model, kNow);
+    const auto* r0 = ui::findElement(screen.root(), "home-marquee-rating-0");
+    const auto* r1 = ui::findElement(screen.root(), "home-marquee-rating-1");
+    const auto* r2 = ui::findElement(screen.root(), "home-marquee-rating-2");
+    const auto* r3 = ui::findElement(screen.root(), "home-marquee-rating-3");
+    REQUIRE(r0 != nullptr);
+    REQUIRE(r1 != nullptr);
+    REQUIRE(r2 != nullptr);
+    CHECK(r3 == nullptr);  // capped at 3 chips on the marquee
+    CHECK(r0->text == "IMDb 8.6");
+    CHECK(r1->text == "RT 96%");
+    CHECK(r2->text == "MAL 8.8");
+
+    const auto targets = screen.prefetchTargets();
+    REQUIRE(!targets.empty());
+    bool sawNextHero = false;
+    bool sawOffscreenPoster = false;
+    bool sawNextRowHero = false;
+    bool sawNextRowPoster = false;
+    for (const auto& t : targets) {
+        if (t.url == "/art/hero-1" && t.hero) sawNextHero = true;
+        if (t.url == "/art/poster-7" && !t.hero) sawOffscreenPoster = true;
+        if (t.url == "/art/anime-hero-0" && t.hero) sawNextRowHero = true;
+        if (t.url == "/art/anime-poster-2" && !t.hero) sawNextRowPoster = true;
+    }
+    CHECK(sawNextHero);
+    CHECK(sawOffscreenPoster);
+    CHECK(sawNextRowHero);
+    CHECK(sawNextRowPoster);
+}

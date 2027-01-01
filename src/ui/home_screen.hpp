@@ -34,6 +34,7 @@ struct HomeCard {
     std::string seriesLabel;
     int positionSeconds = 0;
     int durationSeconds = 0;
+    std::vector<RatingChip> ratings;
 };
 
 enum class HomeRowKind { ContinueWatching, RecentlyAdded, Ether };
@@ -103,6 +104,13 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const;
 
     const HomeCard* focusedCard() const;
+    struct PrefetchTarget {
+        std::string url;
+        bool hero = false;
+    };
+    // Prioritized off-screen posters & adjacent hero backdrops around current
+    // focus so horizontal and vertical scrolling feels instantaneous.
+    std::vector<PrefetchTarget> prefetchTargets() const;
     Result handleKey(RemoteKey key, FrameTime now);
 
 private:

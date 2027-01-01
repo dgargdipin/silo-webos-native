@@ -203,8 +203,9 @@ bool TextEngine::setFontFamilyInSearchPath(const std::vector<std::string>& searc
         "abcdefghijklmnopqrstuvwxyz\xC2\xB7\xE2\x80\x93\xE2\x80\xA6";
     static constexpr std::string_view kCompactTitle =
         " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz:.-'&";
-    static constexpr std::string_view kUpperBadges = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ.+:-";
+    static constexpr std::string_view kUpperBadges = " 0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz.%+:-";
     prewarmWeightSize(kUpperBadges, 13, FontWeight::Bold);
+    prewarmWeightSize(kUpperBadges, 14, FontWeight::Bold);
     prewarmWeightSize(kFastAscii, 14, FontWeight::Regular);
     prewarmWeightSize(kFastAscii, 16, FontWeight::Bold);
     prewarmWeightSize(kFastAscii, 17, FontWeight::Regular);

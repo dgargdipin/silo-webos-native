@@ -643,6 +643,55 @@ const HomeCard* HomeScreen::focusedCard() const {
     return &row.cards[focusedCardIndex_];
 }
 
+std::vector<HomeScreen::PrefetchTarget> HomeScreen::prefetchTargets() const {
+    std::vector<PrefetchTarget> out;
+    if (rows_.empty()) return out;
+    const int r = std::clamp(focusedRowIndex_, 0, (int)rows_.size() - 1);
+    const HomeRow& cur = rows_[r];
+    const auto cardArt = [](const HomeRow& row, const HomeCard& c) -> const std::string& {
+        if (row.thumbnail) {
+            if (!c.stillUrl.empty()) return c.stillUrl;
+            if (!c.backdropUrl.empty()) return c.backdropUrl;
+            return c.posterUrl;
+        }
+        return c.posterUrl;
+    };
+    const auto heroArt = [](const HomeCard& c) -> const std::string& {
+        return c.backdropUrl.empty() ? c.stillUrl : c.backdropUrl;
+    };
+    auto add = [&](const std::string& url, bool hero) {
+        if (!url.empty()) out.push_back({url, hero});
+    };
+
+    // 1. Immediate adjacent hero backdrops in the focused row (instant crossfade on Right/Left).
+    const int fc = std::clamp(focusedCardIndex_, 0, std::max(0, (int)cur.cards.size() - 1));
+    for (int delta : {1, -1, 2}) {
+        const int idx = fc + delta;
+        if (idx >= 0 && idx < (int)cur.cards.size()) add(heroArt(cur.cards[idx]), true);
+    }
+
+    // 2. Off-screen cards ahead (and just behind) in the focused row.
+    const int visible = visibleCardsFor(cur.thumbnail);
+    const int start = (r < (int)windowStart_.size()) ? windowStart_[r] : 0;
+    const int end = std::min((int)cur.cards.size(), start + visible);
+    for (int i = end; i < std::min((int)cur.cards.size(), end + 8); ++i)
+        add(cardArt(cur, cur.cards[i]), false);
+    for (int i = std::max(0, start - 2); i < start; ++i)
+        add(cardArt(cur, cur.cards[i]), false);
+
+    // 3. Next 2 shelves below (and 1 shelf above): posters + landing card's hero.
+    for (int dr : {1, 2, -1}) {
+        const int nr = r + dr;
+        if (nr < 0 || nr >= (int)rows_.size()) continue;
+        const HomeRow& row = rows_[nr];
+        const int nStart = (nr < (int)windowStart_.size()) ? windowStart_[nr] : 0;
+        const int nEnd = std::min((int)row.cards.size(), nStart + visibleCardsFor(row.thumbnail) + 2);
+        if (nStart < (int)row.cards.size()) add(heroArt(row.cards[nStart]), true);
+        for (int i = nStart; i < nEnd; ++i) add(cardArt(row, row.cards[i]), false);
+    }
+    return out;
+}
+
 const HomeCard* HomeScreen::previewCard() const {
     if (!hasPreview_) return nullptr;
     for (const HomeRow& row : rows_) {
@@ -780,22 +829,25 @@ Element HomeScreen::marqueeElement() const {
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 
-    // Apple TV metadata row: subtle glass badge chips + crisp year/runtime/resume line
+    // Apple TV metadata row: subtle glass badge chips + ratings pills + crisp year/runtime line
     Element metaRow;
     metaRow.id = "home-marquee-meta-row";
     metaRow.style.flow = Flow::Row;
     metaRow.style.gap = 10;
-    const bool hasMetaRow = !meta.empty() || (card && !card->badge.empty());
+    const bool hasRatings = card && !card->ratings.empty();
+    const bool hasMetaRow = !meta.empty() || (card && !card->badge.empty()) || hasRatings;
     metaRow.style.height = AxisSize{hasMetaRow ? theme::typeScale(40) : 0};
     metaRow.style.padding = Insets{0, 6, 0, 4};
 
+    int chipsUsedW = 0;
     if (card && !card->badge.empty()) {
         Element chip;
         chip.id = "home-marquee-badge-chip";
         chip.type = ElementType::Label;
         chip.text = upperAscii(card->badge);
         chip.style.centered = true;
-        chip.style.width = AxisSize{std::max(54, int(card->badge.size()) * 11 + 22)};
+        const int cw = std::max(54, int(card->badge.size()) * 11 + 22);
+        chip.style.width = AxisSize{cw};
         chip.style.height = AxisSize{theme::typeScale(28)};
         chip.style.radius = 6;
         chip.style.background = Rgb{32, 35, 46};
@@ -807,12 +859,61 @@ Element HomeScreen::marqueeElement() const {
         chip.style.text.letterSpacingPx = 1;
         chip.style.text.color = Rgb{236, 240, 248};
         metaRow.children.push_back(std::move(chip));
+        chipsUsedW += cw + 10;
+    }
+
+    if (hasRatings) {
+        const std::size_t n = std::min<std::size_t>(card->ratings.size(), 3);
+        for (std::size_t ri = 0; ri < n; ++ri) {
+            const RatingChip& rc = card->ratings[ri];
+            Element pill;
+            pill.id = "home-marquee-rating-" + std::to_string(ri);
+            pill.type = ElementType::Label;
+            pill.text = rc.label;
+            pill.style.centered = true;
+            const int pw = std::max(72, int(rc.label.size()) * 9 + 24);
+            pill.style.width = AxisSize{pw};
+            pill.style.height = AxisSize{theme::typeScale(28)};
+            pill.style.radius = 7;
+            pill.style.opacity = 224;
+            pill.style.borderWidth = 1;
+            pill.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 14);
+            if (rc.source == "imdb") {
+                pill.style.background = Rgb{46, 38, 18};
+                pill.style.borderColor = Rgb{245, 197, 24};
+                pill.style.borderAlpha = 130;
+                pill.style.text.color = Rgb{252, 216, 78};
+            } else if (rc.source == "rt_critic") {
+                const bool fresh = rc.score >= 60;
+                pill.style.background = fresh ? Rgb{52, 22, 24} : Rgb{38, 42, 34};
+                pill.style.borderColor = fresh ? Rgb{242, 78, 78} : Rgb{156, 178, 132};
+                pill.style.borderAlpha = 128;
+                pill.style.text.color = fresh ? Rgb{255, 152, 146} : Rgb{198, 216, 176};
+            } else if (rc.source == "mal" || rc.source == "anilist") {
+                pill.style.background = Rgb{20, 34, 56};
+                pill.style.borderColor = Rgb{96, 165, 250};
+                pill.style.borderAlpha = 128;
+                pill.style.text.color = Rgb{164, 212, 255};
+            } else if (rc.source == "rt_audience") {
+                pill.style.background = Rgb{46, 34, 20};
+                pill.style.borderColor = Rgb{251, 191, 36};
+                pill.style.borderAlpha = 104;
+                pill.style.text.color = Rgb{252, 218, 134};
+            } else {
+                pill.style.background = Rgb{28, 34, 46};
+                pill.style.borderColor = Rgb{148, 163, 184};
+                pill.style.borderAlpha = 92;
+                pill.style.text.color = Rgb{220, 228, 242};
+            }
+            metaRow.children.push_back(std::move(pill));
+            chipsUsedW += pw + 10;
+        }
     }
 
     Element metaLabel = label("home-marquee-meta", meta, 19, TextRole::Caption, false, 1, 30);
     metaLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
     metaLabel.style.text.color = Rgb{210, 214, 224};
-    metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth - (card && !card->badge.empty() ? 100 : 0)};
+    metaLabel.style.width = AxisSize{std::max(180, theme::kMarqueeContentWidth - chipsUsedW)};
     metaRow.children.push_back(std::move(metaLabel));
     marquee.children.push_back(std::move(metaRow));
 

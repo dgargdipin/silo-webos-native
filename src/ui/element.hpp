@@ -32,6 +32,13 @@ struct Rgb {
     bool operator==(const Rgb&) const = default;
 };
 
+// Compact external/catalogue score pill ("IMDb 8.4", "RT 94%", "MAL 8.7", "TMDB 7.9").
+struct RatingChip {
+    std::string source; // "imdb", "rt_critic", "rt_audience", "mal", "anilist", "tmdb"
+    std::string label;  // formatted pill text
+    int score = 0;      // 0..100 normalized for fresh/rotten styling
+};
+
 struct Insets {
     int left = 0, top = 0, right = 0, bottom = 0;
     bool operator==(const Insets&) const = default;

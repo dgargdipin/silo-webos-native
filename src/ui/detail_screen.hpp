@@ -85,6 +85,7 @@ struct DetailModel {
     std::string backdropUrl;
     std::string overview;
     std::string metadataLine; // e.g. "2026 · 2h 1m · Horror · R"
+    std::vector<RatingChip> ratings;
     std::string sectionTitle; // empty defaults to "Versions"
     // Apple TV-style Series show-page mode: horizontal season pill bar +
     // 16:9 widescreen episode shelf + focused-episode spotlight strip.

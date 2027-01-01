@@ -444,6 +444,31 @@ Parsed<PlaybackCapabilities> parsePlaybackCapabilities(const std::string& body) 
 
 namespace {
 
+void parseRatingsFields(Reader& r, const json& obj, std::vector<RatingBadge>& ratingsOut,
+                        double& ratingImdb, double& ratingTmdb, int& ratingRtCritic,
+                        int& ratingRtAudience, double& ratingMal, int& ratingAnilist) {
+    ratingTmdb = optDouble(r, obj, "rating_tmdb");
+    ratingImdb = optDouble(r, obj, "rating_imdb");
+    ratingRtCritic = optInt(r, obj, "rating_rt_critic");
+    ratingRtAudience = optInt(r, obj, "rating_rt_audience");
+    ratingMal = optDouble(r, obj, "rating_mal");
+    ratingAnilist = optInt(r, obj, "rating_anilist");
+    if (const json* arr = optionalMember(obj, "ratings"); arr != nullptr && arr->is_array()) {
+        for (const json& entry : *arr) {
+            if (!entry.is_object()) continue;
+            RatingBadge b;
+            b.source = optString(r, entry, "source");
+            b.name = optString(r, entry, "name");
+            b.display = optString(r, entry, "display");
+            b.score = optDouble(r, entry, "score");
+            if (r.failed()) break;
+            if (!b.source.empty() && !b.display.empty()) {
+                ratingsOut.push_back(std::move(b));
+            }
+        }
+    }
+}
+
 void parseTitleCardObject(Reader& r, const json& card, TitleCard& item) {
     item.contentId = needString(r, card, "content_id");
     item.title = needString(r, card, "title", false);
@@ -452,8 +477,8 @@ void parseTitleCardObject(Reader& r, const json& card, TitleCard& item) {
     item.year = optInt(r, card, "year");
     item.runtimeMinutes = optInt(r, card, "runtime");
     item.genres = optStringArray(r, card, "genres");
-    item.ratingTmdb = optDouble(r, card, "rating_tmdb");
-    item.ratingImdb = optDouble(r, card, "rating_imdb");
+    parseRatingsFields(r, card, item.ratings, item.ratingImdb, item.ratingTmdb, item.ratingRtCritic,
+                       item.ratingRtAudience, item.ratingMal, item.ratingAnilist);
     item.contentRating = optString(r, card, "content_rating");
     item.playContentId = optString(r, card, "play_content_id");
     item.posterUrl = optString(r, card, "poster_url");
@@ -732,6 +757,8 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         out.genres = optStringArray(r, doc, "genres");
         out.contentRating = optString(r, doc, "content_rating");
         out.releaseDate = optString(r, doc, "release_date");
+        parseRatingsFields(r, doc, out.ratings, out.ratingImdb, out.ratingTmdb, out.ratingRtCritic,
+                           out.ratingRtAudience, out.ratingMal, out.ratingAnilist);
         if (const json* data = optObject(r, doc, "user_data")) {
             out.played = optBool(r, *data, "played");
             out.inProgress = optBool(r, *data, "is_in_progress");
