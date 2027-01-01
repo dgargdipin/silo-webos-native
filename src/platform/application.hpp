@@ -289,9 +289,17 @@ public:
     static bool shouldOfferResume(media::IdentityStrength identityStrength, bool watched,
                                   std::int64_t positionNs);
     // `naturalEnd` must be observed, never assumed: a failed seek or a
-    // cancelled open cannot retire progress.
+    // cancelled open cannot retire progress. When the file carries an Ending or
+    // Credits chapter (`effectiveEndNs`), reaching that chapter retires progress
+    // instead of guessing from the 90% threshold.
     static bool shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
-                                     bool naturalEnd);
+                                     bool naturalEnd,
+                                     std::optional<std::int64_t> effectiveEndNs = std::nullopt);
+    static bool isCreditsChapter(std::string_view chapterName);
+    // Earliest ending/credits chapter start in the tail half of the file, or
+    // std::nullopt when no ending/credits chapter is present.
+    static std::optional<std::int64_t> effectiveEndPositionNs(
+        const player::ChapterNavigation* chapters, std::int64_t durationNs);
     // The reason line for an attempt that ended on its own. When every audio
     // track the probe read is one this build cannot route, the line names the
     // audio and says no alternative exists ("FLAC audio is not supported by
@@ -497,7 +505,6 @@ private:
     void clearRecovery();
     // Strong end-of-episode Up Next overlay + 10 s auto-advance countdown.
     static constexpr std::int64_t kUpNextCountdownMs = 10'000;
-    static bool isCreditsChapter(std::string_view chapterName);
     std::string nextEpisodeShortLabel() const;
     void resetUpNextState();
     void activateUpNext(ui::FrameTime now);

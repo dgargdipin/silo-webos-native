@@ -859,6 +859,49 @@ TEST_CASE("watched retirement removes the session from Continue Watching") {
     removeSources(list);
 }
 
+TEST_CASE("ending or credits chapter defines the effective end instead of 90% guesswork") {
+    constexpr std::int64_t kSec = 1'000'000'000LL;
+    constexpr std::int64_t kDur = 24 * 60 * kSec; // 24m anime episode
+    const player::ChapterNavigation animeChapters(
+        {
+            {0, 90 * kSec, "Prologue"},
+            {90 * kSec, 180 * kSec, "Opening Credits"},
+            {180 * kSec, 720 * kSec, "Part A"},
+            {720 * kSec, 1230 * kSec, "Part B"},
+            {1230 * kSec, 1320 * kSec, "ED"},          // 20:30 = 85.4% (< 90%)
+            {1320 * kSec, kDur, "Next Episode"},       // 22:00
+        },
+        kDur);
+    const auto effectiveEnd =
+        platform::Application::effectiveEndPositionNs(&animeChapters, kDur);
+    REQUIRE(effectiveEnd.has_value());
+    CHECK(*effectiveEnd == 1230 * kSec);
+    // Reaching the Ending/ED chapter retires progress even though 85.4% < 90%.
+    CHECK_FALSE(platform::Application::shouldRetireProgress(1229 * kSec, kDur, false, effectiveEnd));
+    CHECK(platform::Application::shouldRetireProgress(1230 * kSec, kDur, false, effectiveEnd));
+
+    // False-positive checks: words containing "ed" or early "Opening Credits" must not match.
+    CHECK_FALSE(platform::Application::isCreditsChapter("Opening Credits"));
+    CHECK_FALSE(platform::Application::isCreditsChapter("Redacted"));
+    CHECK_FALSE(platform::Application::isCreditsChapter("The Wedding"));
+    CHECK(platform::Application::isCreditsChapter("ED"));
+    CHECK(platform::Application::isCreditsChapter("ED2"));
+    CHECK(platform::Application::isCreditsChapter("End Credits"));
+    CHECK(platform::Application::isCreditsChapter("Ending"));
+    CHECK(platform::Application::isCreditsChapter("Staff Roll"));
+
+    // Without an ending/credits chapter, fall back to the 90% threshold.
+    const player::ChapterNavigation plainChapters(
+        {{0, 600 * kSec, "Chapter 1"},
+         {600 * kSec, 1200 * kSec, "Chapter 2"},
+         {1200 * kSec, kDur, "Chapter 3"}},
+        kDur);
+    const auto noEnd = platform::Application::effectiveEndPositionNs(&plainChapters, kDur);
+    CHECK_FALSE(noEnd.has_value());
+    CHECK_FALSE(platform::Application::shouldRetireProgress(1295 * kSec, kDur, false, noEnd));
+    CHECK(platform::Application::shouldRetireProgress(1296 * kSec, kDur, false, noEnd));
+}
+
 TEST_CASE("an uncertain identity offers an explicitly unverified resume") {
     // A link whose server sends no validator: the identity is a length-only
     // digest, recorded under the same weak strength.

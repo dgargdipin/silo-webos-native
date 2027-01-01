@@ -440,7 +440,12 @@ bool Application::shouldOfferResume(media::IdentityStrength identityStrength, bo
 }
 
 bool Application::shouldRetireProgress(std::int64_t positionNs, std::int64_t durationNs,
-                                       bool naturalEnd) {
+                                       bool naturalEnd,
+                                       std::optional<std::int64_t> effectiveEndNs) {
+    if (effectiveEndNs.has_value() && *effectiveEndNs > 0) {
+        if (positionNs >= *effectiveEndNs) return true;
+        if (naturalEnd && (durationNs <= 0 || positionNs >= *effectiveEndNs)) return true;
+    }
     if (durationNs <= 0) return naturalEnd;
     // A truncated file can end cleanly at the demuxer. Require the final
     // presentation to corroborate EOF when the container declares a duration.
@@ -802,14 +807,53 @@ bool Application::isCreditsChapter(std::string_view chapterName) {
     lower.reserve(chapterName.size());
     for (char c : chapterName)
         lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-    return lower.find("credit") != std::string::npos ||
-           lower.find("outro") != std::string::npos ||
-           lower.find("ending") != std::string::npos ||
-           lower.find("epilogue") != std::string::npos ||
-           lower.find("end titles") != std::string::npos ||
-           lower.find("preview") != std::string::npos ||
-           lower.find("next episode") != std::string::npos ||
-           lower.find("next on") != std::string::npos;
+    // Never mistake opening credits ("Opening Credits") for ending credits.
+    if (lower.find("opening") != std::string::npos || lower.find("intro") != std::string::npos)
+        return false;
+    if (lower.find("credit") != std::string::npos ||
+        lower.find("outro") != std::string::npos ||
+        lower.find("ending") != std::string::npos ||
+        lower.find("epilogue") != std::string::npos ||
+        lower.find("end titles") != std::string::npos ||
+        lower.find("closing") != std::string::npos ||
+        lower.find("staff roll") != std::string::npos ||
+        lower.find("preview") != std::string::npos ||
+        lower.find("next episode") != std::string::npos ||
+        lower.find("next on") != std::string::npos) {
+        return true;
+    }
+    // Standalone anime ending markers ("ED", "ED1", "ED 2", "ED Theme") without
+    // false-matching words like "redacted" or "wedding".
+    const auto isAlnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    for (std::size_t pos = 0; (pos = lower.find("ed", pos)) != std::string::npos; pos += 2) {
+        const bool leftBound = (pos == 0) || !isAlnum(lower[pos - 1]);
+        std::size_t after = pos + 2;
+        if (after < lower.size() && lower[after] >= '0' && lower[after] <= '9') ++after;
+        const bool rightBound = (after == lower.size()) || !isAlnum(lower[after]);
+        if (leftBound && rightBound) return true;
+    }
+    return false;
+}
+
+std::optional<std::int64_t> Application::effectiveEndPositionNs(
+    const player::ChapterNavigation* chapters, std::int64_t durationNs) {
+    if (!chapters || chapters->empty()) return std::nullopt;
+    // Only chapters in the second half (>= 55% of duration, or > 0 when
+    // duration is unknown) can represent the ending/credits boundary.
+    const std::int64_t minStartNs = durationNs > 0 ? (durationNs * 55 / 100) : 1;
+    for (const player::ChapterEntry& entry : chapters->entries()) {
+        if (entry.startNs < minStartNs) continue;
+        std::string_view name = entry.label;
+        if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
+            name = name.substr(sep + 3);
+        } else {
+            continue; // unnamed timestamp-only chapter
+        }
+        if (isCreditsChapter(name)) return entry.startNs;
+    }
+    return std::nullopt;
 }
 
 std::string Application::nextEpisodeShortLabel() const {
@@ -2478,21 +2522,29 @@ ui::TrackMenuModel Application::trackMenuModel(ui::TrackMenuModel::Kind kind) co
             const player::AudioRouteResult route = player::buildNativeAudioRoute(stream);
             // The probe has no layout name, only a channel count: the detail
             // line says "6 channels" instead of claiming a layout.
+            const auto softwareCodecLabel = [](const std::string& src) -> std::string {
+                if (src == "truehd") return "TrueHD → AC3";
+                if (src == "flac") return "FLAC → AC3";
+                if (src == "alac") return "ALAC → AC3";
+                if (src == "vorbis") return "Vorbis → AC3";
+                if (src.rfind("pcm_", 0) == 0) return "PCM → AC3";
+                return src + " → AC3";
+            };
             const std::string codec =
                 route.route.wireCodec == "TRUEHD_EARC"
                     ? (route.route.immersiveAtmos ? std::string("TrueHD Atmos")
                                                   : std::string("TrueHD"))
-                    : (route.route.softwareOutput && stream.codecName == "truehd"
-                           ? std::string("TrueHD → AC3")
+                    : (route.route.softwareOutput
+                           ? softwareCodecLabel(stream.codecName)
                            : (route.route.wireCodec.empty() ? stream.codecName
                                                             : route.route.wireCodec));
             const int displayChannels =
-                route.route.softwareOutput && stream.codecName == "truehd"
+                route.route.softwareOutput
                     ? (stream.channels >= 6 ? 6 : (stream.channels > 0 ? stream.channels : 2))
                     : stream.channels;
             row.detail = ui::audioTrackDetail(
                 codec,
-                route.route.softwareOutput && stream.codecName == "truehd"
+                route.route.softwareOutput
                     ? std::string()
                     : alignedProbeValue(probe_.channelLayouts, position),
                 displayChannels);
@@ -2920,9 +2972,12 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail)) {
                     enterDirectPlayRecovery(dpCode, dpDetail, now);
                 } else {
+                    const auto effectiveEnd =
+                        effectiveEndPositionNs(chapters_.get(), lastObservedDurationNs_);
                     const bool reachedNaturalEnd =
                         upNextActive_ ||
-                        (lastObservedDurationNs_ > 0 &&
+                        (effectiveEnd.has_value() && lastObservedPositionNs_ >= *effectiveEnd) ||
+                        (!effectiveEnd.has_value() && lastObservedDurationNs_ > 0 &&
                          lastObservedPositionNs_ >= lastObservedDurationNs_ * 85 / 100) ||
                         (lastObservedDurationNs_ <= 0 && observedPlaying());
                     if (reachedNaturalEnd && !upNextDismissed_ && shell_ &&
@@ -2969,12 +3024,20 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             *model.durationNs > 0) {
             const std::int64_t pos = *model.positionNs;
             const std::int64_t dur = *model.durationNs;
-            if (!upNextPrewarmed_ && pos >= dur * 85 / 100 && shell_) {
+            const auto effectiveEnd = effectiveEndPositionNs(chapters_.get(), dur);
+            const std::int64_t prewarmThresholdNs =
+                effectiveEnd.has_value()
+                    ? std::max<std::int64_t>(0, *effectiveEnd - 30'000'000'000LL)
+                    : (dur * 85 / 100);
+            if (!upNextPrewarmed_ && pos >= prewarmThresholdNs && shell_) {
                 upNextPrewarmed_ = true;
                 shell_->prewarmNextEpisode();
             }
-            if (!upNextActive_ && !upNextDismissed_ && pos >= dur * 85 / 100 &&
-                isCreditsChapter(model.chapterName) && shell_ &&
+            const bool inEffectiveEnd =
+                effectiveEnd.has_value()
+                    ? (pos >= *effectiveEnd)
+                    : (pos >= dur * 85 / 100 && isCreditsChapter(model.chapterName));
+            if (!upNextActive_ && !upNextDismissed_ && inEffectiveEnd && shell_ &&
                 shell_->nextEpisodeForPlayback()) {
                 activateUpNext(now);
             }

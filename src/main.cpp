@@ -979,18 +979,21 @@ int main(int argc, char** argv) {
                             const media::SessionSnapshot& snap, bool naturalEnd,
                             const std::string& uri, const std::string& sourceId,
                             bool allowRetire, const std::string& titleOverride = {},
-                            bool forceRefresh = false, bool forceRetire = false) {
+                            bool forceRefresh = false, bool forceRetire = false,
+                            const player::ChapterNavigation* chapters = nullptr) {
         if (identity.empty() || (!forceRetire && strength == media::IdentityStrength::Unknown)) return;
         const std::string& id = identity;
         // A refill timeout is a failure: preserve the verified checkpoint but
         // never turn it into a watched update.
         const bool refillFailure =
             !naturalEnd && !forceRetire && snap.terminalReason == player::TerminalReason::RefillTimeout;
+        const auto effectiveEndNs =
+            platform::Application::effectiveEndPositionNs(chapters, snap.durationNs);
         const bool retire =
             forceRetire ||
             (allowRetire && !refillFailure &&
              platform::Application::shouldRetireProgress(snap.positionNs, snap.durationNs,
-                                                         naturalEnd) &&
+                                                         naturalEnd, effectiveEndNs) &&
              (naturalEnd || (snap.hasPosition && snap.positionVerified)));
         if (!retire && !(snap.hasPosition && snap.positionVerified)) return;
         // A weak identity may offer a resume point but never retire one: it
@@ -1061,7 +1064,8 @@ int main(int argc, char** argv) {
             return;
         lastCheckpointPositionNs = snap.positionNs;
         saveProgress(attemptIdentity, attemptIdentityStrength, snap, false, sessionUri,
-                     attemptSourceId, true, attemptDisplayTitle, force);
+                     attemptSourceId, true, attemptDisplayTitle, force, false,
+                     session->chapters());
     };
     // Shutdown persistence: a verified checkpoint only, never a completion /
     // watched write. Deduplicated against the last close checkpoint so a
@@ -1248,7 +1252,8 @@ int main(int argc, char** argv) {
                              it->uri, it->sourceId,
                              stopped && it->reason != media::SessionOutcome::Failed,
                              it->displayTitle, /*forceRefresh=*/true,
-                             /*forceRetire=*/nextEpisodeAdvance && stopped);
+                             /*forceRetire=*/nextEpisodeAdvance && stopped,
+                             it->session ? it->session->chapters() : nullptr);
             if (stopped) {
                 SILO_EVENT(platform::EventCode::SessionStopCompleted,
                            {.attempt = it->attemptId,
