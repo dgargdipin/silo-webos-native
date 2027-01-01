@@ -261,6 +261,15 @@ public:
         bool textOk = true;
         std::string textError;
     };
+    // Retain only the last settled draw list. No GPU readback or extra framebuffer.
+    struct SceneTransition {
+        RouteFrame previous;
+        std::string scene;
+        ui::FrameTime start{};
+        bool active = false;
+        void apply(RouteFrame& frame, std::string_view next, ui::FrameTime now,
+                   bool overlay, bool changed = true);
+    };
     RouteFrame paintFrame(ui::FrameTime now, ui::Rgb clear);
     // The production text face. A null or unloaded engine keeps the baked
     // bitmap font, and /state publishes which one painted and why.
@@ -728,9 +737,7 @@ private:
     PlayerDiagnostics diagnostics_;
     player::PipelineStats stats_;
     const ui::TextEngine* textEngine_ = nullptr;
-    // Smooth 180 ms route crossfade veil timestamp.
-    ui::FrameTime routeTransitionStart_{};
-    bool routeTransitionActive_ = false;
+    SceneTransition routeTransition_;
     // Retained frame buffers: a warm frame allocates nothing.
     ui::FramePainter painter_;
 };

@@ -57,7 +57,15 @@ private:
         FrameTime start;
     };
     std::string targetId_;
-    std::unordered_map<std::string, Transition> transitions_;
+    // Few active transitions. A transparent lookup avoids a heap allocation
+    // for every long element id during hashing and painting.
+    struct KeyHash {
+        using is_transparent = void;
+        std::size_t operator()(std::string_view id) const noexcept {
+            return std::hash<std::string_view>{}(id);
+        }
+    };
+    std::unordered_map<std::string, Transition, KeyHash, std::equal_to<>> transitions_;
 };
 
 } // namespace ui

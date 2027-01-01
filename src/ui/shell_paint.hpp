@@ -85,6 +85,7 @@ struct GlyphQuad {
     Rect clip;
     Rect source; // cell rect inside the atlas sheet
     Rgb color;
+    uint8_t alpha = 255;
     bool operator==(const GlyphQuad&) const = default;
 };
 

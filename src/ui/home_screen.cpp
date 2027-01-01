@@ -499,9 +499,9 @@ std::string HomeScreen::previewRowTitle() const {
 FocusPose HomeScreen::pose(std::string_view id, FrameTime now) const {
     if (theme::reducedMotion()) return FocusPose{};
     FocusPose pose = animator_.pose(id, now);
-    constexpr float kAnimatorFocusScale = 1.06f;
+    constexpr float kAnimatorFocusScale = 1.07f;
     const float t = (pose.scale - 1.0f) / (kAnimatorFocusScale - 1.0f);
-    pose.scale = 1.0f + t * (theme::kFocusScale - 1.0f);
+    pose.scale = 1.0f + std::min(t, 1.0f) * (theme::kFocusScale - 1.0f);
     if (rowGlideActive_ && id == "home-rows") {
         constexpr float kRowGlideMs = 240.0f;
         const float elapsed =
@@ -697,8 +697,12 @@ Element HomeScreen::marqueeElement() const {
         saveStatus.style.text.color = theme::textMuted();
         marquee.children.push_back(std::move(saveStatus));
     }
-    if (!model_.homeStatus.empty()) {
+    const bool waiting = rows_.empty() &&
+        (model_.homeStatus.starts_with("Loading") || model_.etherStatus.starts_with("Ether: loading"));
+    if (!model_.homeStatus.empty() && !waiting) {
         Element homeStatus = label("home-status", model_.homeStatus, theme::typeScale(20));
+        if (model_.homeStatus.starts_with("Resuming")) homeStatus.displayText = "Resuming";
+        if (model_.homeStatus.starts_with("Resolving")) homeStatus.displayText = "Preparing";
         homeStatus.style.width = AxisSize{theme::kMarqueeContentWidth};
         marquee.children.push_back(std::move(homeStatus));
     }
@@ -715,6 +719,8 @@ Element HomeScreen::marqueeElement() const {
     if (card) {
         Element eyebrowRow;
         eyebrowRow.id = "home-marquee-eyebrow-row";
+        // The shelf heading already identifies the collection.
+        eyebrowRow.style.visible = false;
         eyebrowRow.style.flow = Flow::Row;
         eyebrowRow.style.height = AxisSize{theme::typeScale(28)};
         eyebrowRow.style.gap = 12;
@@ -755,19 +761,22 @@ Element HomeScreen::marqueeElement() const {
     }
 
     if (!card && rows_.empty()) {
-        auto welcome = label("home-welcome", "Your library", 72, TextRole::Title, false, 1, 92);
+        auto welcome = label("home-welcome",
+                             model_.homeStatus.starts_with("Loading collection") ? "Collections" :
+                             model_.homeStatus.starts_with("Loading librar") ? "Libraries" : "Your library", 72, TextRole::Title, false, 1, 92);
         welcome.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 72);
         marquee.children.push_back(std::move(welcome));
     }
 
     const bool longTitle = card && card->title.size() > (theme::largeText() ? 14 : 20);
+    const bool wraps = card && card->title.size() > (theme::largeText() ? 21 : 29);
     Element title = label("home-marquee-title", card ? card->title : std::string(),
-                          longTitle ? 54 : 76, TextRole::Title,
+                          longTitle ? 54 : 84, TextRole::Title,
                           longTitle, longTitle ? 2 : 1);
     title.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold,
-                                            longTitle ? 54 : 76, longTitle, longTitle ? 2 : 1);
+                                            longTitle ? 54 : 84, longTitle, longTitle ? 2 : 1);
     title.style.text.color = theme::kTextPrimary;
-    title.style.height = AxisSize{card ? theme::typeScale(longTitle ? 132 : 98) : 0};
+    title.style.height = AxisSize{card ? theme::typeScale(wraps ? 132 : longTitle ? 76 : 108) : 0};
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 
@@ -801,7 +810,7 @@ Element HomeScreen::marqueeElement() const {
     }
 
     Element metaLabel = label("home-marquee-meta", meta, 19, TextRole::Caption, false, 1, 30);
-    metaLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 19);
+    metaLabel.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 21);
     metaLabel.style.text.color = Rgb{210, 214, 224};
     metaLabel.style.width = AxisSize{theme::kMarqueeContentWidth - (card && !card->badge.empty() ? 100 : 0)};
     metaRow.children.push_back(std::move(metaLabel));
@@ -809,11 +818,13 @@ Element HomeScreen::marqueeElement() const {
 
     const std::string synopsis =
         card ? card->overview
-             : (rows_.empty() ? std::string(strings::kHomeEmpty) : std::string());
+             : waiting ? "Loading…"
+             : (rows_.empty() && model_.homeStatus.empty() ? std::string(strings::kHomeEmpty) : std::string());
     Element synopsisLabel = label("home-marquee-synopsis", synopsis,
                                   21, TextRole::Body, true, 2, 58);
+    if (waiting) synopsisLabel.displayText = "Loading";
     synopsisLabel.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 21, true, 2);
-    synopsisLabel.style.text.color = Rgb{188, 193, 206};
+    synopsisLabel.style.text.color = Rgb{211, 215, 225};
     synopsisLabel.style.height = AxisSize{synopsis.empty() ? 0 : theme::typeScale(60)};
     synopsisLabel.style.width = AxisSize{740};
     marquee.children.push_back(std::move(synopsisLabel));
@@ -874,16 +885,16 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
         const float fraction = std::clamp(*card.progressFraction, 0.0f, 1.0f);
         const int usable = std::max(0, width - 2 * kProgressInsetX);
         // High-contrast floating glass capsule track + crisp warm-white filled pill
-        constexpr int kProgH = 5;
+        constexpr int kProgH = theme::kHomeProgressHeight;
         Element track;
         track.id = id + "-progress-track";
         track.style.width = AxisSize{usable};
         track.style.height = AxisSize{kProgH};
-        track.style.radius = 3;
-        track.style.background = Rgb{10, 12, 18};
-        track.style.opacity = 185;
+        track.style.radius = 4;
+        track.style.background = Rgb{53, 56, 65};
+        track.style.opacity = 228;
         track.style.borderColor = Rgb{255, 255, 255};
-        track.style.borderAlpha = 48;
+        track.style.borderAlpha = 90;
         track.style.borderWidth = 1;
         track.style.flow = Flow::Row;
         Element bar;
@@ -891,7 +902,7 @@ Element HomeScreen::cardElement(int rowIndex, int cardIndex, const HomeCard& car
         const int barWidth = static_cast<int>(std::lround(fraction * usable));
         bar.style.width = AxisSize{fraction > 0.0f ? std::max(5, barWidth) : 0};
         bar.style.height = AxisSize{kProgH};
-        bar.style.radius = 3;
+        bar.style.radius = 4;
         bar.style.background = theme::progress();
         track.children.push_back(std::move(bar));
         slot.children.push_back(std::move(track));
@@ -966,6 +977,7 @@ void HomeScreen::build() {
         add.type = ElementType::Button;
         add.id = std::string(kAddCardId);
         add.text = std::string(strings::kAddSource);
+        add.displayText = std::string(strings::kAddSourceShort);
         add.focusable = true;
         add.style.width = AxisSize{theme::largeText() ? 304 : 260};
         add.style.centered = true;
@@ -1023,7 +1035,8 @@ void HomeScreen::build() {
         rows.children.push_back(std::move(rowBox));
 
         // Preview the next shelf without exposing off-screen activation targets.
-        for (int r = focusedRow + 1; r < (int)rows_.size(); ++r) {
+        for (int r = focusedRow + 1; r < (int)rows_.size() &&
+             rowHeightFor(row) + kRowGap + theme::kHomeHeaderHeight < kRowsBandHeight; ++r) {
             Element peek;
             peek.id = railId(r);
             peek.style.flow = Flow::Column;

@@ -41,7 +41,12 @@ struct PosedBox {
 
 PosedBox poseOf(const Element& e, std::string_view focusedId, const PoseSource& poseFor,
                 float inheritedOffsetX = 0.0f, float inheritedOffsetY = 0.0f) {
-    const FocusPose pose = poseFor(e.id);
+    FocusPose pose = poseFor(e.id);
+    // Wide choices stay inside the safe area, including utility screens.
+    if (e.style.decoration != Decoration::Cover && e.rect.w >= 350) {
+        pose.scale = std::min(pose.scale, 1.01f);
+        pose.liftPx = 0;
+    }
     Rect r = e.rect;
     const int cx = r.x + r.w / 2;
     const int cy = r.y + r.h / 2;
@@ -119,13 +124,32 @@ std::vector<std::string> layoutTextLines(const TextEngine& engine, std::string_v
                 lines[i] = ellipsizeText(engine, lines[i], maxWidth, px);
                 continue;
             }
-            std::string candidate = lines[i] + "\xE2\x80\xA6";
-            if (measureTextWidth(engine, candidate, px) <= maxWidth) {
-                lines[i] = std::move(candidate);
+            std::string trimmed = lines[i];
+            auto stripTrailingPunct = [](std::string& s) {
+                while (!s.empty() && (s.back() == ' ' || s.back() == ',' || s.back() == ';' ||
+                                      s.back() == ':' || s.back() == '-')) {
+                    s.pop_back();
+                }
+            };
+            stripTrailingPunct(trimmed);
+            while (!trimmed.empty() &&
+                   measureTextWidth(engine, trimmed + "\xE2\x80\xA6", px) > maxWidth) {
+                const std::size_t sp = trimmed.rfind(' ');
+                if (sp != std::string::npos && sp > 0) {
+                    trimmed.resize(sp);
+                } else {
+                    trimmed.pop_back();
+                    while (!trimmed.empty() && (static_cast<unsigned char>(trimmed.back()) & 0xC0) == 0x80)
+                        trimmed.pop_back();
+                }
+                stripTrailingPunct(trimmed);
+            }
+            if (!trimmed.empty()) {
+                lines[i] = trimmed + "\xE2\x80\xA6";
+            } else if (measureTextWidth(engine, "\xE2\x80\xA6", px) <= maxWidth) {
+                lines[i] = "\xE2\x80\xA6";
             } else {
-                lines[i] = ellipsizeText(engine, lines[i], maxWidth, px);
-                if (lines[i].empty() && measureTextWidth(engine, "\xE2\x80\xA6", px) <= maxWidth)
-                    lines[i] = "\xE2\x80\xA6";
+                lines[i].clear();
             }
         }
     }
@@ -285,7 +309,7 @@ void appendScreenPaint(std::vector<PaintRect>& paint, TextPainter& text, const E
 // glyph cannot be drawn (the atlas refuses to fake one).
 bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, const Element& e,
                       Rect box, Rect clip, Rgb color) {
-    if (e.text.empty() || e.style.text.hidden) return true;
+    if (e.label().empty() || e.style.text.hidden) return true;
     const int px = resolvedTextPx(e);
     const FontWeight weight = resolvedTextWeight(e);
     const TextStyle& ts = e.style.text;
@@ -310,10 +334,10 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     };
     int x = box.x + pad + (hasIcon && !e.style.centered ? iconReserve : 0);
     if (e.style.centered) {
-        const int length = measureLine(e.text) + iconReserve;
+        const int length = measureLine(e.label()) + iconReserve;
         x = box.x + std::max(kTextInset, (box.w - length) / 2) + iconReserve;
     } else if (e.style.alignRight) {
-        const int length = measureLine(e.text);
+        const int length = measureLine(e.label());
         x = box.x + std::max(pad, box.w - pad - length);
     }
     const TextMetrics m = engine.metrics(px, weight);
@@ -341,7 +365,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
     };
     if (ts.wrap) {
         const std::vector<std::string> lines =
-            layoutTextLines(engine, e.text, px, maxWidth, true, ts.ellipsis, ts.maxLines);
+            layoutTextLines(engine, e.label(), px, maxWidth, true, ts.ellipsis, ts.maxLines);
         if (lines.empty()) return true;
         const int y = textOriginY(box.y, box.h, m.lineHeight, (int)lines.size());
         for (std::size_t i = 0; i < lines.size(); ++i) {
@@ -350,7 +374,7 @@ bool appendGlyphQuads(std::vector<GlyphQuad>& quads, const TextEngine& engine, c
         }
         return true;
     }
-    std::string_view content = e.text;
+    std::string_view content = e.label();
     if (e.id == "text-entry-value") {
         const auto caret = content.rfind('|');
         if (caret != content.npos) {
@@ -578,7 +602,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
     bool focusedLightInk = false;
     if (kind == Decoration::Hero && !theme::highContrast()) {
         PaintRect hero;
-        hero.rect = {0, 0, theme::kCanvasWidth, 860};
+        hero.rect = {0, 0, theme::kCanvasWidth, theme::kCanvasHeight};
         hero.color = tint();
         hero.decoration = Decoration::Hero;
         hero.image = art(true);
@@ -668,7 +692,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             }
             rectangles_.push_back(std::move(cmd));
             background = cmd.color;
-        } else if (posed.focused && e.style.focusStyle == FocusStyle::LuminousGlass &&
+        } else if (posed.focused && (e.style.focusStyle == FocusStyle::LuminousGlass || e.rect.w >= 350) &&
                    !theme::highContrast()) {
             // Wide rows, search capsules, and settings inputs use a refined
             // luminous frosted-glass highlight instead of a blinding white slab.
@@ -676,17 +700,18 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             PaintRect cmd;
             cmd.rect = box;
             cmd.decoration = Decoration::Glass;
-            cmd.color = Rgb{54, 64, 86};
+            cmd.focusAmount = 1.0f;
+            cmd.color = Rgb{70, 81, 102};
             cmd.alpha = 242;
-            cmd.color2 = Rgb{38, 45, 62};
+            cmd.color2 = Rgb{44, 51, 65};
             cmd.alpha2 = 242;
             cmd.gradient = GradientDir::Vertical;
-            cmd.radius = radius;
-            cmd.shadowSize = 22.0f;
-            cmd.shadowAlpha = 165;
-            cmd.shadowOffsetY = 10.0f;
+            cmd.radius = std::min(box.h/2, std::max(radius, 26));
+            cmd.shadowSize = 16.0f;
+            cmd.shadowAlpha = 30;
+            cmd.shadowOffsetY = 4.0f;
             cmd.borderColor = Rgb{236, 243, 255};
-            cmd.borderAlpha = 220;
+            cmd.borderAlpha = 178;
             cmd.borderWidth = 2.0f;
             rectangles_.push_back(std::move(cmd));
             background = Rgb{46, 54, 74};
@@ -733,8 +758,8 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
             }
             if (posed.focused) {
                 cmd.shadowSize = 18.0f;
-                cmd.shadowAlpha = 140;
-                cmd.shadowOffsetY = 8.0f;
+                cmd.shadowAlpha = 88;
+                cmd.shadowOffsetY = 4.0f;
                 cmd.borderColor = Rgb{255, 255, 255};
                 cmd.borderAlpha = theme::highContrast() ? 255 : 0;
                 cmd.borderWidth = theme::highContrast() ? 3.0f : 0.0f;
@@ -788,8 +813,8 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         if (isPanel) {
             if (kind == Decoration::Glass) cmd.decoration = Decoration::Glass;
             cmd.shadowSize = 30.0f;
-            cmd.shadowAlpha = 165;
-            cmd.shadowOffsetY = 14.0f;
+            cmd.shadowAlpha = 30;
+            cmd.shadowOffsetY = 6.0f;
             cmd.borderColor = e.style.borderColor.value_or(Rgb{255, 255, 255});
             cmd.borderAlpha = e.style.borderAlpha > 0 ? e.style.borderAlpha : 30;
             cmd.borderWidth = e.style.borderWidth > 0 ? float(e.style.borderWidth) : 1.0f;
@@ -813,7 +838,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         if (hasText && context.engine != nullptr && context.engine->ready()) {
             const int px = resolvedTextPx(e);
             const FontWeight w = resolvedTextWeight(e);
-            const int textW = context.engine->measureUtf8(e.text, px, w).width;
+            const int textW = context.engine->measureUtf8(e.label(), px, w).width;
             if (e.style.centered) {
                 ix = box.x + std::max(kTextInset, (box.w - (sz + 10 + textW)) / 2);
             } else {
@@ -839,7 +864,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         if (context.engine == nullptr) {
             const int x = box.x + kTextInset;
             const int y = box.y + kTextInset;
-            appendTextRects(rectangles_, e.text, x, y, intersect(box, clip), color);
+            appendTextRects(rectangles_, e.label(), x, y, intersect(box, clip), color);
         } else {
             if (context.engine->ready()) {
                 if (pinnedEngine_ == nullptr) {

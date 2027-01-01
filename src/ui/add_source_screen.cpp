@@ -45,9 +45,10 @@ Element actionButton(std::string_view id, std::string_view text) {
     e.text = std::string(text);
     e.focusable = true;
     e.style.centered = true;
-    e.style.decoration = Decoration::Action;
+    e.style.decoration = Decoration::Glass;
     e.style.radius = 28;
-    e.style.background = Rgb{30, 34, 46};
+    e.style.background = Rgb{255, 255, 255};
+    e.style.opacity = 36;
     e.style.width = AxisSize{172};
     e.style.height = AxisSize{56};
     e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
@@ -132,8 +133,9 @@ void AddSourceScreen::setStatus(const std::string& text) {
 void AddSourceScreen::rebuild() {
     root_ = Element{};
     root_.id = "add-source-root";
+    root_.style.decoration = Decoration::Hero;
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{88, 88, 88, 0};
+    root_.style.padding = Insets{244, 154, 244, 0};
     root_.style.gap = 24;
 
     Element title;
@@ -148,6 +150,21 @@ void AddSourceScreen::rebuild() {
     // padding cleared so it lines up with this screen's title.
     Element grid = entry_.root();
     grid.style.padding = Insets{};
+    grid.style.height = AxisSize{412};
+    if (auto* field = findElement(grid, "text-entry-value")) {
+        field->style.height = AxisSize{76};
+        field->style.decoration = Decoration::Glass;
+        field->style.background = Rgb{30, 36, 48};
+        field->style.radius = 32;
+        field->style.borderColor = Rgb{195, 207, 228};
+        field->style.borderAlpha = 98;
+        field->style.borderWidth = 1;
+        field->style.text = theme::weightedStyle(TextRole::Body, FontWeight::Medium, 30);
+    }
+    if (auto* hint = findElement(grid, "text-entry-hint")) {
+        hint->style.text.color = theme::kTextSecondary;
+        hint->displayText = "Enter a video link or local file path";
+    }
     root_.children.push_back(std::move(grid));
 
     Element actions;

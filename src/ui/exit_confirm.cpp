@@ -8,9 +8,9 @@
 namespace ui {
 namespace {
 
-constexpr int kPanelWidth = 760;
-constexpr int kPanelHeight = 360;
-constexpr int kButtonHeight = 68;
+constexpr int kPanelWidth = 640;
+constexpr int kPanelHeight = 288;
+constexpr int kButtonHeight = 58;
 
 Element label(std::string id, std::string text, int basePx, TextRole role = TextRole::Body,
               bool wrap = false, int maxLines = 1, int boxBase = 0) {
@@ -24,16 +24,20 @@ Element label(std::string id, std::string text, int basePx, TextRole role = Text
     return e;
 }
 
-Element button(std::string id, std::string text) {
+Element button(std::string id, std::string text, bool danger = false) {
     Element e;
     e.type = ElementType::Button;
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
-    e.style.radius = 14;
-    e.style.background = Rgb{30, 34, 46};
+    e.style.centered = true;
+    e.style.decoration = Decoration::Glass;
+    e.style.radius = kButtonHeight / 2;
+    e.style.background = danger ? Rgb{92, 32, 40} : Rgb{255, 255, 255};
+    e.style.opacity = danger ? 215 : 42;
+    e.style.width = AxisSize{220};
     e.style.height = AxisSize{kButtonHeight};
-    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
     return e;
 }
 
@@ -49,7 +53,7 @@ void ExitConfirm::build() {
     root_ = Element{};
     root_.id = std::string(kRootId);
     root_.style.flow = Flow::Column;
-    root_.style.background = theme::kSurface;
+    root_.style.decoration = Decoration::Hero;
     root_.style.padding = Insets{(theme::kCanvasWidth - kPanelWidth) / 2,
                                  (theme::kCanvasHeight - kPanelHeight) / 2,
                                  (theme::kCanvasWidth - kPanelWidth) / 2,
@@ -60,17 +64,27 @@ void ExitConfirm::build() {
     panel.style.flow = Flow::Column;
     panel.style.width = AxisSize{kPanelWidth};
     panel.style.height = AxisSize{kPanelHeight};
-    panel.style.gap = theme::kSpaceSm;
-    panel.style.decoration = Decoration::Panel;
-    panel.style.background = Rgb{20, 22, 30};
-    panel.style.radius = 28;
-    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
-    panel.children.push_back(label(std::string(kTitleId), "Exit Silo?", 38, TextRole::Heading, false, 1, 52));
-    Element body = label(std::string(kBodyId), "Do you want to close the app?", 24, TextRole::Body, false, 1, 32);
-    body.style.text.color = theme::textMuted();
+    panel.style.gap = 16;
+    panel.style.decoration = Decoration::Glass;
+    panel.style.background = Rgb{28, 30, 38};
+    panel.style.opacity = 224;
+    panel.style.radius = 36;
+    panel.style.padding = Insets{36, 36, 36, 32};
+    Element title = label(std::string(kTitleId), "Exit Silo?", 36, TextRole::Heading, false, 1, 46);
+    title.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 36);
+    panel.children.push_back(std::move(title));
+    Element body = label(std::string(kBodyId), "Do you want to close the app?", 22, TextRole::Body, false, 1, 30);
+    body.style.text.color = Rgb{196, 204, 220};
     panel.children.push_back(std::move(body));
-    panel.children.push_back(button(std::string(kCancelId), "Cancel"));
-    panel.children.push_back(button(std::string(kConfirmId), "Exit"));
+    Element actions;
+    actions.id = "exit-confirm-actions";
+    actions.style.flow = Flow::Row;
+    actions.style.gap = 16;
+    actions.style.padding = Insets{0, 14, 0, 0};
+    actions.style.height = AxisSize{kButtonHeight + 14};
+    actions.children.push_back(button(std::string(kCancelId), "Cancel"));
+    actions.children.push_back(button(std::string(kConfirmId), "Exit", true));
+    panel.children.push_back(std::move(actions));
     root_.children.push_back(std::move(panel));
 
     graph_ = FocusGraph{};

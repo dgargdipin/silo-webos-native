@@ -517,6 +517,7 @@ void SearchScreen::rebuild(const std::string& preferredFocus) {
 
     root_ = Element{};
     root_.id = "search-root";
+    root_.style.decoration = Decoration::Hero;
     root_.style.flow = Flow::Row;
     root_.style.padding = Insets{theme::kSafeMargin, theme::kSafeMargin, theme::kSafeMargin, 0};
     root_.style.gap = theme::kSpaceXl;
@@ -855,12 +856,13 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
     const int kCapsulePadL = (kInnerW - kCapsuleGroupW) / 2;
     constexpr int kCardGapX = 28;
     constexpr int kCardW = (kInnerW - (kGridCols - 1) * kCardGapX) / kGridCols;
-    constexpr int kPosterH = 312;
+    constexpr int kPosterH = kCardW * 3 / 2;
     constexpr int kCardCaptionH = 60;
     constexpr int kCardH = kPosterH + kCardCaptionH;
 
     root_ = Element{};
     root_.id = "search-root";
+    root_.style.decoration = Decoration::Hero;
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{theme::kSafeMargin, 48, theme::kSafeMargin, 32};
     root_.style.gap = 18;
@@ -1011,7 +1013,7 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
                                             : indexed.item.detail;
                 Element subLbl = label(id + "-sub", sub, 15, TextRole::Caption, false, 1, 22);
                 subLbl.style.width = AxisSize{kCardW};
-                subLbl.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 15);
+                subLbl.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Medium, 17);
                 subLbl.style.text.color = theme::textMuted();
                 col.children.push_back(std::move(subLbl));
 
@@ -1031,7 +1033,7 @@ void SearchScreen::rebuildNativeIme(const std::string& preferredFocus) {
             rTitle.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 24);
             list.children.push_back(std::move(rTitle));
 
-            const int recentCount = std::min<int>(static_cast<int>(recent_.size()), kGridCols - 1);
+            const int recentCount = std::min<int>(static_cast<int>(recent_.size()), 5);
             Element chipRow;
             chipRow.id = "search-recent-row";
             chipRow.style.flow = Flow::Row;

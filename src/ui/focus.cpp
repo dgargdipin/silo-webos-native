@@ -69,7 +69,7 @@ FocusPose FocusAnimator::pose(std::string_view id, FrameTime now) const {
     // Reduced motion removes lift/zoom everywhere, not just on Home: focus is
     // still visible through fill/outline contrast, but its pose is static.
     if (theme::reducedMotion()) return kNeutral;
-    const auto it = transitions_.find(std::string(id));
+    const auto it = transitions_.find(id);
     if (it == transitions_.end()) return kNeutral;
     const Transition& tr = it->second;
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - tr.start);
@@ -118,6 +118,9 @@ void FocusAnimator::retarget(std::string_view id, FrameTime now) {
     }
 }
 
-void FocusAnimator::reset(std::string_view id) { transitions_.erase(std::string(id)); }
+void FocusAnimator::reset(std::string_view id) {
+    transitions_.clear();
+    targetId_ = id;
+}
 
 } // namespace ui

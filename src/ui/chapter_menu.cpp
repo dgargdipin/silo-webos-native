@@ -9,8 +9,8 @@
 namespace ui {
 namespace {
 
-constexpr int kRowHeight = 64;
-constexpr int kRowGap = theme::kSpaceXs;
+constexpr int kRowHeight = 56;
+constexpr int kRowGap = 6;
 // Rows scroll under a fixed-height window, so a long list never grows the
 // overlay past the panel.
 constexpr int kListHeight =
@@ -109,19 +109,21 @@ void ChapterMenu::build() {
     root_ = Element{};
     root_.id = "chapter-menu-root";
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{560, 140, 560, 140};
+    constexpr int width = 548;
+    constexpr int height = kListHeight + 48 + 34 + 14;
+    root_.style.padding = Insets{theme::kCanvasWidth - theme::kSafeMargin - width,
+                                 theme::kCanvasHeight - 218 - height, theme::kSafeMargin, 218};
 
     Element panel;
     panel.id = "chapter-menu-panel";
     panel.style.flow = Flow::Column;
-    panel.style.gap = theme::kSpaceMd;
-    panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl,
-                                 theme::kSpaceXl};
-    panel.style.decoration = Decoration::Panel;
-    panel.style.background = Rgb{18, 20, 28};
-    panel.style.opacity = 240;
-    panel.style.radius = 28;
-    panel.children.push_back(label("chapter-menu-title", "Chapters", 36, TextRole::Heading, false, 1, 48));
+    panel.style.gap = 14;
+    panel.style.padding = Insets{24, 24, 24, 24};
+    panel.style.decoration = Decoration::Glass;
+    panel.style.background = Rgb{30, 32, 40};
+    panel.style.opacity = 224;
+    panel.style.radius = 36;
+    panel.children.push_back(label("chapter-menu-title", "Chapters", 24, TextRole::Heading, false, 1, 34));
 
     Element list;
     list.id = std::string(kListId);
@@ -141,9 +143,9 @@ void ChapterMenu::build() {
         rewriteRow(row, i);
         row.focusable = true;
         row.style.height = AxisSize{kRowHeight};
-        row.style.radius = 14;
+        row.style.radius = kRowHeight / 2;
         row.style.background = Rgb{28, 31, 42};
-        row.style.opacity = 225;
+        row.style.opacity = 0;
         row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
         list.children.push_back(std::move(row));
         graph_.landingOrder.push_back(rowId(i));

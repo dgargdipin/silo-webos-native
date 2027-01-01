@@ -111,11 +111,31 @@ Element button(std::string_view id, std::string text, int width, int height,
     e.style.icon = icon;
     e.style.iconSize = circle ? 22 : 18;
     e.text = circle ? std::string() : std::move(text);
+    if (e.id == kPrevId) e.displayText = "Previous";
+    if (e.id == kNextId) e.displayText = "Next";
     e.focusable = true;
     e.style.width = AxisSize{circle ? height : width};
     e.style.height = AxisSize{height};
     e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
     return e;
+}
+
+std::string chapterTitle(std::string value) {
+    const auto sep = value.find(" - ");
+    if (sep != std::string::npos && value.substr(0, sep).find_first_not_of("0123456789:") == std::string::npos)
+        value.erase(0, sep + 3);
+    return value;
+}
+
+std::string upNext(std::string value) {
+    if (value.starts_with("Next: ")) value.erase(0, 6);
+    value = chapterTitle(value);
+    const auto time = value.rfind(" (");
+    if (time != std::string::npos && value.ends_with(" left)")) {
+        value.resize(value.size()-6);
+        value.replace(time, value.compare(time, 4, " (0:") == 0 ? 4 : 2, "  ·  ");
+    }
+    return "Up next  ·  " + value;
 }
 
 std::string remainingLabel(const HudPlaybackState& state) {
@@ -393,6 +413,8 @@ void PlayerHud::build() {
     if (!subTitle.empty()) {
         Element sub = label(std::string(kChapterId), subTitle, 20, TextRole::Body, false, 1,
                             kSubtitleHeight);
+        if (!chapter.empty())
+            sub.displayText = subTitle.substr(0, subTitle.size()-chapter.size()) + chapterTitle(chapter);
         sub.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Medium, 20);
         sub.style.text.color = Rgb{228, 232, 240};
         titleBlock.children.push_back(std::move(sub));
@@ -406,6 +428,9 @@ void PlayerHud::build() {
     if (next >= 0) {
         panel.children.push_back(
             label(std::string(kNextChapterId), nextChapterLabel(), 20, TextRole::Caption));
+        auto& nextLabel = panel.children.back();
+        nextLabel.displayText = upNext(nextLabel.text);
+        nextLabel.style.text.color = Rgb{201, 205, 214};
         drawnRemainingSecond_ =
             (chapters_->entries()[next].startNs - *state_.positionNs) / kSecondNs;
     }
@@ -713,7 +738,10 @@ void PlayerHud::updateChapterLabels() {
     const std::int64_t remaining = chapters_->entries()[next].startNs - *state_.positionNs;
     if (remaining / kSecondNs == drawnRemainingSecond_) return;
     drawnRemainingSecond_ = remaining / kSecondNs;
-    if (Element* e = findElement(root_, kNextChapterId)) e->text = nextChapterLabel();
+    if (Element* e = findElement(root_, kNextChapterId)) {
+        e->text = nextChapterLabel();
+        e->displayText = upNext(e->text);
+    }
 }
 
 void PlayerHud::updateProgress() {
@@ -877,7 +905,7 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
         scrim.style.background = Rgb{4, 5, 8};
         scrim.style.opacity = 0;
         scrim.style.background2 = Rgb{4, 5, 8};
-        scrim.style.opacity2 = 220;
+        scrim.style.opacity2 = 235;
         scrim.rect = Rect{0, kScrimTopY, kCanvasWidth, kCanvasHeight - kScrimTopY};
         scrim.clip = scrim.rect;
         scrim.visible = true;
@@ -885,7 +913,7 @@ void PlayerHud::appendTo(FramePainter& painter, const PaintContext& context) con
 
         PaintContext chrome = context;
         const std::string chromeFocus = underlyingFocusedId();
-        chrome.focusedId = chromeFocus;
+        chrome.focusedId = hasTopLayer() ? std::string_view{} : std::string_view(chromeFocus);
         static const PoseSource neutralPose = [](std::string_view) { return FocusPose{}; };
         if (hasTopLayer()) chrome.pose = &neutralPose;
         painter.append(root_, chrome);

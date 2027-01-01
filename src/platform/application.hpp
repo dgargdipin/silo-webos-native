@@ -598,6 +598,7 @@ private:
     std::int64_t frameNowMs_ = 0;
     ui::Element noticeRoot_;
     ui::FramePainter painter_;
+    ShellRuntime::SceneTransition overlayTransition_;
     AppSnapshot snapshot_;
     std::unique_ptr<ui::RecoverySheet> recoverySheet_;
     player::TerminalReason recoveryReason_ = player::TerminalReason::None;

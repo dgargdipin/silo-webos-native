@@ -100,28 +100,27 @@ private:
         e.id = std::move(id);
         e.text = std::move(text);
         e.focusable = true;
-        e.style.radius = 14;
+        e.style.decoration = Decoration::Glass;
+        e.style.focusStyle = FocusStyle::LuminousGlass;
+        e.style.radius = 30;
         e.style.icon = icon;
-        e.style.iconSize = 22;
-        e.style.background = Rgb{30, 34, 46};
-        e.style.opacity = 225;
-        e.style.borderColor = Rgb{255, 255, 255};
-        e.style.borderAlpha = 28;
-        e.style.borderWidth = 1;
-        e.style.height = AxisSize{64};
-        e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 23);
+        e.style.iconSize = 21;
+        e.style.background = Rgb{255, 255, 255};
+        e.style.opacity = 0;
+        e.style.borderAlpha = 0;
+        e.style.height = AxisSize{60};
+        e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
         return e;
     }
 
     void build() {
-        constexpr int kPanelWidth = 760;
-        constexpr int kPanelHeight = 352;
+        constexpr int kPanelWidth = 720;
+        constexpr int kPanelHeight = 336;
 
         root_ = Element{};
         root_.id = std::string(kRootId);
         root_.style.flow = Flow::Column;
-        root_.style.background = Rgb{6, 8, 12};
-        root_.style.opacity = 185;
+        root_.style.decoration = Decoration::Hero;
         root_.style.padding = Insets{(theme::kCanvasWidth - kPanelWidth) / 2,
                                      (theme::kCanvasHeight - kPanelHeight) / 2,
                                      (theme::kCanvasWidth - kPanelWidth) / 2,
@@ -132,15 +131,15 @@ private:
         panel.style.flow = Flow::Column;
         panel.style.width = AxisSize{kPanelWidth};
         panel.style.height = AxisSize{kPanelHeight};
-        panel.style.gap = 12;
-        panel.style.decoration = Decoration::Panel;
-        panel.style.background = Rgb{20, 23, 32};
-        panel.style.opacity = 246;
-        panel.style.radius = 28;
+        panel.style.gap = 10;
+        panel.style.decoration = Decoration::Glass;
+        panel.style.background = Rgb{28, 30, 38};
+        panel.style.opacity = 224;
+        panel.style.radius = 36;
         panel.style.borderColor = Rgb{255, 255, 255};
-        panel.style.borderAlpha = 42;
+        panel.style.borderAlpha = 48;
         panel.style.borderWidth = 1;
-        panel.style.padding = Insets{32, 30, 32, 30};
+        panel.style.padding = Insets{28, 28, 28, 28};
 
         panel.children.push_back(label(std::string(kTitleId), title_, 24, TextRole::Heading,
                                        FontWeight::Bold, theme::kTextPrimary, 66, true, 2));

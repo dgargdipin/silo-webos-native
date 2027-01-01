@@ -13,8 +13,8 @@ constexpr int kRowGap = 6;
 constexpr int kPopoverPad = 24;
 constexpr int kPopoverBottom = 218;
 constexpr int kPopoverRight = 88;
-constexpr int kAudioPopoverWidth = 480;
-constexpr int kSubtitlePopoverWidth = 430;
+constexpr int kAudioPopoverWidth = 580;
+constexpr int kSubtitlePopoverWidth = 480;
 constexpr int kTitleBoxHeight = 34;
 // Rows scroll under a fixed-height window, so a long list never grows the
 // popover past the lower-right anchor.
@@ -67,6 +67,45 @@ std::string rowText(const TrackRow& row, bool active, bool pending) {
                                                     : std::string_view(row.refusalReason));
     text += facts;
     if (pending) text += TrackMenu::kPendingMarker;
+    return text;
+}
+
+// Translate complete probe tokens only. Preserve custom names and all
+// availability, commentary, accessibility and selection marks.
+std::string trackLabel(std::string text) {
+    static constexpr std::pair<std::string_view, std::string_view> names[] = {
+        {"eng","English"}, {"hin","Hindi"}, {"tam","Tamil"}, {"tel","Telugu"},
+        {"mal","Malayalam"}, {"kan","Kannada"}, {"ben","Bengali"}, {"mar","Marathi"},
+        {"spa","Spanish"}, {"fra","French"}, {"fre","French"}, {"ger","German"},
+        {"deu","German"}, {"ita","Italian"}, {"por","Portuguese"}, {"jpn","Japanese"},
+        {"chi","Chinese"}, {"zho","Chinese"}, {"kor","Korean"}, {"ara","Arabic"},
+        {"rus","Russian"}, {"dut","Dutch"}, {"und","Unspecified"},
+        {"hdmv_pgs_subtitle","PGS"}, {"dvd_subtitle","VobSub"}, {"subrip","SRT"},
+        {"ass","ASS"}, {"webvtt","WebVTT"}, {"commentary","Commentary"}
+    };
+    for (std::size_t i = 0; i < text.size();) {
+        auto end = text.find(' ', i);
+        if (end == std::string::npos) end = text.size();
+        const auto part = std::string_view(text).substr(i, end - i);
+        for (const auto& [code, label] : names) {
+            if (part != code) continue;
+            text.replace(i, end - i, label);
+            end = i + label.size();
+            break;
+        }
+        i = end + 1;
+    }
+    // Hide the probe's sampling/bitrate suffix on lossless surround tracks.
+    if (text.find("DTS-HD Master Audio / ") != std::string::npos) {
+        const auto hz = text.find(" kHz / ");
+        const auto end = text.rfind(" · ");
+        if (hz != std::string::npos && end != std::string::npos && hz < end) {
+            const auto start = text.rfind(" / ", hz);
+            if (start != std::string::npos) text.erase(start, end-start);
+        }
+    }
+    for (auto i = text.find(" - "); i != std::string::npos; i = text.find(" - ", i+4))
+        text.replace(i, 3, " · ");
     return text;
 }
 
@@ -208,7 +247,7 @@ void TrackMenu::showRow(int row) {
 
 FocusPose TrackMenu::pose(std::string_view id, FrameTime now) const {
     FocusPose p = animator_.pose(id, now);
-    // Apple TV popover rows flip cleanly to a solid white capsule with minimal
+    // Use a small lift-free focus adjustment with minimal
     // scale and zero vertical collision with neighbors.
     p.scale = 1.0f + (p.scale - 1.0f) * 0.22f;
     p.liftPx = 0.0f;
@@ -241,7 +280,7 @@ void TrackMenu::build(int focusRow) {
     panel.style.decoration = Decoration::Glass;
     panel.style.background = Rgb{30, 32, 40};
     panel.style.opacity = 216;
-    panel.style.radius = 26;
+    panel.style.radius = 36;
     panel.style.borderColor = Rgb{255, 255, 255};
     panel.style.borderAlpha = 48;
     panel.style.borderWidth = 1;
@@ -266,6 +305,7 @@ void TrackMenu::build(int focusRow) {
         row.type = entry.choosable ? ElementType::Button : ElementType::Container;
         row.id = rowIds_[i];
         row.text = entry.text;
+        row.displayText = trackLabel(row.text);
         row.focusable = entry.choosable;
         row.enabled = entry.choosable;
         row.style.height = AxisSize{kRowHeight};

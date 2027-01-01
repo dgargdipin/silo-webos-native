@@ -461,6 +461,25 @@ const DetailScreen::DisplayVersionGroup* DetailScreen::versionGroupForRow(
     return nullptr;
 }
 
+// Keep the full release name and group action on the focused row.
+static void updateVersionLabels(Element& root, std::string_view focused) {
+    auto* viewport = findElement(root, "detail-versions-viewport");
+    if (!viewport) return;
+    for (auto& row : viewport->children) {
+        if (!row.focusable) continue;
+        const auto newline = row.text.find('\n');
+        if (newline == std::string::npos) continue;
+        const bool group = row.text.compare(newline, 7, "\nBest: ") == 0;
+        row.displayText = row.text.substr(0, group || row.id != focused ? newline : std::string::npos);
+        if (group && row.id != focused) {
+            const auto hint = row.displayText.find("   ·   Hold OK");
+            if (hint != std::string::npos) row.displayText.resize(hint);
+        }
+        if (row.displayText.starts_with("Auto · "))
+            row.displayText.replace(0, 4, "Automatic");
+    }
+}
+
 void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime now) {
     if (model_.isSeriesView) {
         buildSeriesView(focusId);
@@ -500,7 +519,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         auto summary = label("detail-overview", model_.overview, 21, TextRole::Body, true, 2, 60);
         summary.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 21, true, 2);
         summary.style.width = AxisSize{820};
-        summary.style.text.color = Rgb{196, 202, 216};
+        summary.style.text.color = Rgb{216, 220, 230};
         root_.children.push_back(std::move(summary));
     }
 
@@ -569,6 +588,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         play.type = ElementType::Button;
         play.id = std::string(kPlayId);
         play.text = resumeButtonText();
+        if (offerResume && resumeText.starts_with("Resume")) play.displayText = "Resume";
         play.focusable = true;
         play.style.centered = true;
         play.style.decoration = Decoration::Glass;
@@ -580,7 +600,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         play.style.borderColor = Rgb{255, 255, 255};
         play.style.borderAlpha = 96;
         play.style.borderWidth = 1;
-        play.style.width = AxisSize{offerResume ? theme::typeScale(324) : 216};
+        play.style.width = AxisSize{offerResume && play.displayText.empty() ? theme::typeScale(324) : 216};
         play.style.height = AxisSize{kActionHeight};
         play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         actions.children.push_back(std::move(play));
@@ -646,7 +666,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     versions.id = "detail-versions";
     versions.style.flow = Flow::Column;
     versions.style.gap = 10;
-    versions.style.width = AxisSize{1040};
+    versions.style.width = AxisSize{theme::largeText() ? 1040 : 920};
     if (picker_.rows().empty()) {
         versions.children.push_back(
             label("detail-no-version", "No saved version for this item", kLineHeight));
@@ -673,7 +693,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         for (const auto& child : root_.children)
             room -= child.style.height.px.value_or(0) + kSectionGap;
         const int count = int(picker_.rows().size());
-        const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
+        const int visible = std::max(1, std::min({5, count, room / kVersionRowPitch}));
         int target = canPlay ? 0 : picker_.nextSelectable(-1, 1).value_or(0);
         for (int i = 0; i < count; ++i)
             if (stableRowId(i) == focusId && picker_.rows()[i].available) target = i;
@@ -727,11 +747,18 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
             if (hasDirectPlayable && (!activeVersionGroupKey_.empty() || !hasGroupRow))
                 versions.children.front().text += "   \xC2\xB7   Hold OK for Start Over";
         }
+        auto& header = versions.children.front();
+        if (const auto hint = header.text.find("   ·   "); hint != std::string::npos)
+            header.displayText = header.text.substr(0, hint);
         Element viewport;
         viewport.id = "detail-versions-viewport";
         viewport.style.flow = Flow::Column;
         viewport.style.gap = kVersionRowGap;
-        viewport.style.padding = Insets{0, kVersionViewportPadY, 0, kVersionViewportPadY};
+        viewport.style.padding = Insets{10, kVersionViewportPadY, 10, kVersionViewportPadY};
+        viewport.style.decoration = Decoration::Glass;
+        viewport.style.background = Rgb{28, 29, 33};
+        viewport.style.opacity = 223;
+        viewport.style.radius = 36;
         viewport.style.height = AxisSize{visible * kVersionRowPitch - kVersionRowGap + 2 * kVersionViewportPadY};
         viewport.style.clipChildren = true;
         for (int i = renderStart; i < renderEnd; ++i) {
@@ -785,7 +812,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
             room -= child.style.height.px.value_or(0) + kSectionGap;
         }
         const int count = int(picker_.rows().size());
-        const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
+        const int visible = std::max(1, std::min({5, count, room / kVersionRowPitch}));
         const int end = std::min(count, versionStart_ + visible);
         for (int i = versionStart_; i < end; ++i) {
             if (!picker_.rows()[i].available) continue;
@@ -794,15 +821,16 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         }
     }
     focus_.restore(root_, graph_, focusId);
+    updateVersionLabels(root_, focus_.focusedId());
 }
 
 namespace {
 
 constexpr int kSeriesTopPadding = 136;
-constexpr int kEpisodeCardWidth = 384;
-constexpr int kEpisodeCardHeight = 216;
+constexpr int kEpisodeCardWidth = 414;
+constexpr int kEpisodeCardHeight = 233;
 constexpr int kEpisodeCardGap = 28;
-constexpr int kEpisodeVisibleSlots = 5; // 4 full cards + 5th peek at right edge
+constexpr int kEpisodeVisibleSlots = 4;
 constexpr int kEpisodePadX = 12;
 constexpr int kSeasonPillHeight = 46;
 constexpr int kSeasonPillGap = 12;
@@ -824,7 +852,11 @@ std::string episodeMetaLine(const DetailEpisodeCard& ep, bool includeNumbers) {
     }
     if (ep.runtimeMinutes > 0) {
         if (!meta.empty()) meta += " \xC2\xB7 ";
-        meta += std::to_string(ep.runtimeMinutes) + "m";
+        const int hours = ep.runtimeMinutes / 60;
+        const int minutes = ep.runtimeMinutes % 60;
+        if (hours) meta += std::to_string(hours) + "h";
+        if (hours && minutes) meta += " ";
+        if (minutes) meta += std::to_string(minutes) + "m";
     }
     if (ep.played) {
         if (!meta.empty()) meta += " \xC2\xB7 ";
@@ -987,7 +1019,7 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
             pill.text = tab.label;
             pill.focusable = true;
             pill.style.centered = true;
-            pill.style.decoration = Decoration::Tab;
+            pill.style.decoration = Decoration::Glass;
             pill.style.radius = kSeasonPillHeight / 2;
             pill.style.height = AxisSize{kSeasonPillHeight};
             pill.style.width = AxisSize{estimatePillWidth(tab.label)};
@@ -995,19 +1027,19 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
                                                    active ? FontWeight::Bold : FontWeight::Medium,
                                                    20);
             if (active) {
-                pill.style.background = Rgb{86, 94, 114};
-                pill.style.opacity = 225;
+                pill.style.background = Rgb{255, 255, 255};
+                pill.style.opacity = 52;
                 pill.style.borderColor = Rgb{255, 255, 255};
-                pill.style.borderAlpha = 110;
+                pill.style.borderAlpha = 96;
                 pill.style.borderWidth = 1;
                 pill.style.text.color = theme::kTextPrimary;
             } else {
                 pill.style.background = Rgb{24, 28, 38};
-                pill.style.opacity = 180;
+                pill.style.opacity = 185;
                 pill.style.borderColor = Rgb{255, 255, 255};
                 pill.style.borderAlpha = 28;
                 pill.style.borderWidth = 1;
-                pill.style.text.color = Rgb{188, 196, 214};
+                pill.style.text.color = Rgb{196, 204, 220};
             }
             seasonBar.children.push_back(std::move(pill));
         }
@@ -1068,7 +1100,7 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
             }
         }
     } else {
-        const int visibleSpan = 4; // keep focused card completely on screen (not peeking)
+        const int visibleSpan = kEpisodeVisibleSlots;
         episodeOffset_ = std::clamp(episodeOffset_,
                                     std::max(0, epFocusIdx - visibleSpan + 1),
                                     epFocusIdx);
@@ -1103,7 +1135,7 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
     addSpacer(root_, "detail-gap-shelf", 16);
 
     // --- Horizontal 16:9 Episode Card Shelf ---
-    const int shelfHeight = kEpisodeCardHeight + 10 + 28 + 4 + 24; // 282 px
+    const int shelfHeight = kEpisodeCardHeight + 10 + 28 + 4 + 24;
     if (epCount > 0) {
         Element shelf;
         shelf.id = "detail-episodes-shelf";
@@ -1475,6 +1507,7 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             }
             if (!focus_.move(root_, graph_, direction)) return {};
             animator_.retarget(focus_.focusedId(), now);
+            if (!model_.isSeriesView) updateVersionLabels(root_, focus_.focusedId());
             if (!model_.isSeriesView &&
                 focus_.focusedId().rfind(VersionPicker::kRowPrefix, 0) == 0) {
                 const int count = int(picker_.rows().size());
@@ -1493,7 +1526,7 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                     }
                     return r;
                 }();
-                const int visible = std::max(1, std::min(5, room / kVersionRowPitch));
+                const int visible = std::max(1, std::min({5, count, room / kVersionRowPitch}));
                 if (idx >= 0 && (idx < versionStart_ || idx >= versionStart_ + visible)) {
                     build(focus_.focusedId(), true, now);
                     animator_.retarget(focus_.focusedId(), now);

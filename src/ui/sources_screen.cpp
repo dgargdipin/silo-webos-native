@@ -110,6 +110,7 @@ void SourcesScreen::build(int focusRow) {
 
     root_ = Element{};
     root_.id = "sources-root";
+    root_.style.decoration = Decoration::Hero;
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{88, reserveTopBar_ ? 0 : 88, 88, 0};
     root_.style.gap = 24;
@@ -130,7 +131,13 @@ void SourcesScreen::build(int focusRow) {
     list.id = "sources-list";
     list.style.flow = Flow::Column;
     list.style.gap = kRowGap;
-    list.style.height = AxisSize{kListHeight}; // rows scroll under a fixed window
+    list.style.width = AxisSize{1120};
+    list.style.background = Rgb{28, 29, 33};
+    list.style.decoration = Decoration::Glass;
+    list.style.radius = 36;
+    list.style.opacity = 180;
+    list.style.padding = Insets{12, 10, 12, 10};
+    list.style.height = AxisSize{kListHeight + 20}; // rows scroll under a fixed window
 
     graph_ = FocusGraph{};
     {
@@ -143,7 +150,7 @@ void SourcesScreen::build(int focusRow) {
         add.style.icon = IconKind::Plus;
         add.style.iconSize = 22;
         add.style.background = Rgb{30, 36, 50};
-        add.style.opacity = 230;
+        add.style.opacity = 0;
         add.style.height = AxisSize{kRowHeight};
         add.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         list.children.push_back(std::move(add));
@@ -156,12 +163,19 @@ void SourcesScreen::build(int focusRow) {
         row.type = ElementType::Button;
         row.id = id;
         row.text = sourceLabel(sources[i]);
+        const auto& source = sources[i];
+        const auto title = media::displayTitle(source.uri);
+        if (!title.empty() && title.find_first_of("?#") == std::string::npos &&
+            title.find("://") == std::string::npos) {
+            row.displayText = title;
+            if (!source.available) row.displayText += "  ·  Unavailable";
+        }
         row.focusable = true;
         row.style.radius = 16;
         row.style.icon = IconKind::Film;
         row.style.iconSize = 20;
         row.style.background = sources[i].available ? Rgb{24, 27, 36} : theme::kRefusedRow;
-        row.style.opacity = 225;
+        row.style.opacity = sources[i].available ? 0 : 140;
         row.style.height = AxisSize{kRowHeight};
         row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
         list.children.push_back(std::move(row));
@@ -194,7 +208,11 @@ void SourcesScreen::build(int focusRow) {
               status_.empty() && !sources.empty()
                   ? "Hold OK on any source to remove"
                   : status_,
-              32, TextRole::Body);
+              22, TextRole::Caption, false, 1, 32);
+    if (status_.find("avformat_open_input") != std::string::npos ||
+        status_.find("range-avio") != std::string::npos) {
+        statusLabel.displayText = "Could not open source — check that the file or server is reachable";
+    }
     statusLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(statusLabel));
     solveLayout(root_, LayoutConstraints{1920, 1080});

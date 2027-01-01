@@ -389,3 +389,13 @@ TEST_CASE("TrackMenu: the Subtitles options row reports the settings action") {
     audioMenu.open();
     CHECK_FALSE(hasRow(audioMenu, 1));
 }
+
+TEST_CASE("Living room: track labels translate probe tokens without changing stream selection") {
+    ui::TrackMenu menu;
+    menu.update(subtitleModel({audio(13, "eng", "hdmv_pgs_subtitle"), audio(25, "hin", "subrip")}, 0));
+    menu.open();
+    CHECK(row(menu, 1).label().find("English · PGS") != std::string::npos);
+    CHECK(row(menu, 2).label() == "Hindi · SRT");
+    menu.handleKey(ui::RemoteKey::Down, frameAt(20));
+    CHECK(menu.handleKey(ui::RemoteKey::Enter, frameAt(40)).streamIndex == 25);
+}

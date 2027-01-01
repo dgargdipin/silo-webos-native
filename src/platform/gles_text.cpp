@@ -21,18 +21,18 @@ unsigned buildShader(GLenum type, const char* src) {
     return shader;
 }
 
-// 7 floats per vertex: position, atlas texcoord, colour.
-constexpr int kFloatsPerVertex = 7;
+// 8 floats per vertex: position, atlas texcoord, colour.
+constexpr int kFloatsPerVertex = 8;
 constexpr int kFloatsPerStride = kFloatsPerVertex * (int)sizeof(float);
 
 constexpr const char* kVert =
-    "attribute vec2 pos; attribute vec2 uv; attribute vec3 color;\n"
-    "varying vec2 vUv; varying vec3 vColor;\n"
+    "attribute vec2 pos; attribute vec2 uv; attribute vec4 color;\n"
+    "varying vec2 vUv; varying vec4 vColor;\n"
     "void main(){ vUv = uv; vColor = color; gl_Position = vec4(pos, 0.0, 1.0); }\n";
 constexpr const char* kFrag =
     "precision mediump float; uniform sampler2D atlas;\n"
-    "varying vec2 vUv; varying vec3 vColor;\n"
-    "void main(){ gl_FragColor = vec4(vColor, texture2D(atlas, vUv).a); }\n";
+    "varying vec2 vUv; varying vec4 vColor;\n"
+    "void main(){ gl_FragColor = vec4(vColor.rgb, vColor.a * texture2D(atlas, vUv).a); }\n";
 
 } // namespace
 
@@ -98,7 +98,7 @@ void GlesTextPainter::flush() {
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, kFloatsPerStride, vertices_.data());
     glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, kFloatsPerStride,
                           reinterpret_cast<const void*>(vertices_.data() + 2));
-    glVertexAttribPointer(2, 3, GL_FLOAT, GL_FALSE, kFloatsPerStride,
+    glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, kFloatsPerStride,
                           reinterpret_cast<const void*>(vertices_.data() + 4));
     glDrawArrays(GL_TRIANGLES, 0, (GLsizei)(vertices_.size() / kFloatsPerVertex));
     vertices_.clear();
@@ -146,7 +146,7 @@ void GlesTextPainter::draw(int width, int height, std::span<const ui::GlyphQuad>
         const float g = quad.color.g / 255.0f;
         const float b = quad.color.b / 255.0f;
         const auto push = [&](float x, float y, float u, float v) {
-            vertices_.insert(vertices_.end(), {x, y, u, v, r, g, b});
+            vertices_.insert(vertices_.end(), {x, y, u, v, r, g, b, quad.alpha / 255.0f});
         };
         push(x0, yTop, u0, v0);
         push(x1, yTop, u1, v0);

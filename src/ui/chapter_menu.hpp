@@ -27,7 +27,7 @@ public:
     static constexpr int kVisibleRows = 8;
     // Row prefix marking the chapter the observed position is in. The bitmap
     // font is ASCII only, so the mark is text and not a glyph.
-    static constexpr std::string_view kCurrentMarker = "* ";
+    static constexpr std::string_view kCurrentMarker = "✓ ";
 
     // chapters: the navigation built for the current attempt. currentIndex:
     // the chapter the observed position is in (-1 when the position is before

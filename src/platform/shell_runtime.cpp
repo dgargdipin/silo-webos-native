@@ -1137,6 +1137,13 @@ void ShellRuntime::ensureChrome() const {
     const ui::Element& base =
         route_ == "sources" ? sourcesScreen_->root() : homeScreen_->root();
     chromeRoot_ = base;
+    if (topBarFocused_) {
+        const auto* status = ui::findElement(chromeRoot_, "home-marquee-synopsis");
+        if (status && status->text == "Loading…") {
+            if (auto* add = ui::findElement(chromeRoot_, ui::HomeScreen::kAddCardId))
+                add->style.visible = false;
+        }
+    }
     if (ui::Element* slot = ui::findElement(chromeRoot_, ui::kTopBarSlotId)) {
         slot->children.clear();
         slot->children.push_back(ui::buildTopBar(topBarState()));
@@ -4007,6 +4014,7 @@ ui::PoseSource ShellRuntime::poseFor(ui::FrameTime now) const {
                     return ui::FocusPose{ui::theme::kFocusScale, 4.0f, 4.0f};
                 return ui::FocusPose{};
             }
+            if (topBarFocused_) return ui::FocusPose{};
             if (isShelfRootRoute()) return homeScreen_->pose(id, now);
             return sourcesScreen_->pose(id, now);
         };
@@ -4075,6 +4083,7 @@ void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSourc
     hashStr(h, e.id);
     if (!e.visible) return;
     hashStr(h, e.text);
+    hashStr(h, e.displayText);
     hashMix(h, std::uint64_t(std::uint32_t(e.rect.x)) | (std::uint64_t(std::uint32_t(e.rect.y)) << 32));
     hashMix(h, std::uint64_t(std::uint32_t(e.rect.w)) | (std::uint64_t(std::uint32_t(e.rect.h)) << 32));
     hashMix(h, std::uint64_t(std::uint32_t(e.clip.x)) | (std::uint64_t(std::uint32_t(e.clip.y)) << 32));
@@ -4120,6 +4129,192 @@ void hashElementTree(std::uint64_t& h, const ui::Element& e, const ui::PoseSourc
 
 } // namespace
 
+void ShellRuntime::SceneTransition::apply(RouteFrame& frame, std::string_view next,
+                                          ui::FrameTime now, bool overlay, bool changed) {
+    if (ui::theme::reducedMotion() || ui::theme::highContrast()) {
+        active = false;
+        previous = {};
+        scene.clear();
+        return;
+    }
+    if (scene != next) {
+        active = !scene.empty();
+        scene = next;
+        start = now;
+    }
+    const float t = std::clamp(std::chrono::duration<float, std::milli>(now - start).count()
+                                   / 200.0f, 0.0f, 1.0f);
+    if (!active || t >= 1.0f) {
+        if (active || changed) previous = frame;
+        active = false;
+        return;
+    }
+
+    // Keep the hero on its own 340 ms GPU fade. Fade the chrome, including
+    // atlas text and icon ink, together. Common transport controls stay still.
+    const float u = 1.0f - t;
+    const float incoming = 1.0f - u * u * u;
+    const int lift = static_cast<int>(std::lround(16 * (1 - incoming)));
+    auto fade = [](ui::PaintRect& r, float opacity, int dy) {
+        r.rect.y += dy;
+        r.alpha *= opacity;
+        r.alpha2 *= opacity;
+        r.borderAlpha *= opacity;
+        r.shadowAlpha *= opacity;
+        r.iconAlpha *= opacity;
+    };
+    auto fadeText = [](ui::GlyphQuad& g, float opacity, int dy) {
+        g.dest.y += dy;
+        g.clip.y += dy;
+        g.alpha *= opacity;
+    };
+    const bool menu = overlay && !previous.rectangles.empty() && !frame.rectangles.empty();
+    const bool shelves = next.starts_with("home-") && !previous.rectangles.empty() &&
+        std::any_of(previous.rectangles.begin(), previous.rectangles.end(), [](const auto& r) {
+            return r.decoration == ui::Decoration::Cover && r.rect.y >= 550;
+        });
+    const auto fixed = [menu, shelves](const ui::Rect& r) {
+        return (menu && (r.y >= 876 || r.x < 1100)) || (shelves && r.y < 130);
+    };
+    for (std::size_t i = overlay ? 0 : 1; i < frame.rectangles.size(); ++i) {
+        auto& r = frame.rectangles[i];
+        if (r.decoration != ui::Decoration::Hero && !fixed(r.rect))
+            fade(r, incoming, lift);
+    }
+    for (auto& g : frame.glyphs)
+        if (!fixed(g.dest)) fadeText(g, incoming, lift);
+    for (std::size_t i = overlay ? 0 : 1; i < previous.rectangles.size(); ++i) {
+        auto r = previous.rectangles[i];
+        if (r.decoration == ui::Decoration::Hero || fixed(r.rect)) continue;
+        fade(r, 1 - incoming, lift - 16);
+        frame.rectangles.push_back(std::move(r));
+    }
+    for (auto g : previous.glyphs) {
+        if (fixed(g.dest)) continue;
+        fadeText(g, 1 - incoming, lift - 16);
+        frame.glyphs.push_back(g);
+    }
+}
+
+namespace {
+
+// The shelf's tree, glyph positions and artwork do not change as focus
+// settles. Transform a copy of the cached draw commands instead of shaping
+// every label and re-requesting every image on every animation frame.
+void poseShelf(ShellRuntime::RouteFrame& frame, const ui::Element& rows,
+               const ui::PoseSource& pose, std::string_view focus) {
+    if (rows.children.empty() || rows.children.front().children.empty()) return;
+    const auto& rail = rows.children.front();
+    const auto& strip = rail.children.back();
+    const int dx = std::lround(pose(strip.id).offsetX);
+    const int dy = std::lround(pose(rows.id).offsetY);
+    const auto shift = [&](ui::Rect& box) {
+        if (box.y < rail.rect.y) return;
+        if (box.y >= strip.rect.y && box.y < rail.rect.y + rail.rect.h) box.x += dx;
+        box.y += dy;
+    };
+    struct TileTransform {
+        ui::Rect src;
+        float scale = 1.0f;
+        int liftPx = 0;
+    };
+    std::vector<TileTransform> tileTransforms;
+    tileTransforms.reserve(strip.children.size());
+    for (auto& r : frame.rectangles) {
+        if (r.decoration == ui::Decoration::Cover && r.rect.y == strip.rect.y) {
+            bool matched = false;
+            for (const auto& column : strip.children) {
+                if (column.children.empty() || column.rect.x != r.rect.x) continue;
+                const auto& tile = column.children.front();
+                auto p = pose(tile.id);
+                if (tile.id == focus && p.scale == 1.0f && p.liftPx == 0) {
+                    // Initial landing and focus restoration have no in-flight spring.
+                    p.scale = ui::theme::kFocusScale;
+                    p.liftPx = 5;
+                }
+                const float amount =
+                    std::clamp((p.scale - 1) / (ui::theme::kFocusScale - 1), 0.f, 1.f);
+                const ui::Rect src = r.rect;
+                const int lift = std::lround(p.liftPx);
+                if (p.scale != 1.0f || lift != 0)
+                    tileTransforms.push_back(TileTransform{src, p.scale, lift});
+                const int w = std::lround(src.w * p.scale);
+                const int h = std::lround(src.h * p.scale);
+                r.rect.x = src.x + dx + (src.w - w) / 2;
+                r.rect.y = src.y + dy + (src.h - h) / 2 - lift;
+                r.rect.w = w;
+                r.fullHeight = r.rect.h = h;
+                r.focusAmount = amount;
+                r.shadowSize = 30 * amount;
+                r.shadowAlpha = std::lround(205 * amount);
+                r.shadowOffsetY = 15 * amount;
+                matched = true;
+                break;
+            }
+            if (matched) continue;
+        }
+        // Keep badges and Continue Watching progress pills locked inside their
+        // parent tile as it scales and lifts at 60 fps.
+        bool insideTile = false;
+        for (const auto& tt : tileTransforms) {
+            if (r.rect.x >= tt.src.x && r.rect.y >= tt.src.y &&
+                r.rect.x + r.rect.w <= tt.src.x + tt.src.w &&
+                r.rect.y + r.rect.h <= tt.src.y + tt.src.h) {
+                const float cx = tt.src.x + tt.src.w * 0.5f;
+                const float cy = tt.src.y + tt.src.h * 0.5f;
+                const int nx = std::lround(cx + (r.rect.x - cx) * tt.scale) + dx;
+                const int ny = std::lround(cy + (r.rect.y - cy) * tt.scale) + dy - tt.liftPx;
+                const int nw = std::max(1, static_cast<int>(std::lround(r.rect.w * tt.scale)));
+                const int nh = std::max(1, static_cast<int>(std::lround(r.rect.h * tt.scale)));
+                r.rect = ui::Rect{nx, ny, nw, nh};
+                insideTile = true;
+                break;
+            }
+        }
+        if (!insideTile) shift(r.rect);
+    }
+    if (!dx && !dy && tileTransforms.empty()) return;
+    for (auto& g : frame.glyphs) {
+        bool insideTile = false;
+        for (const auto& tt : tileTransforms) {
+            if (g.dest.x >= tt.src.x && g.dest.y >= tt.src.y &&
+                g.dest.x + g.dest.w <= tt.src.x + tt.src.w &&
+                g.dest.y + g.dest.h <= tt.src.y + tt.src.h) {
+                const float cx = tt.src.x + tt.src.w * 0.5f;
+                const float cy = tt.src.y + tt.src.h * 0.5f;
+                const int gx = std::lround(cx + (g.dest.x - cx) * tt.scale) + dx;
+                const int gy = std::lround(cy + (g.dest.y - cy) * tt.scale) + dy - tt.liftPx;
+                const int ox = gx - g.dest.x;
+                const int oy = gy - g.dest.y;
+                g.dest.x += ox;
+                g.dest.y += oy;
+                g.clip.x += ox;
+                g.clip.y += oy;
+                insideTile = true;
+                break;
+            }
+        }
+        if (!insideTile) {
+            shift(g.dest);
+            shift(g.clip);
+        }
+    }
+}
+
+void loadingIndicator(ShellRuntime::RouteFrame& frame, ui::FrameTime now, int x, int y) {
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    for (int i = 0; i < 3; ++i) {
+        const double wave = ui::theme::reducedMotion() ? 1 :
+            (1 + std::cos((ms % 1200) * 0.005236 - i * 0.9)) * 0.5;
+        ui::PaintRect dot{{x + i * 17, y, 9, 9}, ui::theme::textPrimary()};
+        dot.radius = 5;
+        dot.alpha = static_cast<uint8_t>(85 + wave * 165);
+        frame.rectangles.push_back(dot);
+    }
+}
+
+} // namespace
+
 ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb clear) {
     crash::setContext(route_.c_str(), focusedId().c_str());
     const ui::PoseSource pose = poseFor(now);
@@ -4136,29 +4331,37 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     hashMix(hash, (ui::theme::largeText() ? 1ULL : 0ULL) |
                       (ui::theme::highContrast() ? 2ULL : 0ULL) |
                       (ui::theme::reducedMotion() ? 4ULL : 0ULL));
-    hashElementTree(hash, tree, pose);
-
-    uint8_t routeVeilAlpha = 0;
-    if (routeTransitionActive_ && !ui::theme::reducedMotion()) {
-        constexpr float kRouteFadeMs = 180.0f;
-        const float elapsed =
-            std::chrono::duration<float, std::milli>(now - routeTransitionStart_).count();
-        if (elapsed >= 0.0f && elapsed < kRouteFadeMs) {
-            const float u = 1.0f - std::clamp(elapsed / kRouteFadeMs, 0.0f, 1.0f);
-            routeVeilAlpha = static_cast<uint8_t>(std::lround(145.0f * u * u));
-        } else {
-            routeTransitionActive_ = false;
+    const auto* rows = tree.id == "home-root" ? ui::findElement(tree, "home-rows") : nullptr;
+    const bool shelf = rows && !rows->children.empty() && !rows->children.front().children.empty();
+    const bool transform = shelf && !topBarFocused_ && textEngine_ &&
+                           !ui::theme::reducedMotion() && !ui::theme::highContrast();
+    static const ui::PoseSource neutral = [](std::string_view) { return ui::FocusPose{}; };
+    const auto& layoutPose = transform ? neutral : pose;
+    hashElementTree(hash, tree, layoutPose);
+    const auto finish = [&](RouteFrame& result, bool changed) {
+        if (!textEngine_) return;
+        // Sample inside the first millisecond of a retarget so the neutral
+        // start of a spring is distinct from an unanimated landing.
+        if (transform) poseShelf(result, *rows, poseFor(now + std::chrono::milliseconds(1)), focus);
+        const auto& scene = shelf ? rows->children.front().id : tree.id;
+        routeTransition_.apply(result, scene, now, false, changed);
+        if (rows) {
+            if (const auto* label = ui::findElement(tree, "home-marquee-synopsis");
+                label && label->text == "Loading…") {
+                loadingIndicator(result, now, label->rect.x + ui::theme::typeScale(98),
+                                 label->rect.y + label->rect.h / 2 - 4);
+            }
+            if (const auto* status = ui::findElement(tree, "home-status");
+                status && (status->text.starts_with("Resuming") || status->text.starts_with("Resolving")))
+                loadingIndicator(result, now, status->rect.x + ui::theme::typeScale(158),
+                                 status->rect.y + status->rect.h / 2 - 4);
         }
-    } else {
-        routeTransitionActive_ = false;
-    }
-
-    hashMix(hash, routeVeilAlpha);
-
-    if (hasCachedPaintFrame_ && hash == cachedPaintHash_ && cachedPaintAge_ < 30 &&
-        routeVeilAlpha == 0) {
+    };
+    if (hasCachedPaintFrame_ && hash == cachedPaintHash_ && cachedPaintAge_ < 180) {
         ++cachedPaintAge_;
-        return cachedPaintFrame_;
+        auto result = cachedPaintFrame_;
+        finish(result, false);
+        return result;
     }
 
     RouteFrame frame;
@@ -4171,7 +4374,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     context.engine = textEngine_;
     context.text = ui::theme::textPrimary();
     context.background = clear;
-    context.pose = &pose;
+    context.pose = &layoutPose;
     artwork_.beginFrame();
     context.artwork = [this](std::string_view path, bool hero) {
         return artwork_.lookup(path, hero);
@@ -4182,13 +4385,6 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     artwork_.endFrame();
     frame.rectangles.insert(frame.rectangles.end(), painted.rectangles.begin(),
                             painted.rectangles.end());
-    if (routeVeilAlpha > 0) {
-        ui::PaintRect veil;
-        veil.rect = {0, 0, ui::theme::kCanvasWidth, ui::theme::kCanvasHeight};
-        veil.color = clear;
-        veil.alpha = routeVeilAlpha;
-        frame.rectangles.push_back(std::move(veil));
-    }
     frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
     frame.textOk = painter_.textOk();
     frame.textError = painter_.textError();
@@ -4196,6 +4392,7 @@ ShellRuntime::RouteFrame ShellRuntime::paintFrame(ui::FrameTime now, ui::Rgb cle
     cachedPaintHash_ = hash;
     cachedPaintAge_ = 0;
     hasCachedPaintFrame_ = true;
+    finish(frame, true);
     return frame;
 }
 void ShellRuntime::reportEtherWatched(const std::string& contentId) {
@@ -4547,10 +4744,6 @@ void ShellRuntime::enterRoute(std::string route) {
             topBarFocused_ ? topBarFocusId_ : std::string(ui::kTopBarHomeId);
     }
     route_ = std::move(route);
-    if (!ui::theme::reducedMotion()) {
-        routeTransitionStart_ = std::chrono::steady_clock::now();
-        routeTransitionActive_ = true;
-    }
     if (route_ == "home" &&
         (homeStatus_.rfind("Resuming", 0) == 0 || homeStatus_.rfind("Resolving", 0) == 0)) {
         homeStatus_.clear();

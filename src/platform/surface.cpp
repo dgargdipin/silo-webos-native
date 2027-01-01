@@ -1237,7 +1237,18 @@ bool Surface::renderFrame(std::span<const ui::PaintRect> paint,
     frameSource_ = FrameSource::Shell;
     lastPaint_.assign(paint.begin(), paint.end());
     lastGlyphs_.assign(glyphs.begin(), glyphs.end());
-    glClearColor(kClearR / 255.0f, kClearG / 255.0f, kClearB / 255.0f, 0.0f);
+    // Use the tile clear for a plain, opaque canvas. Playback still uses
+    // its own transparent surface and the retained redraw list is unchanged.
+    if (!paint.empty() && paint.front().rect == ui::Rect{0, 0, width_, height_} &&
+        paint.front().alpha == 255 && paint.front().decoration == ui::Decoration::Plain &&
+        paint.front().radius == 0 && paint.front().gradient == ui::GradientDir::None &&
+        paint.front().icon == ui::IconKind::None && !paint.front().borderAlpha) {
+        const auto color = paint.front().color;
+        glClearColor(color.r / 255.f, color.g / 255.f, color.b / 255.f, 1.f);
+        paint = paint.subspan(1);
+    } else {
+        glClearColor(kClearR / 255.f, kClearG / 255.f, kClearB / 255.f, 0.f);
+    }
     glClear(GL_COLOR_BUFFER_BIT);
     GlesShellPainter* painter = shellPainter();
     const bool ok = painter->init();

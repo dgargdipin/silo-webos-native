@@ -68,8 +68,8 @@ const char* const kOpening = "Opening ";
 // layer today; if a forced subtitle occupies this band, it is the one place
 // the default could overlap.
 constexpr int kNoticeWidth = 1200;
-constexpr int kNoticeHeight = 104;
-constexpr int kNoticeTop = 48;
+constexpr int kNoticeHeight = 78;
+constexpr int kNoticeTop = 126;
 constexpr int kNoticePadding = 16;
 constexpr int kNoticeGap = 4;
 constexpr int kNoticeActionHeight = 32;
@@ -1599,7 +1599,7 @@ void Application::rebuildNoticeElement() {
     reason.focusable = false;
     reason.style.height = ui::AxisSize{28};
     reason.style.text = ui::theme::roleStyle(ui::TextRole::Caption, 20);
-    reason.style.text.color = ui::theme::textMuted();
+    reason.style.text.hidden = true; // diagnostic code stays in the debug projection
     panel.children.push_back(std::move(reason));
     if (!notice.recoveryActions.empty()) {
         // Passive labels, like the notice itself: the actions name what the
@@ -1724,6 +1724,13 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     frame.glyphs.assign(painted.glyphs.begin(), painted.glyphs.end());
     frame.textOk = painter_.textOk();
     frame.textError = painter_.textError();
+    if (textEngine_ && hud_ && !recoverySheet_ && !resumePrompt_ && !showUpNext) {
+        const auto layer = hud_->hasTopLayer() ? hud_->topLayerName()
+                                               : hud_->visible() ? "transport" : "hidden";
+        overlayTransition_.apply(frame, layer, now, true);
+    } else {
+        overlayTransition_ = {};
+    }
     return frame;
 }
 

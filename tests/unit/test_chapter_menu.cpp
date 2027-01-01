@@ -365,3 +365,13 @@ TEST_CASE("ChapterMenu: a marker update moves neither focus nor the window") {
         if (marked(row(menu, i))) ++marks;
     CHECK(marks == 1);
 }
+
+TEST_CASE("Living room: chapter window clears both transport and title at 1080p") {
+    ui::ChapterMenu menu(numberedChapters(40), 17);
+    const auto* panel = ui::findElement(menu.root(), "chapter-menu-panel");
+    REQUIRE(panel);
+    CHECK(panel->rect.x >= 1200);
+    CHECK(panel->rect.x + panel->rect.w <= 1832);
+    CHECK(panel->rect.y + panel->rect.h <= 862);
+    CHECK(row(menu, 17).visible);
+}

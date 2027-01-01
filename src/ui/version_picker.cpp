@@ -14,15 +14,23 @@ Element VersionPicker::rowElement(int index) const {
     Element e;
     e.id = rowIdFor(row.id);
     e.text = row.label;
+    // Keep individual release names for disambiguation inside a group.
+    // The group itself needs only the quality, option count and action.
+    if (row.available) {
+        const auto best = row.label.find("\nBest: ");
+        if (best != std::string::npos) e.displayText = row.label.substr(0, best);
+        if (row.label.starts_with("Auto · ")) e.displayText = "Automatic  ·  Best available quality";
+        if (row.label.starts_with("Find all versions · ")) e.displayText = "Browse all versions";
+    }
     e.style.height = AxisSize{kRowHeight};
     e.style.radius = 16;
     e.style.decoration = Decoration::Glass;
     e.style.focusStyle = FocusStyle::LuminousGlass;
-    e.style.opacity = row.available ? 198 : 175;
+    e.style.opacity = row.available ? 0 : 175;
     e.style.borderColor = Rgb{255, 255, 255};
     e.style.borderAlpha = row.available ? 30 : 18;
     e.style.borderWidth = 1;
-    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 19, true, 3);
+    e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 21, true, 2);
     if (row.available) {
         e.type = ElementType::Button;
         e.focusable = true;

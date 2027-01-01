@@ -82,6 +82,10 @@ void main() {
 constexpr const char* kFrag = R"(
 precision mediump float;
 uniform sampler2D uCover;
+uniform sampler2D uFrost;
+uniform sampler2D uPrior;
+// Inverse viewport, fade fraction, artwork presence.
+uniform vec4 uGlass;
 varying vec4 vColor;
 varying vec4 vColor2;
 varying vec4 vBox;
@@ -130,31 +134,56 @@ void main() {
         if (vShape.z > 0.5) {
             rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
         } else {
-            vec2 d = (p - vec2(0.76, 0.34)) * vec2(1.45, 1.05);
-            float glow = max(0.0, 1.0 - 1.25 * length(d));
-            float glow2 = max(0.0, 1.0 - 1.6 * length((p - vec2(0.48, 0.16)) * vec2(1.2, 1.4)));
-            rgb = baseBg + vColor.rgb * (0.28 + 0.65 * glow * glow) +
-                  vec3(0.14, 0.18, 0.28) * glow2 * 0.45;
+            // Diffuse ambient illumination for screens without artwork.
+            vec2 a = (p - vec2(0.72, 0.26)) * vec2(1.7, 1.4);
+            vec2 b = (p - vec2(0.34, 0.58)) * vec2(1.8, 1.6);
+            vec2 c = (p - vec2(0.96, 0.64)) * vec2(2.4, 1.8);
+            rgb = baseBg + vec3(0.12,0.22,0.31) * pow(max(0.0,1.0-dot(a,a)),3.0)
+                         + vec3(0.16,0.09,0.18) * pow(max(0.0,1.0-dot(b,b)),3.0)
+                         + vec3(0.06,0.07,0.16) * pow(max(0.0,1.0-dot(c,c)),3.0);
+            gl_FragColor = vec4(rgb,vColor.a);
+            return;
         }
         // Silky OLED vignette: generous dark text stage on left/bottom, lush artwork upper-right.
-        float sx = smoothstep(0.22, 0.70, p.x);
-        float leftKeep = mix(0.02, 1.0, sx * sx * (3.0 - 2.0 * sx));
-        float sy = 1.0 - smoothstep(0.44, 0.96, p.y);
+        float sx = smoothstep(0.30, 0.69, p.x);
+        float leftKeep = mix(0.06, 1.0, sx * sx * (3.0 - 2.0 * sx));
+        float sy = 1.0 - smoothstep(0.39, 1.0, p.y);
         float botKeep = mix(0.0, 1.0, sy * sy * (3.0 - 2.0 * sy));
-        float topKeep = mix(0.32, 1.0, smoothstep(0.0, 0.24, p.y));
+        float topKeep = mix(0.63, 1.0, smoothstep(0.0, 0.25, p.y));
         rgb = mix(baseBg, rgb, leftKeep * botKeep * topKeep);
         alpha = vColor.a;
     } else if (mode > 2.5) {
-        // Mode 3: Apple TV Liquid Glass surface (top specular sheen + directional rim)
-        if (vShape.z > 0.5) {
-            float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);
-            vec4 g = mix(vColor, vColor2, t);
-            rgb = g.rgb;
-            alpha = g.a;
+        // A thin refractive edge, soft transmitted colour and a neutral veil.
+        float d = sdRoundBox((p - 0.5) * size, 0.5 * size, vShape.x);
+        vec2 uv = gl_FragCoord.xy * uGlass.xy;
+        uv.y = 1.0 - uv.y;
+        uv += (0.5-p) * vec2(0.04,0.065) * smoothstep(-12.0,0.0,d);
+        vec3 light = texture2D(uFrost, uv).rgb;
+        if (uGlass.z < 0.995) light = mix(texture2D(uPrior,uv).rgb,light,uGlass.z);
+        light *= max(0.0,uGlass.w) * (0.15 + 0.85*smoothstep(0.08,0.68,uv.x));
+        float active = step(0.5, vShape.w);
+        float white = step(0.9, vColor.g);
+        // Keep clear control tints separate from larger, light-absorbing panels.
+        vec3 frost = vec3(0.123,0.128,0.142) + 0.34 * light;
+        rgb = mix(frost, vColor.rgb, white);
+        if (vColor.r > vColor.g + 0.1) rgb += vec3(0.18,0.0,0.01);
+        // Ambient backdrops are already diffuse, so let their colour pass
+        // through a lighter film. Video is a separate composited plane.
+        if (uGlass.w < -0.5) {
+            alpha *= mix(0.83,1.0,white);
+        } else if (uGlass.w < 0.5 && white < 0.5) {
+            rgb += vec3(0.14,0.15,0.17);
+            alpha *= 0.34;
         }
-        float sheen = 1.0 - smoothstep(0.0, 0.52, p.y);
-        rgb += vec3(0.09, 0.095, 0.115) * sheen * sheen;
-        rgb *= mix(1.03, 0.88, p.y);
+        if (active > 0.5) {
+            rgb = vec3(0.91,0.94,1.0);
+            alpha = vColor.a * (0.26 + 0.055*abs(p.x+p.y-1.0));
+        }
+        // Opposed highlights taper around the curved contour only.
+        float glint = pow(abs(p.x+p.y-1.0), 3.0);
+        float edge = smoothstep(-1.85,-0.35,d) * (0.10+0.58*glint+0.14*active);
+        rgb = mix(rgb, vec3(1.0), edge);
+        alpha = min(1.0, alpha*(1.0+edge*2.6));
     } else {
         // Mode 2: Cover artwork with gentle unfocused calm + Apple TV focus sheen
         float focusAmt = clamp(vShape.w, 0.0, 1.0);
@@ -169,13 +198,13 @@ void main() {
         // Subtle 12% ambient dim at rest so the focused card naturally commands attention.
         rgb *= mix(0.88, 1.03, focusAmt);
         // Bottom gradient scrim for crisp Continue Watching progress bar readability.
-        rgb *= (1.0 - 0.56 * smoothstep(0.56, 1.0, p.y));
+        rgb *= (1.0 - 0.32 * smoothstep(0.68, 1.0, p.y));
         float tl = (1.0 - smoothstep(0.0, 0.48, p.x)) * (1.0 - smoothstep(0.0, 0.34, p.y));
         rgb *= (1.0 - 0.22 * tl);
         // Subtle Apple TV top-edge specular sheen on focus.
         float topSheen = 1.0 - smoothstep(0.0, 0.18, p.y);
         rgb += vec3(0.07, 0.075, 0.09) * topSheen * (0.45 + 0.95 * focusAmt);
-        alpha = 1.0;
+        alpha = vColor.a;
     }
 
     if (vShape.x > 0.0 || vShape.w > 0.0 || vBorder.a > 0.001) {
@@ -189,9 +218,9 @@ void main() {
             float rimLight = mix(1.0, 0.52, p.y);
             rgb = mix(rgb, vec3(0.95, 0.97, 1.0), ring * focusAmt * 0.88 * rimLight);
         }
-        if (vBorder.a > 0.001 && vBorderW > 0.0) {
+        if (mode < 2.5 && vBorder.a > 0.001 && vBorderW > 0.0) {
             float band = smoothstep(-vBorderW - 0.6, -vBorderW + 0.4, dist);
-            float rimGain = mode > 2.5 ? mix(1.45, 0.55, p.y) : 1.0;
+            float rimGain = 1.0;
             rgb = mix(rgb, vBorder.rgb, band * min(1.0, vBorder.a * rimGain));
         }
     }
@@ -314,6 +343,42 @@ void main() {
 }
 )";
 
+// A small low-pass copy per artwork change keeps glass independent of framebuffer
+// readback. The GPU interpolates the two copies with the backdrop's fade.
+std::shared_ptr<const ui::Image> frostMap(const ui::Image* art) {
+    constexpr int w = 48, h = 27;
+    auto image = std::make_shared<ui::Image>();
+    image->width = w;
+    image->height = h;
+    image->rgb.resize(w * h * 3);
+    if (!art || art->width <= 0 || art->height <= 0 ||
+        art->rgb.size() != size_t(art->width) * art->height * 3) return image;
+    std::array<int, w * h * 3> samples{};
+    for (int y = 0; y < 4*h; ++y) {
+        const int iy = (2*y+1) * art->height / (8*h);
+        for (int x = 0; x < 4*w; ++x) {
+            const int ix = (2*x+1) * art->width / (8*w);
+            for (int c = 0; c < 3; ++c)
+                samples[3*(y/4*w+x/4)+c] += art->rgb[3*(iy*art->width+ix)+c];
+        }
+    }
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                int sum = 0;
+                for (int j = -1; j <= 1; ++j) {
+                    const int row = std::clamp(y+j, 0, h-1)*w;
+                    for (int i = -1; i <= 1; ++i)
+                        sum += samples[3*(row+std::clamp(x+i, 0, w-1))+c] *
+                               (i == 0 ? 2 : 1) * (j == 0 ? 2 : 1);
+                }
+                image->rgb[3*(y*w+x)+c] = static_cast<uint8_t>(sum / 256);
+            }
+        }
+    }
+    return image;
+}
+
 } // namespace
 
 GlesShellPainter::~GlesShellPainter() {
@@ -331,6 +396,10 @@ bool GlesShellPainter::init() {
         });
         if (!program_) return false;
         coverUniform_ = glGetUniformLocation(program_, "uCover");
+        glUseProgram(program_);
+        glUniform1i(glGetUniformLocation(program_, "uFrost"), 1);
+        glUniform1i(glGetUniformLocation(program_, "uPrior"), 2);
+        glassUniform_ = glGetUniformLocation(program_, "uGlass");
     }
     if (!iconProgram_) {
         iconProgram_ = linkProgram(kIconVert, kIconFrag, {
@@ -383,6 +452,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
 
     glUseProgram(program_);
     glActiveTexture(GL_TEXTURE0);
+    glUniform4f(glassUniform_, 1.f/width, 1.f/height, 1.f, -1.f);
     if (coverUniform_ >= 0) glUniform1i(coverUniform_, 0);
     for (int i = 0; i < 7; ++i) glEnableVertexAttribArray(i);
     vertices_.clear();
@@ -499,6 +569,8 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                 } else {
                     prevHeroImage_.reset();
                 }
+                previousFrost_ = std::move(frost_);
+                frost_ = frostMap(r.image.get());
                 currHeroImage_ = r.image;
                 currHeroColor_ = r.color;
                 hasHeroState_ = true;
@@ -516,6 +588,15 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
                 }
             }
             const float h = float(std::max(b.h, r.fullHeight));
+            if (fadeAlpha >= 0.995f) previousFrost_.reset();
+            int mapsLeft = 2;
+            glActiveTexture(GL_TEXTURE1);
+            const unsigned map = texture(frost_, mapsLeft);
+            glBindTexture(GL_TEXTURE_2D, map);
+            glActiveTexture(GL_TEXTURE2);
+            glBindTexture(GL_TEXTURE_2D, previousFrost_ ? texture(previousFrost_, mapsLeft) : map);
+            glActiveTexture(GL_TEXTURE0);
+            glUniform4f(glassUniform_, 1.f/width, 1.f/height, fadeAlpha, r.image ? 1.f : 0.f);
             if (fadeAlpha < 0.995f) {
                 const unsigned prevTex = texture(prevHeroImage_, uploadsLeft);
                 if (prevTex != current) { flush(); current = prevTex; }
@@ -545,7 +626,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         const float aspect = tex ? b.w * float(r.image->height) / (h * r.image->width) : 1.0f;
         const float mode = r.decoration == ui::Decoration::Hero  ? 1.0f
                            : r.decoration == ui::Decoration::Cover ? 2.0f
-                           : r.decoration == ui::Decoration::Glass ? 3.0f
+                           : r.decoration == ui::Decoration::Glass && !ui::theme::highContrast() ? 3.0f
                            : r.decoration == ui::Decoration::Image ? 5.0f
                                                                    : 0.0f;
         float sub = 0.0f;
@@ -553,7 +634,7 @@ void GlesShellPainter::draw(int width, int height, std::span<const ui::PaintRect
         else sub = r.gradient == ui::GradientDir::Vertical     ? 1.0f
                    : r.gradient == ui::GradientDir::Horizontal ? 2.0f
                                                                : 0.0f;
-        const float shapeW = (r.decoration == ui::Decoration::Cover)
+        const float shapeW = (r.decoration == ui::Decoration::Cover || r.decoration == ui::Decoration::Glass)
                                  ? (r.focusAmount > 0.0f ? r.focusAmount : (r.stroke > 0 ? 1.0f : 0.0f))
                                  : float(r.stroke);
         const std::array<float, 4> c1{r.color.r / 255.0f, r.color.g / 255.0f,

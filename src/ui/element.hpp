@@ -142,6 +142,10 @@ struct Element {
     std::vector<Element> children;
     Rect rect, clip;
     bool visible = false;
+    // Optional short presentation for the TV. Keep the full label for
+    // diagnostics and identification of different versions or sources.
+    std::string displayText{};
+    const std::string& label() const { return displayText.empty() ? text : displayText; }
 };
 
 std::string_view elementTypeName(ElementType type);

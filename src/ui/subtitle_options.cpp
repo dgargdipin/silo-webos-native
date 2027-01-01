@@ -11,10 +11,15 @@
 namespace ui {
 namespace {
 
-constexpr int kPanelWidth = 900;
-constexpr int kPanelHeight = 520;
-constexpr int kRowHeight = 64;
-constexpr int kRowGap = theme::kSpaceXs;
+constexpr int kPanelWidth = 540;
+constexpr int kPopoverPad = 24;
+constexpr int kPopoverBottom = 218;
+constexpr int kPopoverRight = 88;
+constexpr int kTitleBoxHeight = 34;
+constexpr int kRowHeight = 56;
+constexpr int kRowGap = 6;
+constexpr int kListHeight = 5 * kRowHeight + 4 * kRowGap;
+constexpr int kPanelHeight = 2 * kPopoverPad + kTitleBoxHeight + 14 + kListHeight;
 constexpr std::string_view kRowIds[] = {
     SubtitleOptions::kDelayId, SubtitleOptions::kSizeId, SubtitleOptions::kOffsetId,
     SubtitleOptions::kBackgroundId, SubtitleOptions::kResetId,
@@ -90,27 +95,38 @@ void SubtitleOptions::open() {
 
 void SubtitleOptions::build() {
     built_ = true;
+    const int padTop = std::max(40, theme::kCanvasHeight - kPopoverBottom - kPanelHeight);
+    const int padLeft = std::max(40, theme::kCanvasWidth - kPopoverRight - kPanelWidth);
     root_ = Element{};
     root_.id = std::string(kRootId);
     root_.style.flow = Flow::Column;
-    root_.style.padding = Insets{(theme::kCanvasWidth - kPanelWidth) / 2,
-                                 (theme::kCanvasHeight - kPanelHeight) / 2,
-                                 (theme::kCanvasWidth - kPanelWidth) / 2,
-                                 (theme::kCanvasHeight - kPanelHeight) / 2};
+    root_.style.padding = Insets{padLeft, padTop, kPopoverRight, kPopoverBottom};
 
     Element panel;
     panel.id = std::string(kPanelId);
     panel.style.flow = Flow::Column;
     panel.style.width = AxisSize{kPanelWidth};
     panel.style.height = AxisSize{kPanelHeight};
-    panel.style.gap = theme::kSpaceMd;
-    panel.style.padding =
-        Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
-    panel.style.decoration = Decoration::Panel;
-    panel.style.background = Rgb{18, 20, 28};
-    panel.style.opacity = 240;
-    panel.style.radius = 28;
-    panel.children.push_back(label(std::string(kTitleId), "Subtitle options", 36, TextRole::Heading, false, 1, theme::kTextTitle));
+    panel.style.gap = 14;
+    panel.style.padding = Insets{kPopoverPad, kPopoverPad, kPopoverPad, kPopoverPad};
+    panel.style.decoration = Decoration::Glass;
+    panel.style.background = Rgb{30, 32, 40};
+    panel.style.opacity = 220;
+    panel.style.radius = 36;
+    panel.style.borderColor = Rgb{255, 255, 255};
+    panel.style.borderAlpha = 48;
+    panel.style.borderWidth = 1;
+    Element heading = label(std::string(kTitleId), "Subtitle options", 24, TextRole::Heading,
+                            false, 1, kTitleBoxHeight);
+    heading.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 24);
+    heading.style.text.color = Rgb{248, 250, 255};
+    panel.children.push_back(std::move(heading));
+
+    Element list;
+    list.id = "subtitle-options-list";
+    list.style.flow = Flow::Column;
+    list.style.gap = kRowGap;
+    list.style.height = AxisSize{kListHeight};
 
     graph_ = FocusGraph{};
     for (std::string_view id : kRowIds) {
@@ -122,18 +138,21 @@ void SubtitleOptions::build() {
         row.focusable = on;
         row.enabled = on;
         row.style.height = AxisSize{kRowHeight};
-        row.style.radius = 14;
-        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::Medium, 22);
+        row.style.radius = kRowHeight / 2;
+        row.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 19);
         if (on) {
-            row.style.background = Rgb{28, 31, 42};
-            row.style.opacity = 225;
+            row.style.background = Rgb{255, 255, 255};
+            row.style.opacity = 0;
+            row.style.borderAlpha = 0;
         } else {
             row.style.background = theme::refusedRow();
-            row.style.opacity = 225;
+            row.style.opacity = 200;
+            row.style.text.color = Rgb{238, 198, 204};
         }
-        panel.children.push_back(std::move(row));
+        list.children.push_back(std::move(row));
         if (on) graph_.landingOrder.push_back(std::string(id));
     }
+    panel.children.push_back(std::move(list));
     root_.children.push_back(std::move(panel));
 
     graph_.neighbors.clear();

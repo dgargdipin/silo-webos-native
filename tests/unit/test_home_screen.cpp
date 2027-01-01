@@ -112,7 +112,7 @@ TEST_CASE("m3 home screen rails navigate with clamped edges") {
     CHECK(screen.focusedId() == "home-ra-1");
     checkFocus(screen);
     CHECK(ui::findElement(screen.root(), "home-ra-1")->rect ==
-          ui::Rect{304, 652, 176, 264});
+          ui::Rect{380, 596, 252, 378});
     CHECK(press(screen, RemoteKey::Down).kind == Kind::None); // bottom rail clamps
     CHECK(screen.focusedId() == "home-ra-1");
     CHECK(press(screen, RemoteKey::Up).kind == Kind::None);
@@ -304,8 +304,8 @@ TEST_CASE("m3 home screen publishes only the rails it draws") {
 }
 
 TEST_CASE("p0-3 home geometry comes from the theme tokens") {
-    CHECK(ui::theme::kHomePosterWidth == 176);
-    CHECK(ui::theme::kHomePosterHeight == 264);
+    CHECK(ui::theme::kHomePosterWidth == 252);
+    CHECK(ui::theme::kHomePosterHeight == 378);
     CHECK(ui::theme::kHomeThumbWidth == 360);
     CHECK(ui::theme::kHomeThumbHeight == 200);
     CHECK(ui::theme::kHomeCardGap == 40);
@@ -332,7 +332,7 @@ TEST_CASE("p0-3 home geometry comes from the theme tokens") {
     CHECK(ui::findElement(screen.root(), "home-cw-1-subtitle")->rect.h ==
           ui::theme::kHomeCaptionSubtitleSize);
     CHECK(ui::HomeScreen::visibleCards(0) == 4);
-    CHECK(ui::HomeScreen::visibleCards(1) == 8);
+    CHECK(ui::HomeScreen::visibleCards(1) == 6);
 
     REQUIRE(press(screen, RemoteKey::Down).kind == Kind::None);
     const ui::Element* poster = ui::findElement(screen.root(), "home-ra-0");
@@ -571,4 +571,22 @@ TEST_CASE("p0-2 empty Home marquee has no invented title and a single action") {
     CHECK(ui::findElement(screen.root(), "home-hero") == nullptr);
     CHECK(ui::findElement(screen.root(), "home-sources") == nullptr);
     CHECK(ui::validateElementIds(screen.root()));
+}
+
+TEST_CASE("Living room: all six portrait slots stay navigable through a full shelf") {
+    HomeModel model;
+    model.recentlyAdded = cards("title-", 15);
+    HomeScreen screen(model, kNow);
+    for (int i = 0; i < 15; ++i) {
+        checkFocus(screen);
+        REQUIRE(screen.focusedId() == "home-ra-" + std::to_string(i));
+        const auto* tile = ui::findElement(screen.root(), screen.focusedId());
+        REQUIRE(tile);
+        CHECK(tile->rect.w * 3 == tile->rect.h * 2);
+        CHECK(tile->rect.y + tile->rect.h + 64 <= ui::theme::kCanvasHeight);
+        press(screen, RemoteKey::Right);
+    }
+    for (int i = 0; i < 14; ++i) press(screen, RemoteKey::Left);
+    CHECK(screen.focusedId() == "home-ra-0");
+    checkFocus(screen);
 }

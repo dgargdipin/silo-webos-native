@@ -33,8 +33,12 @@ Element answer(std::string id, std::string text) {
     e.id = std::move(id);
     e.text = std::move(text);
     e.focusable = true;
-    e.style.radius = 14;
-    e.style.background = Rgb{30, 34, 46};
+    e.style.decoration = Decoration::Glass;
+    e.style.focusStyle = FocusStyle::LuminousGlass;
+    e.style.radius = 32;
+    e.style.background = Rgb{255, 255, 255};
+    e.style.opacity = 0;
+    e.style.borderAlpha = 0;
     e.style.height = AxisSize{kButtonHeight};
     // Wrap so unverified-link warnings stay fully readable in Large text (F043).
     e.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 23, true, 2);
@@ -73,9 +77,7 @@ void ResumePrompt::build() {
     root_ = Element{};
     root_.id = "resume-root";
     root_.style.flow = Flow::Column;
-    // Full-canvas backdrop: the offer is decided before anything plays, so it
-    // covers the plane instead of leaving the panel floating on black.
-    root_.style.background = theme::kSurface;
+    root_.style.decoration = Decoration::Hero;
     root_.style.padding = Insets{(theme::kCanvasWidth - kPanelWidth) / 2,
                                  (theme::kCanvasHeight - panelHeight) / 2,
                                  (theme::kCanvasWidth - kPanelWidth) / 2,
@@ -87,9 +89,10 @@ void ResumePrompt::build() {
     panel.style.width = AxisSize{kPanelWidth};
     panel.style.height = AxisSize{panelHeight};
     panel.style.gap = theme::kSpaceSm;
-    panel.style.decoration = Decoration::Panel;
-    panel.style.background = Rgb{20, 22, 30};
-    panel.style.radius = 28;
+    panel.style.decoration = Decoration::Glass;
+    panel.style.background = Rgb{28, 30, 38};
+    panel.style.opacity = 224;
+    panel.style.radius = 36;
     panel.style.padding = Insets{theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl, theme::kSpaceXl};
     panel.children.push_back(label(std::string(kTitleId), "Continue watching", 38, TextRole::Heading, false, 1, 48));
     // The answer says what the offer is worth: a weak identity names the

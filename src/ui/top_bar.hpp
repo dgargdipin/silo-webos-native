@@ -55,7 +55,8 @@ inline Element makeTopBarButton(std::string id, std::string text, const TopBarSt
     e.style.decoration = Decoration::Tab;
     e.style.radius = height / 2;
     e.style.icon = icon;
-    e.style.iconSize = 20;
+    e.style.iconSize = 26;
+    if (icon == IconKind::Search) e.style.text.hidden = true;
     const bool focused = e.id == state.focusedId;
     if (!selected && !focused) e.style.text.color = Rgb{208, 212, 222};
     e.style.width = AxisSize{width};
@@ -64,8 +65,8 @@ inline Element makeTopBarButton(std::string id, std::string text, const TopBarSt
         e.style.background = theme::topBarFocused();
         e.style.opacity = 255;
     } else if (selected) {
-        e.style.background = theme::topBarSelected();
-        e.style.opacity = state.dimmed ? 165 : 210;
+        e.style.background = Rgb{255, 255, 255};
+        e.style.opacity = state.dimmed ? 32 : 46;
         e.style.borderColor = Rgb{255, 255, 255};
         e.style.borderAlpha = 36;
         e.style.borderWidth = 1;
@@ -97,18 +98,18 @@ inline Element buildTopBar(const TopBarState& state) {
     wordmark.focusable = false;
     wordmark.style.width = AxisSize{132};
     wordmark.style.height = AxisSize{theme::kTopBarHeight};
-    wordmark.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::ExtraBold, 24);
+    wordmark.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::ExtraBold, 28);
     wordmark.style.text.letterSpacingPx = 6;
     wordmark.style.text.color = state.dimmed ? Rgb{215, 220, 230} : Rgb{248, 249, 252};
     bar.children.push_back(std::move(wordmark));
 
     constexpr int kTabH = 52;
     const bool large = theme::largeText();
-    const int wSearch = large ? 150 : 132;
-    const int wHome = large ? 128 : 112;
-    const int wLibraries = large ? 158 : 140;
-    const int wCollections = large ? 176 : 156;
-    const int wSources = large ? 158 : 132;
+    const int wSearch = large ? 76 : 64;
+    const int wHome = large ? 144 : 124;
+    const int wLibraries = large ? 180 : 162;
+    const int wCollections = large ? 210 : 186;
+    const int wSources = large ? 168 : 148;
     const int pillWidth = 12 + wSearch + 6 + wHome + 6 + wLibraries + 6 + wCollections + 6 + wSources;
     const int barContentW = theme::kCanvasWidth - 2 * theme::kSafeMargin;
     const int leadingWidth = std::max(0, (barContentW - pillWidth) / 2 - 132 - 24);
@@ -128,7 +129,7 @@ inline Element buildTopBar(const TopBarState& state) {
     pill.style.gap = 6;
     pill.style.decoration = Decoration::Glass;
     pill.style.background = Rgb{24, 26, 34};
-    pill.style.opacity = state.dimmed ? 165 : 210;
+    pill.style.opacity = state.dimmed ? 185 : 233;
     pill.style.radius = theme::kTopBarHeight / 2;
     pill.style.borderColor = Rgb{255, 255, 255};
     pill.style.borderAlpha = 32;
@@ -176,7 +177,7 @@ inline Element buildTopBar(const TopBarState& state) {
     ether.id = std::string(kTopBarEtherId);
     ether.text = std::string(strings::kTopBarEther);
     ether.focusable = true;
-    ether.style.decoration = Decoration::Action;
+    ether.style.decoration = Decoration::Glass;
     ether.style.flow = Flow::Row;
     ether.style.padding = Insets{etherPadX, 0, etherPadX, 0};
     ether.style.gap = etherGap;

@@ -365,6 +365,11 @@ void TextEntry::rebuild() {
             key.text = std::string(keyLabel(key.id));
             key.focusable = true;
             key.style.width = AxisSize{96};
+            key.style.centered = true;
+            key.style.decoration = Decoration::Glass;
+            key.style.radius = 20;
+            key.style.background = Rgb{255, 255, 255};
+            key.style.opacity = 36;
             key.style.height = AxisSize{56};
             key.style.text = theme::roleStyle(TextRole::Control, 22);
             rowElement.children.push_back(std::move(key));

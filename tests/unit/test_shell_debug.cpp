@@ -303,9 +303,9 @@ TEST_CASE("m3 debug publishes a complete sources tree, the home route") {
     CHECK(byId(els, "sources-status")["parentId"] == "sources-root");
     CHECK(byId(els, "source-add")["type"] == "button");
     CHECK(byId(els, "sources-title")["type"] == "label");
-    CHECK(byId(els, "source-add")["rect"]["x"] == 88);
-    CHECK(byId(els, "source-add")["rect"]["y"] == 216);
-    CHECK(byId(els, "source-add")["rect"]["w"] == 1744);
+    CHECK(byId(els, "source-add")["rect"]["x"] == 100);
+    CHECK(byId(els, "source-add")["rect"]["y"] == 238);
+    CHECK(byId(els, "source-add")["rect"]["w"] == 1096);
     CHECK(byId(els, "source-add")["rect"]["h"] == 72);
     CHECK(byId(els, "source-add")["visible"] == true);
 
@@ -2567,4 +2567,33 @@ TEST_CASE("m3 stale Detail does not offer a source removed by a newer commit") {
     REQUIRE(rt.enqueue(ui::RemoteKey::Enter));
     rt.step(t0);
     CHECK_FALSE(rt.takePendingOpen().has_value());
+}
+
+TEST_CASE("Living room: a scene settles in 200 ms and reduced motion discards the old scene") {
+    using Runtime = platform::ShellRuntime;
+    Runtime::SceneTransition transition;
+    const auto time = ui::FrameTime{};
+    Runtime::RouteFrame oldFrame;
+    oldFrame.glyphs.push_back({});
+    transition.apply(oldFrame, "home", time, false);
+    Runtime::RouteFrame next;
+    next.glyphs.push_back({});
+    auto first = next;
+    transition.apply(first, "detail", time, false);
+    auto mid = next;
+    transition.apply(mid, "detail", time + std::chrono::milliseconds(80), false);
+    REQUIRE(mid.glyphs.size() == 2);
+    CHECK(mid.glyphs.front().alpha > 0);
+    CHECK(mid.glyphs.front().alpha < 255);
+    CHECK(mid.glyphs.back().alpha + mid.glyphs.front().alpha >= 254);
+    auto settled = next;
+    transition.apply(settled, "detail", time + std::chrono::milliseconds(200), false);
+    CHECK(settled.glyphs == next.glyphs);
+    const auto saved = ui::theme::displaySettings();
+    ui::theme::displaySettings().reducedMotion = true;
+    transition.apply(settled, "search", time + std::chrono::milliseconds(210), false);
+    ui::theme::setDisplaySettings(saved);
+    CHECK_FALSE(transition.active);
+    CHECK(transition.previous.glyphs.empty());
+    CHECK(settled.glyphs == next.glyphs);
 }

@@ -596,6 +596,7 @@ void EtherSettingsScreen::rebuild(std::string_view preferredFocus) {
 
     root_ = Element{};
     root_.id = "ether-settings-root";
+    root_.style.decoration = Decoration::Hero;
     root_.style.flow = Flow::Column;
     root_.style.padding = Insets{88, 64, 88, 48};
     root_.style.gap = 28;
@@ -883,7 +884,7 @@ void EtherSettingsScreen::rebuild(std::string_view preferredFocus) {
     rightCard.id = "ether-settings-right";
     rightCard.style.flow = Flow::Column;
     rightCard.style.width = AxisSize{748};
-    rightCard.style.height = AxisSize{640};
+    rightCard.style.height = AxisSize{isSignedInView() ? 448 : 640};
     rightCard.style.padding = Insets{40, 36, 40, 36};
     rightCard.style.gap = 18;
     rightCard.style.decoration = Decoration::Glass;
@@ -968,7 +969,7 @@ void EtherSettingsScreen::rebuild(std::string_view preferredFocus) {
         rightCard.children.push_back(std::move(stLbl));
     } else {
         Element infoHead = label("ether-info-title",
-                                 isSignedInView() ? "TV Playback Ready" : "Direct TV Sign-In",
+                                 isSignedInView() ? "Using this TV" : "Sign in on TV",
                                  28, TextRole::Heading, false, 1, 38);
         infoHead.style.text = theme::weightedStyle(TextRole::Heading, FontWeight::Bold, 28);
         infoHead.style.text.color = theme::kTextPrimary;
@@ -977,11 +978,9 @@ void EtherSettingsScreen::rebuild(std::string_view preferredFocus) {
         Element infoBody = label(
             "ether-info-body",
             isSignedInView()
-                ? "Your LG webOS TV is paired with Ether. Tokens refresh automatically in the "
-                  "background so you stay signed in seamlessly.\n\nChoose Switch Account to pair "
-                  "another profile with a QR code, or Sign Out to disconnect this TV."
-                : "Sign in with your Ether username and password, or switch to Phone / QR to "
-                  "approve this TV with one tap on your phone — no typing passwords with a remote.",
+                ? "Choose Switch Account to pair another profile with your phone.\n\n"
+                  "Under Display Preferences, you can enlarge text, increase contrast or reduce motion."
+                : "Enter your Ether username and password, or choose Phone / QR to sign in with your phone.",
             20, TextRole::Body, true, 6, 190);
         infoBody.style.text = theme::weightedStyle(TextRole::Body, FontWeight::Regular, 20, true, 6);
         infoBody.style.text.color = Rgb{188, 196, 214};

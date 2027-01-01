@@ -41,7 +41,7 @@ public:
     static constexpr std::string_view kClearHistoryId = "search-clear-history";
     static constexpr std::string_view kResultsListId = "search-results-list";
     static constexpr int kVisibleResults = 8;
-    static constexpr int kGridCols = 6;
+    static constexpr int kGridCols = 8;
     static constexpr int kGridVisibleRows = 2;
     static constexpr std::size_t kMaxRecent = 8;
 

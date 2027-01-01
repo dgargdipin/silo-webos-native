@@ -79,8 +79,8 @@ inline TextStyle weightedStyle(TextRole role, FontWeight weight, int basePx = 0,
 
 // Home row geometry (Apple parity spec P0-3): dense poster and thumb cards,
 // 40 px rail gap, two caption sizes and the in-art progress bar.
-inline constexpr int kHomePosterWidth = 176;
-inline constexpr int kHomePosterHeight = 264;
+inline constexpr int kHomePosterWidth = 252;
+inline constexpr int kHomePosterHeight = 378;
 inline constexpr int kHomeThumbWidth = 360;
 inline constexpr int kHomeThumbHeight = 200;
 inline constexpr int kHomeCardGap = 40;
@@ -90,7 +90,7 @@ inline constexpr int kHomeCaptionGap = 16;
 inline constexpr int kHomeCaptionLineGap = 4;
 inline constexpr int kHomeHeaderHeight = 36;
 inline constexpr int kHomeHeaderGap = 20;
-inline constexpr int kHomeProgressHeight = 4;
+inline constexpr int kHomeProgressHeight = 7;
 // Row band starts at 50% of the canvas height (spec P0-3).
 inline constexpr float kRowBandStartFraction = 0.50f;
 inline constexpr int kRowBandStartY = static_cast<int>(kCanvasHeight * kRowBandStartFraction);
