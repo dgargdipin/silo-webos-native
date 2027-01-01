@@ -86,6 +86,10 @@ constexpr int kUpNextWidth = 500;
 constexpr int kUpNextHeight = 196;
 constexpr int kUpNextMarginX = 64;
 constexpr int kUpNextMarginBottom = 64;
+constexpr std::string_view kSkipSegmentRootId = "skip-segment-root";
+constexpr std::string_view kSkipSegmentBtnId = "skip-segment-button";
+constexpr int kSkipSegmentWidth = 228;
+constexpr int kSkipSegmentHeight = 56;
 
 std::int64_t frameTimeMs(ui::FrameTime now) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
@@ -504,6 +508,9 @@ std::string Application::currentOverlaySignature() const {
                                  !hud_ || (!hud_->visible() && !hud_->hasTopLayer()))) {
         out += "upnext:";
         out += upNextFocusDismiss_ ? "dismiss" : "play";
+    } else if (showSkipSegmentOverlay()) {
+        out += "skip:";
+        out += std::to_string(activeSkipSegment_->chapterIndex);
     } else if (hud_) {
         out += "hud:";
         out += hud_->visible() ? "1" : "0";
@@ -856,6 +863,162 @@ std::optional<std::int64_t> Application::effectiveEndPositionNs(
     return std::nullopt;
 }
 
+std::optional<Application::SkipSegment> Application::detectSkipSegment(
+    const player::ChapterNavigation* chapters, std::int64_t positionNs,
+    std::int64_t durationNs) {
+    if (!chapters || chapters->empty() || positionNs < 0) return std::nullopt;
+    const int idx = chapters->currentIndex(positionNs);
+    const auto& entries = chapters->entries();
+    if (idx < 0 || idx + 1 >= static_cast<int>(entries.size())) return std::nullopt;
+
+    const std::int64_t startNs = entries[idx].startNs;
+    const std::int64_t endNs = entries[idx + 1].startNs;
+    const std::int64_t spanNs = endNs - startNs;
+    constexpr std::int64_t kMinSkipSpanNs = 10'000'000'000LL;   // 10 s
+    constexpr std::int64_t kMaxSkipSpanNs = 240'000'000'000LL;  // 4 min
+    constexpr std::int64_t kHideLeadNs = 2'000'000'000LL;       // hide 2 s before end
+    if (spanNs < kMinSkipSpanNs || spanNs > kMaxSkipSpanNs) return std::nullopt;
+    if (durationNs > 0 && startNs > durationNs * 40 / 100) return std::nullopt;
+    if (positionNs < startNs || positionNs >= endNs - kHideLeadNs) return std::nullopt;
+
+    std::string_view name = entries[idx].label;
+    if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
+        name = name.substr(sep + 3);
+    } else {
+        return std::nullopt; // unnamed timestamp-only chapter
+    }
+    if (name.empty()) return std::nullopt;
+    std::string lower;
+    lower.reserve(name.size());
+    for (char c : name)
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+
+    // Exclude ending/outro/credits chapters unless explicitly "opening credits".
+    if (lower.find("ending") != std::string::npos || lower.find("outro") != std::string::npos ||
+        lower.find("epilogue") != std::string::npos || lower.find("preview") != std::string::npos) {
+        return std::nullopt;
+    }
+
+    auto makeSeg = [&](SkipSegmentKind kind) {
+        return SkipSegment{kind, idx, idx + 1, startNs, endNs};
+    };
+
+    if (lower.find("recap") != std::string::npos ||
+        lower.find("previously on") != std::string::npos ||
+        lower.find("last time") != std::string::npos) {
+        return makeSeg(SkipSegmentKind::Recap);
+    }
+
+    if (lower.find("intro") != std::string::npos ||
+        lower.find("opening") != std::string::npos ||
+        lower.find("title sequence") != std::string::npos ||
+        lower.find("main title") != std::string::npos ||
+        lower.find("theme song") != std::string::npos) {
+        return makeSeg(SkipSegmentKind::Intro);
+    }
+
+    // Standalone anime opening markers ("OP", "OP1", "OP 2", "OP Theme") without
+    // false-matching words like "episode", "stop", "hope", or "shop".
+    const auto isAlnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+    };
+    for (std::size_t pos = 0; (pos = lower.find("op", pos)) != std::string::npos; pos += 2) {
+        const bool leftBound = (pos == 0) || !isAlnum(lower[pos - 1]);
+        std::size_t after = pos + 2;
+        if (after < lower.size() && lower[after] >= '0' && lower[after] <= '9') ++after;
+        const bool rightBound = (after == lower.size()) || !isAlnum(lower[after]);
+        if (leftBound && rightBound) return makeSeg(SkipSegmentKind::Intro);
+    }
+    return std::nullopt;
+}
+
+bool Application::showSkipSegmentOverlay() const {
+    return phase_ == Phase::Playing && activeSkipSegment_.has_value() && !recoverySheet_ &&
+           !resumePrompt_ && !upNextActive_ &&
+           (!hud_ || (!hud_->visible() && !hud_->hasTopLayer()));
+}
+
+void Application::rebuildSkipSegmentElement() {
+    skipSegmentRoot_ = ui::Element{};
+    if (!activeSkipSegment_) return;
+
+    const int left = ui::theme::kCanvasWidth - kSkipSegmentWidth - kUpNextMarginX;
+    const int top = ui::theme::kCanvasHeight - kSkipSegmentHeight - kUpNextMarginBottom;
+    skipSegmentRoot_.id = std::string(kSkipSegmentRootId);
+    skipSegmentRoot_.style.flow = ui::Flow::Column;
+    skipSegmentRoot_.style.padding =
+        ui::Insets{left, top, kUpNextMarginX, kUpNextMarginBottom};
+
+    ui::Element btn;
+    btn.type = ui::ElementType::Button;
+    btn.id = std::string(kSkipSegmentBtnId);
+    btn.text = activeSkipSegment_->kind == SkipSegmentKind::Recap ? "Skip Recap" : "Skip Intro";
+    btn.focusable = true;
+    btn.style.centered = true;
+    btn.style.decoration = ui::Decoration::Action;
+    btn.style.icon = ui::IconKind::NextChapter;
+    btn.style.iconSize = 20;
+    btn.style.width = ui::AxisSize{kSkipSegmentWidth};
+    btn.style.height = ui::AxisSize{kSkipSegmentHeight};
+    btn.style.radius = kSkipSegmentHeight / 2;
+    btn.style.background = ui::Rgb{245, 247, 252};
+    btn.style.opacity = 248;
+    btn.style.borderColor = ui::Rgb{255, 255, 255};
+    btn.style.borderAlpha = 180;
+    btn.style.borderWidth = 1;
+    btn.style.text = ui::theme::weightedStyle(ui::TextRole::Control, ui::FontWeight::SemiBold, 22);
+    skipSegmentRoot_.children.push_back(std::move(btn));
+    ui::solveLayout(skipSegmentRoot_,
+                    ui::LayoutConstraints{ui::theme::kCanvasWidth, ui::theme::kCanvasHeight});
+}
+
+void Application::updateSkipSegment(std::int64_t positionNs, std::int64_t durationNs) {
+    auto detected = detectSkipSegment(chapters_.get(), positionNs, durationNs);
+    if (detected && std::find(dismissedSkipChapters_.begin(), dismissedSkipChapters_.end(),
+                              detected->chapterIndex) != dismissedSkipChapters_.end()) {
+        detected.reset();
+    }
+    if (detected == activeSkipSegment_) return;
+    activeSkipSegment_ = detected;
+    rebuildSkipSegmentElement();
+}
+
+bool Application::handleSkipSegmentKey(ui::RemoteKey key, ui::FrameTime now) {
+    if (!showSkipSegmentOverlay()) return false;
+    if (key == ui::RemoteKey::Enter) {
+        const SkipSegment seg = *activeSkipSegment_;
+        dismissedSkipChapters_.push_back(seg.chapterIndex);
+        activeSkipSegment_.reset();
+        skipSegmentRoot_ = ui::Element{};
+        std::string error;
+        requestedChapter_ = seg.targetChapterIndex;
+        const bool ok = player_.seekChapter
+                            ? player_.seekChapter(seg.targetChapterIndex, error)
+                            : (player_.seekTo && player_.seekTo(seg.endNs, error));
+        if (!ok) {
+            shell_->setSourceStatus("Seek refused");
+            publishNotice(PlaybackNoticeKind::Refusal,
+                          classifyCommon(PlaybackNoticeReason::SeekRefused, error), "seek",
+                          error.empty() ? std::string("Seek refused")
+                                        : "Seek refused: " + error,
+                          now);
+        } else {
+            presentedOverlay_.signature.clear();
+            shell_->setSourceStatus(seg.kind == SkipSegmentKind::Recap ? "Skipped recap"
+                                                                       : "Skipped intro");
+        }
+        return true;
+    }
+    if (key == ui::RemoteKey::Back) {
+        dismissedSkipChapters_.push_back(activeSkipSegment_->chapterIndex);
+        activeSkipSegment_.reset();
+        skipSegmentRoot_ = ui::Element{};
+        presentedOverlay_.signature.clear();
+        return true;
+    }
+    return false;
+}
+
 std::string Application::nextEpisodeShortLabel() const {
     if (!shell_) return {};
     const auto next = shell_->nextEpisodeForPlayback();
@@ -874,6 +1037,9 @@ void Application::resetUpNextState() {
     upNextRemainingMs_ = kUpNextCountdownMs;
     upNextShownSeconds_ = 10;
     upNextRoot_ = ui::Element{};
+    activeSkipSegment_.reset();
+    dismissedSkipChapters_.clear();
+    skipSegmentRoot_ = ui::Element{};
     lastObservedPositionNs_ = 0;
     lastObservedDurationNs_ = 0;
 }
@@ -1706,7 +1872,9 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     ShellRuntime::RouteFrame frame;
     const bool showUpNext = upNextActive_ && !recoverySheet_ && !resumePrompt_ &&
                             (!hud_ || (!hud_->visible() && !hud_->hasTopLayer()));
-    if (!recoverySheet_ && !resumePrompt_ && !hud_ && !notice_ && !showUpNext) return frame;
+    const bool showSkip = showSkipSegmentOverlay();
+    if (!recoverySheet_ && !resumePrompt_ && !hud_ && !notice_ && !showUpNext && !showSkip)
+        return frame;
     painter_.beginFrame();
     ui::PaintContext context;
     context.engine = textEngine_;
@@ -1752,6 +1920,13 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
         upNextContext.pose = nullptr;
         upNextContext.background = ui::Rgb{12, 16, 24};
         painter_.append(upNextRoot_, upNextContext);
+    } else if (showSkip && !skipSegmentRoot_.children.empty()) {
+        ui::PaintContext skipContext;
+        skipContext.engine = textEngine_;
+        skipContext.focusedId = kSkipSegmentBtnId;
+        skipContext.pose = nullptr;
+        skipContext.background = ui::Rgb{12, 16, 24};
+        painter_.append(skipSegmentRoot_, skipContext);
     }
     if (notice_ && !recoverySheet_) {
         // The notice is the frame owner's own overlay: painted even while the
@@ -1770,7 +1945,8 @@ ShellRuntime::RouteFrame Application::overlayFrame(ui::FrameTime now) {
     frame.textError = painter_.textError();
     if (textEngine_ && hud_ && !recoverySheet_ && !resumePrompt_ && !showUpNext) {
         const auto layer = hud_->hasTopLayer() ? hud_->topLayerName()
-                                               : hud_->visible() ? "transport" : "hidden";
+                                               : hud_->visible() ? "transport"
+                                               : showSkip ? "skip-segment" : "hidden";
         overlayTransition_.apply(frame, layer, now, true);
     } else {
         overlayTransition_ = {};
@@ -1807,6 +1983,7 @@ bool Application::handleKey(ui::RemoteKey key, ui::FrameTime now) {
         case Phase::Playing:
             if (upNextActive_ && (!hud_ || (!hud_->visible() && !hud_->hasTopLayer())))
                 return handleUpNextKey(key, now);
+            if (handleSkipSegmentKey(key, now)) return true;
             applyKeyToPlayer(key, now);
             return true;
         case Phase::UpNextCountdown:
@@ -3042,6 +3219,7 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 activateUpNext(now);
             }
             if (upNextActive_) updateUpNextOverlay(now, model.paused);
+            updateSkipSegment(pos, dur);
         }
     }
     publishPresentedOverlay();
@@ -3172,6 +3350,8 @@ void Application::refreshSnapshot() {
     } else if (phase_ == Phase::UpNextCountdown ||
                (upNextActive_ && (!hud_ || (!hud_->visible() && !hud_->hasTopLayer())))) {
         debugapi::appendElementTree(upNextRoot_, snapshot_.state.elements);
+    } else if (showSkipSegmentOverlay()) {
+        debugapi::appendElementTree(skipSegmentRoot_, snapshot_.state.elements);
     } else if (hud_) {
         debugapi::appendElementTree(hud_->root(), snapshot_.state.elements);
         if (const ui::ChapterMenu* menu = hud_->chapterMenu())
@@ -3205,6 +3385,10 @@ void Application::refreshSnapshot() {
         snapshot_.state.focusedElement =
             upNextFocusDismiss_ ? std::string(kUpNextDismissId) : std::string(kUpNextPlayId);
         snapshot_.state.ui.topLayer = "up-next";
+        snapshot_.state.ui.topLayerFocus = snapshot_.state.focusedElement;
+    } else if (showSkipSegmentOverlay()) {
+        snapshot_.state.focusedElement = std::string(kSkipSegmentBtnId);
+        snapshot_.state.ui.topLayer = "skip-segment";
         snapshot_.state.ui.topLayerFocus = snapshot_.state.focusedElement;
     } else if (hud_ && hud_->hasTopLayer()) {
         snapshot_.state.focusedElement = hud_->activeFocusedId();

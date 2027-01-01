@@ -300,6 +300,22 @@ public:
     // std::nullopt when no ending/credits chapter is present.
     static std::optional<std::int64_t> effectiveEndPositionNs(
         const player::ChapterNavigation* chapters, std::int64_t durationNs);
+
+    enum class SkipSegmentKind { Intro, Recap };
+    struct SkipSegment {
+        SkipSegmentKind kind = SkipSegmentKind::Intro;
+        int chapterIndex = -1;
+        int targetChapterIndex = -1;
+        std::int64_t startNs = 0;
+        std::int64_t endNs = 0;
+        bool operator==(const SkipSegment&) const = default;
+    };
+    // Detects an active skippable Intro or Recap chapter at `positionNs` with
+    // strict guardrails (first 40% of duration, 10 s .. 4 min span, hides 2 s
+    // before end). Returns std::nullopt when no valid skip segment is active.
+    static std::optional<SkipSegment> detectSkipSegment(
+        const player::ChapterNavigation* chapters, std::int64_t positionNs,
+        std::int64_t durationNs);
     // The reason line for an attempt that ended on its own. When every audio
     // track the probe read is one this build cannot route, the line names the
     // audio and says no alternative exists ("FLAC audio is not supported by
@@ -512,6 +528,11 @@ private:
     void rebuildUpNextElement();
     bool handleUpNextKey(ui::RemoteKey key, ui::FrameTime now);
     void advanceToNextEpisode(ui::FrameTime now);
+    // Chapter-driven Skip Intro / Skip Recap floating pill.
+    void updateSkipSegment(std::int64_t positionNs, std::int64_t durationNs);
+    void rebuildSkipSegmentElement();
+    bool handleSkipSegmentKey(ui::RemoteKey key, ui::FrameTime now);
+    bool showSkipSegmentOverlay() const;
 
     std::unique_ptr<ShellRuntime> shell_;
     PlayerBinding player_;
@@ -634,6 +655,9 @@ private:
     int upNextShownSeconds_ = 10;
     ui::FrameTime upNextLastTick_{};
     ui::Element upNextRoot_;
+    std::optional<SkipSegment> activeSkipSegment_;
+    std::vector<int> dismissedSkipChapters_;
+    ui::Element skipSegmentRoot_;
     std::int64_t lastObservedPositionNs_ = 0;
     std::int64_t lastObservedDurationNs_ = 0;
 };

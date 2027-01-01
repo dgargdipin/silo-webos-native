@@ -902,6 +902,56 @@ TEST_CASE("ending or credits chapter defines the effective end instead of 90% gu
     CHECK(platform::Application::shouldRetireProgress(1296 * kSec, kDur, false, noEnd));
 }
 
+TEST_CASE("skip intro and recap chapter detection obeys guardrails and seeks cleanly") {
+    constexpr std::int64_t kSec = 1'000'000'000LL;
+    constexpr std::int64_t kDur = 24 * 60 * kSec; // 24m episode
+    const player::ChapterNavigation chapters(
+        {
+            {0, 45 * kSec, "Previously On"},       // Recap: 45 s
+            {45 * kSec, 120 * kSec, "Prologue"},   // Normal scene
+            {120 * kSec, 210 * kSec, "OP1"},       // Intro: 90 s
+            {210 * kSec, 720 * kSec, "Episode 1"}, // Contains "op" inside "Episode" -> must NOT match
+            {720 * kSec, 1230 * kSec, "Part B"},
+            {1230 * kSec, 1320 * kSec, "Ending"},
+        },
+        kDur);
+
+    // Inside Recap (0..43s)
+    const auto recap = platform::Application::detectSkipSegment(&chapters, 10 * kSec, kDur);
+    REQUIRE(recap.has_value());
+    CHECK(recap->kind == platform::Application::SkipSegmentKind::Recap);
+    CHECK(recap->chapterIndex == 0);
+    CHECK(recap->targetChapterIndex == 1);
+    CHECK(recap->endNs == 45 * kSec);
+    // Hides 2 s before end
+    CHECK_FALSE(platform::Application::detectSkipSegment(&chapters, 43 * kSec, kDur).has_value());
+
+    // Prologue is not skippable
+    CHECK_FALSE(platform::Application::detectSkipSegment(&chapters, 60 * kSec, kDur).has_value());
+
+    // Inside OP1 (120..208s)
+    const auto intro = platform::Application::detectSkipSegment(&chapters, 135 * kSec, kDur);
+    REQUIRE(intro.has_value());
+    CHECK(intro->kind == platform::Application::SkipSegmentKind::Intro);
+    CHECK(intro->chapterIndex == 2);
+    CHECK(intro->targetChapterIndex == 3);
+    CHECK(intro->endNs == 210 * kSec);
+
+    // "Episode 1" contains "op" inside a word — must NOT false-trigger!
+    CHECK_FALSE(platform::Application::detectSkipSegment(&chapters, 250 * kSec, kDur).has_value());
+
+    // Mis-tagged 10-minute "Opening" (> 4 min guardrail) must NOT trigger Skip Intro!
+    const player::ChapterNavigation badChapters(
+        {{0, 600 * kSec, "Opening"}, {600 * kSec, kDur, "Part 2"}}, kDur);
+    CHECK_FALSE(platform::Application::detectSkipSegment(&badChapters, 30 * kSec, kDur).has_value());
+
+    // Late "Opening" past 40% of duration must NOT trigger!
+    const player::ChapterNavigation lateChapters(
+        {{0, 700 * kSec, "Act 1"}, {700 * kSec, 790 * kSec, "Opening"}, {790 * kSec, kDur, "Act 2"}},
+        kDur);
+    CHECK_FALSE(platform::Application::detectSkipSegment(&lateChapters, 720 * kSec, kDur).has_value());
+}
+
 TEST_CASE("an uncertain identity offers an explicitly unverified resume") {
     // A link whose server sends no validator: the identity is a length-only
     // digest, recorded under the same weak strength.
