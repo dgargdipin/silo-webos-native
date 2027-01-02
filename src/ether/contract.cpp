@@ -753,6 +753,10 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         out.type = needString(r, doc, "type");
         out.overview = optString(r, doc, "overview");
         out.logoUrl = optString(r, doc, "logo_url");
+        out.seriesId = optString(r, doc, "series_id");
+        out.seriesTitle = optString(r, doc, "series_title");
+        out.seasonNumber = optInt(r, doc, "season_number");
+        out.episodeNumber = optInt(r, doc, "episode_number");
         out.year = optInt(r, doc, "year");
         out.runtimeMinutes = optInt(r, doc, "runtime");
         out.genres = optStringArray(r, doc, "genres");

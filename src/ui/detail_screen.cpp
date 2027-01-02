@@ -272,6 +272,19 @@ void DetailScreen::refresh(DetailModel model, FrameTime now) {
             keep = std::string(kPlayId);
         }
     }
+    // When Detail opens cold, placeholder rows ("Find all versions" / pending)
+    // may briefly hold initial focus before real versions and Play/Resume load.
+    // Promote focus to the primary Play/Resume CTA once playable versions arrive
+    // instead of stranding focus at the bottom of the version list.
+    if (!model_.isSeriesView && !model_.preferredVersionId.empty()) {
+        const std::string liveRow = VersionPicker::rowIdFor("ether:live-versions");
+        const std::string pendingRow = VersionPicker::rowIdFor("ether:pending");
+        const std::string emptyRow = VersionPicker::rowIdFor("ether:empty");
+        if (keep.empty() || keep == liveRow || keep == pendingRow || keep == emptyRow) {
+            keep = std::string(kPlayId);
+            versionStart_ = 0;
+        }
+    }
     build(keep, false, now);
     animator_.reset(focus_.focusedId());
 }
@@ -657,6 +670,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     actions.style.height = AxisSize{kActionHeight};
     const bool canPlay = !model_.preferredVersionId.empty();
     const bool offerResume = resumeOfferable();
+    std::vector<std::string> actionIds;
     if (canPlay) {
         Element play;
         play.type = ElementType::Button;
@@ -679,6 +693,7 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 24);
         actions.children.push_back(std::move(play));
         graph_.landingOrder.push_back(std::string(kPlayId));
+        actionIds.push_back(std::string(kPlayId));
     }
     if (canPlay && offerResume) {
         Element startOver;
@@ -701,6 +716,30 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
         startOver.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
         actions.children.push_back(std::move(startOver));
         graph_.landingOrder.push_back(std::string(kStartOverId));
+        actionIds.push_back(std::string(kStartOverId));
+    }
+    if (!model_.seriesId.empty()) {
+        Element allEpisodes;
+        allEpisodes.type = ElementType::Button;
+        allEpisodes.id = std::string(kAllEpisodesId);
+        allEpisodes.text = "All Episodes";
+        allEpisodes.focusable = true;
+        allEpisodes.style.centered = true;
+        allEpisodes.style.decoration = Decoration::Glass;
+        allEpisodes.style.icon = IconKind::Chapters;
+        allEpisodes.style.iconSize = 21;
+        allEpisodes.style.radius = kActionHeight / 2;
+        allEpisodes.style.background = Rgb{255, 255, 255};
+        allEpisodes.style.opacity = 32;
+        allEpisodes.style.borderColor = Rgb{255, 255, 255};
+        allEpisodes.style.borderAlpha = 46;
+        allEpisodes.style.borderWidth = 1;
+        allEpisodes.style.width = AxisSize{theme::typeScale(238)};
+        allEpisodes.style.height = AxisSize{kActionHeight};
+        allEpisodes.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
+        actions.children.push_back(std::move(allEpisodes));
+        graph_.landingOrder.push_back(std::string(kAllEpisodesId));
+        actionIds.push_back(std::string(kAllEpisodesId));
     }
     root_.children.push_back(std::move(actions));
 
@@ -857,22 +896,22 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     statusLabel.style.text.color = theme::textMuted();
     root_.children.push_back(std::move(statusLabel));
 
-    // The action row sits above the list; Down from either action walks the
+    // The action row sits above the list; Down from any action walks the
     // list in the picker's order.
-    if (canPlay) {
+    if (!actionIds.empty()) {
         const std::optional<int> first = picker_.nextSelectable(-1, 1);
         const std::string firstId =
             first ? VersionPicker::rowIdFor(picker_.rows()[*first].id) : std::string();
-        Neighbors& play = graph_.neighbors[std::string(kPlayId)];
-        play = Neighbors{{}, firstId, {}, {}};
-        if (offerResume) play.right = std::string(kStartOverId);
-        if (offerResume) {
-            Neighbors& startOver = graph_.neighbors[std::string(kStartOverId)];
-            startOver = Neighbors{{}, firstId, std::string(kPlayId), {}};
+        for (std::size_t ai = 0; ai < actionIds.size(); ++ai) {
+            Neighbors n;
+            n.down = firstId;
+            if (ai > 0) n.left = actionIds[ai - 1];
+            if (ai + 1 < actionIds.size()) n.right = actionIds[ai + 1];
+            graph_.neighbors[actionIds[ai]] = std::move(n);
         }
         if (first) {
             Neighbors& row = graph_.neighbors[VersionPicker::rowIdFor(picker_.rows()[*first].id)];
-            row.up = std::string(kPlayId);
+            row.up = actionIds.front();
         }
     }
 
@@ -1526,6 +1565,14 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
                 Result result{Result::Kind::StartOver, model_.preferredVersionId};
                 result.intent = media::PlayIntent::StartOver;
                 result.checkpointNs = 0;
+                return result;
+            }
+            if (id == kAllEpisodesId && !model_.seriesId.empty()) {
+                Result result;
+                result.kind = Result::Kind::OpenSeries;
+                result.seriesId = model_.seriesId;
+                result.seasonNumber =
+                    model_.episodeSeasonNumber > 0 ? model_.episodeSeasonNumber : -1;
                 return result;
             }
             if (const std::optional<std::string> selected = picker_.selectedIdForRow(id);

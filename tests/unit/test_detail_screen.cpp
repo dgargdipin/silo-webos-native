@@ -594,3 +594,49 @@ TEST_CASE("detail screen renders IMDb, Rotten Tomatoes, and MAL rating chips on 
         CHECK(r1->text == "MAL 9.3");
     }
 }
+
+TEST_CASE("episode detail promotes cold focus to Play/Resume and offers All Episodes button") {
+    // 1. Cold loading state: only placeholder "Find all versions" row exists.
+    DetailModel cold;
+    cold.itemId = "ep:psych-5x14";
+    cold.title = "The Polarizing Express";
+    cold.versions = {
+        version("ether:live-versions", "Find all versions · Browse live releases"),
+    };
+    DetailScreen screen(cold, kNow);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:live-versions"));
+
+    // 2. Real Detail arrives with versions, Resume, and owning series (Psych S5).
+    DetailModel loaded = cold;
+    loaded.seriesId = "series:psych";
+    loaded.episodeSeasonNumber = 5;
+    loaded.checkpointNs = 17'000'000'000LL;
+    loaded.resumeLabel = "Resume from 0:17";
+    loaded.preferredVersionId = "ether:ep:1080";
+    loaded.versions = {
+        version("ether:ep:1080", "1080p WEB-DL\nPsych S05E14 1080p"),
+        version("ether:ep:720", "720p WEB-DL\nPsych S05E14 720p"),
+        version("ether:auto", "Auto · Best available quality"),
+        version("ether:live-versions", "Find all versions · Browse live releases"),
+    };
+    screen.refresh(loaded, kNow);
+
+    // Focus MUST jump to detail-play at the top, never stranded on live-versions at bottom!
+    CHECK(screen.focusedId() == "detail-play");
+    REQUIRE(element(screen, "detail-all-episodes") != nullptr);
+    CHECK(element(screen, "detail-all-episodes")->text == "All Episodes");
+
+    // Right -> Start Over -> Right -> All Episodes -> Enter opens Series on Season 5.
+    REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-start-over");
+    REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-all-episodes");
+    const DetailScreen::Result openSeries = press(screen, RemoteKey::Enter);
+    CHECK(openSeries.kind == DetailScreen::Result::Kind::OpenSeries);
+    CHECK(openSeries.seriesId == "series:psych");
+    CHECK(openSeries.seasonNumber == 5);
+
+    // Down from All Episodes drops cleanly to the top version row.
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:ep:1080"));
+}

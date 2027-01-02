@@ -88,6 +88,10 @@ struct DetailModel {
     std::string metadataLine; // e.g. "2026 · 2h 1m · Horror · R"
     std::vector<RatingChip> ratings;
     std::string sectionTitle; // empty defaults to "Versions"
+    // Owning series metadata for episode Detail pages, enabling a direct
+    // "All Episodes" jump into the Series show page on the episode's season.
+    std::string seriesId;
+    int episodeSeasonNumber = 0;
     // Apple TV-style Series show-page mode: horizontal season pill bar +
     // 16:9 widescreen episode shelf + focused-episode spotlight strip.
     bool isSeriesView = false;
@@ -107,6 +111,7 @@ class DetailScreen {
 public:
     static constexpr std::string_view kPlayId = "detail-play";
     static constexpr std::string_view kStartOverId = "detail-start-over";
+    static constexpr std::string_view kAllEpisodesId = "detail-all-episodes";
 
     DetailScreen(DetailModel model, FrameTime now);
     // Rebuilds from a newer snapshot while keeping focus when it still names a
@@ -120,13 +125,14 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const;
 
     struct Result {
-        enum class Kind { None, Play, Back, StartOver, SelectSeason, VersionOptions };
+        enum class Kind { None, Play, Back, StartOver, SelectSeason, VersionOptions, OpenSeries };
         Kind kind = Kind::None;
         std::string versionId; // the exact version to start, set only for Play/StartOver/VersionOptions
         media::PlayIntent intent = media::PlayIntent::PlayDefault;
         std::optional<std::int64_t> checkpointNs;
-        int seasonNumber = -1; // set only for SelectSeason
+        int seasonNumber = -1; // set for SelectSeason and OpenSeries
         std::string versionLabel; // set only for VersionOptions
+        std::string seriesId; // set only for OpenSeries
     };
     Result handleKey(RemoteKey key, FrameTime now);
     // The attempt's status line (open failures, stopping), visible on Detail

@@ -2257,6 +2257,10 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
             if (out.model.overview.empty()) out.model.overview = detail->overview;
             if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
                 out.model.logoUrl = detail->logoUrl;
+            if (out.model.seriesId.empty() && !detail->seriesId.empty())
+                out.model.seriesId = detail->seriesId;
+            if (out.model.episodeSeasonNumber <= 0 && detail->seasonNumber > 0)
+                out.model.episodeSeasonNumber = detail->seasonNumber;
             if (out.model.metadataLine.empty()) {
                 std::string meta;
                 auto addMeta = [&meta](const std::string& part) {
@@ -2443,6 +2447,12 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
         if (out.model.logoUrl.empty() && !card.logoUrl.empty()) {
             out.model.logoUrl = card.logoUrl;
         }
+        if (out.model.seriesId.empty() && !card.seriesId.empty()) {
+            out.model.seriesId = card.seriesId;
+        }
+        if (out.model.episodeSeasonNumber <= 0 && card.seasonNumber > 0) {
+            out.model.episodeSeasonNumber = card.seasonNumber;
+        }
         if (out.model.ratings.empty()) {
             out.model.ratings = buildRatingChips(
                 card.ratings, card.ratingImdb, card.ratingTmdb,
@@ -2492,6 +2502,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 etherSelectorForItem(entry->id)) {
             buildEtherDetail(itemId, *selector, entry, out);
             if (selector->scopeKey == etherProfileScope()) attachArtwork(selector->itemId);
+            if (out.model.seriesId.empty())
+                out.model.seriesId = etherSeriesIdForItem(selector->itemId);
             return out;
         }
     }
@@ -2566,6 +2578,10 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 if (out.model.overview.empty()) out.model.overview = detail->overview;
                 if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
                     out.model.logoUrl = detail->logoUrl;
+                if (out.model.seriesId.empty() && !detail->seriesId.empty())
+                    out.model.seriesId = detail->seriesId;
+                if (out.model.episodeSeasonNumber <= 0 && detail->seasonNumber > 0)
+                    out.model.episodeSeasonNumber = detail->seasonNumber;
                 std::string meta;
                 auto addMeta = [&meta](const std::string& part) {
                     if (part.empty()) return;
@@ -2601,7 +2617,11 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 if (out.model.overview.empty()) out.model.overview = ep.overview;
                 if (out.model.backdropUrl.empty())
                     out.model.backdropUrl = !ep.stillUrl.empty() ? ep.stillUrl : ep.posterUrl;
+                if (out.model.episodeSeasonNumber <= 0 && ep.seasonNumber > 0)
+                    out.model.episodeSeasonNumber = ep.seasonNumber;
             }
+            if (out.model.seriesId.empty() && !out.model.isSeriesView)
+                out.model.seriesId = etherSeriesIdForItem(itemId);
             if (out.model.title.empty()) {
                 if (const auto home = catalogue_->cachedHomeShared()) {
                     for (const ether::HomeSection& section : home->sections) {
@@ -3111,23 +3131,34 @@ bool ShellRuntime::isCatalogueItem(const std::string& itemId) const {
     if (const auto home = catalogue_->cachedHomeShared()) {
         for (const ether::HomeSection& section : home->sections)
             for (const ether::TitleCard& card : section.items)
-                if (card.contentId == itemId) return true;
+                if (card.contentId == itemId || card.playContentId == itemId ||
+                    card.seriesId == itemId)
+                    return true;
     }
     if (const auto libs = catalogue_->cachedLibraries()) {
         for (const ether::UserLibrary& lib : *libs) {
             if (const auto page = catalogue_->cachedLibrarySections(lib.id)) {
                 for (const ether::HomeSection& section : page->sections)
                     for (const ether::TitleCard& card : section.items)
-                        if (card.contentId == itemId || card.playContentId == itemId) return true;
+                        if (card.contentId == itemId || card.playContentId == itemId ||
+                            card.seriesId == itemId)
+                            return true;
             }
         }
     }
     if (!activeCollectionId_.empty()) {
         if (const auto items = catalogue_->cachedCollectionItems(activeCollectionId_)) {
             for (const ether::TitleCard& card : *items)
-                if (card.contentId == itemId || card.playContentId == itemId) return true;
+                if (card.contentId == itemId || card.playContentId == itemId ||
+                    card.seriesId == itemId)
+                    return true;
         }
     }
+    for (const auto& [_, sid] : etherEpisodeSeriesId_)
+        if (sid == itemId) return true;
+    if (const auto cur = catalogue_->cachedDetailShared(etherDetailContentId_);
+        cur && cur->seriesId == itemId)
+        return true;
     return itemId == etherDetailContentId_ || etherEpisodeMeta_.contains(itemId);
 }
 
@@ -3140,8 +3171,15 @@ bool ShellRuntime::isKnownSeriesItem(const std::string& itemId) const {
     if (const auto home = catalogue_->cachedHomeShared()) {
         for (const ether::HomeSection& section : home->sections)
             for (const ether::TitleCard& card : section.items)
-                if (card.contentId == itemId) return isShowType(card.type);
+                if (card.seriesId == itemId ||
+                    (card.contentId == itemId && isShowType(card.type)))
+                    return true;
     }
+    for (const auto& [_, sid] : etherEpisodeSeriesId_)
+        if (sid == itemId) return true;
+    if (const auto cur = catalogue_->cachedDetailShared(etherDetailContentId_);
+        cur && cur->seriesId == itemId)
+        return true;
     for (const ether::SeriesChild& c : etherSearchResults_) {
         if (c.contentId == itemId) return isShowType(c.type);
     }
@@ -3224,8 +3262,10 @@ bool ShellRuntime::openDetail(const std::string& itemId, ui::FrameTime now) {
             catalogue_->requestSeasons(etherDetailContentId_);
             etherSeasonsRequestedId_ = etherDetailContentId_;
         }
-        if (!catalogue_->cachedEpisodes(etherDetailContentId_, 1)) {
-            catalogue_->requestEpisodes(etherDetailContentId_, 1);
+        const int targetSeason = etherSeriesSeason_.value_or(1);
+        if (targetSeason >= 0 &&
+            !catalogue_->cachedEpisodes(etherDetailContentId_, targetSeason)) {
+            catalogue_->requestEpisodes(etherDetailContentId_, targetSeason);
         }
     }
     enterRoute("detail");
@@ -5384,6 +5424,29 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                                     : ("Season " + std::to_string(r.seasonNumber));
                             etherEpisodesRequestedKey_ = {{}, -1};
                             refreshDetail(now);
+                        }
+                        break;
+                    case ui::DetailScreen::Result::Kind::OpenSeries:
+                        if (!r.seriesId.empty()) {
+                            detailVersionMenu_.reset();
+                            invalidatePlayIntent();
+                            const std::string savedReturnRoute = detailReturnRoute_;
+                            etherReturnSeriesId_.clear();
+                            etherReturnSeriesSeason_.reset();
+                            etherReturnSeriesSeasonTitle_.clear();
+                            if (r.seasonNumber >= 0) {
+                                etherSeriesSeason_ = r.seasonNumber;
+                                etherSeriesSeasonTitle_ =
+                                    r.seasonNumber == 0
+                                        ? std::string("Specials")
+                                        : ("Season " + std::to_string(r.seasonNumber));
+                            } else {
+                                etherSeriesSeason_.reset();
+                                etherSeriesSeasonTitle_.clear();
+                            }
+                            etherEpisodesRequestedKey_ = {{}, -1};
+                            openDetail(r.seriesId, now);
+                            detailReturnRoute_ = savedReturnRoute;
                         }
                         break;
                     case ui::DetailScreen::Result::Kind::Back:

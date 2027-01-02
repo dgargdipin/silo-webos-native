@@ -204,6 +204,10 @@ struct ItemDetail {
     std::string type;
     std::string overview;
     std::string logoUrl;
+    std::string seriesId;
+    std::string seriesTitle;
+    int seasonNumber = 0;
+    int episodeNumber = 0;
     int year = 0;
     int runtimeMinutes = 0;
     std::vector<std::string> genres;
