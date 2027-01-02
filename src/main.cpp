@@ -1034,8 +1034,10 @@ int main(int argc, char** argv) {
         // never turn it into a watched update.
         const bool refillFailure =
             !naturalEnd && !forceRetire && snap.terminalReason == player::TerminalReason::RefillTimeout;
-        const auto effectiveEndNs =
-            platform::Application::effectiveEndPositionNs(chapters, snap.durationNs);
+        const auto externalMarkers =
+            liveShell ? liveShell->markersForPlayback() : std::vector<ether::SkipMarker>{};
+        const auto effectiveEndNs = platform::Application::effectiveEndPositionNs(
+            chapters, snap.durationNs, &externalMarkers);
         const bool retire =
             forceRetire ||
             (allowRetire && !refillFailure &&

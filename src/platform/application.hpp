@@ -296,10 +296,12 @@ public:
                                      bool naturalEnd,
                                      std::optional<std::int64_t> effectiveEndNs = std::nullopt);
     static bool isCreditsChapter(std::string_view chapterName);
-    // Earliest ending/credits chapter start in the tail half of the file, or
-    // std::nullopt when no ending/credits chapter is present.
+    // Earliest ending/credits boundary in the tail half of the file (preferring
+    // MKV container chapters, falling back to Ether/TheIntroDB markers), or
+    // std::nullopt when neither is present.
     static std::optional<std::int64_t> effectiveEndPositionNs(
-        const player::ChapterNavigation* chapters, std::int64_t durationNs);
+        const player::ChapterNavigation* chapters, std::int64_t durationNs,
+        const std::vector<ether::SkipMarker>* externalMarkers = nullptr);
 
     enum class SkipSegmentKind { Intro, Recap };
     struct SkipSegment {
@@ -310,12 +312,14 @@ public:
         std::int64_t endNs = 0;
         bool operator==(const SkipSegment&) const = default;
     };
-    // Detects an active skippable Intro or Recap chapter at `positionNs` with
+    // Detects an active skippable Intro or Recap segment at `positionNs` with
     // strict guardrails (first 40% of duration, 10 s .. 4 min span, hides 2 s
-    // before end). Returns std::nullopt when no valid skip segment is active.
+    // before end), preferring MKV container chapters and falling back to
+    // Ether/TheIntroDB markers. Returns std::nullopt when none is active.
     static std::optional<SkipSegment> detectSkipSegment(
         const player::ChapterNavigation* chapters, std::int64_t positionNs,
-        std::int64_t durationNs);
+        std::int64_t durationNs,
+        const std::vector<ether::SkipMarker>* externalMarkers = nullptr);
     // The reason line for an attempt that ended on its own. When every audio
     // track the probe read is one this build cannot route, the line names the
     // audio and says no alternative exists ("FLAC audio is not supported by

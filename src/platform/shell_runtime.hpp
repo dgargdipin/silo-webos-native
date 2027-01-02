@@ -358,6 +358,7 @@ public:
     // Next-episode discovery, 85% same-pack pre-warm, and instant handoff.
     void notifyPlaybackStarted(const std::string& itemId);
     std::optional<ether::TitleCard> nextEpisodeForPlayback() const { return nextEpisode_; }
+    std::vector<ether::SkipMarker> markersForPlayback() const;
     void prewarmNextEpisode();
     bool startNextEpisode(ui::FrameTime now);
     // Series id resolution for per-series audio/subtitle preference sync and fallback.

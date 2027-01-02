@@ -200,12 +200,11 @@ std::shared_ptr<const ui::Image> decodeArtwork(std::string_view bytes, bool hero
             png_image_free(&p);
             return {};
         }
-        p.format = PNG_FORMAT_RGB;
+        p.format = PNG_FORMAT_RGBA;
         out->width = p.width;
         out->height = p.height;
-        out->rgb.assign(PNG_IMAGE_SIZE(p), 0);
-        const png_color background{11, 12, 16};
-        if (!png_image_finish_read(&p, &background, out->rgb.data(), 0, nullptr)) return {};
+        out->rgba.assign(PNG_IMAGE_SIZE(p), 0);
+        if (!png_image_finish_read(&p, nullptr, out->rgba.data(), 0, nullptr)) return {};
     }
     if (hero) out->frost = buildHeroFrost(*out);
     return out;

@@ -510,12 +510,18 @@ void DetailScreen::build(std::string_view focusId, bool animateScroll, FrameTime
     root_.text = model_.title;
     root_.style.text.hidden = true;
 
+    const bool hasLogo = !model_.logoUrl.empty();
     const bool longTitle = model_.title.size() > 26;
     Element heading = label("detail-title", model_.title, longTitle ? 56 : 68, TextRole::Title,
-                            true, longTitle ? 2 : 1, longTitle ? 140 : 82);
+                            true, longTitle ? 2 : 1,
+                            hasLogo ? 96 : (longTitle ? 140 : 82));
     heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold,
                                               longTitle ? 56 : 68, true, longTitle ? 2 : 1);
     heading.style.text.color = theme::kTextPrimary;
+    if (hasLogo) {
+        heading.style.decoration = Decoration::Logo;
+        heading.style.artwork = model_.logoUrl;
+    }
     heading.style.width = AxisSize{1040};
     root_.children.push_back(std::move(heading));
 
@@ -980,10 +986,16 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
         parent.children.push_back(std::move(s));
     };
 
-    // --- Hero header (title, meta line, concise series overview) ---
-    Element heading = label("detail-title", model_.title, 62, TextRole::Title, true, 1, 76);
+    // --- Hero header (title or transparent logo, meta line, concise series overview) ---
+    const bool hasSeriesLogo = !model_.logoUrl.empty();
+    Element heading = label("detail-title", model_.title, 62, TextRole::Title, true, 1,
+                            hasSeriesLogo ? 92 : 76);
     heading.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold, 62, false, 1);
     heading.style.text.color = theme::kTextPrimary;
+    if (hasSeriesLogo) {
+        heading.style.decoration = Decoration::Logo;
+        heading.style.artwork = model_.logoUrl;
+    }
     heading.style.width = AxisSize{1100};
     root_.children.push_back(std::move(heading));
     addSpacer(root_, "detail-gap-meta", 6);

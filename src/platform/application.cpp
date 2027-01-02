@@ -845,89 +845,126 @@ bool Application::isCreditsChapter(std::string_view chapterName) {
 }
 
 std::optional<std::int64_t> Application::effectiveEndPositionNs(
-    const player::ChapterNavigation* chapters, std::int64_t durationNs) {
-    if (!chapters || chapters->empty()) return std::nullopt;
-    // Only chapters in the second half (>= 55% of duration, or > 0 when
+    const player::ChapterNavigation* chapters, std::int64_t durationNs,
+    const std::vector<ether::SkipMarker>* externalMarkers) {
+    // Only boundaries in the second half (>= 55% of duration, or > 0 when
     // duration is unknown) can represent the ending/credits boundary.
     const std::int64_t minStartNs = durationNs > 0 ? (durationNs * 55 / 100) : 1;
-    for (const player::ChapterEntry& entry : chapters->entries()) {
-        if (entry.startNs < minStartNs) continue;
-        std::string_view name = entry.label;
-        if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
-            name = name.substr(sep + 3);
-        } else {
-            continue; // unnamed timestamp-only chapter
+    if (chapters && !chapters->empty()) {
+        for (const player::ChapterEntry& entry : chapters->entries()) {
+            if (entry.startNs < minStartNs) continue;
+            std::string_view name = entry.label;
+            if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
+                name = name.substr(sep + 3);
+            } else {
+                continue; // unnamed timestamp-only chapter
+            }
+            if (isCreditsChapter(name)) return entry.startNs;
         }
-        if (isCreditsChapter(name)) return entry.startNs;
+    }
+    if (externalMarkers && !externalMarkers->empty()) {
+        std::optional<std::int64_t> earliest;
+        for (const ether::SkipMarker& m : *externalMarkers) {
+            if (m.kind != "credits") continue;
+            if (m.startSeconds < 0.0 || m.endSeconds <= m.startSeconds) continue;
+            const std::int64_t startNs = static_cast<std::int64_t>(std::llround(m.startSeconds * 1e9));
+            if (startNs < minStartNs) continue;
+            if (durationNs > 0 && startNs >= durationNs) continue;
+            if (!earliest || startNs < *earliest) earliest = startNs;
+        }
+        if (earliest) return earliest;
     }
     return std::nullopt;
 }
 
 std::optional<Application::SkipSegment> Application::detectSkipSegment(
     const player::ChapterNavigation* chapters, std::int64_t positionNs,
-    std::int64_t durationNs) {
-    if (!chapters || chapters->empty() || positionNs < 0) return std::nullopt;
-    const int idx = chapters->currentIndex(positionNs);
-    const auto& entries = chapters->entries();
-    if (idx < 0 || idx + 1 >= static_cast<int>(entries.size())) return std::nullopt;
-
-    const std::int64_t startNs = entries[idx].startNs;
-    const std::int64_t endNs = entries[idx + 1].startNs;
-    const std::int64_t spanNs = endNs - startNs;
+    std::int64_t durationNs, const std::vector<ether::SkipMarker>* externalMarkers) {
+    if (positionNs < 0) return std::nullopt;
     constexpr std::int64_t kMinSkipSpanNs = 10'000'000'000LL;   // 10 s
     constexpr std::int64_t kMaxSkipSpanNs = 240'000'000'000LL;  // 4 min
     constexpr std::int64_t kHideLeadNs = 2'000'000'000LL;       // hide 2 s before end
-    if (spanNs < kMinSkipSpanNs || spanNs > kMaxSkipSpanNs) return std::nullopt;
-    if (durationNs > 0 && startNs > durationNs * 40 / 100) return std::nullopt;
-    if (positionNs < startNs || positionNs >= endNs - kHideLeadNs) return std::nullopt;
 
-    std::string_view name = entries[idx].label;
-    if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
-        name = name.substr(sep + 3);
-    } else {
-        return std::nullopt; // unnamed timestamp-only chapter
+    if (chapters && !chapters->empty()) {
+        const int idx = chapters->currentIndex(positionNs);
+        const auto& entries = chapters->entries();
+        if (idx >= 0 && idx + 1 < static_cast<int>(entries.size())) {
+            const std::int64_t startNs = entries[idx].startNs;
+            const std::int64_t endNs = entries[idx + 1].startNs;
+            const std::int64_t spanNs = endNs - startNs;
+            if (spanNs >= kMinSkipSpanNs && spanNs <= kMaxSkipSpanNs &&
+                (durationNs <= 0 || startNs <= durationNs * 40 / 100) &&
+                positionNs >= startNs && positionNs < endNs - kHideLeadNs) {
+                std::string_view name = entries[idx].label;
+                if (const std::size_t sep = name.find(" - "); sep != std::string_view::npos) {
+                    name = name.substr(sep + 3);
+                } else {
+                    name = {};
+                }
+                if (!name.empty()) {
+                    std::string lower;
+                    lower.reserve(name.size());
+                    for (char c : name)
+                        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+
+                    // Exclude ending/outro/credits chapters unless explicitly "opening credits".
+                    const bool excluded =
+                        lower.find("ending") != std::string::npos ||
+                        lower.find("outro") != std::string::npos ||
+                        lower.find("epilogue") != std::string::npos ||
+                        lower.find("preview") != std::string::npos;
+                    if (!excluded) {
+                        auto makeSeg = [&](SkipSegmentKind kind) {
+                            return SkipSegment{kind, idx, idx + 1, startNs, endNs};
+                        };
+                        if (lower.find("recap") != std::string::npos ||
+                            lower.find("previously on") != std::string::npos ||
+                            lower.find("last time") != std::string::npos) {
+                            return makeSeg(SkipSegmentKind::Recap);
+                        }
+                        if (lower.find("intro") != std::string::npos ||
+                            lower.find("opening") != std::string::npos ||
+                            lower.find("title sequence") != std::string::npos ||
+                            lower.find("main title") != std::string::npos ||
+                            lower.find("theme song") != std::string::npos) {
+                            return makeSeg(SkipSegmentKind::Intro);
+                        }
+                        // Standalone anime opening markers ("OP", "OP1", "OP 2", "OP Theme") without
+                        // false-matching words like "episode", "stop", "hope", or "shop".
+                        const auto isAlnum = [](char c) {
+                            return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+                        };
+                        for (std::size_t pos = 0; (pos = lower.find("op", pos)) != std::string::npos;
+                             pos += 2) {
+                            const bool leftBound = (pos == 0) || !isAlnum(lower[pos - 1]);
+                            std::size_t after = pos + 2;
+                            if (after < lower.size() && lower[after] >= '0' && lower[after] <= '9')
+                                ++after;
+                            const bool rightBound = (after == lower.size()) || !isAlnum(lower[after]);
+                            if (leftBound && rightBound) return makeSeg(SkipSegmentKind::Intro);
+                        }
+                    }
+                }
+            }
+        }
     }
-    if (name.empty()) return std::nullopt;
-    std::string lower;
-    lower.reserve(name.size());
-    for (char c : name)
-        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
 
-    // Exclude ending/outro/credits chapters unless explicitly "opening credits".
-    if (lower.find("ending") != std::string::npos || lower.find("outro") != std::string::npos ||
-        lower.find("epilogue") != std::string::npos || lower.find("preview") != std::string::npos) {
-        return std::nullopt;
-    }
-
-    auto makeSeg = [&](SkipSegmentKind kind) {
-        return SkipSegment{kind, idx, idx + 1, startNs, endNs};
-    };
-
-    if (lower.find("recap") != std::string::npos ||
-        lower.find("previously on") != std::string::npos ||
-        lower.find("last time") != std::string::npos) {
-        return makeSeg(SkipSegmentKind::Recap);
-    }
-
-    if (lower.find("intro") != std::string::npos ||
-        lower.find("opening") != std::string::npos ||
-        lower.find("title sequence") != std::string::npos ||
-        lower.find("main title") != std::string::npos ||
-        lower.find("theme song") != std::string::npos) {
-        return makeSeg(SkipSegmentKind::Intro);
-    }
-
-    // Standalone anime opening markers ("OP", "OP1", "OP 2", "OP Theme") without
-    // false-matching words like "episode", "stop", "hope", or "shop".
-    const auto isAlnum = [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
-    };
-    for (std::size_t pos = 0; (pos = lower.find("op", pos)) != std::string::npos; pos += 2) {
-        const bool leftBound = (pos == 0) || !isAlnum(lower[pos - 1]);
-        std::size_t after = pos + 2;
-        if (after < lower.size() && lower[after] >= '0' && lower[after] <= '9') ++after;
-        const bool rightBound = (after == lower.size()) || !isAlnum(lower[after]);
-        if (leftBound && rightBound) return makeSeg(SkipSegmentKind::Intro);
+    // Fallback to Ether/TheIntroDB markers when container chapters didn't match.
+    if (externalMarkers && !externalMarkers->empty()) {
+        for (std::size_t i = 0; i < externalMarkers->size(); ++i) {
+            const ether::SkipMarker& m = (*externalMarkers)[i];
+            if (m.kind != "intro" && m.kind != "recap") continue;
+            if (m.startSeconds < 0.0 || m.endSeconds <= m.startSeconds) continue;
+            const std::int64_t startNs = static_cast<std::int64_t>(std::llround(m.startSeconds * 1e9));
+            const std::int64_t endNs = static_cast<std::int64_t>(std::llround(m.endSeconds * 1e9));
+            const std::int64_t spanNs = endNs - startNs;
+            if (spanNs < kMinSkipSpanNs || spanNs > kMaxSkipSpanNs) continue;
+            if (durationNs > 0 && startNs > durationNs * 40 / 100) continue;
+            if (positionNs < startNs || positionNs >= endNs - kHideLeadNs) continue;
+            const SkipSegmentKind kind =
+                m.kind == "recap" ? SkipSegmentKind::Recap : SkipSegmentKind::Intro;
+            return SkipSegment{kind, -(1000 + static_cast<int>(i)), -1, startNs, endNs};
+        }
     }
     return std::nullopt;
 }
@@ -973,7 +1010,9 @@ void Application::rebuildSkipSegmentElement() {
 }
 
 void Application::updateSkipSegment(std::int64_t positionNs, std::int64_t durationNs) {
-    auto detected = detectSkipSegment(chapters_.get(), positionNs, durationNs);
+    const auto externalMarkers =
+        shell_ ? shell_->markersForPlayback() : std::vector<ether::SkipMarker>{};
+    auto detected = detectSkipSegment(chapters_.get(), positionNs, durationNs, &externalMarkers);
     if (detected && std::find(dismissedSkipChapters_.begin(), dismissedSkipChapters_.end(),
                               detected->chapterIndex) != dismissedSkipChapters_.end()) {
         detected.reset();
@@ -992,7 +1031,7 @@ bool Application::handleSkipSegmentKey(ui::RemoteKey key, ui::FrameTime now) {
         skipSegmentRoot_ = ui::Element{};
         std::string error;
         requestedChapter_ = seg.targetChapterIndex;
-        const bool ok = player_.seekChapter
+        const bool ok = (seg.targetChapterIndex >= 0 && player_.seekChapter)
                             ? player_.seekChapter(seg.targetChapterIndex, error)
                             : (player_.seekTo && player_.seekTo(seg.endNs, error));
         if (!ok) {
@@ -3154,8 +3193,10 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
                 if (pendingDirectPlay_ && directPlayFailure(dpCode, dpDetail)) {
                     enterDirectPlayRecovery(dpCode, dpDetail, now);
                 } else {
-                    const auto effectiveEnd =
-                        effectiveEndPositionNs(chapters_.get(), lastObservedDurationNs_);
+                    const auto externalMarkers =
+                        shell_ ? shell_->markersForPlayback() : std::vector<ether::SkipMarker>{};
+                    const auto effectiveEnd = effectiveEndPositionNs(
+                        chapters_.get(), lastObservedDurationNs_, &externalMarkers);
                     const bool reachedNaturalEnd =
                         upNextActive_ ||
                         (effectiveEnd.has_value() && lastObservedPositionNs_ >= *effectiveEnd) ||
@@ -3206,7 +3247,10 @@ void Application::step(ui::FrameTime now, const WindowState& window) {
             *model.durationNs > 0) {
             const std::int64_t pos = *model.positionNs;
             const std::int64_t dur = *model.durationNs;
-            const auto effectiveEnd = effectiveEndPositionNs(chapters_.get(), dur);
+            const auto externalMarkers =
+                shell_ ? shell_->markersForPlayback() : std::vector<ether::SkipMarker>{};
+            const auto effectiveEnd =
+                effectiveEndPositionNs(chapters_.get(), dur, &externalMarkers);
             const std::int64_t prewarmThresholdNs =
                 effectiveEnd.has_value()
                     ? std::max<std::int64_t>(0, *effectiveEnd - 30'000'000'000LL)

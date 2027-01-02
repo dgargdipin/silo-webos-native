@@ -251,11 +251,12 @@ void main() {
     float alpha = vColor.a;
 
     if (mode > 4.5) {
-        // Mode 5: crisp flat rounded image (e.g. QR code — zero vignette/darkening)
+        // Mode 5: crisp flat image (e.g. QR code or transparent title logo — zero vignette/darkening)
         if (vShape.z > 0.5) {
-            rgb = texture2D(uCover, clamp(vTex, 0.0, 1.0)).rgb;
+            vec4 texel = texture2D(uCover, clamp(vTex, 0.0, 1.0));
+            rgb = texel.rgb;
+            alpha = vColor.a * texel.a;
         }
-        alpha = vColor.a;
     } else if (mode < 0.5) {
         if (vShape.z > 0.5) {
             float t = vShape.z > 1.5 ? clamp(p.x, 0.0, 1.0) : clamp(p.y, 0.0, 1.0);

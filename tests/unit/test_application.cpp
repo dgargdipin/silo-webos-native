@@ -3305,3 +3305,104 @@ TEST_CASE("debug projection disabled skips full player/evidence JSON every frame
     CHECK(app.snapshot().playerOwnsSurface);
     removeSources(list);
 }
+
+TEST_CASE("TheIntroDB external markers drive Skip Intro/Recap and Credits fallback") {
+    constexpr std::int64_t kSec = 1'000'000'000LL;
+    const std::int64_t dur = 2700 * kSec; // 45 min episode
+    const std::vector<ether::SkipMarker> markers{
+        {"recap", 0.0, 35.0},
+        {"intro", 90.0, 175.0},
+        {"credits", 2460.0, 2680.0},
+    };
+
+    // Recap active at 10 s, hides 2 s before end (34 s).
+    const auto recap = Application::detectSkipSegment(nullptr, 10 * kSec, dur, &markers);
+    REQUIRE(recap.has_value());
+    CHECK(recap->kind == Application::SkipSegmentKind::Recap);
+    CHECK(recap->targetChapterIndex == -1);
+    CHECK(recap->endNs == 35 * kSec);
+    CHECK_FALSE(Application::detectSkipSegment(nullptr, 34 * kSec, dur, &markers).has_value());
+
+    // Intro active at 110 s, skips to 175 s.
+    const auto intro = Application::detectSkipSegment(nullptr, 110 * kSec, dur, &markers);
+    REQUIRE(intro.has_value());
+    CHECK(intro->kind == Application::SkipSegmentKind::Intro);
+    CHECK(intro->startNs == 90 * kSec);
+    CHECK(intro->endNs == 175 * kSec);
+
+    // Credits external marker drives effectiveEndPositionNs when chapters are absent.
+    const auto endNs = Application::effectiveEndPositionNs(nullptr, dur, &markers);
+    REQUIRE(endNs.has_value());
+    CHECK(*endNs == 2460 * kSec);
+
+    // Real MKV chapters take precedence over external markers when present.
+    const std::vector<player::Chapter> chapterList{
+        {0, 80 * kSec, "Cold Open"},
+        {80 * kSec, 165 * kSec, "Opening Credits"},
+        {165 * kSec, 2420 * kSec, "Act 1"},
+        {2420 * kSec, dur, "End Credits"},
+    };
+    const player::ChapterNavigation chapters(chapterList, dur);
+    const auto fromChapter = Application::detectSkipSegment(&chapters, 100 * kSec, dur, &markers);
+    REQUIRE(fromChapter.has_value());
+    CHECK(fromChapter->chapterIndex == 1);
+    CHECK(fromChapter->targetChapterIndex == 2);
+    CHECK(fromChapter->endNs == 165 * kSec);
+    const auto endFromChapter = Application::effectiveEndPositionNs(&chapters, dur, &markers);
+    REQUIRE(endFromChapter.has_value());
+    CHECK(*endFromChapter == 2420 * kSec);
+}
+
+TEST_CASE("Decoration::Logo renders aspect-fit left-aligned image and falls back to text while loading") {
+    ui::Element root;
+    root.id = "logo-test-root";
+    root.style.flow = ui::Flow::Column;
+    root.style.padding = ui::Insets{88, 120, 0, 0};
+
+    ui::Element title;
+    title.type = ui::ElementType::Label;
+    title.id = "logo-title";
+    title.text = "Wildwood";
+    title.style.decoration = ui::Decoration::Logo;
+    title.style.artwork = "/api/v2/images/wildwood-logo";
+    title.style.width = ui::AxisSize{860};
+    title.style.height = ui::AxisSize{100};
+    root.children.push_back(std::move(title));
+    ui::solveLayout(root, ui::LayoutConstraints{1920, 1080});
+
+    // While logo image is still loading, text fallback paints (no Image rect).
+    ui::FramePainter painter;
+    ui::PaintContext loadingCtx;
+    loadingCtx.artwork = [](std::string_view, bool) -> std::shared_ptr<const ui::Image> {
+        return nullptr;
+    };
+    painter.beginFrame();
+    painter.append(root, loadingCtx);
+    const ui::UiFrame loadingFrame = painter.finish();
+    bool hasImageWhenLoading = false;
+    for (const ui::PaintRect& r : loadingFrame.rectangles)
+        if (r.decoration == ui::Decoration::Image) hasImageWhenLoading = true;
+    CHECK_FALSE(hasImageWhenLoading);
+    CHECK_FALSE(loadingFrame.rectangles.empty()); // bitmap text fallback drew
+
+    // Once a 400x100 logo arrives, emits aspect-fit left-aligned Image rect (400x100)
+    // with radius 0 and suppresses fallback text.
+    auto logoImg = std::make_shared<ui::Image>();
+    logoImg->width = 400;
+    logoImg->height = 100;
+    logoImg->rgba.assign(400 * 100 * 4, 255);
+    ui::PaintContext readyCtx;
+    readyCtx.artwork = [&](std::string_view, bool) { return logoImg; };
+    painter.beginFrame();
+    painter.append(root, readyCtx);
+    const ui::UiFrame readyFrame = painter.finish();
+    REQUIRE(readyFrame.rectangles.size() == 1);
+    const ui::PaintRect& imgRect = readyFrame.rectangles.front();
+    CHECK(imgRect.decoration == ui::Decoration::Image);
+    CHECK(imgRect.radius == 0);
+    CHECK(imgRect.rect.x == 88);
+    CHECK(imgRect.rect.y == 120);
+    CHECK(imgRect.rect.w == 400);
+    CHECK(imgRect.rect.h == 100);
+    CHECK(imgRect.image == logoImg);
+}

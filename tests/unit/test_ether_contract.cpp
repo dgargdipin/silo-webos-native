@@ -689,3 +689,30 @@ TEST_CASE("ether contract parses IMDb, Rotten Tomatoes, MAL, and AniList ratings
     REQUIRE(parsedDetail.value.ratings.size() == 3);
     CHECK(parsedDetail.value.ratings[2].source == "mal");
 }
+
+TEST_CASE("ether contract parses logo_url and marker_segments on item detail") {
+    const std::string detailJson = R"({
+        "content_id": "ep:01",
+        "title": "Pilot",
+        "type": "episode",
+        "logo_url": "/api/v2/images/logo-token",
+        "versions": [],
+        "marker_segments": [
+            {"kind": "recap", "start_seconds": 0.0, "end_seconds": 28.5},
+            {"kind": "intro", "start_seconds": 95.0, "end_seconds": 175.0},
+            {"kind": "credits", "start_seconds": 2400.0, "end_seconds": 2520.0},
+            {"kind": "intro", "start_seconds": 50.0, "end_seconds": 40.0},
+            {"kind": "unknown", "start_seconds": 10.0, "end_seconds": 30.0}
+        ]
+    })";
+    const auto parsed = ether::parseItemDetail(detailJson);
+    REQUIRE(parsed.ok());
+    CHECK(parsed.value.logoUrl == "/api/v2/images/logo-token");
+    REQUIRE(parsed.value.markers.size() == 3);
+    CHECK(parsed.value.markers[0].kind == "recap");
+    CHECK(parsed.value.markers[0].endSeconds == doctest::Approx(28.5));
+    CHECK(parsed.value.markers[1].kind == "intro");
+    CHECK(parsed.value.markers[1].startSeconds == doctest::Approx(95.0));
+    CHECK(parsed.value.markers[2].kind == "credits");
+    CHECK(parsed.value.markers[2].startSeconds == doctest::Approx(2400.0));
+}

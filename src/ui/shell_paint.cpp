@@ -710,6 +710,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
     };
     bool isFocused = false;
     bool focusedLightInk = false;
+    bool suppressText = false;
     if (kind == Decoration::Hero && !theme::highContrast()) {
         PaintRect hero;
         hero.rect = {0, 0, theme::kCanvasWidth, theme::kCanvasHeight};
@@ -718,6 +719,31 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         hero.image = art(true);
         hero.artworkPending = !e.style.artwork.empty() && !hero.image;
         rectangles_.push_back(std::move(hero));
+    } else if (kind == Decoration::Logo) {
+        if (const auto logo = art(false); logo && logo->width > 0 && logo->height > 0) {
+            const int maxW = std::min(box.w, 560);
+            const int maxH = box.h;
+            if (maxW > 0 && maxH > 0) {
+                const float scale = std::min(float(maxW) / float(logo->width),
+                                             float(maxH) / float(logo->height));
+                const int fitW = std::max(1, int(std::lround(float(logo->width) * scale)));
+                const int fitH = std::max(1, int(std::lround(float(logo->height) * scale)));
+                const Rect fit{box.x, box.y + std::max(0, (box.h - fitH) / 2), fitW, fitH};
+                const Rect fill = intersect(fit, clip);
+                if (fill.w > 0 && fill.h > 0) {
+                    PaintRect cmd;
+                    cmd.rect = fill;
+                    cmd.color = Rgb{255, 255, 255};
+                    cmd.alpha = e.style.opacity;
+                    cmd.radius = 0;
+                    cmd.decoration = Decoration::Image;
+                    cmd.image = logo;
+                    cmd.fullHeight = fit.h;
+                    rectangles_.push_back(std::move(cmd));
+                    suppressText = true;
+                }
+            }
+        }
     } else if (kind == Decoration::Image) {
         const Rect fill = intersect(box, clip);
         if (fill.w <= 0 || fill.h <= 0) return;
@@ -1004,7 +1030,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
         rectangles_.push_back(std::move(ic));
     }
 
-    if (!e.text.empty() && !e.style.text.hidden) {
+    if (!suppressText && !e.text.empty() && !e.style.text.hidden) {
         const Rgb color =
             focusedLightInk ? theme::kTextOnDark : resolvedTextColor(e, textColor, background);
         if (context.engine == nullptr) {

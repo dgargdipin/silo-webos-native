@@ -879,6 +879,32 @@ ui::HomeModel ShellRuntime::homeModel() const {
                 card.ratings = buildRatingChips(item.ratings, item.ratingImdb, item.ratingTmdb,
                                                 item.ratingRtCritic, item.ratingRtAudience,
                                                 item.ratingMal, item.ratingAnilist);
+                const auto hasRichRating = [](const std::vector<ui::RatingChip>& chips) {
+                    for (const auto& c : chips)
+                        if (c.source != "tmdb") return true;
+                    return false;
+                };
+                if (!hasRichRating(card.ratings) || card.logoUrl.empty()) {
+                    const auto checkDetail = [&](const std::string& cid) {
+                        if (cid.empty() || !catalogue_) return;
+                        if (const auto d = catalogue_->cachedDetailShared(cid)) {
+                            if (card.logoUrl.empty() && !d->logoUrl.empty())
+                                card.logoUrl = d->logoUrl;
+                            if (!hasRichRating(card.ratings)) {
+                                auto dr = buildRatingChips(d->ratings, d->ratingImdb, d->ratingTmdb,
+                                                           d->ratingRtCritic, d->ratingRtAudience,
+                                                           d->ratingMal, d->ratingAnilist);
+                                if (hasRichRating(dr) ||
+                                    (card.ratings.empty() && !dr.empty()))
+                                    card.ratings = std::move(dr);
+                            }
+                        }
+                    };
+                    checkDetail(item.contentId);
+                    if ((!hasRichRating(card.ratings) || card.logoUrl.empty()) &&
+                        !item.seriesId.empty())
+                        checkDetail(item.seriesId);
+                }
                 if (!item.seriesTitle.empty()) card.seriesLabel = item.seriesTitle;
                 if (item.seasonNumber > 0 && item.episodeNumber > 0) {
                     if (!card.seriesLabel.empty()) card.seriesLabel += " ";
@@ -1040,6 +1066,18 @@ ui::HomeModel ShellRuntime::librariesModel() const {
                 card.ratings = buildRatingChips(item.ratings, item.ratingImdb, item.ratingTmdb,
                                                 item.ratingRtCritic, item.ratingRtAudience,
                                                 item.ratingMal, item.ratingAnilist);
+                if (const auto d = catalogue_->cachedDetailShared(item.contentId)) {
+                    if (card.logoUrl.empty() && !d->logoUrl.empty()) card.logoUrl = d->logoUrl;
+                    bool hasRich = false;
+                    for (const auto& c : card.ratings)
+                        if (c.source != "tmdb") { hasRich = true; break; }
+                    if (!hasRich) {
+                        auto dr = buildRatingChips(d->ratings, d->ratingImdb, d->ratingTmdb,
+                                                   d->ratingRtCritic, d->ratingRtAudience,
+                                                   d->ratingMal, d->ratingAnilist);
+                        if (!dr.empty()) card.ratings = std::move(dr);
+                    }
+                }
                 if (item.year > 0) card.subtitle = std::to_string(item.year);
                 else if (!item.type.empty()) card.subtitle = item.type;
                 row.cards.push_back(std::move(card));
@@ -1085,6 +1123,21 @@ ui::HomeModel ShellRuntime::collectionsModel() const {
             card.backdropUrl = item.backdropUrl;
             card.logoUrl = item.logoUrl;
             card.stillUrl = item.stillUrl;
+            card.ratings = buildRatingChips(item.ratings, item.ratingImdb, item.ratingTmdb,
+                                            item.ratingRtCritic, item.ratingRtAudience,
+                                            item.ratingMal, item.ratingAnilist);
+            if (const auto d = catalogue_->cachedDetailShared(item.contentId)) {
+                if (card.logoUrl.empty() && !d->logoUrl.empty()) card.logoUrl = d->logoUrl;
+                bool hasRich = false;
+                for (const auto& c : card.ratings)
+                    if (c.source != "tmdb") { hasRich = true; break; }
+                if (!hasRich) {
+                    auto dr = buildRatingChips(d->ratings, d->ratingImdb, d->ratingTmdb,
+                                               d->ratingRtCritic, d->ratingRtAudience,
+                                               d->ratingMal, d->ratingAnilist);
+                    if (!dr.empty()) card.ratings = std::move(dr);
+                }
+            }
             if (item.year > 0) card.subtitle = std::to_string(item.year);
             else if (!item.type.empty()) card.subtitle = item.type;
             row.cards.push_back(std::move(card));
@@ -2202,6 +2255,8 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 !detail->title.empty())
                 out.model.title = detail->title;
             if (out.model.overview.empty()) out.model.overview = detail->overview;
+            if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
+                out.model.logoUrl = detail->logoUrl;
             if (out.model.metadataLine.empty()) {
                 std::string meta;
                 auto addMeta = [&meta](const std::string& part) {
@@ -2379,21 +2434,56 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
 std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
     const std::string& itemId) const {
     DetailBuild out;
+    auto attachCard = [&](const ether::TitleCard& card) -> bool {
+        if (out.model.title.empty() && !card.title.empty()) out.model.title = card.title;
+        if (out.model.overview.empty() && !card.overview.empty()) out.model.overview = card.overview;
+        if (out.model.backdropUrl.empty()) {
+            out.model.backdropUrl = card.backdropUrl.empty() ? card.stillUrl : card.backdropUrl;
+        }
+        if (out.model.logoUrl.empty() && !card.logoUrl.empty()) {
+            out.model.logoUrl = card.logoUrl;
+        }
+        if (out.model.ratings.empty()) {
+            out.model.ratings = buildRatingChips(
+                card.ratings, card.ratingImdb, card.ratingTmdb,
+                card.ratingRtCritic, card.ratingRtAudience,
+                card.ratingMal, card.ratingAnilist);
+        }
+        return !out.model.title.empty() && !out.model.backdropUrl.empty();
+    };
     auto attachArtwork = [&](const std::string& contentId) {
         if (const auto home = catalogue_->cachedHomeShared()) {
             for (const auto& section : home->sections)
                 for (const auto& card : section.items)
-                    if (card.contentId == contentId) {
-                        out.model.overview = card.overview;
-                        out.model.backdropUrl = card.backdropUrl.empty() ? card.stillUrl : card.backdropUrl;
-                        if (out.model.ratings.empty()) {
-                            out.model.ratings = buildRatingChips(
-                                card.ratings, card.ratingImdb, card.ratingTmdb,
-                                card.ratingRtCritic, card.ratingRtAudience,
-                                card.ratingMal, card.ratingAnilist);
-                        }
-                        if (!out.model.backdropUrl.empty()) return;
-                    }
+                    if (card.contentId == contentId || card.playContentId == contentId)
+                        if (attachCard(card)) return;
+        }
+        if (const auto libs = catalogue_->cachedLibraries()) {
+            for (const ether::UserLibrary& lib : *libs) {
+                if (const auto page = catalogue_->cachedLibrarySections(lib.id)) {
+                    for (const auto& section : page->sections)
+                        for (const auto& card : section.items)
+                            if (card.contentId == contentId || card.playContentId == contentId)
+                                if (attachCard(card)) return;
+                }
+            }
+        }
+        if (!activeCollectionId_.empty()) {
+            if (const auto items = catalogue_->cachedCollectionItems(activeCollectionId_)) {
+                for (const auto& card : *items)
+                    if (card.contentId == contentId || card.playContentId == contentId)
+                        if (attachCard(card)) return;
+            }
+        }
+        for (const ether::SeriesChild& c : etherSearchResults_) {
+            if (c.contentId != contentId && c.playContentId != contentId) continue;
+            if (out.model.title.empty() && !c.title.empty()) out.model.title = c.title;
+            if (out.model.overview.empty() && !c.overview.empty()) out.model.overview = c.overview;
+            if (out.model.backdropUrl.empty()) {
+                out.model.backdropUrl = !c.backdropUrl.empty() ? c.backdropUrl
+                                      : (!c.stillUrl.empty() ? c.stillUrl : c.posterUrl);
+            }
+            if (!out.model.title.empty() && !out.model.backdropUrl.empty()) return;
         }
     };
     const media::LibraryEntry* entry = library_ ? library_->find(itemId) : nullptr;
@@ -2474,6 +2564,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
                 out.model.title = detail->title;
                 if (out.model.overview.empty()) out.model.overview = detail->overview;
+                if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
+                    out.model.logoUrl = detail->logoUrl;
                 std::string meta;
                 auto addMeta = [&meta](const std::string& part) {
                     if (part.empty()) return;
@@ -2522,7 +2614,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     }
                 }
             }
-            if (out.model.title.empty()) out.model.title = itemId;
+            if (out.model.title.empty()) out.model.title = "Loading\xE2\x80\xA6";
             out.model.resumeLabel = "Ether catalogue";
         } else {
             out.model.itemId = saved->uri;
@@ -3162,6 +3254,7 @@ void ShellRuntime::applyCatalogueUpdates(ui::FrameTime now) {
             etherDetailReasonCode_ = result->reasonCode;
             etherDetailReason_ = result->reason;
             if (result->state == ether::CatalogueState::Loaded) {
+                homeDirty_ = true;
                 maybeAutoLoadLiveVersions(etherDetailContentId_);
                 if (result->detail.type == "series" || result->detail.type == "show") {
                     if (!catalogue_->cachedSeasons(etherDetailContentId_) &&
@@ -4633,6 +4726,17 @@ void ShellRuntime::notifyPlaybackStarted(const std::string& itemId) {
     prewarmedNextItemId_.clear();
     if (!catalogue_ || itemId.empty()) return;
     nextEpisodeRequestId_ = catalogue_->requestNextEpisode(itemId);
+    if (!catalogue_->hasCachedDetail(itemId)) {
+        catalogue_->requestDetail(itemId);
+    }
+}
+
+std::vector<ether::SkipMarker> ShellRuntime::markersForPlayback() const {
+    if (!catalogue_ || activePlaybackItemId_.empty()) return {};
+    if (const auto detail = catalogue_->cachedDetailShared(activePlaybackItemId_)) {
+        return detail->markers;
+    }
+    return {};
 }
 
 void ShellRuntime::prewarmNextEpisode() {

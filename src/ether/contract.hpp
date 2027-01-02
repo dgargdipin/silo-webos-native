@@ -190,12 +190,20 @@ struct SeriesChild {
     double durationSeconds = 0;
 };
 
+// One skip/chapter marker segment from Ether (e.g. TheIntroDB intro/recap/credits).
+struct SkipMarker {
+    std::string kind; // "intro", "recap", "credits", "preview"
+    double startSeconds = 0.0;
+    double endSeconds = 0.0;
+};
+
 // GET /api/v2/catalog/items/{id} (and /api/v2/watch/{id}).
 struct ItemDetail {
     std::string contentId;
     std::string title;
     std::string type;
     std::string overview;
+    std::string logoUrl;
     int year = 0;
     int runtimeMinutes = 0;
     std::vector<std::string> genres;
@@ -208,6 +216,7 @@ struct ItemDetail {
     double ratingMal = 0;
     int ratingAnilist = 0;
     std::vector<RatingBadge> ratings;
+    std::vector<SkipMarker> markers;
     std::vector<MediaVersion> versions;
     bool played = false;
     bool inProgress = false;

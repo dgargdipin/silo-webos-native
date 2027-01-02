@@ -752,6 +752,7 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         out.title = needString(r, doc, "title", false);
         out.type = needString(r, doc, "type");
         out.overview = optString(r, doc, "overview");
+        out.logoUrl = optString(r, doc, "logo_url");
         out.year = optInt(r, doc, "year");
         out.runtimeMinutes = optInt(r, doc, "runtime");
         out.genres = optStringArray(r, doc, "genres");
@@ -759,6 +760,21 @@ Parsed<ItemDetail> parseItemDetail(const std::string& body) {
         out.releaseDate = optString(r, doc, "release_date");
         parseRatingsFields(r, doc, out.ratings, out.ratingImdb, out.ratingTmdb, out.ratingRtCritic,
                            out.ratingRtAudience, out.ratingMal, out.ratingAnilist);
+        if (const json* segs = optionalMember(doc, "marker_segments"); segs && segs->is_array()) {
+            for (const json& seg : *segs) {
+                if (!seg.is_object()) continue;
+                SkipMarker m;
+                m.kind = optString(r, seg, "kind");
+                m.startSeconds = optDouble(r, seg, "start_seconds");
+                m.endSeconds = optDouble(r, seg, "end_seconds");
+                if (r.failed()) break;
+                if ((m.kind == "intro" || m.kind == "recap" || m.kind == "credits" ||
+                     m.kind == "preview") &&
+                    m.startSeconds >= 0.0 && m.endSeconds > m.startSeconds) {
+                    out.markers.push_back(std::move(m));
+                }
+            }
+        }
         if (const json* data = optObject(r, doc, "user_data")) {
             out.played = optBool(r, *data, "played");
             out.inProgress = optBool(r, *data, "is_in_progress");

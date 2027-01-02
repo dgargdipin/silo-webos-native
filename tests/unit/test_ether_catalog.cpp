@@ -2453,8 +2453,91 @@ TEST_CASE("Ether artwork cancels a stale profile, decodes PNG off-thread and reu
         std::this_thread::sleep_for(1ms);
     }
     REQUIRE(decoded);
-    CHECK(decoded->rgb.size() == 80 * 80 * 3);
+    CHECK(decoded->rgba.size() == 80 * 80 * 4);
     CHECK(frame() == decoded);
     CHECK(cancelled.load());
     CHECK(requests.load() == 2);
+}
+
+TEST_CASE("CatalogueService fast-lane executes Detail while background Home is blocked") {
+    using namespace std::chrono_literals;
+    std::atomic<bool> homeInFlight{false};
+    std::atomic<bool> releaseHome{false};
+    std::atomic<int> capCalls{0};
+    const std::string detailBody = detailWithEditions("item:fast", "Fast Movie", {{"f1", "2160p"}});
+    const std::string homeBody = normalHomeBody();
+
+    ether::Transport transport = [&](const ether::HttpRequest& req) {
+        ether::HttpResponse res;
+        if (req.url.find("/api/v2/playback/capabilities") != std::string::npos) {
+            ++capCalls;
+            res.status = 200;
+            res.body = R"({"revision":"ether-playback-v3","state":"available","allowed":true,)"
+                       R"("installation_id":"inst-1","protocol_versions":[3],)"
+                       R"("features":["ether_direct_play_grants_v1"],)"
+                       R"("deliveries":["original_http"],"direct_play_grants":{"revision":1}})";
+            return res;
+        }
+        if (req.url.find("/api/v2/home/capabilities") != std::string::npos) {
+            res.status = 200;
+            res.body = R"({"state":"available","allowed":true,"section_item_limit_max":100,)"
+                       R"("row_item_limit_max":100,"include_items_max":4,"collection_rows":true})";
+            return res;
+        }
+        if (req.url.find("/api/v2/home/sections") != std::string::npos) {
+            homeInFlight.store(true);
+            for (int i = 0; i < 400 && !releaseHome.load() && !req.cancel.stop_requested(); ++i)
+                std::this_thread::sleep_for(5ms);
+            res.status = 200;
+            res.body = homeBody;
+            return res;
+        }
+        if (req.url.find("/api/v2/catalog/items/item%3Afast") != std::string::npos ||
+            req.url.find("/api/v2/catalog/items/item:fast") != std::string::npos) {
+            res.status = 200;
+            res.body = detailBody;
+            return res;
+        }
+        res.status = 404;
+        return res;
+    };
+
+    ether::CatalogueService cat;
+    cat.applySession(ether::EtherSession(transport, settingsFor("https://ether.test", "p1")));
+
+    // Wait for background Home fetch to block in-flight.
+    for (int i = 0; i < 200 && !homeInFlight.load(); ++i) std::this_thread::sleep_for(5ms);
+    REQUIRE(homeInFlight.load());
+
+    // Submit Detail while Home is still blocked: fast-lane MUST finish it
+    // without waiting for Home to unblock.
+    const std::uint64_t detailId = cat.requestDetail("item:fast");
+    REQUIRE(detailId != 0);
+    bool detailDone = false;
+    for (int i = 0; i < 200 && !detailDone; ++i) {
+        while (auto res = cat.poll()) {
+            if (res->kind == ether::CatalogueRequestKind::Detail && res->requestId == detailId) {
+                CHECK(res->ok());
+                CHECK(res->detail.title == "Fast Movie");
+                detailDone = true;
+            }
+        }
+        if (!detailDone) std::this_thread::sleep_for(5ms);
+    }
+    CHECK(detailDone);
+    CHECK(cat.hasCachedDetail("item:fast"));
+
+    // Release Home and verify both results are preserved in the scope cache.
+    releaseHome.store(true);
+    bool homeDone = false;
+    for (int i = 0; i < 200 && !homeDone; ++i) {
+        while (auto res = cat.poll()) {
+            if (res->kind == ether::CatalogueRequestKind::Home) homeDone = true;
+        }
+        if (!homeDone) std::this_thread::sleep_for(5ms);
+    }
+    CHECK(homeDone);
+    CHECK(cat.cachedHome().has_value());
+    CHECK(cat.hasCachedDetail("item:fast"));
+    CHECK(capCalls.load() == 1);
 }

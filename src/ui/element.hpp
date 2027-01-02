@@ -113,7 +113,7 @@ struct TextStyle {
     bool operator==(const TextStyle&) const = default;
 };
 
-enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel, Glass, Scrim, Circle, Image };
+enum class Decoration { Plain, Hero, Cover, Navigation, Tab, Action, Panel, Glass, Scrim, Circle, Image, Logo };
 enum class FocusStyle { SolidPill, LuminousGlass };
 struct Style {
     Decoration decoration = Decoration::Plain;

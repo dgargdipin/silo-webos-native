@@ -663,11 +663,16 @@ std::vector<HomeScreen::PrefetchTarget> HomeScreen::prefetchTargets() const {
         if (!url.empty()) out.push_back({url, hero});
     };
 
-    // 1. Immediate adjacent hero backdrops in the focused row (instant crossfade on Right/Left).
+    // 1. Immediate adjacent hero backdrops & title logos in the focused row
+    // (instant crossfade + crisp logo swap on Right/Left).
     const int fc = std::clamp(focusedCardIndex_, 0, std::max(0, (int)cur.cards.size() - 1));
+    if (fc < (int)cur.cards.size()) add(cur.cards[fc].logoUrl, false);
     for (int delta : {1, -1, 2}) {
         const int idx = fc + delta;
-        if (idx >= 0 && idx < (int)cur.cards.size()) add(heroArt(cur.cards[idx]), true);
+        if (idx >= 0 && idx < (int)cur.cards.size()) {
+            add(heroArt(cur.cards[idx]), true);
+            add(cur.cards[idx].logoUrl, false);
+        }
     }
 
     // 2. Off-screen cards ahead (and just behind) in the focused row.
@@ -817,6 +822,7 @@ Element HomeScreen::marqueeElement() const {
         marquee.children.push_back(std::move(welcome));
     }
 
+    const bool hasLogo = card && !card->logoUrl.empty();
     const bool longTitle = card && card->title.size() > (theme::largeText() ? 14 : 20);
     const bool wraps = card && card->title.size() > (theme::largeText() ? 21 : 29);
     Element title = label("home-marquee-title", card ? card->title : std::string(),
@@ -825,7 +831,13 @@ Element HomeScreen::marqueeElement() const {
     title.style.text = theme::weightedStyle(TextRole::Title, FontWeight::ExtraBold,
                                             longTitle ? 54 : 84, longTitle, longTitle ? 2 : 1);
     title.style.text.color = theme::kTextPrimary;
-    title.style.height = AxisSize{card ? theme::typeScale(wraps ? 132 : longTitle ? 76 : 108) : 0};
+    if (hasLogo) {
+        title.style.decoration = Decoration::Logo;
+        title.style.artwork = card->logoUrl;
+        title.style.height = AxisSize{theme::typeScale(108)};
+    } else {
+        title.style.height = AxisSize{card ? theme::typeScale(wraps ? 132 : longTitle ? 76 : 108) : 0};
+    }
     title.style.width = AxisSize{theme::kMarqueeContentWidth};
     marquee.children.push_back(std::move(title));
 

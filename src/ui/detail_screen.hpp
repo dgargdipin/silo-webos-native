@@ -83,6 +83,7 @@ struct DetailModel {
     // position cannot be carried to a different release.
     std::string linkProblem;
     std::string backdropUrl;
+    std::string logoUrl;
     std::string overview;
     std::string metadataLine; // e.g. "2026 · 2h 1m · Horror · R"
     std::vector<RatingChip> ratings;

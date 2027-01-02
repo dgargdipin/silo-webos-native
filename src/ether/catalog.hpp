@@ -247,7 +247,7 @@ public:
     // exit after its current transfer aborts. stopped()/joinIfStopped() are the
     // bounded-shutdown hooks; the destructor still joins unconditionally.
     void requestStop();
-    bool stopped() const { return exited_.load(); }
+    bool stopped() const { return exited_.load() && fastExited_.load(); }
     bool joinIfStopped();
     // Pops one completed result (newest last). Stale-scope results are dropped
     // by the worker and never appear here.
@@ -300,7 +300,8 @@ private:
         bool sectionItemLimitUnsupported = false;
     };
 
-    void run();
+    static bool isFastLaneKind(CatalogueRequestKind kind);
+    void run(bool fastLane);
     std::uint64_t enqueueLocked(CatalogueRequestKind kind, std::string contentId);
     std::uint64_t enqueueGrantLocked(Request request);
     CatalogueResult classify(const Request& request, const HttpResponse& response,
@@ -314,9 +315,9 @@ private:
     std::condition_variable cv_;
     std::deque<Request> pending_;
     std::deque<CatalogueResult> results_;
-    // Immutable per-scope snapshots: the worker copies outside the lock and
-    // swaps the shared_ptr under it, so frame-thread reads never copy or parse
-    // a catalogue document while holding the mutex.
+    // Immutable per-scope snapshots: workers copy outside the lock where needed
+    // and swap the shared_ptr atomically under mutex_, so frame-thread reads
+    // never copy or parse a catalogue document while holding the mutex.
     std::map<std::string, std::shared_ptr<const ScopeCache>> caches_;
     EtherSession session_;
     CatalogueScope scope_ = CatalogueScope::localOnlyScope();
@@ -325,17 +326,24 @@ private:
     // Shared immutable capability snapshot for the current generation.
     std::shared_ptr<const PlaybackCapabilities> capabilities_;
     bool capabilitiesKnown_ = false;
+    std::uint64_t capNegotiatedGen_ = 0;
+    std::string capNegotiatedScope_;
+    bool capNegotiating_ = false;
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> activeRenewals_;
     std::uint64_t grantGenerationSeq_ = 0;
     std::uint64_t generation_ = 1;
     std::uint64_t nextRequestId_ = 1;
     std::atomic<std::uint64_t> revision_{0};
     std::uint64_t activeRequestId_ = 0;
+    std::uint64_t fastActiveRequestId_ = 0;
     std::set<std::uint64_t> cancelled_;
     std::stop_source activeStop_;
+    std::stop_source fastActiveStop_;
     bool shuttingDown_ = false;
     std::thread thread_;
+    std::thread fastThread_;
     std::atomic<bool> exited_{false};
+    std::atomic<bool> fastExited_{false};
 };
 
 } // namespace ether
