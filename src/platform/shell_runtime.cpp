@@ -1590,6 +1590,7 @@ void ShellRuntime::clearEtherDetailTracking() {
     etherSeriesSeasonTitle_.clear();
     etherEpisodesRequestedKey_ = {{}, -1};
     etherReturnSeriesId_.clear();
+    etherFocusEpisodeId_.clear();
     etherReturnSeriesSeason_.reset();
     etherReturnSeriesSeasonTitle_.clear();
 }
@@ -2255,6 +2256,8 @@ bool ShellRuntime::buildEtherDetail(const std::string& itemId,
                 !detail->title.empty())
                 out.model.title = detail->title;
             if (out.model.overview.empty()) out.model.overview = detail->overview;
+            if (out.model.backdropUrl.empty() && !detail->backdropUrl.empty())
+                out.model.backdropUrl = detail->backdropUrl;
             if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
                 out.model.logoUrl = detail->logoUrl;
             if (out.model.seriesId.empty() && !detail->seriesId.empty())
@@ -2467,6 +2470,19 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 for (const auto& card : section.items)
                     if (card.contentId == contentId || card.playContentId == contentId)
                         if (attachCard(card)) return;
+            // Fallback when opening a Series Show Page from an episode card on
+            // Continue Watching: borrow its series backdrop/logo immediately.
+            for (const auto& section : home->sections)
+                for (const auto& card : section.items)
+                    if (card.seriesId == contentId) {
+                        if (out.model.title.empty() && !card.seriesTitle.empty())
+                            out.model.title = card.seriesTitle;
+                        if (out.model.backdropUrl.empty() && !card.backdropUrl.empty())
+                            out.model.backdropUrl = card.backdropUrl;
+                        if (out.model.logoUrl.empty() && !card.logoUrl.empty())
+                            out.model.logoUrl = card.logoUrl;
+                        if (!out.model.backdropUrl.empty() && !out.model.logoUrl.empty()) return;
+                    }
         }
         if (const auto libs = catalogue_->cachedLibraries()) {
             for (const ether::UserLibrary& lib : *libs) {
@@ -2504,6 +2520,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (selector->scopeKey == etherProfileScope()) attachArtwork(selector->itemId);
             if (out.model.seriesId.empty())
                 out.model.seriesId = etherSeriesIdForItem(selector->itemId);
+            if (!etherReturnSeriesId_.empty()) out.model.seriesId.clear();
             return out;
         }
     }
@@ -2576,6 +2593,8 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             if (const auto detail = catalogue_->cachedDetailShared(itemId)) {
                 out.model.title = detail->title;
                 if (out.model.overview.empty()) out.model.overview = detail->overview;
+                if (out.model.backdropUrl.empty() && !detail->backdropUrl.empty())
+                    out.model.backdropUrl = detail->backdropUrl;
                 if (out.model.logoUrl.empty() && !detail->logoUrl.empty())
                     out.model.logoUrl = detail->logoUrl;
                 if (out.model.seriesId.empty() && !detail->seriesId.empty())
@@ -2622,6 +2641,7 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
             }
             if (out.model.seriesId.empty() && !out.model.isSeriesView)
                 out.model.seriesId = etherSeriesIdForItem(itemId);
+            if (!etherReturnSeriesId_.empty()) out.model.seriesId.clear();
             if (out.model.title.empty()) {
                 if (const auto home = catalogue_->cachedHomeShared()) {
                     for (const ether::HomeSection& section : home->sections) {
@@ -2787,9 +2807,12 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                 }
 
                 // Populate 16:9 episode cards and compute Smart Next Up CTA.
+                std::string focusedId, focusedLabel;
+                bool focusedInProgress = false;
                 std::string inProgressId, inProgressLabel;
                 std::string nextUnwatchedId, nextUnwatchedLabel;
                 bool sawWatched = false;
+                const std::string scope = etherProfileScope();
                 for (const ether::SeriesChild& ep : *cachedEps) {
                     const std::string epId =
                         !ep.playContentId.empty() ? ep.playContentId : ep.contentId;
@@ -2815,14 +2838,27 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     card.runtimeMinutes = ep.runtimeMinutes;
                     card.played = ep.played;
                     card.inProgress = ep.inProgress;
-                    if (ep.inProgress && ep.positionSeconds > 0 && ep.durationSeconds > 0) {
-                        card.progressFraction = static_cast<float>(
-                            std::clamp(ep.positionSeconds / ep.durationSeconds, 0.0, 1.0));
-                        const int leftMin = std::max(
-                            1, static_cast<int>((ep.durationSeconds - ep.positionSeconds) / 60.0));
+                    double posSec = ep.positionSeconds;
+                    double durSec = ep.durationSeconds;
+                    if (!card.inProgress && library_) {
+                        for (const media::LibraryEntry& entry : library_->entries()) {
+                            if (entry.watched || entry.positionNs < 10'000'000'000LL) continue;
+                            const auto sel = etherSelectorForItem(entry.id);
+                            if (!sel || sel->scopeKey != scope || sel->itemId != epId) continue;
+                            card.inProgress = true;
+                            posSec = static_cast<double>(entry.positionNs) / 1e9;
+                            if (durSec <= 0 && entry.durationNs > 0)
+                                durSec = static_cast<double>(entry.durationNs) / 1e9;
+                            break;
+                        }
+                    }
+                    if (card.inProgress && posSec > 0 && durSec > 0) {
+                        card.progressFraction =
+                            static_cast<float>(std::clamp(posSec / durSec, 0.0, 1.0));
+                        const int leftMin = std::max(1, static_cast<int>((durSec - posSec) / 60.0));
                         card.resumeLabel = std::to_string(leftMin) + "m left";
-                    } else if (ep.inProgress && ep.positionSeconds >= 10) {
-                        const int atMin = std::max(1, static_cast<int>(ep.positionSeconds / 60.0));
+                    } else if (card.inProgress && posSec >= 10) {
+                        const int atMin = std::max(1, static_cast<int>(posSec / 60.0));
                         card.resumeLabel = "At " + std::to_string(atMin) + "m";
                     }
 
@@ -2831,6 +2867,12 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                                                : std::string()) +
                         "E" + std::to_string(card.episodeNumber);
                     if (card.played) sawWatched = true;
+                    if (!etherFocusEpisodeId_.empty() &&
+                        (epId == etherFocusEpisodeId_ || ep.contentId == etherFocusEpisodeId_)) {
+                        focusedId = card.id;
+                        focusedInProgress = card.inProgress;
+                        focusedLabel = (card.inProgress ? "Resume " : "Play ") + epCode;
+                    }
                     if (inProgressId.empty() && card.inProgress) {
                         inProgressId = card.id;
                         inProgressLabel = "Resume " + epCode;
@@ -2848,17 +2890,24 @@ std::optional<ShellRuntime::DetailBuild> ShellRuntime::buildDetail(
                     out.etherFileIds.push_back({});
                     out.model.episodes.push_back(std::move(card));
                 }
-                if (!inProgressId.empty()) {
+                if (!focusedId.empty()) {
+                    out.model.primaryEpisodeId = std::move(focusedId);
+                    out.model.primaryEpisodeLabel = std::move(focusedLabel);
+                    out.model.primaryEpisodeInProgress = focusedInProgress;
+                } else if (!inProgressId.empty()) {
                     out.model.primaryEpisodeId = std::move(inProgressId);
                     out.model.primaryEpisodeLabel = std::move(inProgressLabel);
+                    out.model.primaryEpisodeInProgress = true;
                 } else if (!nextUnwatchedId.empty()) {
                     out.model.primaryEpisodeId = std::move(nextUnwatchedId);
                     out.model.primaryEpisodeLabel = std::move(nextUnwatchedLabel);
+                    out.model.primaryEpisodeInProgress = false;
                 } else if (!out.model.episodes.empty()) {
                     const ui::DetailEpisodeCard& first = out.model.episodes.front();
                     out.model.primaryEpisodeId = first.id;
+                    out.model.primaryEpisodeInProgress = first.inProgress;
                     out.model.primaryEpisodeLabel =
-                        "Play " +
+                        std::string(first.inProgress ? "Resume " : "Play ") +
                         (first.seasonNumber > 0
                              ? ("S" + std::to_string(first.seasonNumber) + " \xC2\xB7 ")
                              : std::string()) +
@@ -4008,16 +4057,51 @@ bool ShellRuntime::playVersion(const std::string& versionId, media::PlayIntent i
         if (versionId.rfind("ether-episode:", 0) == 0) {
             const std::string epId = versionId.substr(std::strlen("ether-episode:"));
             if (epId.empty()) return false;
-            etherReturnSeriesId_ = etherDetailContentId_;
-            etherReturnSeriesSeason_ = etherSeriesSeason_;
-            etherReturnSeriesSeasonTitle_ = etherSeriesSeasonTitle_;
-            const std::string savedReturnRoute = detailReturnRoute_;
-            etherSeriesSeason_.reset();
-            etherSeriesSeasonTitle_.clear();
-            etherEpisodesRequestedKey_ = {{}, -1};
-            openDetail(epId, std::chrono::steady_clock::now());
-            detailReturnRoute_ = savedReturnRoute;
-            return true;
+            // Pressing Play/Resume/Start Over on the Series Show Page or an
+            // episode card starts playback immediately (just like Apple TV+);
+            // Versions is accessed via the Versions button or Long-Press.
+            media::PlayIntent playIntent = intent;
+            std::optional<std::int64_t> playCheckpoint = checkpointNs;
+            if (playIntent != media::PlayIntent::StartOver && !playCheckpoint.has_value()) {
+                const std::string scope = etherProfileScope();
+                if (library_) {
+                    for (const media::LibraryEntry& entry : library_->entries()) {
+                        if (entry.watched || entry.positionNs < 10'000'000'000LL) continue;
+                        const auto sel = etherSelectorForItem(entry.id);
+                        if (!sel || sel->scopeKey != scope || sel->itemId != epId) continue;
+                        playCheckpoint = entry.positionNs;
+                        break;
+                    }
+                }
+                if (!playCheckpoint.has_value()) {
+                    if (const auto it = etherEpisodeMeta_.find(epId);
+                        it != etherEpisodeMeta_.end() && !it->second.played &&
+                        it->second.inProgress && it->second.positionSeconds >= 10.0) {
+                        playCheckpoint = static_cast<std::int64_t>(
+                            std::llround(it->second.positionSeconds * 1e9));
+                    }
+                }
+                if (!playCheckpoint.has_value() && catalogue_) {
+                    if (const auto home = catalogue_->cachedHomeShared()) {
+                        for (const auto& sec : home->sections) {
+                            for (const auto& card : sec.items) {
+                                if ((card.contentId == epId || card.playContentId == epId) &&
+                                    !card.played && card.positionSeconds >= 10.0) {
+                                    playCheckpoint = static_cast<std::int64_t>(
+                                        std::llround(card.positionSeconds * 1e9));
+                                    break;
+                                }
+                            }
+                            if (playCheckpoint.has_value()) break;
+                        }
+                    }
+                }
+                if (playCheckpoint && *playCheckpoint > 0) {
+                    playIntent = media::PlayIntent::ResumeExact;
+                }
+            }
+            etherDirectResumeFromHome_ = true;
+            return requestEtherAutoGrant(epId, "ether:auto", playIntent, playCheckpoint);
         }
         if (i < detailEtherFileIds_.size() && !detailEtherFileIds_[i].empty()) {
             // Ether catalogue row: resolve a grant off-frame; the ordinary
@@ -5247,7 +5331,53 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                         break;
                     case ui::HomeContextMenu::Choice::Details:
                         homeContextMenu_.reset();
-                        openDetail(itemId, now);
+                        {
+                            const auto sel = media::parseDirectPlaySelector(itemId);
+                            const std::string cid = sel ? sel->itemId : itemId;
+                            std::string seriesId;
+                            int epSeason = 0;
+                            if (catalogue_) {
+                                if (const auto home = catalogue_->cachedHomeShared()) {
+                                    for (const auto& sec : home->sections) {
+                                        for (const auto& card : sec.items) {
+                                            if (card.contentId == cid || card.playContentId == cid) {
+                                                if (!card.seriesId.empty()) seriesId = card.seriesId;
+                                                if (card.seasonNumber > 0) epSeason = card.seasonNumber;
+                                                break;
+                                            }
+                                        }
+                                        if (!seriesId.empty()) break;
+                                    }
+                                }
+                                if (seriesId.empty()) {
+                                    if (const auto d = catalogue_->cachedDetailShared(cid)) {
+                                        if (!d->seriesId.empty()) seriesId = d->seriesId;
+                                        if (d->seasonNumber > 0) epSeason = d->seasonNumber;
+                                    }
+                                }
+                            }
+                            if (seriesId.empty()) seriesId = etherSeriesIdForItem(cid);
+                            if (!seriesId.empty()) {
+                                // Open the unified Series Show Page anchored to this
+                                // episode & season: Resume/Versions at top, Seasons &
+                                // Episodes directly below on Down.
+                                etherReturnSeriesId_.clear();
+                                etherReturnSeriesSeason_.reset();
+                                etherReturnSeriesSeasonTitle_.clear();
+                                etherFocusEpisodeId_ = cid;
+                                if (epSeason > 0) {
+                                    etherSeriesSeason_ = epSeason;
+                                    etherSeriesSeasonTitle_ = "Season " + std::to_string(epSeason);
+                                } else {
+                                    etherSeriesSeason_.reset();
+                                    etherSeriesSeasonTitle_.clear();
+                                }
+                                etherEpisodesRequestedKey_ = {{}, -1};
+                                openDetail(seriesId, now);
+                            } else {
+                                openDetail(itemId, now);
+                            }
+                        }
                         publishPresentedInteraction(true);
                         break;
                     case ui::HomeContextMenu::Choice::Cancel:
@@ -5424,6 +5554,26 @@ void ShellRuntime::applyCommand(const Command& cmd, ui::FrameTime now) {
                                     : ("Season " + std::to_string(r.seasonNumber));
                             etherEpisodesRequestedKey_ = {{}, -1};
                             refreshDetail(now);
+                        }
+                        break;
+                    case ui::DetailScreen::Result::Kind::OpenVersions:
+                        if (r.versionId.rfind("ether-episode:", 0) == 0) {
+                            const std::string epId =
+                                r.versionId.substr(std::strlen("ether-episode:"));
+                            if (!epId.empty()) {
+                                detailVersionMenu_.reset();
+                                invalidatePlayIntent();
+                                etherReturnSeriesId_ = etherDetailContentId_;
+                                etherReturnSeriesSeason_ = etherSeriesSeason_;
+                                etherReturnSeriesSeasonTitle_ = etherSeriesSeasonTitle_;
+                                etherFocusEpisodeId_ = epId;
+                                const std::string savedReturnRoute = detailReturnRoute_;
+                                etherSeriesSeason_.reset();
+                                etherSeriesSeasonTitle_.clear();
+                                etherEpisodesRequestedKey_ = {{}, -1};
+                                openDetail(epId, now);
+                                detailReturnRoute_ = savedReturnRoute;
+                            }
                         }
                         break;
                     case ui::DetailScreen::Result::Kind::OpenSeries:

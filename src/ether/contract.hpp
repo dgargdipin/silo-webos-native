@@ -203,6 +203,7 @@ struct ItemDetail {
     std::string title;
     std::string type;
     std::string overview;
+    std::string backdropUrl;
     std::string logoUrl;
     std::string seriesId;
     std::string seriesTitle;

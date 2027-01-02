@@ -300,6 +300,10 @@ void PlayerHud::updateScrubElements() {
     Element* label = findElement(root_, kScrubPreviewId);
     const bool show = scrubActive_ && scrubPreview_ && hasTimeline() && state_.durationNs &&
                       *state_.durationNs > 0;
+    if (Element* nextChap = findElement(root_, kNextChapterId)) {
+        nextChap->style.visible = !show;
+        if (show) nextChap->visible = false;
+    }
     if (marker) {
         marker->style.visible = show;
         if (!show) marker->visible = false;

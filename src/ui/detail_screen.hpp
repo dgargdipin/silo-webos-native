@@ -102,6 +102,7 @@ struct DetailModel {
     std::vector<DetailEpisodeCard> episodes;
     std::string primaryEpisodeId;    // e.g. "ether-episode:<epId>"
     std::string primaryEpisodeLabel; // e.g. "Resume S1 · E4" or "Play S1 · E1"
+    bool primaryEpisodeInProgress = false;
 };
 
 // The Detail route: title, resume state, the probe's own summary, and the
@@ -111,6 +112,7 @@ class DetailScreen {
 public:
     static constexpr std::string_view kPlayId = "detail-play";
     static constexpr std::string_view kStartOverId = "detail-start-over";
+    static constexpr std::string_view kVersionsId = "detail-versions-btn";
     static constexpr std::string_view kAllEpisodesId = "detail-all-episodes";
 
     DetailScreen(DetailModel model, FrameTime now);
@@ -125,7 +127,16 @@ public:
     FocusPose pose(std::string_view id, FrameTime now) const;
 
     struct Result {
-        enum class Kind { None, Play, Back, StartOver, SelectSeason, VersionOptions, OpenSeries };
+        enum class Kind {
+            None,
+            Play,
+            Back,
+            StartOver,
+            SelectSeason,
+            VersionOptions,
+            OpenSeries,
+            OpenVersions,
+        };
         Kind kind = Kind::None;
         std::string versionId; // the exact version to start, set only for Play/StartOver/VersionOptions
         media::PlayIntent intent = media::PlayIntent::PlayDefault;

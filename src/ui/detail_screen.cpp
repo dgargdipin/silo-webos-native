@@ -1109,8 +1109,9 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
         root_.children.push_back(std::move(summary));
     }
 
-    // --- Primary CTA pill ("Resume S1 · E4" / "Play S1 · E1") ---
+    // --- Primary CTA bar ("Resume S5 · E14" | "Versions" | "Start Over") ---
     const bool hasPrimary = !model_.primaryEpisodeId.empty();
+    std::vector<std::string> seriesActionIds;
     if (hasPrimary) {
         addSpacer(root_, "detail-gap-cta", 20);
         Element actions;
@@ -1129,21 +1130,66 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
         play.style.decoration = Decoration::Glass;
         play.style.icon = IconKind::Play;
         play.style.iconSize = 20;
-        play.style.borderColor = Rgb{255, 255, 255};
-        play.style.borderAlpha = 56;
-        play.style.borderWidth = 1;
         play.style.radius = 29;
-        play.style.background = Rgb{46, 52, 66};
-        play.style.opacity = 235;
+        play.style.background = Rgb{255, 255, 255};
+        play.style.opacity = 58;
         play.style.borderColor = Rgb{255, 255, 255};
-        play.style.borderAlpha = 48;
+        play.style.borderAlpha = 88;
         play.style.borderWidth = 1;
         play.style.width = AxisSize{std::clamp(static_cast<int>(play.text.size()) * 13 + 96, 200, 360)};
         play.style.height = AxisSize{58};
         play.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 22);
         actions.children.push_back(std::move(play));
-        root_.children.push_back(std::move(actions));
         graph_.landingOrder.push_back(std::string(kPlayId));
+        seriesActionIds.push_back(std::string(kPlayId));
+
+        Element versionsBtn;
+        versionsBtn.type = ElementType::Button;
+        versionsBtn.id = std::string(kVersionsId);
+        versionsBtn.text = "Versions";
+        versionsBtn.focusable = true;
+        versionsBtn.style.centered = true;
+        versionsBtn.style.decoration = Decoration::Glass;
+        versionsBtn.style.icon = IconKind::Versions;
+        versionsBtn.style.iconSize = 20;
+        versionsBtn.style.radius = 29;
+        versionsBtn.style.background = Rgb{255, 255, 255};
+        versionsBtn.style.opacity = 32;
+        versionsBtn.style.borderColor = Rgb{255, 255, 255};
+        versionsBtn.style.borderAlpha = 46;
+        versionsBtn.style.borderWidth = 1;
+        versionsBtn.style.width = AxisSize{192};
+        versionsBtn.style.height = AxisSize{58};
+        versionsBtn.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 21);
+        actions.children.push_back(std::move(versionsBtn));
+        graph_.landingOrder.push_back(std::string(kVersionsId));
+        seriesActionIds.push_back(std::string(kVersionsId));
+
+        if (model_.primaryEpisodeInProgress) {
+            Element startOver;
+            startOver.type = ElementType::Button;
+            startOver.id = std::string(kStartOverId);
+            startOver.text = std::string(strings::kStartOver);
+            startOver.focusable = true;
+            startOver.style.centered = true;
+            startOver.style.decoration = Decoration::Glass;
+            startOver.style.icon = IconKind::Restart;
+            startOver.style.iconSize = 20;
+            startOver.style.radius = 29;
+            startOver.style.background = Rgb{255, 255, 255};
+            startOver.style.opacity = 32;
+            startOver.style.borderColor = Rgb{255, 255, 255};
+            startOver.style.borderAlpha = 46;
+            startOver.style.borderWidth = 1;
+            startOver.style.width = AxisSize{210};
+            startOver.style.height = AxisSize{58};
+            startOver.style.text = theme::weightedStyle(TextRole::Control, FontWeight::SemiBold, 21);
+            actions.children.push_back(std::move(startOver));
+            graph_.landingOrder.push_back(std::string(kStartOverId));
+            seriesActionIds.push_back(std::string(kStartOverId));
+        }
+
+        root_.children.push_back(std::move(actions));
     }
 
     // --- Horizontal Season Selector Pill Bar ---
@@ -1250,6 +1296,7 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
             headerText += "  \xC2\xB7  " + std::to_string(shownCount) +
                           (shownCount == 1 ? " episode" : " episodes");
         }
+        if (epCount > 0) headerText += "   \xC2\xB7   Hold OK for versions";
     }
 
     int epFocusIdx = -1;
@@ -1418,9 +1465,15 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
         root_.children.push_back(std::move(shelf));
 
         // Neighbor links across ALL episodes so Left/Right slides smoothly.
-        const std::string upTarget = !activeSeasonPillId.empty()
-                                         ? activeSeasonPillId
-                                         : (hasPrimary ? std::string(kPlayId) : std::string());
+        // On single-season shows, Up from episodes returns directly to Play
+        // (skipping the redundant single-season pill); on multi-season shows,
+        // Up lands on the active season pill so Left/Right switches seasons.
+        const bool showSeasonNav = seasonCount > 1 && !activeSeasonPillId.empty();
+        const std::string upTarget =
+            showSeasonNav ? activeSeasonPillId
+                          : (hasPrimary ? std::string(kPlayId)
+                                        : (!activeSeasonPillId.empty() ? activeSeasonPillId
+                                                                       : std::string()));
         for (int i = 0; i < epCount; ++i) {
             const std::string cid = episodeCardId(model_.episodes[i].id);
             graph_.landingOrder.push_back(cid);
@@ -1453,13 +1506,20 @@ void DetailScreen::buildSeriesView(std::string_view focusId) {
         addSpacer(root_, "detail-gap-empty-fill", shelfHeight - 110);
     }
 
-    // Wire vertical links from primary action and season pills into the episode shelf.
+    // Wire vertical & horizontal links for the series action bar and season pills.
     const std::string firstVisibleEpId =
         epCount > 0 ? episodeCardId(model_.episodes[std::clamp(epFocusIdx >= 0 ? epFocusIdx : episodeOffset_, 0, epCount - 1)].id)
                     : std::string();
-    if (hasPrimary) {
-        graph_.neighbors[std::string(kPlayId)] = Neighbors{
-            {}, !activeSeasonPillId.empty() ? activeSeasonPillId : firstVisibleEpId, {}, {}};
+    const std::string actionDownTarget =
+        (seasonCount > 1 && !activeSeasonPillId.empty())
+            ? activeSeasonPillId
+            : (!firstVisibleEpId.empty() ? firstVisibleEpId : activeSeasonPillId);
+    for (std::size_t ai = 0; ai < seriesActionIds.size(); ++ai) {
+        Neighbors n;
+        n.down = actionDownTarget;
+        if (ai > 0) n.left = seriesActionIds[ai - 1];
+        if (ai + 1 < seriesActionIds.size()) n.right = seriesActionIds[ai + 1];
+        graph_.neighbors[seriesActionIds[ai]] = std::move(n);
     }
     for (int i = 0; i < seasonCount; ++i) {
         const std::string sid = seasonTabId(model_.seasons[i].seasonNumber);
@@ -1530,6 +1590,15 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             if (model_.isSeriesView) {
                 if (id == kPlayId && !model_.primaryEpisodeId.empty()) {
                     return {Result::Kind::Play, model_.primaryEpisodeId};
+                }
+                if (id == kVersionsId && !model_.primaryEpisodeId.empty()) {
+                    return {Result::Kind::OpenVersions, model_.primaryEpisodeId};
+                }
+                if (id == kStartOverId && !model_.primaryEpisodeId.empty()) {
+                    Result res{Result::Kind::StartOver, model_.primaryEpisodeId};
+                    res.intent = media::PlayIntent::StartOver;
+                    res.checkpointNs = 0;
+                    return res;
                 }
                 if (id.rfind("detail-season:", 0) == 0) {
                     const int seasonNum = std::atoi(id.substr(14).c_str());
@@ -1611,7 +1680,16 @@ DetailScreen::Result DetailScreen::handleKey(RemoteKey key, FrameTime now) {
             return {};
         }
         case RemoteKey::LongPress: {
-            if (model_.isSeriesView) return {};
+            if (model_.isSeriesView) {
+                const std::string& id = focus_.focusedId();
+                if (const DetailEpisodeCard* ep = episodeForRow(id)) {
+                    return {Result::Kind::OpenVersions, ep->id};
+                }
+                if (id == kPlayId && !model_.primaryEpisodeId.empty()) {
+                    return {Result::Kind::OpenVersions, model_.primaryEpisodeId};
+                }
+                return {};
+            }
             const std::string& id = focus_.focusedId();
             const std::optional<std::string> selected = picker_.selectedIdForRow(id);
             if (!selected) return {};

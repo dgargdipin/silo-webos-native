@@ -640,3 +640,57 @@ TEST_CASE("episode detail promotes cold focus to Play/Resume and offers All Epis
     REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
     CHECK(screen.focusedId() == ui::VersionPicker::rowIdFor("ether:ep:1080"));
 }
+
+TEST_CASE("unified series show page puts Play/Resume -> Right -> Versions/Start Over and Down -> Episodes") {
+    DetailModel singleSeason;
+    singleSeason.itemId = "series:widows-bay";
+    singleSeason.title = "Widow's Bay";
+    singleSeason.isSeriesView = true;
+    singleSeason.selectedSeasonNumber = 1;
+    singleSeason.seasons = {{1, "Season 1", 3}};
+    singleSeason.primaryEpisodeId = "ether-episode:ep1";
+    singleSeason.primaryEpisodeLabel = "Resume S1 · E1";
+    singleSeason.primaryEpisodeInProgress = true;
+    for (int i = 1; i <= 3; ++i) {
+        ui::DetailEpisodeCard ep;
+        ep.id = "ether-episode:ep" + std::to_string(i);
+        ep.seasonNumber = 1;
+        ep.episodeNumber = i;
+        ep.title = "Ep " + std::to_string(i);
+        ep.inProgress = (i == 1);
+        singleSeason.episodes.push_back(std::move(ep));
+    }
+
+    DetailScreen screen(singleSeason, kNow);
+    CHECK(screen.focusedId() == "detail-play");
+    REQUIRE(element(screen, "detail-versions-btn") != nullptr);
+    REQUIRE(element(screen, "detail-start-over") != nullptr);
+
+    // Right -> Versions -> Enter opens Versions for primary episode.
+    REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-versions-btn");
+    const auto openVer = press(screen, RemoteKey::Enter);
+    CHECK(openVer.kind == DetailScreen::Result::Kind::OpenVersions);
+    CHECK(openVer.versionId == "ether-episode:ep1");
+
+    // Right -> Start Over -> Enter returns StartOver for primary episode.
+    REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-start-over");
+    const auto restart = press(screen, RemoteKey::Enter);
+    CHECK(restart.kind == DetailScreen::Result::Kind::StartOver);
+    CHECK(restart.versionId == "ether-episode:ep1");
+
+    // Down on a 1-season show jumps straight into the episode shelf (skipping single season pill).
+    REQUIRE(press(screen, RemoteKey::Down).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-ep:ether-episode:ep1");
+
+    // Right -> Ep 2; LongPress opens Versions for Ep 2; Enter plays Ep 2 directly.
+    REQUIRE(press(screen, RemoteKey::Right).kind == DetailScreen::Result::Kind::None);
+    CHECK(screen.focusedId() == "detail-ep:ether-episode:ep2");
+    const auto epVer = press(screen, RemoteKey::LongPress);
+    CHECK(epVer.kind == DetailScreen::Result::Kind::OpenVersions);
+    CHECK(epVer.versionId == "ether-episode:ep2");
+    const auto epPlay = press(screen, RemoteKey::Enter);
+    CHECK(epPlay.kind == DetailScreen::Result::Kind::Play);
+    CHECK(epPlay.versionId == "ether-episode:ep2");
+}

@@ -479,6 +479,7 @@ private:
     std::string etherSeriesSeasonTitle_;
     mutable std::pair<std::string, int> etherEpisodesRequestedKey_{{}, -1};
     std::string etherReturnSeriesId_;
+    std::string etherFocusEpisodeId_;
     std::string activeCollectionId_;
     std::string activeCollectionTitle_;
     std::string etherCollectionsError_;
