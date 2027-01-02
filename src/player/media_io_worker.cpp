@@ -18,6 +18,7 @@
 #include "player/bitstream.hpp"
 #include "player/demuxer.hpp"
 #include "player/io_handoff.hpp"
+#include "platform/crash_handler.hpp"
 
 namespace player {
 namespace {
@@ -214,6 +215,20 @@ struct MediaIoWorker::Impl {
     // ---- worker thread ----
 
     void run(std::stop_token stop) {
+        try {
+            runLoop(std::move(stop));
+        } catch (const std::exception& e) {
+            platform::crash::logError("exception_media_io", e.what() ? e.what() : "std::exception");
+            platform::crash::writeDiagnostic("exception_media_io", e.what() ? e.what() : "std::exception");
+            throw;
+        } catch (...) {
+            platform::crash::logError("exception_media_io", "unknown exception");
+            platform::crash::writeDiagnostic("exception_media_io", "unknown exception");
+            throw;
+        }
+    }
+
+    void runLoop(std::stop_token stop) {
         for (;;) {
             Command command;
             bool haveCommand = false;
@@ -265,12 +280,23 @@ struct MediaIoWorker::Impl {
         if (attempt.cancelled || attempt.closing || attempt.failed) return;
         switch (command.kind) {
         case Command::Kind::Open:
+            platform::crash::breadcrumb("io:open");
             openAttempt(key, command.resource, command.openOptions, command.attempt);
             break;
-        case Command::Kind::Prepare: prepareAttempt(key, command.selection, attempt, stop); break;
-        case Command::Kind::Seek: seekAttempt(key, command.targetNs, attempt, stop); break;
-        case Command::Kind::Select: selectAttempt(key, command.selection, attempt, stop); break;
+        case Command::Kind::Prepare:
+            platform::crash::breadcrumb("io:prepare");
+            prepareAttempt(key, command.selection, attempt, stop);
+            break;
+        case Command::Kind::Seek:
+            platform::crash::breadcrumb("io:seek");
+            seekAttempt(key, command.targetNs, attempt, stop);
+            break;
+        case Command::Kind::Select:
+            platform::crash::breadcrumb("io:select");
+            selectAttempt(key, command.selection, attempt, stop);
+            break;
         case Command::Kind::SelectSubtitle:
+            platform::crash::breadcrumb("io:sub-select");
             subtitleAttempt(key, command.selection.subtitle, attempt, stop);
             break;
         }
@@ -874,6 +900,7 @@ struct MediaIoWorker::Impl {
     }
 
     void publishFailed(AttemptKey key, Attempt& attempt, const std::string& reason) {
+        platform::crash::logError("media_io_failed", reason);
         attempt.failed = true;
         reading = false;
         IoEvent event;

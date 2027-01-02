@@ -1,4 +1,5 @@
 #include "player/playback_core.hpp"
+#include "platform/crash_handler.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -336,6 +337,7 @@ bool PlaybackCore::presentationInFile(int64_t presentationNs) const {
 }
 
 void PlaybackCore::fail(const std::string& why) {
+    platform::crash::logError("playback_core_fail", why);
     endHold();
     snap_.state = CoreState::Failed;
     if (snap_.error.empty()) snap_.error = why;
@@ -1018,6 +1020,7 @@ void PlaybackCore::enterHold(HoldReason reason, int64_t nowNs) {
     snap_.holdReason = reason;
     snap_.holdSinceNs = nowNs;
     if (reason == HoldReason::Refilling) {
+        platform::crash::breadcrumb("core:refill-enter");
         // One watermark and deadline per involuntary episode. A later resume
         // Play or renewed data never moves either: recovery must cross this
         // mark on a current-generation transport observation.
@@ -1050,6 +1053,7 @@ void PlaybackCore::endHold() {
 }
 
 void PlaybackCore::holdTimedOut() {
+    platform::crash::breadcrumb("core:refill-timeout");
     const HoldReason reason = holdReason_;
     const std::string ms = std::to_string(cfg_.holdBudgetNs / 1000000);
     endHold();
@@ -1059,6 +1063,7 @@ void PlaybackCore::holdTimedOut() {
 }
 
 void PlaybackCore::resumeFromHold(int64_t nowNs) {
+    platform::crash::breadcrumb("core:refill-resume");
     (void)nowNs;
     const PipelineStats before = pipe_.stats();
     holdProgressFrameBase_ = before.frameReady;

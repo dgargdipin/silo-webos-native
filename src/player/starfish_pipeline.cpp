@@ -12,6 +12,7 @@
 #include "player/pipeline_adapter.hpp"
 #include "player/dv_fel_session.hpp"
 #include "player/earc_audio_webos.hpp"
+#include "platform/crash_handler.hpp"
 
 #include <array>
 #include <atomic>
@@ -587,17 +588,20 @@ public:
         } catch (const std::exception& e) {
             const std::string msg = std::string(what) + " threw: " + e.what();
             std::fprintf(stderr, "silo-player: %s\n", msg.c_str());
+            platform::crash::logError("starfish_exception", msg);
             recordError(msg, callbackContext);
             return false;
         } catch (...) {
             const std::string msg = std::string(what) + " threw unknown exception";
             std::fprintf(stderr, "silo-player: %s\n", msg.c_str());
+            platform::crash::logError("starfish_exception", msg);
             recordError(msg, callbackContext);
             return false;
         }
     }
 
     void recordError(const std::string& raw, uint64_t callbackContext = 0) {
+        platform::crash::logError("starfish_error", raw);
         std::lock_guard<std::mutex> lock(mutex_);
         if (callbackContext != 0) {
             (void)recordCallbackErrorIfCurrent(stats_, eos_, callbackContext, raw);
@@ -613,6 +617,7 @@ public:
     void syncEosStats() { publishEosStats(stats_, eos_); }
 
     bool load(const LoadSpec& spec, std::string& error) override {
+        platform::crash::breadcrumb("sf:load");
         uint64_t loadContext = 0;
         std::shared_ptr<StarfishMediaAPIs> retired;
         {

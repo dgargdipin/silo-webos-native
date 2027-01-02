@@ -456,9 +456,14 @@ bool Server::start(const Config& cfg) {
         InflightGuard guard(this);
         res.set_header("Cache-Control", "no-store");
         const std::string report = platform::crash::readLastReport();
+        const std::string history = platform::crash::readHistoryReport();
+        const std::string errors = platform::crash::readErrorLog();
         res.set_content(nlohmann::json{{"present", !report.empty()},
+                                       {"pendingUpload", platform::crash::hasPendingUpload()},
                                        {"path", platform::crash::logPath()},
-                                       {"report", report}}
+                                       {"report", report},
+                                       {"history", history},
+                                       {"playerErrors", errors}}
                             .dump(),
                         "application/json");
     });

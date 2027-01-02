@@ -1734,6 +1734,11 @@ void Application::publishNotice(PlaybackNoticeKind kind, PlaybackNoticeReason re
     // instead of expiring into an empty screen.
     if (!notice.recoveryActions.empty()) notice.expiresAtMs = 0;
     noticeShownAtMs_ = nowMs;
+    if (kind == PlaybackNoticeKind::Persistent || kind == PlaybackNoticeKind::Refusal) {
+        crash::logError(kind == PlaybackNoticeKind::Persistent ? "notice_persistent"
+                                                               : "notice_refusal",
+                        reasonCode + " (" + notice.operationId + "): " + notice.text);
+    }
     notice_ = std::move(notice);
     rebuildNoticeElement();
     SILO_EVENT(EventCode::UiPlaybackNotice,

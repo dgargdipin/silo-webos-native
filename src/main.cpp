@@ -717,9 +717,10 @@ int main(int argc, char** argv) {
     // quietly writing into the shared QA staging dir.
     const media::StateDirectory stateDir = media::resolveStateDirectory();
     if (stateDir.durable) {
-        platform::crash::install(stateDir.path + "/last_crash.log");
+        platform::crash::install(stateDir.path + "/last_crash.log", silo::version());
+        platform::crash::beginSession();
     } else {
-        platform::crash::install({});
+        platform::crash::install({}, silo::version());
     }
     // Local appearance presets live in their own small versioned sidecar. Load
     // them before the first screen is built so Large/High/Reduced Motion apply
@@ -861,6 +862,52 @@ int main(int argc, char** argv) {
         if (!stateDir.path.empty())
             shellRuntime->setEtherHomeCachePath(stateDir.path + "/home_cache.json");
         shellRuntime->setEtherSession(std::move(etherSession));
+    }
+    // Automatic background upload of any previous crash or OOM/SIGKILL report
+    // to Ether (POST /api/v2/client-logs) so crash evidence is always available
+    // server-side on the next launch without needing TV debug port access.
+    std::jthread crashUploadThread;
+    if (platform::crash::hasPendingUpload()) {
+        const auto uploadSettings = etherSettings;
+        const auto check = ether::checkSettings(uploadSettings);
+        if (check.ok && !uploadSettings.token.empty()) {
+            const std::string payload = platform::crash::pendingUploadPayload();
+            if (!payload.empty()) {
+                crashUploadThread = std::jthread(
+                    [url = check.normalizedBaseUrl + "/api/v2/client-logs",
+                     settings = uploadSettings, bodyText = payload](std::stop_token stop) {
+                        try {
+                            ether::HttpRequest req;
+                            req.method = "POST";
+                            req.url = url;
+                            req.identity.bearerToken = settings.token;
+                            req.identity.client = "silo-webos";
+                            req.identity.clientVersion = std::string(silo::version());
+                            req.identity.deviceId = settings.deviceId;
+                            req.identity.devicePlatform = "webos";
+                            req.identity.profileId = settings.profileId;
+                            req.extraHeaders["Content-Type"] = "application/json";
+                            const bool isUnclean =
+                                bodyText.find("unclean_exit_sigkill_or_oom") != std::string::npos;
+                            req.body = nlohmann::json{{"kind", isUnclean ? "unclean-exit" : "crash"},
+                                                      {"version", std::string(silo::version())},
+                                                      {"report", bodyText}}
+                                           .dump();
+                            req.cancel = stop;
+                            ether::HttpLimits lim;
+                            lim.connectTimeoutSeconds = 5;
+                            lim.timeoutSeconds = 12;
+                            const ether::HttpResponse resp = ether::perform(req, lim, stop);
+                            if (resp.ok() && resp.status >= 200 && resp.status < 300) {
+                                platform::crash::markUploaded();
+                                std::fprintf(stderr, "silo: uploaded previous crash report to Ether\n");
+                            }
+                        } catch (...) {
+                            // Never let background log upload throw across thread boundary.
+                        }
+                    });
+            }
+        }
     }
     // One direct-play attempt at a time. The session drives demux -> feed on
     // the frame thread; the UI below it is the Sources screen.
@@ -3751,10 +3798,34 @@ int main(int argc, char** argv) {
         }
         frameSample.scene = scene;
         platform::frameMetrics().record(frameSample);
-        if (frameIndex % kFrameBudgetPublishFrames == 0)
+        if (frameIndex % kFrameBudgetPublishFrames == 0) {
             platform::frameMetrics().publish(true);
+            if (session) {
+                const media::SessionSnapshot snap = session->snapshot();
+                char mbuf[256];
+                std::snprintf(mbuf, sizeof(mbuf),
+                              "item=%s att=%llu phase=%d v=%d a=%d pos=%llds/%llds hold=%d underruns=%llu bufV=%lldKB fedV=%llu fedA=%llu ref=%llu",
+                              snap.directPlay.itemId.empty() ? "local" : snap.directPlay.itemId.c_str(),
+                              static_cast<unsigned long long>(snap.attempt),
+                              static_cast<int>(snap.phase),
+                              snap.videoStream, snap.audioStream,
+                              static_cast<long long>(snap.positionNs / 1000000000LL),
+                              static_cast<long long>(snap.durationNs / 1000000000LL),
+                              static_cast<int>(snap.holdReason),
+                              static_cast<unsigned long long>(snap.underruns),
+                              static_cast<long long>(snap.bufferedVideoBytes / 1024),
+                              static_cast<unsigned long long>(snap.fedVideo),
+                              static_cast<unsigned long long>(snap.fedAudio),
+                              static_cast<unsigned long long>(snap.refused));
+                platform::crash::setMediaContext(mbuf);
+            } else {
+                platform::crash::setMediaContext({});
+            }
+            platform::crash::updateSessionHeartbeat(false);
+        }
     }
 #endif
+    platform::crash::endSession();
 #ifdef TARGET_WEBOS
     if (platformClose.terminalExitRequired()) {
         // Bounded terminal-exit policy: an owning worker missed the deadline,
