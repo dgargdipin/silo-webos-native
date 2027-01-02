@@ -267,6 +267,9 @@ private:
     // until OK commits it.
     bool scrubActive_ = false;
     std::optional<std::int64_t> scrubPreview_;
+    // Target of a just-issued hidden-HUD ±10s skip so immediate follow-up
+    // Left/Right presses arm scrub smoothly while that skip is in flight.
+    std::optional<std::int64_t> pendingSkipTargetNs_;
 };
 
 } // namespace ui

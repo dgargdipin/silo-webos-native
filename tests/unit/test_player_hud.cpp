@@ -1115,3 +1115,59 @@ TEST_CASE("PlayerHud: focused seek bar thickens in place without solid-white lif
     CHECK(foundTrackRect);
     CHECK(foundPlayheadRect);
 }
+
+TEST_CASE("PlayerHud: scrub preview pill and marker paint unclipped above the seek bar") {
+    PlayerHud hud(playing("Psych", 600 * kSecond, 2600 * kSecond), kStart);
+    focusControl(hud, "player-hud-track");
+    REQUIRE(press(hud, RemoteKey::Right).kind == Kind::None);
+    REQUIRE(hud.scrubbing());
+    CHECK(hud.scrubPreviewNs() == 610 * kSecond);
+
+    const ui::Element* marker = element(hud, PlayerHud::kScrubMarkerId);
+    const ui::Element* preview = element(hud, PlayerHud::kScrubPreviewId);
+    const ui::Element* track = element(hud, "player-hud-track");
+    REQUIRE(marker != nullptr);
+    REQUIRE(preview != nullptr);
+    REQUIRE(track != nullptr);
+    CHECK(preview->visible);
+    CHECK(marker->visible);
+    CHECK(preview->rect.y + preview->rect.h < track->rect.y);
+    CHECK(preview->label() == "0:10:10");
+
+    // Paint through FramePainter and verify both the floating pill and the
+    // circular scrub knob actually emit non-empty unclipped rectangles!
+    ui::FramePainter painter;
+    painter.beginFrame();
+    ui::PoseSource poseFn = [&hud](std::string_view id) {
+        return hud.pose(id, frameAt(400));
+    };
+    ui::PaintContext ctx;
+    ctx.focusedId = "player-hud-track";
+    ctx.pose = &poseFn;
+    painter.append(hud.root(), ctx);
+    const ui::UiFrame frame = painter.finish();
+
+    bool foundPill = false;
+    bool foundMarker = false;
+    for (const ui::PaintRect& r : frame.rectangles) {
+        if (r.rect == preview->rect && r.decoration == ui::Decoration::Glass) foundPill = true;
+        if (r.rect == marker->rect) foundMarker = true;
+    }
+    CHECK(foundPill);
+    CHECK(foundMarker);
+
+    // Arming scrub right after a hidden-HUD Right skip (while positionNs is
+    // temporarily nullopt during the in-flight seek) must still work seamlessly.
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    CHECK(press(hud, RemoteKey::Back).kind == Kind::None);
+    REQUIRE_FALSE(hud.visible());
+    const auto skip = press(hud, RemoteKey::Right);
+    CHECK(skip.kind == Kind::SeekRelative);
+    CHECK(skip.positionNs == 10 * kSecond);
+    PlayerHudModel seeking = playing("Psych", 600 * kSecond, 2600 * kSecond);
+    seeking.positionNs.reset();
+    hud.update(seeking, frameAt(100));
+    CHECK(press(hud, RemoteKey::Right).kind == Kind::None);
+    CHECK(hud.scrubbing());
+    CHECK(hud.scrubPreviewNs() == 620 * kSecond);
+}

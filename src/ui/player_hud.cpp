@@ -63,9 +63,11 @@ constexpr std::string_view kBufferingRootId = "player-hud-buffering-root";
 constexpr std::string_view kBufferingId = "player-hud-buffering";
 constexpr int kBufferingWidth = 320;
 constexpr int kBufferingHeight = 64;
-constexpr int kScrubMarkerWidth = 4;
-// Wide enough that Large text never clips seconds in "Preview 1:00:10" (F102).
-constexpr int kScrubLabelWidth = 360;
+constexpr int kScrubMarkerSize = 20;
+// Compact floating timestamp pill centered above the scrub knob; wide enough
+// for "1:23:45" even under Large text without clipping (F102).
+constexpr int kScrubLabelWidth = 176;
+constexpr int kScrubLabelHeight = 40;
 // Top-centre band: the panel lives at the bottom and forced subtitles are
 // normally bottom-anchored, so the notice sits clear of both. No subtitle rect
 // is consulted here; if a subtitle ever occupies this band, it is the one place
@@ -268,10 +270,12 @@ std::string PlayerHud::underlyingFocusedId() const {
 }
 
 bool PlayerHud::beginScrub() {
-    if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0 || !state_.positionNs)
+    const auto basePos = state_.positionNs ? state_.positionNs : pendingSkipTargetNs_;
+    if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0 || !basePos)
         return false;
     scrubActive_ = true;
-    scrubPreview_ = std::clamp(*state_.positionNs, std::int64_t{0}, *state_.durationNs);
+    scrubPreview_ = std::clamp(*basePos, std::int64_t{0}, *state_.durationNs);
+    pendingSkipTargetNs_.reset();
     updateScrubElements();
     return true;
 }
@@ -305,31 +309,35 @@ void PlayerHud::updateScrubElements() {
         if (!show) {
             label->visible = false;
             label->text.clear();
+            label->displayText.clear();
         }
     }
     if (!show) return;
     const Element* track = findElement(root_, kTrackId);
     if (!track) return;
+    const Rect fullClip{0, 0, kCanvasWidth, kCanvasHeight};
     const double fraction =
         std::clamp(double(*scrubPreview_) / double(*state_.durationNs), 0.0, 1.0);
     const int at = track->rect.x + int(std::lround(fraction * double(track->rect.w)));
-    const int markerX = std::clamp(at - kScrubMarkerWidth / 2, track->rect.x,
-                                   std::max(track->rect.x,
-                                            track->rect.x + track->rect.w - kScrubMarkerWidth));
+    const int markerX = std::clamp(at - kScrubMarkerSize / 2, track->rect.x - kScrubMarkerSize / 2,
+                                   track->rect.x + track->rect.w - kScrubMarkerSize / 2);
+    const int markerY = track->rect.y + (track->rect.h - kScrubMarkerSize) / 2;
     if (marker) {
-        marker->rect = Rect{markerX, track->rect.y, kScrubMarkerWidth, track->rect.h};
-        marker->clip = track->clip;
+        marker->rect = Rect{markerX, markerY, kScrubMarkerSize, kScrubMarkerSize};
+        marker->clip = fullClip;
         marker->visible = track->visible && marker->style.visible;
     }
     if (label) {
-        const std::string text =
-            "Preview " + player::chapterTimestampLabel(*scrubPreview_);
+        const std::string stamp = player::chapterTimestampLabel(*scrubPreview_);
+        const std::string text = "Preview " + stamp;
         if (label->text != text) label->text = text;
-        const int x = std::clamp(markerX + kScrubMarkerWidth / 2 - kScrubLabelWidth / 2, 8,
-                                 kCanvasWidth - kScrubLabelWidth - 8);
-        const int y = std::max(8, track->rect.y - kTimelineHeight - 8);
-        label->rect = Rect{x, y, kScrubLabelWidth, kTimelineHeight};
-        label->clip = track->clip;
+        if (label->displayText != stamp) label->displayText = stamp;
+        const int pillW = theme::largeText() ? 220 : kScrubLabelWidth;
+        const int pillH = theme::typeScale(kScrubLabelHeight);
+        const int x = std::clamp(at - pillW / 2, kSafeX, kCanvasWidth - kSafeX - pillW);
+        const int y = std::max(8, markerY - pillH - 12);
+        label->rect = Rect{x, y, pillW, pillH};
+        label->clip = fullClip;
         label->visible = track->visible && label->style.visible;
     }
 }
@@ -338,6 +346,7 @@ void PlayerHud::placeChapterTicks() {
     if (!hasTimeline() || !state_.durationNs || *state_.durationNs <= 0) return;
     const Element* track = findElement(root_, kTrackId);
     if (!track) return;
+    const Rect fullClip{0, 0, kCanvasWidth, kCanvasHeight};
     if (Element* playhead = findElement(root_, "player-hud-playhead")) {
         if (state_.positionNs) {
             const int px = progressWidth();
@@ -345,6 +354,7 @@ void PlayerHud::placeChapterTicks() {
             playhead->rect = Rect{cx - kPlayheadSize / 2,
                                   track->rect.y + (track->rect.h - kPlayheadSize) / 2,
                                   kPlayheadSize, kPlayheadSize};
+            playhead->clip = fullClip;
             playhead->visible = track->visible && playhead->style.visible;
         } else {
             playhead->visible = false;
@@ -483,15 +493,6 @@ void PlayerHud::build() {
         fill.style.radius = kTrackBarHeight / 2;
         fill.style.background = kProgressColor;
         track.children.push_back(std::move(fill));
-        Element playhead;
-        playhead.type = ElementType::Container;
-        playhead.id = "player-hud-playhead";
-        playhead.focusable = false;
-        playhead.style.width = AxisSize{kPlayheadSize};
-        playhead.style.height = AxisSize{kPlayheadSize};
-        playhead.style.radius = kPlayheadSize / 2;
-        playhead.style.background = Rgb{255, 255, 255};
-        track.children.push_back(std::move(playhead));
         tickIds_.clear();
         if (chapters) {
             const std::vector<player::ChapterEntry>& entries = chapters_->entries();
@@ -509,32 +510,6 @@ void PlayerHud::build() {
                 track.children.push_back(std::move(tick));
                 tickIds_.push_back(std::move(id));
             }
-        }
-        {
-            Element marker;
-            marker.type = ElementType::Container;
-            marker.id = std::string(kScrubMarkerId);
-            marker.focusable = false;
-            marker.style.width = AxisSize{kScrubMarkerWidth};
-            marker.style.height = AxisSize{kTrackBarHeight};
-            marker.style.background = theme::kProgress;
-            marker.style.visible = false;
-            track.children.push_back(std::move(marker));
-            Element preview = label(std::string(kScrubPreviewId), {}, 20, TextRole::Caption, false, 1, 32);
-            preview.focusable = false;
-            preview.style.centered = true;
-            preview.style.decoration = Decoration::Glass;
-            preview.style.width = AxisSize{kScrubLabelWidth};
-            preview.style.height = AxisSize{32};
-            preview.style.radius = 16;
-            preview.style.background = Rgb{26, 28, 36};
-            preview.style.opacity = 230;
-            preview.style.borderColor = Rgb{255, 255, 255};
-            preview.style.borderAlpha = 52;
-            preview.style.borderWidth = 1;
-            preview.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::SemiBold, 19);
-            preview.style.visible = false;
-            track.children.push_back(std::move(preview));
         }
         trackSlot.children.push_back(std::move(track));
         timelineCol.children.push_back(std::move(trackSlot));
@@ -626,6 +601,54 @@ void PlayerHud::build() {
     }
     panel.children.push_back(std::move(bar));
     root_.children.push_back(std::move(panel));
+
+    // Floating timeline overlays live directly under root_ (full 1920x1080
+    // clip) with 0x0 flow size so they paint cleanly over the 6px track bar
+    // without ever getting clipped by track->clip.
+    if (timeline) {
+        Element playhead;
+        playhead.type = ElementType::Container;
+        playhead.id = "player-hud-playhead";
+        playhead.focusable = false;
+        playhead.style.width = AxisSize{0};
+        playhead.style.height = AxisSize{0};
+        playhead.style.radius = kPlayheadSize / 2;
+        playhead.style.background = Rgb{255, 255, 255};
+        root_.children.push_back(std::move(playhead));
+
+        Element marker;
+        marker.type = ElementType::Container;
+        marker.id = std::string(kScrubMarkerId);
+        marker.focusable = false;
+        marker.style.width = AxisSize{0};
+        marker.style.height = AxisSize{0};
+        marker.style.radius = kScrubMarkerSize / 2;
+        marker.style.background = Rgb{66, 152, 255};
+        marker.style.opacity = 255;
+        marker.style.borderColor = Rgb{255, 255, 255};
+        marker.style.borderAlpha = 240;
+        marker.style.borderWidth = 2;
+        marker.style.visible = false;
+        root_.children.push_back(std::move(marker));
+
+        Element preview =
+            label(std::string(kScrubPreviewId), {}, 22, TextRole::Caption, false, 1, 0);
+        preview.focusable = false;
+        preview.style.centered = true;
+        preview.style.decoration = Decoration::Glass;
+        preview.style.width = AxisSize{0};
+        preview.style.height = AxisSize{0};
+        preview.style.radius = kScrubLabelHeight / 2;
+        preview.style.background = Rgb{20, 24, 34};
+        preview.style.opacity = 244;
+        preview.style.borderColor = Rgb{255, 255, 255};
+        preview.style.borderAlpha = 140;
+        preview.style.borderWidth = 1;
+        preview.style.text = theme::weightedStyle(TextRole::Caption, FontWeight::Bold, 22);
+        preview.style.text.color = Rgb{255, 255, 255};
+        preview.style.visible = false;
+        root_.children.push_back(std::move(preview));
+    }
 
     // The panel is solved first: focus resolves against the laid-out tree.
     solveHudLayout();
@@ -814,6 +837,7 @@ void PlayerHud::updatePlayback(const HudPlaybackState& state, FrameTime now) {
     if (state.buffering || state_.buffering ||
         (timelineShown_ && (!state.positionNs || !state_.positionNs)))
         lastActivity_ = now;
+    if (state.positionNs) pendingSkipTargetNs_.reset();
     if (structuralChange(state)) {
         const bool badgeChanged = state.streamBadge != state_.streamBadge;
         state_ = state;
@@ -1081,8 +1105,12 @@ PlayerHud::Result PlayerHud::handleKey(RemoteKey key, FrameTime now) {
             focus_.restore(root_, graph_,
                            hasTimeline() ? std::string(kTrackId) : std::string(kPlayId));
             animator_.retarget(focus_.focusedId(), now);
-            return {Result::Kind::SeekRelative,
-                    key == RemoteKey::Left ? -kSeekStepNs : kSeekStepNs};
+            const std::int64_t delta = key == RemoteKey::Left ? -kSeekStepNs : kSeekStepNs;
+            if (state_.durationNs && *state_.durationNs > 0 && state_.positionNs) {
+                pendingSkipTargetNs_ =
+                    std::clamp(*state_.positionNs + delta, std::int64_t{0}, *state_.durationNs);
+            }
+            return {Result::Kind::SeekRelative, delta};
         }
         if (key == RemoteKey::Down || key == RemoteKey::Up) {
             visible_ = true;

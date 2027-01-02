@@ -936,7 +936,7 @@ void FramePainter::appendNode(const Element& e, const PaintContext& context, Rec
     } else if (e.style.background && kind != Decoration::Navigation) {
         const bool trackFocused = context.focusedId == "player-hud-track";
         if (trackFocused) {
-            if (e.id == "player-hud-progress" || e.id == "player-hud-scrub-marker" ||
+            if (e.id == "player-hud-progress" ||
                 e.id.rfind("player-hud-chapter-tick-", 0) == 0) {
                 box.y -= 2;
                 box.h += 4;
